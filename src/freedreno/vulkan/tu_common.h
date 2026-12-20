@@ -99,6 +99,7 @@
  * (which can only be depth/stencil).
  */
 #define TU_DYN_INPUT_ATT_OFFSET 1
+#define TU_FB_READ_TEX_BASE ((MAX_RTS + TU_DYN_INPUT_ATT_OFFSET + 3) * 2)
 
 #define SAMPLE_LOCATION_MIN 0.f
 #define SAMPLE_LOCATION_MAX 0.9375f

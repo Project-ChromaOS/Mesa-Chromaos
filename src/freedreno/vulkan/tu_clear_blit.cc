@@ -2214,8 +2214,8 @@ buffer_row_coords(const struct blit_ops *ops, struct tu_cmd_buffer *cmd, struct 
  * compression behavior, so no just returning R8_UINT/R16_UINT/R32_UINT for
  * everything.
  */
-static enum pipe_format
-copy_format(VkFormat vk_format, VkImageAspectFlags aspect_mask)
+enum pipe_format
+tu_copy_format(VkFormat vk_format, VkImageAspectFlags aspect_mask)
 {
    if (vk_format_is_compressed(vk_format)) {
       switch (vk_format_get_blocksize(vk_format)) {
@@ -2947,9 +2947,9 @@ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
                           vk_image_subresource_layer_count(&dst_image->vk,
                                                            &info->imageSubresource));
    enum pipe_format src_format =
-      copy_format(dst_image->vk.format, info->imageSubresource.aspectMask);
+      tu_copy_format(dst_image->vk.format, info->imageSubresource.aspectMask);
    enum pipe_format dst_format =
-      copy_format(dst_image->vk.format, info->imageSubresource.aspectMask);
+      tu_copy_format(dst_image->vk.format, info->imageSubresource.aspectMask);
    const struct blit_ops *ops = &r2d_ops<CHIP>;
 
    /* special case for buffer to stencil */
@@ -3185,9 +3185,9 @@ tu_copy_image_to_buffer(struct tu_cmd_buffer *cmd,
                           vk_image_subresource_layer_count(&src_image->vk,
                                                            &info->imageSubresource));
    enum pipe_format dst_format =
-      copy_format(src_image->vk.format, info->imageSubresource.aspectMask);
+      tu_copy_format(src_image->vk.format, info->imageSubresource.aspectMask);
    enum pipe_format src_format =
-      copy_format(src_image->vk.format, info->imageSubresource.aspectMask);
+      tu_copy_format(src_image->vk.format, info->imageSubresource.aspectMask);
    const struct blit_ops *ops = &r2d_ops<CHIP>;
 
    if (src_image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT &&
@@ -3461,8 +3461,8 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
    copy_compressed(src_image->vk.format, &src_offset, &extent, NULL, NULL);
    copy_compressed(dst_image->vk.format, &dst_offset, NULL, NULL, NULL);
 
-   enum pipe_format dst_format = copy_format(dst_image->vk.format, info->dstSubresource.aspectMask);
-   enum pipe_format src_format = copy_format(src_image->vk.format, info->srcSubresource.aspectMask);
+   enum pipe_format dst_format = tu_copy_format(dst_image->vk.format, info->dstSubresource.aspectMask);
+   enum pipe_format src_format = tu_copy_format(src_image->vk.format, info->srcSubresource.aspectMask);
 
    /* note: could use "R8_UNORM" when no UBWC */
    unsigned blit_param = 0;
@@ -4098,6 +4098,86 @@ r2d_can_resolve(const struct tu_device *dev, VkFormat format)
 }
 
 template <chip CHIP>
+static inline void
+tu_clear_view_srgb(struct fdl6_view *view)
+{
+   view->format = util_format_linear(view->format);
+   view->TPL1_A2D_SRC_TEXTURE_INFO &= ~A6XX_TPL1_A2D_SRC_TEXTURE_INFO_SRGB;
+   view->RB_A2D_DEST_BUFFER_INFO &= ~A6XX_RB_A2D_DEST_BUFFER_INFO_SRGB;
+   if (CHIP >= A8XX) {
+      view->descriptor[4] &= ~A8XX_TEX_MEMOBJ_4_SRGB;
+      view->storage_descriptor[4] &= ~A8XX_TEX_MEMOBJ_4_SRGB;
+   } else {
+      view->descriptor[0] &= ~A6XX_TEX_MEMOBJ_0_SRGB;
+      view->storage_descriptor[0] &= ~A6XX_TEX_MEMOBJ_0_SRGB;
+   }
+}
+
+template <chip CHIP>
+static void
+tu_resolve_image_aspect(struct tu_cmd_buffer *cmd,
+                        struct tu_cs *cs,
+                        struct tu_image *src_image,
+                        struct tu_image *dst_image,
+                        enum pipe_format src_format,
+                        enum pipe_format dst_format,
+                        VkImageAspectFlags write_aspect,
+                        VkImageAspectFlags view_aspect,
+                        bool sample_zero,
+                        bool shader_resolve,
+                        const VkResolveImageInfo2 *pResolveImageInfo)
+{
+   const struct blit_ops *ops =
+      shader_resolve ? &r3d_ops<CHIP> : &r2d_ops<CHIP>;
+   VkSampleCountFlagBits src_samples =
+      static_cast<VkSampleCountFlagBits>(src_image->layout[0].nr_samples);
+
+   ops->setup(cmd, cs, src_format, dst_format,
+              write_aspect, 0, false, dst_image->layout[0].ubwc,
+              shader_resolve ? src_samples : VK_SAMPLE_COUNT_1_BIT,
+              VK_SAMPLE_COUNT_1_BIT);
+
+   for (uint32_t i = 0; i < pResolveImageInfo->regionCount; ++i) {
+      const VkImageResolve2 *info = &pResolveImageInfo->pRegions[i];
+      if (view_aspect && !(info->srcSubresource.aspectMask & view_aspect))
+         continue;
+
+      uint32_t layers = MAX2(info->extent.depth,
+                             vk_image_subresource_layer_count(&dst_image->vk,
+                                                              &info->dstSubresource));
+
+      coords(ops, cmd, cs, info->dstOffset, info->srcOffset, info->extent);
+
+      VkImageSubresourceLayers src_subres = info->srcSubresource;
+      VkImageSubresourceLayers dst_subres = info->dstSubresource;
+      if (view_aspect) {
+         src_subres.aspectMask = view_aspect;
+         dst_subres.aspectMask = view_aspect;
+      }
+
+      struct fdl6_view dst, src;
+      tu_image_view_copy_blit<CHIP>(&dst, dst_image, dst_format,
+                                    &dst_subres, info->dstOffset.z, false);
+      tu_image_view_copy_blit<CHIP>(&src, src_image, src_format,
+                                    &src_subres, info->srcOffset.z, false);
+      if (sample_zero)
+         src.TPL1_A2D_SRC_TEXTURE_INFO &= ~A6XX_TPL1_A2D_SRC_TEXTURE_INFO_SAMPLES_AVERAGE;
+
+      for (uint32_t layer = 0; layer < layers; layer++) {
+         ops->src(cmd, cs, &src, layer, VK_FILTER_NEAREST, dst_format);
+         ops->dst(cs, &dst, layer, src_format);
+         ops->run(cmd, cs);
+      }
+   }
+
+   ops->teardown(cmd, cs);
+
+   /* The 3D path leaves its own pipeline bound. */
+   if (ops == &r3d_ops<CHIP>)
+      tu_disable_draw_states(cmd, cs);
+}
+
+template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
                     const VkResolveImageInfo2 *pResolveImageInfo)
@@ -4110,48 +4190,96 @@ tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
    trace_start_resolve_image(&cmd->trace, &cmd->cs, cmd, src_image->vk.format,
                              dst_image->vk.format);
 
-   enum pipe_format src_format =
-      vk_format_to_pipe_format(src_image->vk.format);
-   enum pipe_format dst_format =
-      vk_format_to_pipe_format(dst_image->vk.format);
+   const VkResolveImageModeInfoKHR *mode_info =
+      vk_find_struct_const(pResolveImageInfo->pNext, RESOLVE_IMAGE_MODE_INFO_KHR);
+   bool skip_tf = mode_info &&
+      (mode_info->flags & VK_RESOLVE_IMAGE_SKIP_TRANSFER_FUNCTION_BIT_KHR);
+   bool sample_zero = mode_info &&
+      (mode_info->resolveMode == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);
 
-   VkSampleCountFlagBits src_samples =
-      static_cast<VkSampleCountFlagBits>(src_image->layout[0].nr_samples);
    bool shader_resolve = !r2d_can_resolve(cmd->device, src_image->vk.format);
-   const struct blit_ops *ops =
-      shader_resolve ? &r3d_ops<CHIP> : &r2d_ops<CHIP>;
 
-   ops->setup(cmd, cs, src_format, dst_format,
-              VK_IMAGE_ASPECT_COLOR_BIT, 0, false, dst_image->layout[0].ubwc, 
-              shader_resolve ? src_samples : VK_SAMPLE_COUNT_1_BIT,
-              VK_SAMPLE_COUNT_1_BIT);
+   if (!vk_format_is_depth_or_stencil(src_image->vk.format)) {
+      enum pipe_format src_format =
+         vk_format_to_pipe_format(src_image->vk.format);
+      enum pipe_format dst_format =
+         vk_format_to_pipe_format(dst_image->vk.format);
+      if (skip_tf) {
+         src_format = util_format_linear(src_format);
+         dst_format = util_format_linear(dst_format);
+      }
+      tu_resolve_image_aspect<CHIP>(cmd, cs, src_image, dst_image,
+                                    src_format, dst_format,
+                                    VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                    sample_zero, shader_resolve,
+                                    pResolveImageInfo);
+   } else {
+      bool resolve_depth = vk_format_has_depth(src_image->vk.format) &&
+         (!mode_info || mode_info->resolveMode != VK_RESOLVE_MODE_NONE);
+      bool resolve_stencil = vk_format_has_stencil(src_image->vk.format) &&
+         (!mode_info || mode_info->stencilResolveMode != VK_RESOLVE_MODE_NONE);
+      bool depth_sample_zero =
+         !mode_info || mode_info->resolveMode == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+      bool stencil_sample_zero =
+         !mode_info || mode_info->stencilResolveMode == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
 
-   for (uint32_t i = 0; i < pResolveImageInfo->regionCount; ++i) {
-      const VkImageResolve2 *info = &pResolveImageInfo->pRegions[i];
-      uint32_t layers = MAX2(info->extent.depth,
-                             vk_image_subresource_layer_count(&dst_image->vk,
-                                                              &info->dstSubresource));
+      if (src_image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+          dst_image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+         if (resolve_depth) {
+            tu_resolve_image_aspect<CHIP>(cmd, cs, src_image, dst_image,
+                                          PIPE_FORMAT_Z32_FLOAT,
+                                          PIPE_FORMAT_Z32_FLOAT,
+                                          VK_IMAGE_ASPECT_COLOR_BIT,
+                                          VK_IMAGE_ASPECT_DEPTH_BIT,
+                                          depth_sample_zero, shader_resolve,
+                                          pResolveImageInfo);
+         }
+         if (resolve_stencil) {
+            tu_resolve_image_aspect<CHIP>(cmd, cs, src_image, dst_image,
+                                          PIPE_FORMAT_S8_UINT,
+                                          PIPE_FORMAT_S8_UINT,
+                                          VK_IMAGE_ASPECT_COLOR_BIT,
+                                          VK_IMAGE_ASPECT_STENCIL_BIT,
+                                          stencil_sample_zero, shader_resolve,
+                                          pResolveImageInfo);
+         }
+      } else if (src_image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT) {
+         VkImageAspectFlags write_aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+         if (resolve_depth && !resolve_stencil)
+            write_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+         else if (resolve_stencil && !resolve_depth)
+            write_aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
 
-      /* TODO: aspect masks possible ? */
-
-      coords(ops, cmd, cs, info->dstOffset, info->srcOffset, info->extent);
-
-      struct fdl6_view dst, src;
-      tu_image_view_blit<CHIP>(&dst, dst_image, &info->dstSubresource, info->dstOffset.z);
-      tu_image_view_blit<CHIP>(&src, src_image, &info->srcSubresource, info->srcOffset.z);
-
-      for (uint32_t i = 0; i < layers; i++) {
-         ops->src(cmd, cs, &src, i, VK_FILTER_NEAREST, dst_format);
-         ops->dst(cs, &dst, i, src_format);
-         ops->run(cmd, cs);
+         enum pipe_format src_format =
+            vk_format_to_pipe_format(src_image->vk.format);
+         enum pipe_format dst_format =
+            vk_format_to_pipe_format(dst_image->vk.format);
+         if (resolve_depth || resolve_stencil) {
+            bool ds_sample_zero =
+               (resolve_depth && depth_sample_zero) ||
+               (resolve_stencil && stencil_sample_zero);
+            tu_resolve_image_aspect<CHIP>(cmd, cs, src_image, dst_image,
+                                          src_format, dst_format,
+                                          write_aspect, 0,
+                                          ds_sample_zero, shader_resolve,
+                                          pResolveImageInfo);
+         }
+      } else {
+         enum pipe_format src_format =
+            vk_format_to_pipe_format(src_image->vk.format);
+         enum pipe_format dst_format =
+            vk_format_to_pipe_format(dst_image->vk.format);
+         if (resolve_depth || resolve_stencil) {
+            bool ds_sample_zero = vk_format_has_depth(src_image->vk.format) ?
+               depth_sample_zero : stencil_sample_zero;
+            tu_resolve_image_aspect<CHIP>(cmd, cs, src_image, dst_image,
+                                          src_format, dst_format,
+                                          VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                          ds_sample_zero, shader_resolve,
+                                          pResolveImageInfo);
+         }
       }
    }
-
-   ops->teardown(cmd, cs);
-
-   /* The 3D path leaves its own pipeline bound. */
-   if (ops == &r3d_ops<CHIP>)
-      tu_disable_draw_states(cmd, cs);
 
    if (dst_image->lrz_layout.lrz_total_size) {
       tu_disable_lrz<CHIP>(cmd, &cmd->cs, dst_image);
@@ -4174,7 +4302,8 @@ resolve_sysmem(struct tu_cmd_buffer *cmd,
                bool per_layer_rect,
                const VkRect2D *rect,
                bool src_separate_ds,
-               bool dst_separate_ds)
+               bool dst_separate_ds,
+               bool resolve_skip_transfer_function)
 {
    const struct blit_ops *ops = &r2d_ops<CHIP>;
 
@@ -4194,6 +4323,18 @@ resolve_sysmem(struct tu_cmd_buffer *cmd,
    bool dst_separate_stencil = dst_separate_ds && (vk_dst_format == VK_FORMAT_S8_UINT);
    const struct fdl6_view *src_fdl_view = tu_image_view_fdl_view(src, src_separate_stencil);
    const struct fdl6_view *dst_fdl_view = tu_image_view_fdl_view(dst, dst_separate_stencil);
+
+   struct fdl6_view src_linear_view, dst_linear_view;
+   if (resolve_skip_transfer_function) {
+      src_format = util_format_linear(src_format);
+      dst_format = util_format_linear(dst_format);
+      src_linear_view = *src_fdl_view;
+      dst_linear_view = *dst_fdl_view;
+      tu_clear_view_srgb<CHIP>(&src_linear_view);
+      tu_clear_view_srgb<CHIP>(&dst_linear_view);
+      src_fdl_view = &src_linear_view;
+      dst_fdl_view = &dst_linear_view;
+   }
 
    ops->setup(cmd, cs, src_format, dst_format,
               VK_IMAGE_ASPECT_COLOR_BIT, 0, false, dst_fdl_view->ubwc_enabled,
@@ -4236,7 +4377,8 @@ tu_resolve_sysmem(struct tu_cmd_buffer *cmd,
                   uint32_t layer_mask,
                   uint32_t layers,
                   bool per_layer_rect,
-                  const VkRect2D *rect)
+                  const VkRect2D *rect,
+                  bool resolve_skip_transfer_function)
 {
    assert(src->vk.format == dst->vk.format ||
           (vk_format_is_depth_or_stencil(src->image->vk.format) &&
@@ -4248,14 +4390,15 @@ tu_resolve_sysmem(struct tu_cmd_buffer *cmd,
    if (dst_separate_ds) {
       resolve_sysmem<CHIP>(cmd, cs, VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT,
                      src, dst, layer_mask, layers, per_layer_rect, rect,
-                     src_separate_ds, dst_separate_ds);
+                     src_separate_ds, dst_separate_ds, false);
       resolve_sysmem<CHIP>(cmd, cs, VK_FORMAT_S8_UINT, VK_FORMAT_S8_UINT,
                      src, dst, layer_mask, layers, per_layer_rect, rect,
-                     src_separate_ds, dst_separate_ds);
+                     src_separate_ds, dst_separate_ds, false);
    } else {
       resolve_sysmem<CHIP>(cmd, cs, src->vk.format, dst->vk.format,
                      src, dst, layer_mask, layers, per_layer_rect, rect,
-                     src_separate_ds, dst_separate_ds);
+                     src_separate_ds, dst_separate_ds,
+                     resolve_skip_transfer_function);
    }
 }
 TU_GENX(tu_resolve_sysmem);
@@ -5719,14 +5862,18 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
 }
 
 static bool
-blit_can_resolve(VkFormat format)
+blit_can_resolve(VkFormat format, bool resolve_skip_transfer_function)
 {
    const struct util_format_description *desc = vk_format_description(format);
 
    /* blit event can only do resolve for simple cases:
-    * averaging samples as unsigned integers or choosing only one sample
-    * Note this is allowed for SRGB formats, but results differ from 2D draw resolve
+    * averaging samples as unsigned integers or choosing only one sample.
+    * When transfer function must be applied to sRGB resolves, use 2D draw
+    * resolve instead.
     */
+   if (vk_format_is_srgb(format) && !resolve_skip_transfer_function)
+      return false;
+
    if (vk_format_is_snorm(format))
       return false;
 
@@ -5991,9 +6138,16 @@ store_cp_blit(struct tu_cmd_buffer *cmd,
               enum pipe_format dst_format,
               uint32_t layer,
               uint32_t gmem_offset,
-              uint32_t cpp)
+              uint32_t cpp,
+              bool resolve_skip_transfer_function)
 {
    const struct fdl6_view *dst_fdl_view = tu_image_view_fdl_view(dst_iview, separate_stencil);
+   struct fdl6_view dst_linear_view;
+   if (resolve_skip_transfer_function) {
+      dst_linear_view = *dst_fdl_view;
+      tu_clear_view_srgb<CHIP>(&dst_linear_view);
+      dst_fdl_view = &dst_linear_view;
+   }
 
    r2d_setup_common<CHIP>(cmd, cs, src_format, dst_format,
                           VK_IMAGE_ASPECT_COLOR_BIT, 0, false,
@@ -6085,10 +6239,20 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
               const VkRect2D *render_area,
               uint32_t layer,
               uint32_t gmem_offset,
-              uint32_t cpp)
+              uint32_t cpp,
+              bool resolve_skip_transfer_function)
 {
    const struct fdl6_view *src_fdl_view = tu_image_view_fdl_view(src_iview, separate_stencil);
    const struct fdl6_view *dst_fdl_view = tu_image_view_fdl_view(dst_iview, separate_stencil);
+   struct fdl6_view src_linear_view, dst_linear_view;
+   if (resolve_skip_transfer_function) {
+      src_linear_view = *src_fdl_view;
+      dst_linear_view = *dst_fdl_view;
+      tu_clear_view_srgb<CHIP>(&src_linear_view);
+      tu_clear_view_srgb<CHIP>(&dst_linear_view);
+      src_fdl_view = &src_linear_view;
+      dst_fdl_view = &dst_linear_view;
+   }
 
    /* sync GMEM writes with CACHE. */
    tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
@@ -6222,7 +6386,7 @@ tu_choose_gmem_layout(struct tu_cmd_buffer *cmd)
           * blit events for the S8_UINT format.
           */
          cmd->state.gmem_layout = TU_GMEM_LAYOUT_AVOID_CCU;
-      if (att->will_be_resolved && !blit_can_resolve(att->format))
+      if (att->will_be_resolved && !blit_can_resolve(att->format, !att->resolve_needs_transfer_function))
          cmd->state.gmem_layout = TU_GMEM_LAYOUT_AVOID_CCU;
    }
 
@@ -6366,7 +6530,8 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
                          uint32_t layers,
                          uint32_t layer_mask,
                          bool per_layer_render_area,
-                         bool cond_exec_allowed)
+                         bool cond_exec_allowed,
+                         bool resolve_skip_transfer_function)
 {
    struct tu_render_pass_attachment *dst = &cmd->state.pass->attachments[a];
    const struct tu_image_view *dst_iview = cmd->state.attachments[a];
@@ -6404,7 +6569,7 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
 
    bool use_fast_path = !unaligned && !mismatched_mutability &&
                         !resolve_d24s8_s8 &&
-                        (a == gmem_a || blit_can_resolve(dst->format)) &&
+                        ((a == gmem_a && !resolve_skip_transfer_function) || blit_can_resolve(dst->format, resolve_skip_transfer_function)) &&
                         (!cmd->state.pass->has_fdm || CHIP >= A7XX);
 
    bool fast_path_conditional = use_fast_path && cmd->state.pass->has_fdm;
@@ -6469,6 +6634,11 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
    if (dst_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
       dst_format = PIPE_FORMAT_Z32_FLOAT;
 
+   if (resolve_skip_transfer_function) {
+      src_format = util_format_linear(src_format);
+      dst_format = util_format_linear(dst_format);
+   }
+
    if (dst->samples > 1) {
       /* If we hit this path, we have to disable draw states after every tile
        * instead of once at the end of the renderpass, so that they aren't
@@ -6486,12 +6656,13 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
             &cmd->state.render_areas[0];
          if (store_common) {
             store_3d_blit<CHIP>(cmd, cs, src_iview, dst_iview, dst->samples, false, src_format,
-                          dst_format, render_area, i, tu_attachment_gmem_offset(cmd, src, i), src->cpp);
+                          dst_format, render_area, i, tu_attachment_gmem_offset(cmd, src, i), src->cpp,
+                          resolve_skip_transfer_function);
          }
          if (store_separate_stencil) {
             store_3d_blit<CHIP>(cmd, cs, src_iview, dst_iview, dst->samples, true, PIPE_FORMAT_S8_UINT,
                           PIPE_FORMAT_S8_UINT, render_area, i,
-                          tu_attachment_gmem_offset_stencil(cmd, src, i), src->samples);
+                          tu_attachment_gmem_offset_stencil(cmd, src, i), src->samples, false);
          }
       }
    } else {
@@ -6552,11 +6723,12 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
          }
          if (store_common) {
             store_cp_blit<CHIP>(cmd, cs, src_iview, dst_iview, src->samples, false, src_format,
-                          dst_format, i, tu_attachment_gmem_offset(cmd, src, i), src->cpp);
+                          dst_format, i, tu_attachment_gmem_offset(cmd, src, i), src->cpp,
+                          resolve_skip_transfer_function);
          }
          if (store_separate_stencil) {
             store_cp_blit<CHIP>(cmd, cs, src_iview, dst_iview, src->samples, true, PIPE_FORMAT_S8_UINT,
-                          PIPE_FORMAT_S8_UINT, i, tu_attachment_gmem_offset_stencil(cmd, src, i), src->samples);
+                          PIPE_FORMAT_S8_UINT, i, tu_attachment_gmem_offset_stencil(cmd, src, i), src->samples, false);
          }
       }
    }

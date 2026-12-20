@@ -1063,7 +1063,9 @@ tu_subpass_use_attachment(struct tu_render_pass *pass, int i, uint32_t a, const 
 }
 
 static void
-tu_subpass_resolve_attachment(struct tu_render_pass *pass, int i, uint32_t dst_a, uint32_t src_a)
+tu_subpass_resolve_attachment(struct tu_render_pass *pass, int i,
+                              uint32_t dst_a, uint32_t src_a,
+                              bool skip_transfer_function)
 {
    struct tu_subpass *subpass = &pass->subpasses[i];
 
@@ -1071,6 +1073,8 @@ tu_subpass_resolve_attachment(struct tu_render_pass *pass, int i, uint32_t dst_a
       struct tu_render_pass_attachment *src_att = &pass->attachments[src_a];
       struct tu_render_pass_attachment *dst_att = &pass->attachments[dst_a];
       src_att->will_be_resolved = true;
+      if (!skip_transfer_function && vk_format_is_srgb(src_att->format))
+         src_att->resolve_needs_transfer_function = true;
 
       src_att->first_subpass_idx = MIN2(i, src_att->first_subpass_idx);
       src_att->last_subpass_idx = MAX2(i, src_att->last_subpass_idx);
@@ -1332,8 +1336,12 @@ tu_CreateRenderPass2(VkDevice _device,
                      device, pCreateInfo, a,
                      &pass->attachments[msrtss_att_idx],
                      msrtss->rasterizationSamples);
-                  tu_subpass_resolve_attachment(pass, i, a, msrtss_att_idx);
+                  bool skip_tf =
+                     (pCreateInfo->pAttachments[a].flags &
+                      VK_ATTACHMENT_DESCRIPTION_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR) != 0;
+                  tu_subpass_resolve_attachment(pass, i, a, msrtss_att_idx, skip_tf);
                   subpass->resolve_attachments[j].attachment = a;
+                  subpass->resolve_attachments[j].resolve_skip_transfer_function = skip_tf;
                   subpass->unresolve_attachments[j].attachment = a;
                   subpass->color_attachments[j].attachment = a = msrtss_att_idx++;
                   pass->has_msrtss = true;
@@ -1355,9 +1363,14 @@ tu_CreateRenderPass2(VkDevice _device,
 
             uint32_t a = desc->pResolveAttachments[j].attachment;
             uint32_t src_a = desc->pColorAttachments[j].attachment;
+            bool skip_tf =
+               (a != VK_ATTACHMENT_UNUSED) &&
+               (pCreateInfo->pAttachments[a].flags &
+                VK_ATTACHMENT_DESCRIPTION_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR);
             subpass->resolve_attachments[j].attachment = a;
+            subpass->resolve_attachments[j].resolve_skip_transfer_function = skip_tf;
 
-            tu_subpass_resolve_attachment(pass, i, a, src_a);
+            tu_subpass_resolve_attachment(pass, i, a, src_a, skip_tf);
          }
       }
 
@@ -1365,8 +1378,9 @@ tu_CreateRenderPass2(VkDevice _device,
          uint32_t a = ds_resolve->pDepthStencilResolveAttachment->attachment;
          uint32_t src_a = desc->pDepthStencilAttachment->attachment;
          subpass->resolve_attachments[subpass->resolve_count - 1].attachment = a;
+         subpass->resolve_attachments[subpass->resolve_count - 1].resolve_skip_transfer_function = false;
 
-         tu_subpass_resolve_attachment(pass, i, a, src_a);
+         tu_subpass_resolve_attachment(pass, i, a, src_a, false);
       }
 
       uint32_t a = desc->pDepthStencilAttachment ?
@@ -1382,8 +1396,9 @@ tu_CreateRenderPass2(VkDevice _device,
                device, pCreateInfo, a,
                &pass->attachments[msrtss_att_idx],
                msrtss->rasterizationSamples);
-            tu_subpass_resolve_attachment(pass, i, a, msrtss_att_idx);
+            tu_subpass_resolve_attachment(pass, i, a, msrtss_att_idx, false);
             subpass->resolve_attachments[subpass->resolve_count - 1].attachment = a;
+            subpass->resolve_attachments[subpass->resolve_count - 1].resolve_skip_transfer_function = false;
             subpass->unresolve_attachments[subpass->resolve_count - 1].attachment = a;
             subpass->depth_stencil_attachment.attachment = a = msrtss_att_idx++;
             subpass->resolve_depth_stencil = true;
@@ -1576,6 +1591,11 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
       VK_FROM_HANDLE(tu_image_view, view, att_info->imageView);
       tu_setup_dynamic_attachment(att, view,
                                   static_cast<VkSampleCountFlagBits>(view->image->layout->nr_samples));
+      const VkRenderingAttachmentFlagsInfoKHR *att_flags =
+         vk_find_struct_const(att_info->pNext, RENDERING_ATTACHMENT_FLAGS_INFO_KHR);
+      bool skip_tf = att_flags &&
+         (att_flags->flags & VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR);
+      att->resolve_needs_transfer_function = false;
       uint32_t att_idx = a++;
       bool att_is_msrtss = false;
       if (msrtss && msrtss->multisampledRenderToSingleSampledEnable &&
@@ -1587,9 +1607,13 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
             subpass->unresolve_attachments[i].attachment = VK_ATTACHMENT_UNUSED;
          if (att_info->storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
             subpass->resolve_attachments[i].attachment = att_idx;
+            subpass->resolve_attachments[i].resolve_skip_transfer_function = skip_tf;
+            if (!skip_tf && vk_format_is_srgb(att->format))
+               att->resolve_needs_transfer_function = true;
             att->resolve_views = info->viewMask;
          } else {
             subpass->resolve_attachments[i].attachment = VK_ATTACHMENT_UNUSED;
+            subpass->resolve_attachments[i].resolve_skip_transfer_function = false;
             att->resolve_views = 0;
          }
          att->will_be_resolved = false;
@@ -1636,7 +1660,10 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
                subpass->resolve_attachments[i].attachment = VK_ATTACHMENT_UNUSED;
             } else {
                subpass->resolve_attachments[i].attachment = a++;
+               subpass->resolve_attachments[i].resolve_skip_transfer_function = skip_tf;
                att->will_be_resolved = true;
+               if (!skip_tf && vk_format_is_srgb(att->format))
+                  att->resolve_needs_transfer_function = true;
                resolve_att->resolve_views = info->viewMask;
                resolve_att->used_views = 0;
                if (pass->subpass_count > 1) {
@@ -1645,8 +1672,10 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
                }
             }
          } else {
-            if (subpass->resolve_count)
+            if (subpass->resolve_count) {
                subpass->resolve_attachments[i].attachment = VK_ATTACHMENT_UNUSED;
+               subpass->resolve_attachments[i].resolve_skip_transfer_function = false;
+            }
             att->will_be_resolved = false;
          }
       }
@@ -1711,6 +1740,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
             if (store) {
                unsigned i = subpass->resolve_count++;
                subpass->resolve_attachments[i].attachment = att_idx;
+               subpass->resolve_attachments[i].resolve_skip_transfer_function = false;
                subpass->resolve_depth_stencil = true;
                att->resolve_views = info->viewMask;
             } else {
@@ -1757,6 +1787,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
                } else {
                   unsigned i = subpass->resolve_count++;
                   subpass->resolve_attachments[i].attachment = a++;
+                  subpass->resolve_attachments[i].resolve_skip_transfer_function = false;
                   att->will_be_resolved = true;
                   subpass->resolve_depth_stencil = true;
                   resolve_att->resolve_views = info->viewMask;

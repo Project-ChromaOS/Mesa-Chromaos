@@ -7,6 +7,9 @@
 
 #include <initializer_list>
 
+extern "C" {
+#include "nir/nir_lower_blend.h"
+}
 #include "nir/nir_xfb_info.h"
 #include "spirv/nir_spirv.h"
 #include "util/blob.h"
@@ -837,14 +840,17 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
       return true;
    }
    case nir_intrinsic_load_frag_invocation_count:
-   case nir_intrinsic_load_alpha_to_coverage_enable_ir3: {
+   case nir_intrinsic_load_alpha_to_coverage_enable_ir3:
+   case nir_intrinsic_load_advanced_blend_enables_ir3: {
       if (!dev->compiler->info->props.load_shader_consts_via_preamble)
          return false;
 
       unsigned offset =
          instr->intrinsic == nir_intrinsic_load_frag_invocation_count ?
          IR3_DP_FS(frag_invocation_count) :
-         IR3_DP_FS(alpha_to_coverage_enable);
+         (instr->intrinsic == nir_intrinsic_load_alpha_to_coverage_enable_ir3 ?
+          IR3_DP_FS(alpha_to_coverage_enable) :
+          IR3_DP_FS(advanced_blend_enables));
       nir_def *result =
          ir3_load_driver_ubo(b, 1, &shader->const_state.fdm_ubo,
                              offset - IR3_DP_FS_DYNAMIC);
@@ -3681,6 +3687,187 @@ tu_lower_nir(struct tu_device *dev,
       lower_alpha_to_coverage(nir);
 }
 
+static bool
+tu_nir_lower_advanced_blend(nir_shader *nir,
+                            struct tu_device *dev,
+                            struct tu_shader *shader,
+                            const struct tu_shader_key *key)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT || !key->advanced_blend_mask)
+      return false;
+
+   struct adv_blend_orig_store {
+      nir_intrinsic_instr *store;
+      nir_def *orig_src;
+      unsigned rt;
+   };
+   struct util_dynarray orig_stores;
+   util_dynarray_init(&orig_stores, NULL);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   uint8_t dyn_mask = key->advanced_blend_dyn_enable_mask & key->advanced_blend_mask;
+   if (dyn_mask) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_output)
+               continue;
+            nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+            if (sem.location < FRAG_RESULT_DATA0)
+               continue;
+            unsigned rt = sem.location - FRAG_RESULT_DATA0;
+            if (rt >= MAX_RTS || !(dyn_mask & (1u << rt)))
+               continue;
+            struct adv_blend_orig_store entry = {
+               .store = intr,
+               .orig_src = intr->src[0].ssa,
+               .rt = rt,
+            };
+            util_dynarray_append(&orig_stores, entry);
+         }
+      }
+   }
+
+   nir_lower_blend_options opts = {};
+   for (unsigned i = 0; i < MAX_RTS; i++) {
+      if (!(key->advanced_blend_mask & (1u << i)))
+         continue;
+      opts.rt[i].format = static_cast<enum pipe_format>(key->advanced_blend[i].format);
+      opts.rt[i].colormask = 0xf;
+      opts.rt[i].advanced_blend = true;
+      opts.rt[i].blend_mode =
+         static_cast<enum pipe_advanced_blend_mode>(key->advanced_blend[i].mode);
+      opts.rt[i].src_premultiplied = key->advanced_blend[i].src_premultiplied;
+      opts.rt[i].dst_premultiplied = key->advanced_blend[i].dst_premultiplied;
+      opts.rt[i].overlap =
+         static_cast<enum pipe_blend_overlap_mode>(key->advanced_blend[i].overlap);
+   }
+
+   bool progress = nir_lower_blend(nir, &opts);
+   if (!progress) {
+      util_dynarray_fini(&orig_stores);
+      return false;
+   }
+
+   impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_create(impl);
+
+   if (orig_stores.size > 0) {
+      b.cursor = nir_before_impl(impl);
+      nir_def *adv_enables;
+      if (dev->compiler->info->props.load_shader_consts_via_preamble) {
+         adv_enables = ir3_load_driver_ubo(
+            &b, 1, &shader->const_state.fdm_ubo,
+            IR3_DP_FS(advanced_blend_enables) - IR3_DP_FS_DYNAMIC);
+      } else {
+         adv_enables = nir_load_advanced_blend_enables_ir3(&b);
+      }
+      util_dynarray_foreach(&orig_stores, struct adv_blend_orig_store, entry) {
+         nir_def *blended = entry->store->src[0].ssa;
+         if (blended == entry->orig_src)
+            continue;
+         b.cursor = nir_before_instr(&entry->store->instr);
+         nir_def *cond = nir_ine_imm(&b, nir_iand_imm(&b, adv_enables, 1u << entry->rt), 0);
+         nir_def *sel = nir_bcsel(&b, cond, blended, entry->orig_src);
+         nir_src_rewrite(&entry->store->src[0], sel);
+      }
+   }
+   util_dynarray_fini(&orig_stores);
+   bool has_hw_multiview = dev->physical_device->info->props.has_hw_multiview;
+   unsigned layer_driver_loc = UINT_MAX;
+
+   if (key->multiview_mask) {
+      gl_varying_slot slot =
+         has_hw_multiview ? VARYING_SLOT_VIEW_INDEX : VARYING_SLOT_LAYER;
+      nir_variable *layer_var =
+         nir_find_variable_with_location(nir, nir_var_shader_in, slot);
+      if (!layer_var) {
+         layer_var = nir_variable_create(nir, nir_var_shader_in,
+                                         glsl_int_type(), NULL);
+         layer_var->data.location = slot;
+         layer_var->data.interpolation = INTERP_MODE_FLAT;
+         layer_var->data.driver_location = nir->num_inputs++;
+      }
+      layer_driver_loc = layer_var->data.driver_location;
+   }
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_output)
+            continue;
+         nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+         if (!sem.fb_fetch_output || sem.location < FRAG_RESULT_DATA0)
+            continue;
+
+         unsigned rt = sem.location - FRAG_RESULT_DATA0;
+         if (rt >= MAX_RTS)
+            continue;
+
+         b.cursor = nir_before_instr(instr);
+
+         nir_def *frag = nir_load_frag_coord_unscaled_ir3(&b);
+         nir_def *xy = nir_f2i32(&b, nir_trim_vector(&b, frag, 2));
+         nir_def *layer;
+         if (key->multiview_mask) {
+            gl_varying_slot slot =
+               has_hw_multiview ? VARYING_SLOT_VIEW_INDEX : VARYING_SLOT_LAYER;
+            nir_io_semantics layer_sem = {};
+            layer_sem.location = slot;
+            layer_sem.num_slots = 1;
+            layer = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                   .base = layer_driver_loc,
+                                   .io_semantics = layer_sem);
+         } else {
+            layer = nir_imm_int(&b, 0);
+         }
+
+         nir_def *coord = nir_vec3(&b, nir_channel(&b, xy, 0),
+                                   nir_channel(&b, xy, 1), layer);
+         bool is_msaa = key->advanced_blend_samples > 1;
+         nir_tex_instr *tex = nir_tex_instr_create(nir, 3);
+         tex->op = is_msaa ? nir_texop_txf_ms : nir_texop_txf;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->is_array = true;
+         tex->coord_components = 3;
+         tex->dest_type = nir_type_float32;
+         tex->texture_index = 0;
+
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+         if (is_msaa) {
+            tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_ms_index,
+                                              nir_load_sample_id(&b));
+         } else {
+            tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod,
+                                              nir_imm_int(&b, 0));
+         }
+         tex->src[2] = nir_tex_src_for_ssa(
+            nir_tex_src_texture_offset,
+            nir_imm_int(&b, TU_FB_READ_TEX_BASE + rt));
+
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+
+         nir_def *val = &tex->def;
+         if (intr->def.num_components < 4)
+            val = nir_trim_vector(&b, val, intr->def.num_components);
+         if (intr->def.bit_size == 16)
+            val = nir_f2f16(&b, val);
+         nir_def_replace(&intr->def, val);
+         BITSET_SET(nir->info.textures_used, TU_FB_READ_TEX_BASE + rt);
+      }
+   }
+
+   nir->info.fs.uses_fbfetch_output = true;
+   nir->info.fs.fbfetch_coherent = true;
+   nir_progress(true, impl, nir_metadata_none);
+   return true;
+}
+
 VkResult
 tu_shader_create(struct tu_device *dev,
                  struct tu_shader **shader_out,
@@ -3723,7 +3910,17 @@ tu_shader_create(struct tu_device *dev,
             key->read_only_input_attachments, key->dynamic_renderpass,
             &const_allocs);
 
+   bool uses_adv_blend = tu_nir_lower_advanced_blend(nir, dev, shader, key);
+
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   if (uses_adv_blend) {
+      nir->info.fs.uses_fbfetch_output = true;
+      nir->info.fs.fbfetch_coherent = true;
+      for (unsigned i = 0; i < MAX_RTS; i++) {
+         if (key->advanced_blend_mask & (1u << i))
+            BITSET_SET(nir->info.textures_used, TU_FB_READ_TEX_BASE + i);
+      }
+   }
 
    struct ir3_shader_nir_options nir_options;
    init_ir3_nir_options(&nir_options, key);
@@ -3820,6 +4017,9 @@ tu_shader_create(struct tu_device *dev,
       const struct ir3_shader_variant *fs = shader->variant;
       shader->fs.sample_shading = fs->sample_shading;
       shader->fs.has_fdm = key->fragment_density_map;
+      shader->fs.uses_fbfetch_output = fs->fs.uses_fbfetch_output;
+      if (fs->fs.uses_fbfetch_output)
+         shader->fs.reads_input_attachments = true;
       if (fs->has_kill || fs->writes_smask)
          shader->fs.lrz.status |= TU_LRZ_FORCE_DISABLE_WRITE;
       if (fs->no_earlyz)

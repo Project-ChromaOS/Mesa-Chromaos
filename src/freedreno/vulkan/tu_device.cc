@@ -270,6 +270,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_maintenance7 = true,
       .KHR_maintenance8 = true,
       .KHR_maintenance9 = true,
+      .KHR_maintenance10 = true,
       .KHR_maintenance11 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
@@ -326,6 +327,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_4444_formats = true,
       .EXT_attachment_feedback_loop_dynamic_state = true,
       .EXT_attachment_feedback_loop_layout = true,
+      .EXT_blend_operation_advanced = true,
       .EXT_border_color_swizzle = true,
       .EXT_calibrated_timestamps = has_calibrated_timestamps,
       .EXT_color_write_enable = true,
@@ -351,6 +353,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_extended_dynamic_state2 = true,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_dma_buf = true,
+      .EXT_external_memory_host = device->has_userptr,
       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
       .EXT_fragment_density_map = true,
       .EXT_fragment_density_map_offset = true,
@@ -385,6 +388,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_pipeline_creation_cache_control = true,
       .EXT_pipeline_creation_feedback = true,
       .EXT_pipeline_robustness = true,
+      .EXT_post_depth_coverage = true,
 #ifdef TU_USE_WSI_PLATFORM
       .EXT_present_timing = has_calibrated_timestamps,
 #endif
@@ -653,12 +657,15 @@ tu_get_features(struct tu_physical_device *pdevice,
    /* VK_KHR_maintenance9 */
    features->maintenance9 = true;
 
+   /* VK_KHR_maintenance10 */
+   features->maintenance10 = true;
+
    /* VK_KHR_maintenance11 */
    features->maintenance11 = true;
 
    /* VK_KHR_copy_memory_indirect */
    features->indirectMemoryCopy = true;
-   features->indirectMemoryToImageCopy = false;
+   features->indirectMemoryToImageCopy = true;
 
    /* VK_MESA_image_alignment_control */
    features->imageAlignmentControl = true;
@@ -722,6 +729,9 @@ tu_get_features(struct tu_physical_device *pdevice,
 
    /* VK_EXT_attachment_feedback_loop_layout */
    features->attachmentFeedbackLoopLayout = true;
+
+   /* VK_EXT_blend_operation_advanced */
+   features->advancedBlendCoherentOperations = true;
 
    /* VK_EXT_border_color_swizzle */
    features->borderColorSwizzle = true;
@@ -1497,6 +1507,9 @@ tu_get_properties(struct tu_physical_device *pdevice,
    os_get_page_size(&os_page_size);
    props->minPlacedMemoryMapAlignment = os_page_size;
 
+   /* VK_EXT_external_memory_host */
+   props->minImportedHostPointerAlignment = os_page_size;
+
    /* VK_EXT_multi_draw */
    props->maxMultiDrawCount = 2048;
 
@@ -1600,6 +1613,11 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->defaultVertexAttributeValue =
       VK_DEFAULT_VERTEX_ATTRIBUTE_VALUE_ZERO_ZERO_ZERO_ZERO_KHR;
 
+   /* VK_KHR_maintenance10 */
+   props->rgba4OpaqueBlackSwizzled = false;
+   props->resolveSrgbFormatAppliesTransferFunction = true;
+   props->resolveSrgbFormatSupportsTransferFunctionControl = true;
+
    /* VK_EXT_host_image_copy */
 
    /* We don't use the layouts ATM so just report all layouts from
@@ -1668,6 +1686,14 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->maxDescriptorSetAccelerationStructures = max_descriptor_set_size;
    props->maxDescriptorSetUpdateAfterBindAccelerationStructures = max_descriptor_set_size;
    props->minAccelerationStructureScratchOffsetAlignment = 128;
+
+   /* VK_EXT_blend_operation_advanced */
+   props->advancedBlendMaxColorAttachments = MAX_RTS;
+   props->advancedBlendIndependentBlend = true;
+   props->advancedBlendNonPremultipliedSrcColor = true;
+   props->advancedBlendNonPremultipliedDstColor = true;
+   props->advancedBlendCorrelatedOverlap = true;
+   props->advancedBlendAllOperations = true;
 
    /* VK_EXT_conservative_rasterization */
    props->primitiveOverestimationSize = 0.5 + 1 / 256.;
@@ -3833,6 +3859,8 @@ tu_AllocateMemory(VkDevice _device,
 
    const VkImportMemoryFdInfoKHR *fd_info =
       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+   const VkImportMemoryHostPointerInfoEXT *host_ptr_info =
+      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
 
    const uint64_t alignment = mem->vk.alignment;
 
@@ -3853,6 +3881,20 @@ tu_AllocateMemory(VkDevice _device,
       if (result == VK_SUCCESS) {
          /* take ownership and close the fd */
          close(fd_info->fd);
+      }
+   } else if (host_ptr_info && host_ptr_info->handleType) {
+      if (host_ptr_info->handleType !=
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) {
+         result = vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      } else {
+         char name[64] = "vkImportHostPtr()";
+         if (device->bo_sizes)
+            snprintf(name, ARRAY_SIZE(name), "vkHostPtr(%ldkb)",
+                     static_cast<long>(DIV_ROUND_UP(pAllocateInfo->allocationSize, 1024)));
+         result = tu_bo_init_userptr(device, &mem->vk.base, &mem->bo,
+                                     host_ptr_info->pHostPointer,
+                                     pAllocateInfo->allocationSize,
+                                     alignment, alloc_flags, name);
       }
    } else if (mem->vk.ahardware_buffer) {
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
@@ -4583,6 +4625,40 @@ tu_GetMemoryFdPropertiesKHR(VkDevice _device,
    pMemoryFdProperties->memoryTypeBits =
       (1 << device->physical_device->memory.non_lazy_type_count) - 1;
    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetMemoryHostPointerPropertiesEXT(
+   VkDevice _device,
+   VkExternalMemoryHandleTypeFlagBits handleType,
+   const void *pHostPointer,
+   VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
+{
+   VK_FROM_HANDLE(tu_device, device, _device);
+   uintptr_t os_page_size;
+   os_get_page_size(&os_page_size);
+
+   switch (handleType) {
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT: {
+      if (!device->physical_device->has_userptr ||
+          (reinterpret_cast<uintptr_t>(pHostPointer) & (os_page_size - 1)) != 0)
+         return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+      const VkMemoryPropertyFlags required =
+         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+         VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+      uint32_t memoryTypeBits = 0;
+      for (uint32_t i = 0; i < device->physical_device->memory.non_lazy_type_count; i++) {
+         if ((device->physical_device->memory.types[i] & required) == required)
+            memoryTypeBits |= 1u << i;
+      }
+      pMemoryHostPointerProperties->memoryTypeBits = memoryTypeBits;
+      return VK_SUCCESS;
+   }
+   default:
+      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL

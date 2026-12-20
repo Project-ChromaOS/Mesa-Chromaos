@@ -1250,7 +1250,8 @@ tu_get_image_memory_requirements(struct tu_device *dev, struct tu_image *image,
          VkMemoryDedicatedRequirements *req =
             static_cast<VkMemoryDedicatedRequirements *>(ext);
          req->requiresDedicatedAllocation =
-            image->vk.external_handle_types != 0;
+            (image->vk.external_handle_types &
+             ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) != 0;
          req->prefersDedicatedAllocation = req->requiresDedicatedAllocation;
          break;
       }

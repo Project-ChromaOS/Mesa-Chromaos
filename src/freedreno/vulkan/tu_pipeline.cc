@@ -18,6 +18,7 @@
 #include "util/u_debug.h"
 #include "vk_nir.h"
 #include "vk_pipeline.h"
+#include "vk_blend.h"
 #include "vk_render_pass.h"
 #include "vk_util.h"
 
@@ -320,6 +321,8 @@ static bool
 tu_blend_state_is_dual_src(const struct vk_color_blend_state *cb)
 {
    for (unsigned i = 0; i < cb->attachment_count; i++) {
+      if (cb->attachments[i].color_blend_op >= VK_BLEND_OP_ZERO_EXT)
+         continue;
       if (tu_blend_factor_is_dual_src(static_cast<VkBlendFactor>(cb->attachments[i].src_color_blend_factor)) ||
           tu_blend_factor_is_dual_src(static_cast<VkBlendFactor>(cb->attachments[i].dst_color_blend_factor)) ||
           tu_blend_factor_is_dual_src(static_cast<VkBlendFactor>(cb->attachments[i].src_alpha_blend_factor)) ||
@@ -1968,6 +1971,64 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
        */
       keys[MESA_SHADER_FRAGMENT].force_sample_interp =
          !builder->rasterizer_discard && msaa_info && msaa_info->sampleShadingEnable;
+
+      if (!builder->rasterizer_discard &&
+          builder->graphics_state.cb &&
+          !BITSET_TEST(builder->graphics_state.dynamic,
+                       MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS)) {
+         const struct vk_color_blend_state *cb = builder->graphics_state.cb;
+         const struct vk_render_pass_state *rp = builder->graphics_state.rp;
+         const struct vk_color_attachment_location_state *cal =
+            builder->graphics_state.cal;
+         bool blend_enable_dyn =
+            BITSET_TEST(builder->graphics_state.dynamic,
+                        MESA_VK_DYNAMIC_CB_BLEND_ENABLES);
+
+         uint8_t samples = 1;
+         if (builder->graphics_state.ms &&
+             !BITSET_TEST(builder->graphics_state.dynamic,
+                          MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)) {
+            samples = builder->graphics_state.ms->rasterization_samples;
+         } else if (rp) {
+            for (unsigned i = 0; i < rp->color_attachment_count; i++) {
+               if (rp->color_attachment_samples[i]) {
+                  samples = rp->color_attachment_samples[i];
+                  break;
+               }
+            }
+         }
+         keys[MESA_SHADER_FRAGMENT].advanced_blend_samples = samples;
+
+         for (unsigned i = 0; i < MIN2(cb->attachment_count, MAX_RTS); i++) {
+            const struct vk_color_blend_attachment_state *att = &cb->attachments[i];
+            if (att->color_blend_op < VK_BLEND_OP_ZERO_EXT)
+               continue;
+            if (!blend_enable_dyn && !att->blend_enable)
+               continue;
+
+            unsigned loc = cal ? cal->color_map[i] : i;
+            if (loc == MESA_VK_ATTACHMENT_UNUSED || loc >= MAX_RTS)
+               continue;
+
+            VkFormat vk_fmt = (rp && rp->color_attachment_formats[i] != VK_FORMAT_UNDEFINED)
+               ? rp->color_attachment_formats[i]
+               : VK_FORMAT_R8G8B8A8_UNORM;
+
+            keys[MESA_SHADER_FRAGMENT].advanced_blend_mask |= (1u << loc);
+            if (blend_enable_dyn)
+               keys[MESA_SHADER_FRAGMENT].advanced_blend_dyn_enable_mask |= (1u << loc);
+            keys[MESA_SHADER_FRAGMENT].advanced_blend[loc].format =
+               vk_format_to_pipe_format(vk_fmt);
+            keys[MESA_SHADER_FRAGMENT].advanced_blend[loc].mode =
+               vk_advanced_blend_op_to_pipe(att->color_blend_op);
+            keys[MESA_SHADER_FRAGMENT].advanced_blend[loc].overlap =
+               vk_blend_overlap_to_pipe(att->blend_overlap);
+            keys[MESA_SHADER_FRAGMENT].advanced_blend[loc].src_premultiplied =
+               att->src_premultiplied;
+            keys[MESA_SHADER_FRAGMENT].advanced_blend[loc].dst_premultiplied =
+               att->dst_premultiplied;
+         }
+      }
    }
 
    unsigned char pipeline_blake3[BLAKE3_KEY_LEN];
@@ -3404,7 +3465,9 @@ tu6_emit_blend(struct tu_cs *cs,
        * should be kept disabled for any ops that don't read dst values or for
        * attachments of float or sRGB formats.
        */
-      if ((att->blend_enable && !cb->logic_op_enable) || (rop_reads_dst && !is_float_or_srgb)) {
+      bool is_advanced = att->color_blend_op >= VK_BLEND_OP_ZERO_EXT;
+      if ((att->blend_enable && !cb->logic_op_enable && !is_advanced) ||
+          (rop_reads_dst && !is_float_or_srgb)) {
          blend_enable_mask |= 1u << cal->color_map[i];
       }
    }
@@ -3448,17 +3511,23 @@ tu6_emit_blend(struct tu_cs *cs,
       num_remapped_rts = MAX2(num_remapped_rts, remapped_idx + 1);
       const struct vk_color_blend_attachment_state *att = &cb->attachments[i];
       if ((cb->color_write_enables & (1u << i)) && i < cb->attachment_count) {
-         const enum a3xx_rb_blend_opcode color_op = tu6_blend_op(att->color_blend_op);
+         bool is_advanced = att->color_blend_op >= VK_BLEND_OP_ZERO_EXT;
+         const enum a3xx_rb_blend_opcode color_op =
+            is_advanced ? BLEND_DST_PLUS_SRC : tu6_blend_op(att->color_blend_op);
          const enum adreno_rb_blend_factor src_color_factor =
-            tu6_blend_factor(static_cast<VkBlendFactor>(att->src_color_blend_factor));
+            is_advanced ? FACTOR_ONE
+                        : tu6_blend_factor(static_cast<VkBlendFactor>(att->src_color_blend_factor));
          const enum adreno_rb_blend_factor dst_color_factor =
-            tu6_blend_factor(static_cast<VkBlendFactor>(att->dst_color_blend_factor));
+            is_advanced ? FACTOR_ZERO
+                        : tu6_blend_factor(static_cast<VkBlendFactor>(att->dst_color_blend_factor));
          const enum a3xx_rb_blend_opcode alpha_op =
-            tu6_blend_op(att->alpha_blend_op);
+            is_advanced ? BLEND_DST_PLUS_SRC : tu6_blend_op(att->alpha_blend_op);
          const enum adreno_rb_blend_factor src_alpha_factor =
-            tu6_blend_factor(static_cast<VkBlendFactor>(att->src_alpha_blend_factor));
+            is_advanced ? FACTOR_ONE
+                        : tu6_blend_factor(static_cast<VkBlendFactor>(att->src_alpha_blend_factor));
          const enum adreno_rb_blend_factor dst_alpha_factor =
-            tu6_blend_factor(static_cast<VkBlendFactor>(att->dst_alpha_blend_factor));
+            is_advanced ? FACTOR_ZERO
+                        : tu6_blend_factor(static_cast<VkBlendFactor>(att->dst_alpha_blend_factor));
          VkFormat att_format = rp->color_attachment_formats[i];
          bool is_float_or_srgb = vk_format_is_float(att_format) || vk_format_is_srgb(att_format);
 
@@ -3466,7 +3535,7 @@ tu6_emit_blend(struct tu_cs *cs,
           * mask construction above, except for the dst-reading rop condition that doesn't
           * apply here.
           */
-         bool blend_enable = att->blend_enable && !cb->logic_op_enable;
+         bool blend_enable = att->blend_enable && !cb->logic_op_enable && !is_advanced;
          bool logic_op_enable = cb->logic_op_enable && !is_float_or_srgb;
 
          tu_cs_emit_regs(cs,
@@ -3895,7 +3964,8 @@ tu6_emit_prim_mode_sysmem(struct tu_cs *cs,
     */
    enum a6xx_single_prim_mode sysmem_prim_mode =
       (raster_order_attachment_access || feedback_loops ||
-       fs->fs.dynamic_input_attachments_used) ?
+       fs->fs.dynamic_input_attachments_used ||
+       fs->fs.uses_fbfetch_output) ?
       FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH;
 
    if (sysmem_prim_mode == FLUSH_PER_OVERLAP_AND_OVERWRITE)
@@ -4533,14 +4603,15 @@ tu_pipeline_builder_parse_rasterization_order(
    if (builder->rasterizer_discard)
       return;
 
+   bool uses_fbfetch =
+      pipeline->shaders[MESA_SHADER_FRAGMENT] &&
+      pipeline->shaders[MESA_SHADER_FRAGMENT]->variant->fs.uses_fbfetch_output;
+
    bool raster_order_attachment_access =
       pipeline->output.raster_order_attachment_access ||
       pipeline->ds.raster_order_attachment_access ||
+      uses_fbfetch ||
       TU_DEBUG(RAST_ORDER);
-
-   /* VK_EXT_blend_operation_advanced would also require ordered access
-    * when implemented in the future.
-    */
 
    enum a6xx_single_prim_mode gmem_prim_mode = NO_FLUSH;
 

@@ -12,6 +12,8 @@
 
 #include "tu_common.h"
 
+#include "util/format/u_formats.h"
+
 #include "tu_cs.h"
 #include "tu_descriptor_set.h"
 #include "tu_suballoc.h"
@@ -108,6 +110,7 @@ struct tu_shader
 
          uint16_t dynamic_input_attachments_used;
          bool reads_input_attachments;
+         bool uses_fbfetch_output;
 
          struct {
             uint32_t status;
@@ -143,6 +146,17 @@ struct tu_shader_key {
    bool custom_resolve : 1;
    bool emulate_alpha_to_coverage : 1;
    uint32_t padding : 23;
+
+   uint8_t advanced_blend_mask;
+   uint8_t advanced_blend_dyn_enable_mask;
+   uint8_t advanced_blend_samples;
+   struct {
+      uint16_t format;
+      uint8_t mode;
+      uint8_t overlap;
+      uint8_t src_premultiplied : 1;
+      uint8_t dst_premultiplied : 1;
+   } advanced_blend[MAX_RTS];
 
    enum ir3_wavesize_option api_wavesize, real_wavesize;
 

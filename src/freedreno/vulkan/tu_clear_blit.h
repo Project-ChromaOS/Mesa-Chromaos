@@ -14,9 +14,12 @@
 
 #include "vulkan/vulkan_core.h"
 
+#include "util/format/u_format.h"
 #include "common/fd_hw_common.h"
 
 struct tu_rect2d_float;
+
+enum pipe_format tu_copy_format(VkFormat vk_format, VkImageAspectFlags aspect_mask);
 
 void tu_init_clear_blit_shaders(struct tu_device *dev);
 
@@ -44,7 +47,8 @@ tu_resolve_sysmem(struct tu_cmd_buffer *cmd,
                   uint32_t layer_mask,
                   uint32_t layers,
                   bool per_layer_rect,
-                  const VkRect2D *rect);
+                  const VkRect2D *rect,
+                  bool resolve_skip_transfer_function = false);
 
 struct tu_resolve_group {
    uint32_t color_buffer_id;
@@ -100,7 +104,8 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
                          uint32_t layers,
                          uint32_t layer_mask,
                          bool per_layer_render_area,
-                         bool cond_exec_allowed);
+                         bool cond_exec_allowed,
+                         bool resolve_skip_transfer_function = false);
 
 void
 tu_choose_gmem_layout(struct tu_cmd_buffer *cmd);

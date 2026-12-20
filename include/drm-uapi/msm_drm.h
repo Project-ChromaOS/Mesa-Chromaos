@@ -118,6 +118,7 @@ struct drm_msm_timespec {
  */
 #define MSM_PARAM_EN_VM_BIND 0x16  /* WO, once */
 #define MSM_PARAM_AQE	     0x17  /* RO */
+#define MSM_PARAM_USERPTR    0x18  /* RO */
 
 /* For backwards compat.  The original support for preemption was based on
  * a single ring per priority level so # of priority levels equals the #
@@ -554,6 +555,17 @@ struct drm_msm_perfcntr_config {
 #define DRM_MSM_SUBMITQUEUE_QUERY      0x0C
 #define DRM_MSM_VM_BIND                0x0D
 #define DRM_MSM_PERFCNTR_CONFIG        0x0E
+#define DRM_MSM_GEM_USERPTR            0x0F
+
+#define MSM_USERPTR_READONLY           0x00000001
+#define MSM_USERPTR_FLAGS              (MSM_USERPTR_READONLY)
+
+struct drm_msm_gem_userptr {
+	__u64 userptr;        /* in, page-aligned user virtual address */
+	__u64 size;           /* in, page-aligned size in bytes */
+	__u32 flags;          /* in, mask of MSM_USERPTR_x */
+	__u32 handle;         /* out */
+};
 
 #define DRM_IOCTL_MSM_GET_PARAM        DRM_IOWR(DRM_COMMAND_BASE + DRM_MSM_GET_PARAM, struct drm_msm_param)
 #define DRM_IOCTL_MSM_SET_PARAM        DRM_IOW (DRM_COMMAND_BASE + DRM_MSM_SET_PARAM, struct drm_msm_param)
@@ -569,6 +581,7 @@ struct drm_msm_perfcntr_config {
 #define DRM_IOCTL_MSM_SUBMITQUEUE_QUERY  DRM_IOW (DRM_COMMAND_BASE + DRM_MSM_SUBMITQUEUE_QUERY, struct drm_msm_submitqueue_query)
 #define DRM_IOCTL_MSM_VM_BIND          DRM_IOWR(DRM_COMMAND_BASE + DRM_MSM_VM_BIND, struct drm_msm_vm_bind)
 #define DRM_IOCTL_MSM_PERFCNTR_CONFIG  DRM_IOW (DRM_COMMAND_BASE + DRM_MSM_PERFCNTR_CONFIG, struct drm_msm_perfcntr_config)
+#define DRM_IOCTL_MSM_GEM_USERPTR      DRM_IOWR(DRM_COMMAND_BASE + DRM_MSM_GEM_USERPTR, struct drm_msm_gem_userptr)
 
 #if defined(__cplusplus)
 }

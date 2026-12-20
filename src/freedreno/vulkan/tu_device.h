@@ -139,6 +139,7 @@ struct tu_physical_device
 
    bool has_cached_coherent_memory;
    bool has_cached_non_coherent_memory;
+   bool has_userptr;
    /* Index for device local, host-coherent, host-cached memory.
     * Only set to positive index when overwriting device-local, uncached memory
     */

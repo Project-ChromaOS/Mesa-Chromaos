@@ -145,8 +145,9 @@ tu_physical_device_get_format_properties(
       assert(!(supported_vtx || supported_color || supported_tex));
       optimal = VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
                 VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT |
-                VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
-                VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+                VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+                VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+                VK_FORMAT_FEATURE_2_COPY_IMAGE_INDIRECT_DST_BIT_KHR;
       out_properties->linearTilingFeatures = optimal;
       out_properties->optimalTilingFeatures = optimal;
       out_properties->bufferFeatures =
@@ -187,6 +188,7 @@ tu_physical_device_get_format_properties(
    if (supported_tex && !is_npot) {
       optimal |= VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
                  VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+                 (ycbcr_info ? 0 : VK_FORMAT_FEATURE_2_COPY_IMAGE_INDIRECT_DST_BIT_KHR) |
                  VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
                  VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
 
@@ -377,6 +379,35 @@ tu_physical_device_get_format_properties(
 
    if (vk_acceleration_struct_vtx_format_supported(vk_format))
       buffer |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
+
+   if (vk_format_has_depth(vk_format)) {
+      if (optimal & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT) {
+         optimal |= VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_COMPUTE_QUEUE_BIT_KHR |
+                    VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_TRANSFER_QUEUE_BIT_KHR;
+      }
+      if (linear & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT) {
+         linear |= VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_COMPUTE_QUEUE_BIT_KHR |
+                   VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_TRANSFER_QUEUE_BIT_KHR;
+      }
+   }
+
+   if (vk_format_has_stencil(vk_format)) {
+      if (optimal & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT) {
+         optimal |= VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_COMPUTE_QUEUE_BIT_KHR |
+                    VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_TRANSFER_QUEUE_BIT_KHR;
+      }
+      if (linear & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT) {
+         linear |= VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_COMPUTE_QUEUE_BIT_KHR |
+                   VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_TRANSFER_QUEUE_BIT_KHR;
+      }
+   }
+
+   if ((vk_format == VK_FORMAT_R5G6B5_UNORM_PACK16 ||
+        vk_format == VK_FORMAT_B5G6R5_UNORM_PACK16 ||
+        vk_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32) &&
+       !TU_DEBUG(NOUBWC)) {
+      optimal &= ~VK_FORMAT_FEATURE_2_COPY_IMAGE_INDIRECT_DST_BIT_KHR;
+   }
 
 end:
    out_properties->linearTilingFeatures = linear;

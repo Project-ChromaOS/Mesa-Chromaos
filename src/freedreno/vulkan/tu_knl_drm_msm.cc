@@ -811,6 +811,62 @@ out_unlock:
 }
 
 static VkResult
+msm_bo_init_userptr(struct tu_device *dev,
+                    struct vk_object_base *base,
+                    struct tu_bo **out_bo,
+                    void *host_ptr,
+                    uint64_t size,
+                    uint64_t align,
+                    enum tu_bo_alloc_flags flags,
+                    const char *name)
+{
+   uintptr_t os_page_size;
+   os_get_page_size(&os_page_size);
+
+   if (!size ||
+       (reinterpret_cast<uintptr_t>(host_ptr) & (os_page_size - 1)) != 0 ||
+       (size & (os_page_size - 1)) != 0)
+      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   if (align < os_page_size)
+      align = os_page_size;
+
+   uint32_t gem_handle = 0;
+   int ret = msm_common_gem_userptr(dev->fd,
+                                    reinterpret_cast<uint64_t>(host_ptr),
+                                    size, 0, &gem_handle);
+   if (ret)
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "DRM_MSM_GEM_USERPTR failed: %d", ret);
+
+   uint64_t iova = 0;
+   VkResult result =
+      tu_allocate_iova(dev, gem_handle, size, align, 0, flags, &iova);
+   if (result != VK_SUCCESS) {
+      msm_common_gem_close(dev->fd, gem_handle);
+      return result;
+   }
+
+   struct tu_bo *bo = tu_device_lookup_bo(dev, gem_handle);
+   assert(bo && bo->gem_handle == 0);
+
+   result = tu_bo_init(dev, base, bo, gem_handle, size, iova, flags, name);
+   if (result != VK_SUCCESS) {
+      tu_free_iova(dev, iova, size);
+      memset(bo, 0, sizeof(*bo));
+      return result;
+   }
+
+   bo->userptr = true;
+   bo->never_unmap = true;
+   bo->map = host_ptr;
+   msm_common_bo_set_name(dev->fd, bo->gem_handle, name, strlen(name));
+   *out_bo = bo;
+
+   return VK_SUCCESS;
+}
+
+static VkResult
 msm_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
 {
    uint64_t offset = tu_gem_info(dev, bo->gem_handle, MSM_INFO_GET_OFFSET);
@@ -886,7 +942,7 @@ msm_bo_finish(struct tu_device *dev, struct tu_bo *bo)
    tu_debug_bos_del(dev, bo);
    tu_dump_bo_del(dev, bo);
 
-   if (bo->map) {
+   if (bo->map && !bo->userptr) {
       TU_RMV(bo_unmap, dev, bo);
       munmap(bo->map, bo->size);
    }
@@ -1320,6 +1376,7 @@ static const struct tu_knl msm_knl_funcs = {
       .submitqueue_close = msm_submitqueue_close,
       .bo_init = msm_bo_init,
       .bo_init_dmabuf = msm_bo_init_dmabuf,
+      .bo_init_userptr = msm_bo_init_userptr,
       .bo_export_dmabuf = tu_drm_export_dmabuf,
       .bo_map = msm_bo_map,
       .bo_allow_dump = msm_bo_allow_dump,
@@ -1418,6 +1475,9 @@ tu_knl_drm_msm_load(struct tu_instance *instance,
    /* Even if kernel is new enough, the GPU itself may not support it. */
    device->has_cached_coherent_memory =
       (device->msm_minor_version >= 8) && msm_common_is_memory_type_supported(fd, os_page_size, MSM_BO_CACHED_COHERENT);
+   device->has_userptr =
+      device->has_cached_coherent_memory &&
+      (tu_drm_get_param_or(fd, MSM_PARAM_USERPTR, &val, 0) != 0);
 
    tu_drm_set_debuginfo(fd);
 

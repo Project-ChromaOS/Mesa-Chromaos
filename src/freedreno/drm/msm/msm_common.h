@@ -45,6 +45,25 @@ msm_common_gem_new(int fd, uint64_t size, uint32_t msm_flags,
    return 0;
 }
 
+static inline int
+msm_common_gem_userptr(int fd, uint64_t userptr, uint64_t size,
+                       uint32_t flags, uint32_t *out_handle)
+{
+   struct drm_msm_gem_userptr req = {
+      .userptr = userptr,
+      .size = size,
+      .flags = flags,
+   };
+
+   int ret = drmCommandWriteRead(fd, DRM_MSM_GEM_USERPTR, &req, sizeof(req));
+   if (ret)
+      return ret;
+
+   *out_handle = req.handle;
+
+   return 0;
+}
+
 static int
 msm_common_gem_close(int fd, uint32_t gem_handle)
 {

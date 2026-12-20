@@ -118,9 +118,41 @@ tu_bo_init_dmabuf(struct tu_device *dev,
    return VK_SUCCESS;
 }
 
+VkResult
+tu_bo_init_userptr(struct tu_device *dev,
+                   struct vk_object_base *base,
+                   struct tu_bo **bo,
+                   void *host_ptr,
+                   uint64_t size,
+                   uint64_t align,
+                   enum tu_bo_alloc_flags flags,
+                   const char *name)
+{
+   if (!dev->instance->knl->bo_init_userptr)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+
+   VkResult result = dev->instance->knl->bo_init_userptr(dev, base, bo, host_ptr,
+                                                         size, align, flags, name);
+   if (result != VK_SUCCESS)
+      return result;
+
+   vk_address_binding_report(&dev->physical_device->instance->vk,
+                             base ? base : &dev->vk.base,
+                             (*bo)->iova, (*bo)->size,
+                             VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
+
+   if (!(*bo)->unique_id)
+      (*bo)->unique_id = (*bo)->gem_handle;
+
+   return VK_SUCCESS;
+}
+
 int
 tu_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo)
 {
+   if (bo->userptr)
+      return -EINVAL;
+
    return dev->instance->knl->bo_export_dmabuf(dev, bo);
 }
 

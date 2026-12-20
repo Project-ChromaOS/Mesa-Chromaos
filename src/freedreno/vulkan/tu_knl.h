@@ -63,6 +63,7 @@ struct tu_bo {
    bool never_unmap : 1;
    bool cached_non_coherent : 1;
    bool lazy : 1;
+   bool userptr : 1;
 
    bool dump;
 
@@ -153,6 +154,10 @@ struct tu_knl {
    VkResult (*bo_init_dmabuf)(struct tu_device *dev, struct tu_bo **out_bo,
                               uint64_t size, uint64_t align,
                               enum tu_bo_alloc_flags flags, int prime_fd);
+   VkResult (*bo_init_userptr)(struct tu_device *dev, struct vk_object_base *base,
+                               struct tu_bo **out_bo, void *host_ptr,
+                               uint64_t size, uint64_t align,
+                               enum tu_bo_alloc_flags flags, const char *name);
    int (*bo_export_dmabuf)(struct tu_device *dev, struct tu_bo *bo);
    VkResult (*bo_alloc_lazy)(struct tu_device *dev, struct tu_bo *bo);
    VkResult (*bo_map)(struct tu_device *dev, struct tu_bo *bo, void *placed_addr);
@@ -240,6 +245,16 @@ tu_bo_init_dmabuf(struct tu_device *dev,
                   uint64_t align,
                   enum tu_bo_alloc_flags flags,
                   int fd);
+
+VkResult
+tu_bo_init_userptr(struct tu_device *dev,
+                   struct vk_object_base *base,
+                   struct tu_bo **bo,
+                   void *host_ptr,
+                   uint64_t size,
+                   uint64_t align,
+                   enum tu_bo_alloc_flags flags,
+                   const char *name);
 
 int
 tu_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo);
