@@ -1089,4 +1089,29 @@ tu_fdm_num_layers(const struct tu_cmd_buffer *cmd)
       (cmd->state.fdm_per_layer ? cmd->state.framebuffer->layers : 1);
 }
 
+struct tu_saved_compute_state {
+   uint32_t push_constants[MAX_PUSH_CONSTANTS_SIZE / 4];
+   struct tu_shader *compute_shader;
+};
+
+static inline void
+tu_save_compute_state(struct tu_cmd_buffer *cmd,
+                      struct tu_saved_compute_state *state)
+{
+   memcpy(state->push_constants, cmd->push_constants, sizeof(cmd->push_constants));
+   state->compute_shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
+}
+
+static inline void
+tu_restore_compute_state(struct tu_cmd_buffer *cmd,
+                         struct tu_saved_compute_state *state)
+{
+   cmd->state.shaders[MESA_SHADER_COMPUTE] = state->compute_shader;
+   if (state->compute_shader) {
+      tu_cs_emit_state_ib(&cmd->cs, state->compute_shader->state);
+   }
+   memcpy(cmd->push_constants, state->push_constants, sizeof(cmd->push_constants));
+   cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+}
+
 #endif /* TU_CMD_BUFFER_H */

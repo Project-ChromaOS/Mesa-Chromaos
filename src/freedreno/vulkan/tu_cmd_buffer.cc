@@ -12,7 +12,10 @@
 #include "vk_common_entrypoints.h"
 #include "vk_log.h"
 #include "vk_render_pass.h"
+#include "vk_meta.h"
+#include "vk_shader_module.h"
 #include "vk_util.h"
+#include "nir/nir_builder.h"
 
 #include "common/freedreno_gpu_event.h"
 #include "common/freedreno_lrz.h"
@@ -11303,4 +11306,322 @@ tu_flush_buffer_write_cp(VkCommandBuffer commandBuffer)
    TU_CALLX(cmd->device, tu_flush_for_access)(cmd->device, cache,
                                               TU_ACCESS_CP_WRITE,
                                               static_cast<enum tu_cmd_access_mask>(0));
+}
+
+struct tu_copy_mem_indirect_prep_consts {
+   uint64_t cmd_addr;
+   uint32_t stride;
+   uint32_t copy_count;
+   uint64_t indirect_addr;
+};
+
+struct tu_copy_mem_indirect_exec_consts {
+   uint64_t entry_addr;
+};
+
+static nir_def *
+load_u64_unaligned32(nir_builder *b, nir_def *addr, nir_def **lo_out)
+{
+   nir_def *lo = nir_load_global(b, 1, 32, addr, .align_mul = 4);
+   nir_def *hi = nir_load_global(b, 1, 32, nir_iadd_imm(b, addr, 4), .align_mul = 4);
+   if (lo_out)
+      *lo_out = lo;
+   return nir_pack_64_2x32_split(b, lo, hi);
+}
+
+static nir_shader *
+build_copy_mem_indirect_prep_cs(void)
+{
+   nir_builder _b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "tu-copy-mem-indirect-prep");
+   nir_builder *b = &_b;
+   b->shader->info.workgroup_size[0] = 64;
+   b->shader->info.workgroup_size[1] = 1;
+   b->shader->info.workgroup_size[2] = 1;
+
+   nir_def *tid = nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
+   nir_def *cmd_addr = nir_pack_64_2x32_split(
+      b,
+      nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = 0, .range = 24),
+      nir_load_push_constant(b, 1, 32, nir_imm_int(b, 4), .base = 0, .range = 24));
+   nir_def *stride =
+      nir_load_push_constant(b, 1, 32, nir_imm_int(b, 8), .base = 0, .range = 24);
+   nir_def *copy_count =
+      nir_load_push_constant(b, 1, 32, nir_imm_int(b, 12), .base = 0, .range = 24);
+   nir_def *indirect_addr = nir_pack_64_2x32_split(
+      b,
+      nir_load_push_constant(b, 1, 32, nir_imm_int(b, 16), .base = 0, .range = 24),
+      nir_load_push_constant(b, 1, 32, nir_imm_int(b, 20), .base = 0, .range = 24));
+
+   nir_push_if(b, nir_ult(b, tid, copy_count));
+   {
+      nir_def *entry = nir_iadd(b, cmd_addr, nir_imul(b, nir_u2u64(b, tid), nir_u2u64(b, stride)));
+      nir_def *src_lo = nir_load_global(b, 1, 32, entry, .align_mul = 4);
+      nir_def *dst_lo = nir_load_global(b, 1, 32, nir_iadd_imm(b, entry, 8), .align_mul = 4);
+      nir_def *sz_lo = NULL;
+      nir_def *size = load_u64_unaligned32(b, nir_iadd_imm(b, entry, 16), &sz_lo);
+      nir_def *or_lo = nir_ior(b, nir_ior(b, src_lo, dst_lo), sz_lo);
+
+      nir_def *shift = nir_bcsel(
+         b, nir_ieq_imm(b, nir_iand_imm(b, or_lo, 15), 0), nir_imm_int(b, 4),
+         nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, or_lo, 3), 0), nir_imm_int(b, 2),
+                   nir_imm_int(b, 0)));
+
+      nir_def *items = nir_ushr(b, size, shift);
+      nir_def *wg64 = nir_ushr_imm(b, nir_iadd_imm(b, items, 63), 6);
+      nir_def *wg_clamped = nir_u2u32(b, nir_umin(b, wg64, nir_imm_int64(b, 65535)));
+      nir_def *wg_x = nir_bcsel(b, nir_ieq_imm(b, size, 0), nir_imm_int(b, 0), wg_clamped);
+
+      nir_def *out_addr = nir_iadd(b, indirect_addr, nir_imul_imm(b, nir_u2u64(b, tid), 16));
+      nir_store_global(b, nir_vec3(b, wg_x, nir_imm_int(b, 1), nir_imm_int(b, 1)),
+                       out_addr, .write_mask = 0x7, .align_mul = 4);
+   }
+   nir_pop_if(b, NULL);
+
+   return b->shader;
+}
+
+static void
+emit_copy_mem_indirect_loop(nir_builder *b, unsigned comp, unsigned bits,
+                            unsigned shift, nir_def *src, nir_def *dst,
+                            nir_def *size, nir_def *tid, nir_def *grid_threads)
+{
+   nir_variable *off_var = nir_local_variable_create(b->impl, glsl_uint64_t_type(), "off");
+   nir_def *start = nir_ishl_imm(b, tid, shift);
+   nir_def *step = nir_ishl_imm(b, grid_threads, shift);
+   nir_store_var(b, off_var, start, 1);
+
+   nir_loop *loop = nir_push_loop(b);
+   {
+      nir_def *off = nir_load_var(b, off_var);
+      nir_break_if(b, nir_uge(b, off, size));
+      nir_def *val = nir_load_global(b, comp, bits, nir_iadd(b, src, off),
+                                     .align_mul = (comp * bits) / 8);
+      nir_store_global(b, val, nir_iadd(b, dst, off),
+                       .write_mask = nir_component_mask(comp),
+                       .align_mul = (comp * bits) / 8);
+      nir_store_var(b, off_var, nir_iadd(b, off, step), 1);
+   }
+   nir_pop_loop(b, loop);
+}
+
+static nir_shader *
+build_copy_mem_indirect_exec_cs(void)
+{
+   nir_builder _b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "tu-copy-mem-indirect-exec");
+   nir_builder *b = &_b;
+   b->shader->info.workgroup_size[0] = 64;
+   b->shader->info.workgroup_size[1] = 1;
+   b->shader->info.workgroup_size[2] = 1;
+
+   nir_def *entry = nir_pack_64_2x32_split(
+      b,
+      nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0), .base = 0, .range = 8),
+      nir_load_push_constant(b, 1, 32, nir_imm_int(b, 4), .base = 0, .range = 8));
+
+   nir_def *src_lo = NULL, *dst_lo = NULL, *sz_lo = NULL;
+   nir_def *src = load_u64_unaligned32(b, entry, &src_lo);
+   nir_def *dst = load_u64_unaligned32(b, nir_iadd_imm(b, entry, 8), &dst_lo);
+   nir_def *size = load_u64_unaligned32(b, nir_iadd_imm(b, entry, 16), &sz_lo);
+   nir_def *or_lo = nir_ior(b, nir_ior(b, src_lo, dst_lo), sz_lo);
+
+   nir_def *tid = nir_u2u64(b, nir_channel(b, nir_load_global_invocation_id(b, 32), 0));
+   nir_def *grid_threads =
+      nir_imul_imm(b, nir_u2u64(b, nir_channel(b, nir_load_num_workgroups(b), 0)), 64);
+
+   nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, or_lo, 15), 0));
+   {
+      emit_copy_mem_indirect_loop(b, 4, 32, 4, src, dst, size, tid, grid_threads);
+   }
+   nir_push_else(b, NULL);
+   {
+      nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, or_lo, 3), 0));
+      {
+         emit_copy_mem_indirect_loop(b, 1, 32, 2, src, dst, size, tid, grid_threads);
+      }
+      nir_push_else(b, NULL);
+      {
+         emit_copy_mem_indirect_loop(b, 1, 8, 0, src, dst, size, tid, grid_threads);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+
+   NIR_PASS(_, b->shader, nir_lower_vars_to_ssa);
+   return b->shader;
+}
+
+static VkResult
+get_copy_mem_indirect_pipeline(struct tu_device *device, const char *key_name,
+                               unsigned pc_size, nir_shader *(*builder_fn)(void),
+                               VkPipeline *pipeline, VkPipelineLayout *layout)
+{
+   size_t key_size = strlen(key_name);
+   const VkPushConstantRange pc_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .offset = 0,
+      .size = pc_size,
+   };
+
+   VkResult result = vk_meta_get_pipeline_layout(
+      &device->vk, &device->meta, NULL, &pc_range, key_name, key_size, layout);
+   if (result != VK_SUCCESS)
+      return result;
+
+   VkPipeline cached = vk_meta_lookup_pipeline(&device->meta, key_name, key_size);
+   if (cached != VK_NULL_HANDLE) {
+      *pipeline = cached;
+      return VK_SUCCESS;
+   }
+
+   nir_shader *cs = builder_fn();
+   struct vk_shader_module mod = {};
+   mod.base.type = VK_OBJECT_TYPE_SHADER_MODULE;
+   mod.nir = cs;
+   const VkPipelineShaderStageCreateInfo stage_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+      .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+      .module = vk_shader_module_to_handle(&mod),
+      .pName = "main",
+   };
+   const VkComputePipelineCreateInfo pipe_info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = stage_info,
+      .layout = *layout,
+   };
+
+   result = vk_meta_create_compute_pipeline(
+      &device->vk, &device->meta, &pipe_info, key_name, key_size, pipeline);
+   ralloc_free(cs);
+   return result;
+}
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdCopyMemoryIndirectKHR(
+   VkCommandBuffer commandBuffer,
+   const VkCopyMemoryIndirectInfoKHR *pCopyMemoryIndirectInfo)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+
+   uint32_t total = pCopyMemoryIndirectInfo->copyCount;
+   if (total == 0)
+      return;
+
+   VkPipeline prep_pipe = VK_NULL_HANDLE, exec_pipe = VK_NULL_HANDLE;
+   VkPipelineLayout prep_layout = VK_NULL_HANDLE, exec_layout = VK_NULL_HANDLE;
+   VkResult result;
+
+   result = get_copy_mem_indirect_pipeline(
+      cmd->device, "tu-copy-mem-indirect-prep",
+      sizeof(struct tu_copy_mem_indirect_prep_consts),
+      build_copy_mem_indirect_prep_cs, &prep_pipe, &prep_layout);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   result = get_copy_mem_indirect_pipeline(
+      cmd->device, "tu-copy-mem-indirect-exec",
+      sizeof(struct tu_copy_mem_indirect_exec_consts),
+      build_copy_mem_indirect_exec_cs, &exec_pipe, &exec_layout);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   struct tu_saved_compute_state saved_state;
+   tu_save_compute_state(cmd, &saved_state);
+
+   const uint64_t stride = pCopyMemoryIndirectInfo->copyAddressRange.stride;
+   const uint32_t max_batch = 1024;
+
+   for (uint32_t base = 0; base < total; base += max_batch) {
+      uint32_t count = MIN2(total - base, max_batch);
+      uint64_t batch_cmd_addr =
+         pCopyMemoryIndirectInfo->copyAddressRange.address + base * stride;
+
+      struct tu_cs_memory indirect_mem;
+      tu_cs_set_writeable(&cmd->sub_cs, true);
+      result = tu_cs_alloc(&cmd->sub_cs, count, 4, &indirect_mem);
+      tu_cs_set_writeable(&cmd->sub_cs, false);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         break;
+      }
+
+      tu_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, prep_pipe);
+      const struct tu_copy_mem_indirect_prep_consts prep_pc = {
+         .cmd_addr = batch_cmd_addr,
+         .stride = static_cast<uint32_t>(stride),
+         .copy_count = count,
+         .indirect_addr = indirect_mem.iova,
+      };
+      vk_common_CmdPushConstants(commandBuffer, prep_layout,
+                                 VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                 sizeof(prep_pc), &prep_pc);
+      struct tu_dispatch_info prep_info = {};
+      prep_info.blocks[0] = DIV_ROUND_UP(count, 64);
+      prep_info.blocks[1] = 1;
+      prep_info.blocks[2] = 1;
+      tu_dispatch<CHIP>(cmd, &prep_info);
+
+      const VkMemoryBarrier2 prep_barrier = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                          VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+      };
+      const VkDependencyInfo prep_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &prep_barrier,
+      };
+      tu_CmdPipelineBarrier2(commandBuffer, &prep_dep);
+
+      tu_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, exec_pipe);
+      for (uint32_t i = 0; i < count; i++) {
+         const struct tu_copy_mem_indirect_exec_consts exec_pc = {
+            .entry_addr = batch_cmd_addr + i * stride,
+         };
+         vk_common_CmdPushConstants(commandBuffer, exec_layout,
+                                    VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                    sizeof(exec_pc), &exec_pc);
+         struct tu_dispatch_info dispatch_info = {};
+         dispatch_info.indirect = indirect_mem.iova + i * 16;
+         tu_dispatch<CHIP>(cmd, &dispatch_info);
+      }
+   }
+
+   const VkMemoryBarrier2 end_barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+                       VK_PIPELINE_STAGE_2_HOST_BIT,
+      .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT |
+                       VK_ACCESS_2_MEMORY_WRITE_BIT |
+                       VK_ACCESS_2_HOST_READ_BIT,
+   };
+   const VkDependencyInfo end_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &end_barrier,
+   };
+   tu_CmdPipelineBarrier2(commandBuffer, &end_dep);
+
+   tu_restore_compute_state(cmd, &saved_state);
+}
+TU_GENX(tu_CmdCopyMemoryIndirectKHR);
+
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdCopyMemoryToImageIndirectKHR(
+   VkCommandBuffer commandBuffer,
+   const VkCopyMemoryToImageIndirectInfoKHR *pCopyMemoryToImageIndirectInfo)
+{
+   assert(!"indirectMemoryToImageCopy is not supported");
 }

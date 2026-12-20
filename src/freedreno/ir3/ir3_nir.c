@@ -1271,8 +1271,19 @@ ir3_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
 static bool
 atomic_supported(const nir_instr * instr, const void * data)
 {
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
    /* No atomic 64b arithmetic is supported in A7XX so far */
-   return nir_instr_as_intrinsic(instr)->def.bit_size != 64;
+   if (intr->def.bit_size == 64)
+      return false;
+
+   switch (nir_intrinsic_atomic_op(intr)) {
+   case nir_atomic_op_fadd:
+   case nir_atomic_op_fmin:
+   case nir_atomic_op_fmax:
+      return false;
+   default:
+      return true;
+   }
 }
 
 /**

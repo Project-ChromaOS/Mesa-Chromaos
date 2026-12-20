@@ -230,6 +230,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_calibrated_timestamps = has_calibrated_timestamps,
       .KHR_compute_shader_derivatives = true,
       .KHR_copy_commands2 = true,
+      .KHR_copy_memory_indirect = true,
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
       .KHR_deferred_host_operations = true,
@@ -269,6 +270,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_maintenance7 = true,
       .KHR_maintenance8 = true,
       .KHR_maintenance9 = true,
+      .KHR_maintenance11 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
       .KHR_performance_query = (TU_DEBUG(PERFC) || TU_DEBUG(PERFCRAW)) && device->is_perf_cntr_selectable,
@@ -332,6 +334,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_custom_border_color = true,
       .EXT_custom_resolve = true,
       .EXT_debug_marker = true,
+      .EXT_depth_bias_control = true,
       .EXT_depth_clamp_control = true,
       .EXT_depth_clamp_zero_one = true,
       .EXT_depth_clip_control = true,
@@ -398,6 +401,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
       .EXT_shader_atomic_float = true,
+      .EXT_shader_atomic_float2 = true,
       .EXT_shader_demote_to_helper_invocation = true,
       .EXT_shader_image_atomic_int64 = device->info->props.has_64b_image_atomics,
       .EXT_shader_module_identifier = true,
@@ -432,6 +436,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .GOOGLE_hlsl_functionality1 = true,
       .GOOGLE_user_type = true,
       .IMG_filter_cubic = device->info->props.has_tex_filter_cubic,
+      .MESA_image_alignment_control = true,
       .NV_compute_shader_derivatives = true,
       .QCOM_fragment_density_map_offset = true,
       .QCOM_image_processing = device->info->props.has_image_processing,
@@ -494,7 +499,7 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->shaderStorageImageArrayDynamicIndexing = true;
    features->shaderClipDistance = true;
    features->shaderCullDistance = true;
-   features->shaderFloat64 = false;
+   features->shaderFloat64 = true;
    features->shaderInt64 = true;
    features->shaderInt16 = true;
    features->sparseBinding = pdevice->has_sparse;
@@ -647,6 +652,22 @@ tu_get_features(struct tu_physical_device *pdevice,
 
    /* VK_KHR_maintenance9 */
    features->maintenance9 = true;
+
+   /* VK_KHR_maintenance11 */
+   features->maintenance11 = true;
+
+   /* VK_KHR_copy_memory_indirect */
+   features->indirectMemoryCopy = true;
+   features->indirectMemoryToImageCopy = false;
+
+   /* VK_MESA_image_alignment_control */
+   features->imageAlignmentControl = true;
+
+   /* VK_EXT_depth_bias_control */
+   features->depthBiasControl = true;
+   features->leastRepresentableValueForceUnormRepresentation = false;
+   features->floatRepresentation = false;
+   features->depthBiasExact = false;
 
    /* VK_KHR_performance_query */
    features->performanceCounterQueryPools = true;
@@ -879,17 +900,31 @@ tu_get_features(struct tu_physical_device *pdevice,
 
    /* VK_EXT_shader_atomic_float */
    features->shaderBufferFloat32Atomics = true;
-   features->shaderBufferFloat32AtomicAdd = false;
+   features->shaderBufferFloat32AtomicAdd = true;
    features->shaderBufferFloat64Atomics = false;
    features->shaderBufferFloat64AtomicAdd = false;
    features->shaderSharedFloat32Atomics = true;
-   features->shaderSharedFloat32AtomicAdd = false;
+   features->shaderSharedFloat32AtomicAdd = true;
    features->shaderSharedFloat64Atomics = false;
    features->shaderSharedFloat64AtomicAdd = false;
    features->shaderImageFloat32Atomics = true;
-   features->shaderImageFloat32AtomicAdd = false;
+   features->shaderImageFloat32AtomicAdd = true;
    features->sparseImageFloat32Atomics = false;
    features->sparseImageFloat32AtomicAdd = false;
+
+   /* VK_EXT_shader_atomic_float2 */
+   features->shaderBufferFloat16Atomics = false;
+   features->shaderBufferFloat16AtomicAdd = false;
+   features->shaderBufferFloat16AtomicMinMax = false;
+   features->shaderBufferFloat32AtomicMinMax = true;
+   features->shaderBufferFloat64AtomicMinMax = false;
+   features->shaderSharedFloat16Atomics = false;
+   features->shaderSharedFloat16AtomicAdd = false;
+   features->shaderSharedFloat16AtomicMinMax = false;
+   features->shaderSharedFloat32AtomicMinMax = true;
+   features->shaderSharedFloat64AtomicMinMax = false;
+   features->shaderImageFloat32AtomicMinMax = true;
+   features->sparseImageFloat32AtomicMinMax = false;
 
    /* VK_EXT_shader_module_identifier */
    features->shaderModuleIdentifier = true;
@@ -1026,10 +1061,10 @@ tu_get_physical_device_properties_1_2(struct tu_physical_device *pdevice,
    p->driverID = VK_DRIVER_ID_MESA_TURNIP;
    memset(p->driverName, 0, sizeof(p->driverName));
    snprintf(p->driverName, VK_MAX_DRIVER_NAME_SIZE,
-            "turnip Mesa driver");
+            "ChromaVK");
    memset(p->driverInfo, 0, sizeof(p->driverInfo));
    snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
-            "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
+            "ChromaVK (Mesa " PACKAGE_VERSION MESA_GIT_SHA1 ")");
    p->conformanceVersion = (VkConformanceVersion) {
       .major = 1,
       .minor = 4,
@@ -1650,6 +1685,12 @@ tu_get_properties(struct tu_physical_device *pdevice,
       TU_FDM_OFFSET_GRANULARITY, TU_FDM_OFFSET_GRANULARITY
    };
 
+   /* VK_KHR_copy_memory_indirect */
+   props->supportedQueues = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+
+   /* VK_MESA_image_alignment_control */
+   props->supportedImageAlignmentMask = (4 * 1024) | (16 * 1024) | (64 * 1024);
+
    /* VK_VALVE_fragment_density_map_layered */
    props->maxFragmentDensityMapLayers =
       pdevice->info->props.has_hw_multiview ? MAX_VIEWS : 1;
@@ -1741,13 +1782,12 @@ tu_physical_device_init(struct tu_physical_device *device,
    if (strncmp(fd_name, "FD", 2) == 0) {
       device->name = vk_asprintf(&instance->vk.alloc,
                                  VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE,
-                                 "Turnip Adreno (TM) %s%s", &fd_name[2],
+                                 "ChromaVK Adreno (TM) %s%s", &fd_name[2],
                                  rt_suffix);
    } else {
       device->name = vk_asprintf(&instance->vk.alloc,
                                  VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE,
-                                 "Turnip %s%s", fd_name, rt_suffix);
-
+                                 "ChromaVK %s%s", fd_name, rt_suffix);
    }
    if (!device->name) {
       return vk_startup_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
@@ -2153,6 +2193,12 @@ tu_GetPhysicalDeviceQueueFamilyProperties2(
                 */
                props->optimalImageTransferToQueueFamilies =
                   (1u << pdevice->num_queue_families) - 1;
+               break;
+            }
+            case VK_STRUCTURE_TYPE_QUEUE_FAMILY_OPTIMAL_IMAGE_TRANSFER_GRANULARITY_PROPERTIES_KHR: {
+               VkQueueFamilyOptimalImageTransferGranularityPropertiesKHR *props =
+                  static_cast<VkQueueFamilyOptimalImageTransferGranularityPropertiesKHR *>(ext);
+               props->optimalImageTransferGranularity = (VkExtent3D) { 1, 1, 1 };
                break;
             }
             default:

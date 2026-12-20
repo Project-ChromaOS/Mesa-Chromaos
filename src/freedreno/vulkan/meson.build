@@ -200,7 +200,7 @@ if cpp.get_id() == 'gcc'
 endif
 
 libvulkan_freedreno = shared_library(
-  'vulkan_freedreno',
+  'vulkan_chromavk',
   [libtu_files, tu_drirc, tu_entrypoints, tu_tracepoints, freedreno_xml_header_files, sha1_h, u_format_pack_h, bvh_spv],
   include_directories : libtu_includes,
   link_with : [
@@ -244,12 +244,12 @@ if with_symbols_check
   )
 endif
 
-icd_file_name = libname_prefix + 'vulkan_freedreno.' + libname_suffix
+icd_file_name = libname_prefix + 'vulkan_chromavk.' + libname_suffix
 
 freedreno_icd = custom_target(
   'freedreno_icd',
   input : [vk_icd_gen, vk_api_xml],
-  output : 'freedreno_icd.' + vulkan_manifest_suffix,
+  output : 'chromavk_icd.' + vulkan_manifest_suffix,
   command : [
     prog_python, '@INPUT0@',
     '--api-version', '1.4', '--xml', '@INPUT1@',
@@ -264,7 +264,7 @@ freedreno_icd = custom_target(
   install : true,
 )
 
-_dev_icdname = 'freedreno_devenv_icd.@0@.json'.format(host_machine.cpu())
+_dev_icdname = 'chromavk_devenv_icd.@0@.json'.format(host_machine.cpu())
 _dev_icd = custom_target(
   'freedreno_devenv_icd',
   input : [vk_icd_gen, vk_api_xml],
