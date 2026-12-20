@@ -1452,6 +1452,41 @@ tu_CreateRenderPass2(VkDevice _device,
 
    tu_render_pass_add_implicit_deps(pass, pCreateInfo);
 
+   const VkRenderPassCreationControlEXT *rp_ctrl =
+      vk_find_struct_const(pCreateInfo->pNext, RENDER_PASS_CREATION_CONTROL_EXT);
+   bool rp_disallow = rp_ctrl && rp_ctrl->disallowMerging;
+   const VkRenderPassCreationFeedbackCreateInfoEXT *rp_fb =
+      vk_find_struct_const(pCreateInfo->pNext, RENDER_PASS_CREATION_FEEDBACK_CREATE_INFO_EXT);
+   if (rp_fb && rp_fb->pRenderPassFeedback)
+      rp_fb->pRenderPassFeedback->postMergeSubpassCount = pCreateInfo->subpassCount;
+
+   for (uint32_t i = 0; i < pCreateInfo->subpassCount; i++) {
+      const VkSubpassDescription2 *desc = &pCreateInfo->pSubpasses[i];
+      const VkRenderPassCreationControlEXT *sp_ctrl =
+         vk_find_struct_const(desc->pNext, RENDER_PASS_CREATION_CONTROL_EXT);
+      const VkRenderPassSubpassFeedbackCreateInfoEXT *sp_fb =
+         vk_find_struct_const(desc->pNext, RENDER_PASS_SUBPASS_FEEDBACK_CREATE_INFO_EXT);
+      if (sp_fb && sp_fb->pSubpassFeedback) {
+         sp_fb->pSubpassFeedback->postMergeIndex = i;
+         if (pCreateInfo->subpassCount == 1) {
+            sp_fb->pSubpassFeedback->subpassMergeStatus =
+               VK_SUBPASS_MERGE_STATUS_NOT_MERGED_SINGLE_SUBPASS_EXT;
+            snprintf(sp_fb->pSubpassFeedback->description,
+                     VK_MAX_DESCRIPTION_SIZE, "Single subpass render pass");
+         } else if (rp_disallow || (sp_ctrl && sp_ctrl->disallowMerging)) {
+            sp_fb->pSubpassFeedback->subpassMergeStatus =
+               VK_SUBPASS_MERGE_STATUS_DISALLOWED_EXT;
+            snprintf(sp_fb->pSubpassFeedback->description,
+                     VK_MAX_DESCRIPTION_SIZE, "Subpass merging disallowed by application");
+         } else {
+            sp_fb->pSubpassFeedback->subpassMergeStatus =
+               VK_SUBPASS_MERGE_STATUS_NOT_MERGED_UNSPECIFIED_EXT;
+            snprintf(sp_fb->pSubpassFeedback->description,
+                     VK_MAX_DESCRIPTION_SIZE, "Tile-based pass scheduling keeps independent subpasses");
+         }
+      }
+   }
+
    *pRenderPass = tu_render_pass_to_handle(pass);
 
    return VK_SUCCESS;
@@ -2055,6 +2090,67 @@ tu_setup_dynamic_inheritance(struct tu_cmd_buffer *cmd_buffer,
    }
 
    tu_render_pass_calc_views(pass);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetFramebufferTilePropertiesQCOM(VkDevice _device,
+                                    VkFramebuffer _framebuffer,
+                                    uint32_t *pPropertiesCount,
+                                    VkTilePropertiesQCOM *pProperties)
+{
+   VK_FROM_HANDLE(tu_framebuffer, fb, _framebuffer);
+   VK_OUTARRAY_MAKE_TYPED(VkTilePropertiesQCOM, out, pProperties,
+                          pPropertiesCount);
+
+   vk_outarray_append_typed(VkTilePropertiesQCOM, &out, props) {
+      props->sType = VK_STRUCTURE_TYPE_TILE_PROPERTIES_QCOM;
+      props->pNext = NULL;
+      const struct tu_tiling_config *tiling = &fb->tiling[TU_GMEM_LAYOUT_FULL];
+      if (tiling->possible) {
+         props->tileSize = (VkExtent3D) { tiling->tile0.width, tiling->tile0.height, 1 };
+      } else {
+         props->tileSize = (VkExtent3D) { MAX2(fb->width, 1u), MAX2(fb->height, 1u), 1 };
+      }
+      props->apronSize = (VkExtent2D) { 0, 0 };
+      props->origin = (VkOffset2D) { 0, 0 };
+   }
+
+   return vk_outarray_status(&out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetDynamicRenderingTilePropertiesQCOM(VkDevice _device,
+                                         const VkRenderingInfo *pRenderingInfo,
+                                         VkTilePropertiesQCOM *pProperties)
+{
+   VK_FROM_HANDLE(tu_device, device, _device);
+
+   struct tu_cmd_buffer *tmp_cmd =
+      static_cast<struct tu_cmd_buffer *>(calloc(1, sizeof(*tmp_cmd)));
+   if (!tmp_cmd)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   tmp_cmd->device = device;
+   tu_setup_dynamic_render_pass(tmp_cmd, pRenderingInfo);
+   tu_setup_dynamic_framebuffer(tmp_cmd, pRenderingInfo);
+
+   const struct tu_tiling_config *tiling =
+      &tmp_cmd->dynamic_framebuffer.tiling[TU_GMEM_LAYOUT_FULL];
+   pProperties->sType = VK_STRUCTURE_TYPE_TILE_PROPERTIES_QCOM;
+   if (tiling->possible) {
+      pProperties->tileSize = (VkExtent3D) { tiling->tile0.width, tiling->tile0.height, 1 };
+   } else {
+      pProperties->tileSize = (VkExtent3D) {
+         MAX2(tmp_cmd->dynamic_framebuffer.width, 1u),
+         MAX2(tmp_cmd->dynamic_framebuffer.height, 1u),
+         1,
+      };
+   }
+   pProperties->apronSize = (VkExtent2D) { 0, 0 };
+   pProperties->origin = (VkOffset2D) { 0, 0 };
+
+   free(tmp_cmd);
+   return VK_SUCCESS;
 }
 
 VKAPI_ATTR void VKAPI_CALL

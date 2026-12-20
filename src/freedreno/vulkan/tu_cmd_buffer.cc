@@ -3033,12 +3033,17 @@ tu_emit_input_attachments(struct tu_cmd_buffer *cmd,
     */
 
    bool emit_fb_read =
-      cmd->device->vk.enabled_extensions.EXT_blend_operation_advanced &&
+      (cmd->device->vk.enabled_extensions.EXT_blend_operation_advanced ||
+       cmd->device->vk.enabled_extensions.EXT_shader_tile_image) &&
       subpass->color_count > 0;
-   if (!subpass->input_count && !emit_fb_read)
+   bool emit_tile_ds =
+      !subpass->input_count &&
+      cmd->device->vk.enabled_extensions.EXT_shader_tile_image &&
+      subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED;
+   if (!subpass->input_count && !emit_fb_read && !emit_tile_ds)
       return (struct tu_draw_state) {};
 
-   uint32_t tex_slots = subpass->input_count * 2;
+   uint32_t tex_slots = MAX2(subpass->input_count, emit_tile_ds ? 1u : 0u) * 2;
    if (emit_fb_read) {
       assert(subpass->input_count * 2 <= TU_FB_READ_TEX_BASE);
       uint32_t max_remapped_rt = 0;
@@ -3058,8 +3063,11 @@ tu_emit_input_attachments(struct tu_cmd_buffer *cmd,
       return (struct tu_draw_state) {};
    }
 
-   for (unsigned i = 0; i < subpass->input_count * 2; i++) {
-      uint32_t a = subpass->input_attachments[i / 2].attachment;
+   uint32_t ds_slots = emit_tile_ds ? 2u : subpass->input_count * 2;
+   for (unsigned i = 0; i < ds_slots; i++) {
+      uint32_t a = emit_tile_ds ? subpass->depth_stencil_attachment.attachment
+                                : subpass->input_attachments[i / 2].attachment;
+      bool patch_gmem = emit_tile_ds || subpass->input_attachments[i / 2].patch_input_gmem;
       if (a == VK_ATTACHMENT_UNUSED)
          continue;
 
@@ -3116,7 +3124,7 @@ tu_emit_input_attachments(struct tu_cmd_buffer *cmd,
          gmem_offset = att->gmem_offset_stencil[cmd->state.gmem_layout];
       }
 
-      if (!gmem || !subpass->input_attachments[i / 2].patch_input_gmem ||
+      if (!gmem || !patch_gmem ||
           /* Skip GMEM patching when tiling is impossible as we may get
            * assertion failures from register packing below.
            */
@@ -4820,6 +4828,15 @@ tu_BeginCommandBuffer(VkCommandBuffer commandBuffer,
             cmd_buffer->state.predication_active = cond_rend->conditionalRenderingEnable;
             break;
          }
+         case VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_DESCRIPTOR_HEAP_INFO_EXT: {
+            const VkCommandBufferInheritanceDescriptorHeapInfoEXT *heap_info =
+               static_cast<const VkCommandBufferInheritanceDescriptorHeapInfoEXT *>(ext);
+            if (heap_info->pSamplerHeapBindInfo)
+               tu_CmdBindSamplerHeapEXT(commandBuffer, heap_info->pSamplerHeapBindInfo);
+            if (heap_info->pResourceHeapBindInfo)
+               tu_CmdBindResourceHeapEXT(commandBuffer, heap_info->pResourceHeapBindInfo);
+            break;
+         }
          default:
             break;
          }
@@ -4972,17 +4989,56 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
 
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
-tu_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer,
-                          VkBuffer buffer,
-                          VkDeviceSize offset,
+tu_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
+                            uint32_t firstBinding,
+                            uint32_t bindingCount,
+                            const VkBindVertexBuffer3InfoKHR *pBindingInfos)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   struct tu_cs cs;
+
+   cmd->state.max_vbs_bound = MAX2(
+      cmd->state.max_vbs_bound, firstBinding + bindingCount);
+
+   cmd->state.vertex_buffers.size = 4 * cmd->state.max_vbs_bound;
+   cmd->state.vertex_buffers.iova =
+      tu_cs_draw_state(&cmd->sub_cs, &cs, cmd->state.vertex_buffers.size).iova;
+
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      const VkBindVertexBuffer3InfoKHR *info = &pBindingInfos[i];
+      if (info->setStride) {
+         VkDeviceSize stride = info->addressRange.stride;
+         vk_cmd_set_vertex_binding_strides(&cmd->vk, firstBinding + i, 1,
+                                           &stride);
+      }
+
+      if (info->addressRange.address == 0) {
+         cmd->state.vb[firstBinding + i].base = 0;
+         cmd->state.vb[firstBinding + i].size = 0;
+      } else {
+         cmd->state.vb[firstBinding + i].base = info->addressRange.address;
+         cmd->state.vb[firstBinding + i].size =
+            MIN2(info->addressRange.size, UINT32_MAX);
+      }
+   }
+
+   for (uint32_t i = 0; i < cmd->state.max_vbs_bound; i++) {
+      tu_cs_emit_regs(&cs,
+                      A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = cmd->state.vb[i].base),
+                      A6XX_VFD_VERTEX_BUFFER_SIZE(i, cmd->state.vb[i].size));
+   }
+
+   cmd->state.dirty |= TU_CMD_DIRTY_VERTEX_BUFFERS;
+}
+TU_GENX(tu_CmdBindVertexBuffers3KHR);
+
+template <chip CHIP>
+static void
+tu_bind_index_buffer_addr(struct tu_cmd_buffer *cmd,
+                          uint64_t va,
                           VkDeviceSize size,
                           VkIndexType indexType)
 {
-   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(tu_buffer, buf, buffer);
-
-   size = buf ? vk_buffer_range(&buf->vk, offset, size) : 0;
-
    uint32_t index_size, index_shift;
 
    switch (indexType) {
@@ -5011,8 +5067,8 @@ tu_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer,
     */
    vk_cmd_set_index_buffer_type(&cmd->vk, indexType);
 
-   if (buf) {
-      cmd->state.index_va = vk_buffer_address(&buf->vk, offset);
+   if (va) {
+      cmd->state.index_va = va;
       cmd->state.max_index_count = size >> index_shift;
       cmd->state.index_size = index_size;
    } else {
@@ -5021,7 +5077,35 @@ tu_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer,
       cmd->state.index_size = 0;
    }
 }
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer,
+                          VkBuffer buffer,
+                          VkDeviceSize offset,
+                          VkDeviceSize size,
+                          VkIndexType indexType)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_buffer, buf, buffer);
+
+   uint64_t va = buf ? vk_buffer_address(&buf->vk, offset) : 0;
+   size = buf ? vk_buffer_range(&buf->vk, offset, size) : 0;
+   tu_bind_index_buffer_addr<CHIP>(cmd, va, size, indexType);
+}
 TU_GENX(tu_CmdBindIndexBuffer2KHR);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
+                          const VkBindIndexBuffer3InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+
+   tu_bind_index_buffer_addr<CHIP>(cmd, pInfo->addressRange.address,
+                                   pInfo->addressRange.size, pInfo->indexType);
+}
+TU_GENX(tu_CmdBindIndexBuffer3KHR);
 
 template <chip CHIP>
 static void
@@ -5033,24 +5117,66 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
    uint32_t sp_bindless_base_reg, hlsq_bindless_base_reg;
    struct tu_cs *cs, state_cs;
 
+   bool uses_heaps = false;
+   uint64_t heap_iova[MAX_SETS] = {};
+   unsigned heap_bases = 0;
+
+   if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+      struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
+      uses_heaps = shader && shader->const_state.uses_descriptor_heaps;
+      if (uses_heaps && shader->embedded_samplers_iova) {
+         heap_iova[TU_HEAP_EMBEDDED_BASE] =
+            shader->embedded_samplers_iova | BINDLESS_DESCRIPTOR_16B;
+         heap_bases = TU_HEAP_EMBEDDED_BASE + 1;
+      }
+   } else {
+      for (uint32_t s = MESA_SHADER_VERTEX; s <= MESA_SHADER_FRAGMENT; s++) {
+         struct tu_shader *shader = cmd->state.shaders[s];
+         if (!shader)
+            continue;
+         if (shader->const_state.uses_descriptor_heaps)
+            uses_heaps = true;
+         if (shader->embedded_samplers_iova) {
+            unsigned slot = TU_HEAP_EMBEDDED_BASE + s;
+            assert(slot < ARRAY_SIZE(heap_iova));
+            heap_iova[slot] =
+               shader->embedded_samplers_iova | BINDLESS_DESCRIPTOR_16B;
+            heap_bases = MAX2(heap_bases, slot + 1);
+         }
+      }
+   }
+
+   if (uses_heaps) {
+      if (descriptors_state->resource_heap_iova) {
+         heap_iova[TU_HEAP_RESOURCE] =
+            (descriptors_state->resource_heap_iova & ~0x3full) | BINDLESS_DESCRIPTOR_64B;
+         heap_bases = MAX2(heap_bases, TU_HEAP_RESOURCE + 1);
+      }
+      if (descriptors_state->sampler_heap_iova) {
+         heap_iova[TU_HEAP_SAMPLER] =
+            (descriptors_state->sampler_heap_iova & ~0x3full) | BINDLESS_DESCRIPTOR_16B;
+         heap_bases = MAX2(heap_bases, TU_HEAP_SAMPLER + 1);
+      }
+   }
+
+   unsigned sets_bound = uses_heaps ? heap_bases : descriptors_state->max_sets_bound;
+   unsigned dyn_size = uses_heaps ? 0 : descriptors_state->max_dynamic_offset_size;
+   const uint64_t *bases_ptr = uses_heaps ? heap_iova : descriptors_state->set_iova;
+
    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
       sp_bindless_base_reg = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<CHIP>(0, {}).reg;
       hlsq_bindless_base_reg = REG_A6XX_HLSQ_BINDLESS_BASE(0);
 
-      unsigned bindless_pkt_size = descriptors_state->max_sets_bound ?
-         1 + 2 * descriptors_state->max_sets_bound :
-         0;
+      unsigned bindless_pkt_size = sets_bound ? 1 + 2 * sets_bound : 0;
 
       if (CHIP == A6XX) {
          cmd->state.desc_sets =
             tu_cs_draw_state(&cmd->sub_cs, &state_cs,
-                             2 + 2 * bindless_pkt_size +
-                             (descriptors_state->max_dynamic_offset_size ? 6 : 0));
+                             2 + 2 * bindless_pkt_size + (dyn_size ? 6 : 0));
       } else {
          cmd->state.desc_sets =
             tu_cs_draw_state(&cmd->sub_cs, &state_cs,
-                             2 + bindless_pkt_size +
-                             (descriptors_state->max_dynamic_offset_size ? 3 : 0));
+                             2 + bindless_pkt_size + (dyn_size ? 3 : 0));
       }
       cs = &state_cs;
    } else {
@@ -5062,19 +5188,19 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
       cs = &cmd->cs;
    }
 
-   if (descriptors_state->max_sets_bound > 0) {
-      tu_cs_emit_pkt4(cs, sp_bindless_base_reg, 2 * descriptors_state->max_sets_bound);
-      tu_cs_emit_array(cs, reinterpret_cast<const uint32_t*>(descriptors_state->set_iova),
-                       2 * descriptors_state->max_sets_bound);
+   if (sets_bound > 0) {
+      tu_cs_emit_pkt4(cs, sp_bindless_base_reg, 2 * sets_bound);
+      tu_cs_emit_array(cs, reinterpret_cast<const uint32_t*>(bases_ptr),
+                       2 * sets_bound);
       if (CHIP == A6XX) {
-         tu_cs_emit_pkt4(cs, hlsq_bindless_base_reg, 2 * descriptors_state->max_sets_bound);
-         tu_cs_emit_array(cs, reinterpret_cast<const uint32_t*>(descriptors_state->set_iova),
-                          2 * descriptors_state->max_sets_bound);
+         tu_cs_emit_pkt4(cs, hlsq_bindless_base_reg, 2 * sets_bound);
+         tu_cs_emit_array(cs, reinterpret_cast<const uint32_t*>(bases_ptr),
+                          2 * sets_bound);
       }
    }
 
    /* Dynamic descriptors get the reserved descriptor set. */
-   if (descriptors_state->max_dynamic_offset_size) {
+   if (dyn_size) {
       int reserved_set_idx = cmd->device->physical_device->reserved_set_idx;
       assert(reserved_set_idx >= 0); /* reserved set must be bound */
 
@@ -5543,6 +5669,24 @@ tu_CmdPushDescriptorSetWithTemplate2KHR(
 TU_GENX(tu_CmdPushDescriptorSetWithTemplate2KHR);
 
 template <chip CHIP>
+static void
+tu_bind_xfb_buffer_addr(struct tu_cmd_buffer *cmd,
+                        struct tu_cs *cs,
+                        uint32_t idx,
+                        uint64_t iova,
+                        uint32_t size)
+{
+   /* BUFFER_BASE is 32-byte aligned, add remaining offset to BUFFER_OFFSET */
+   uint32_t offset = iova & 0x1f;
+   iova &= ~static_cast<uint64_t>(0x1f);
+
+   tu_cs_emit_regs(cs, VPC_SO_BUFFER_BASE(CHIP, idx, .qword = iova),
+                   VPC_SO_BUFFER_SIZE(CHIP, idx, size + offset));
+
+   cmd->state.streamout_offset[idx] = offset;
+}
+
+template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer,
                                       uint32_t firstBinding,
@@ -5567,21 +5711,61 @@ tu_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer,
       uint64_t iova = vk_buffer_address(&buf->vk, pOffsets[i]);
       uint32_t size = vk_buffer_range(&buf->vk, pOffsets[i],
                                       pSizes ? pSizes[i] : VK_WHOLE_SIZE);
-      uint32_t idx = i + firstBinding;
-
-      /* BUFFER_BASE is 32-byte aligned, add remaining offset to BUFFER_OFFSET */
-      uint32_t offset = iova & 0x1f;
-      iova &= ~static_cast<uint64_t>(0x1f);
-
-      tu_cs_emit_regs(cs, VPC_SO_BUFFER_BASE(CHIP, idx, .qword = iova),
-                      VPC_SO_BUFFER_SIZE(CHIP, idx, size + offset));
-
-      cmd->state.streamout_offset[idx] = offset;
+      tu_bind_xfb_buffer_addr<CHIP>(cmd, cs, i + firstBinding, iova, size);
    }
 
    tu_cond_exec_end(cs);
 }
 TU_GENX(tu_CmdBindTransformFeedbackBuffersEXT);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdBindTransformFeedbackBuffers2EXT(VkCommandBuffer commandBuffer,
+                                       uint32_t firstBinding,
+                                       uint32_t bindingCount,
+                                       const VkBindTransformFeedbackBuffer2InfoEXT *pBindingInfos)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   struct tu_cs *cs = &cmd->draw_cs;
+
+   tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
+                          CP_COND_REG_EXEC_0_SYSMEM |
+                          CP_COND_REG_EXEC_0_BINNING);
+
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      uint64_t iova = pBindingInfos[i].addressRange.address;
+      uint32_t size = iova ? MIN2(pBindingInfos[i].addressRange.size, UINT32_MAX) : 0;
+      tu_bind_xfb_buffer_addr<CHIP>(cmd, cs, i + firstBinding, iova, size);
+   }
+
+   tu_cond_exec_end(cs);
+}
+TU_GENX(tu_CmdBindTransformFeedbackBuffers2EXT);
+
+template <chip CHIP>
+static void
+tu_begin_xfb_counter_addr(struct tu_cmd_buffer *cmd,
+                          struct tu_cs *cs,
+                          uint32_t idx,
+                          uint64_t counter_iova)
+{
+   uint32_t offset = cmd->state.streamout_offset[idx];
+
+   cs->mem_to_reg(VPC_SO_BUFFER_OFFSET(CHIP, idx),
+                  counter_iova,
+                  { .cnt = 1, .wait_cache_flush = true });
+
+   if (offset) {
+      /* Without a WFI, CP_REG_RMW may read a stale value. */
+      tu_cs_emit_wfi(cs);
+
+      cs->rmw(VPC_SO_BUFFER_OFFSET(CHIP, idx), {
+         .src1_add = true,
+         .src0 = 0xffffffff,
+         .src1 = offset,
+      });
+   }
+}
 
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
@@ -5606,33 +5790,75 @@ tu_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0; i < (pCounterBuffers ? counterBufferCount : 0); i++) {
       uint32_t idx = firstCounterBuffer + i;
-      uint32_t offset = cmd->state.streamout_offset[idx];
       uint64_t counter_buffer_offset = pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0u;
 
       if (!pCounterBuffers[i])
          continue;
 
       VK_FROM_HANDLE(tu_buffer, buf, pCounterBuffers[i]);
-
-      cs->mem_to_reg(VPC_SO_BUFFER_OFFSET(CHIP, idx),
-                     vk_buffer_address(&buf->vk, counter_buffer_offset),
-                     { .cnt = 1, .wait_cache_flush = true });
-
-      if (offset) {
-         /* Without a WFI, CP_REG_RMW may read a stale value. */
-         tu_cs_emit_wfi(cs);
-
-         cs->rmw(VPC_SO_BUFFER_OFFSET(CHIP, idx), {
-            .src1_add = true,
-            .src0 = 0xffffffff,
-            .src1 = offset,
-         });
-      }
+      tu_begin_xfb_counter_addr<CHIP>(cmd, cs, idx,
+                                      vk_buffer_address(&buf->vk, counter_buffer_offset));
    }
 
    tu_cond_exec_end(cs);
 }
 TU_GENX(tu_CmdBeginTransformFeedbackEXT);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdBeginTransformFeedback2EXT(VkCommandBuffer commandBuffer,
+                                 uint32_t firstCounterRange,
+                                 uint32_t counterRangeCount,
+                                 const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   struct tu_cs *cs = &cmd->draw_cs;
+
+   tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
+                          CP_COND_REG_EXEC_0_SYSMEM |
+                          CP_COND_REG_EXEC_0_BINNING);
+
+   tu_cs_emit_regs(cs, VPC_SO_OVERRIDE(CHIP, false));
+
+   for (uint32_t i = 0; i < IR3_MAX_SO_BUFFERS; i++)
+      tu_cs_emit_regs(cs, VPC_SO_BUFFER_OFFSET(CHIP, i, cmd->state.streamout_offset[i]));
+
+   for (uint32_t i = 0; i < (pCounterInfos ? counterRangeCount : 0); i++) {
+      uint64_t counter_iova = pCounterInfos[i].addressRange.address;
+      if (!counter_iova)
+         continue;
+
+      tu_begin_xfb_counter_addr<CHIP>(cmd, cs, firstCounterRange + i,
+                                      counter_iova);
+   }
+
+   tu_cond_exec_end(cs);
+}
+TU_GENX(tu_CmdBeginTransformFeedback2EXT);
+
+template <chip CHIP>
+static void
+tu_end_xfb_counter_addr(struct tu_cmd_buffer *cmd,
+                        struct tu_cs *cs,
+                        uint32_t idx,
+                        uint64_t counter_iova)
+{
+   uint32_t offset = cmd->state.streamout_offset[idx];
+
+   /* VPC_SO_FLUSH_BASE has dwords counter, but counter should be in bytes */
+   cs->mem_to_reg(tu_scratch_reg<CHIP>(0), global_iova_arr(cmd, flush_base, idx),
+                  { .one_reg_wr = true, .shift_by_2 = CHIP == A6XX, .wait_cache_flush = true });
+
+   if (offset) {
+      cs->rmw(tu_scratch_reg<CHIP>(0), {
+         .src1_add = true,
+         .src0 = 0xffffffff,
+         .src1 = -offset,
+      });
+   }
+
+   cs->reg_to_mem(counter_iova, tu_scratch_reg<CHIP>(0));
+}
 
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
@@ -5660,28 +5886,14 @@ tu_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0; i < (pCounterBuffers ? counterBufferCount : 0); i++) {
       uint32_t idx = firstCounterBuffer + i;
-      uint32_t offset = cmd->state.streamout_offset[idx];
       uint64_t counter_buffer_offset = pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0u;
 
       if (!pCounterBuffers[i])
          continue;
 
       VK_FROM_HANDLE(tu_buffer, buf, pCounterBuffers[i]);
-
-      /* VPC_SO_FLUSH_BASE has dwords counter, but counter should be in bytes */
-      cs->mem_to_reg(tu_scratch_reg<CHIP>(0), global_iova_arr(cmd, flush_base, idx),
-                     { .one_reg_wr = true, .shift_by_2 = CHIP == A6XX, .wait_cache_flush = true });
-
-      if (offset) {
-         cs->rmw(tu_scratch_reg<CHIP>(0), {
-            .src1_add = true,
-            .src0 = 0xffffffff,
-            .src1 = -offset,
-         });
-      }
-
-      cs->reg_to_mem(vk_buffer_address(&buf->vk, counter_buffer_offset),
-                     tu_scratch_reg<CHIP>(0));
+      tu_end_xfb_counter_addr<CHIP>(cmd, cs, idx,
+                                    vk_buffer_address(&buf->vk, counter_buffer_offset));
    }
 
    tu_cond_exec_end(cs);
@@ -5689,6 +5901,42 @@ tu_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
    cmd->state.rp.xfb_used = true;
 }
 TU_GENX(tu_CmdEndTransformFeedbackEXT);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdEndTransformFeedback2EXT(VkCommandBuffer commandBuffer,
+                               uint32_t firstCounterRange,
+                               uint32_t counterRangeCount,
+                               const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   struct tu_cs *cs = &cmd->draw_cs;
+
+   tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
+                          CP_COND_REG_EXEC_0_SYSMEM |
+                          CP_COND_REG_EXEC_0_BINNING);
+
+   tu_cs_emit_regs(cs, VPC_SO_OVERRIDE(CHIP, true));
+
+   for (uint32_t i = 0; i < IR3_MAX_SO_BUFFERS; i++) {
+      tu_cs_emit_regs(cs, VPC_SO_FLUSH_BASE(CHIP, i, .qword = global_iova_arr(cmd, flush_base, i)));
+      tu_emit_event_write<CHIP>(cmd, cs, static_cast<enum fd_gpu_event>(FD_FLUSH_SO_0 + i));
+   }
+
+   for (uint32_t i = 0; i < (pCounterInfos ? counterRangeCount : 0); i++) {
+      uint64_t counter_iova = pCounterInfos[i].addressRange.address;
+      if (!counter_iova)
+         continue;
+
+      tu_end_xfb_counter_addr<CHIP>(cmd, cs, firstCounterRange + i,
+                                    counter_iova);
+   }
+
+   tu_cond_exec_end(cs);
+
+   cmd->state.rp.xfb_used = true;
+}
+TU_GENX(tu_CmdEndTransformFeedback2EXT);
 
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
@@ -5698,6 +5946,43 @@ tu_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
    memcpy(reinterpret_cast<char *>(cmd->push_constants) + pPushConstantsInfo->offset,
           pPushConstantsInfo->pValues, pPushConstantsInfo->size);
    cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdBindSamplerHeapEXT(VkCommandBuffer commandBuffer,
+                         const VkBindHeapInfoEXT *pBindInfo)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   uint64_t addr = pBindInfo ? pBindInfo->heapRange.address : 0;
+
+   tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS)->sampler_heap_iova = addr;
+   tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_COMPUTE)->sampler_heap_iova = addr;
+   cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdBindResourceHeapEXT(VkCommandBuffer commandBuffer,
+                          const VkBindHeapInfoEXT *pBindInfo)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   uint64_t addr = pBindInfo ? pBindInfo->heapRange.address : 0;
+
+   tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS)->resource_heap_iova = addr;
+   tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_COMPUTE)->resource_heap_iova = addr;
+   cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_COMPUTE_DESC_SETS |
+                       TU_CMD_DIRTY_SHADER_CONSTS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdPushDataEXT(VkCommandBuffer commandBuffer,
+                  const VkPushDataInfoEXT *pPushDataInfo)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   if (pPushDataInfo->data.size > 0) {
+      memcpy(reinterpret_cast<char *>(cmd->push_constants) + pPushDataInfo->offset,
+             pPushDataInfo->data.address, pPushDataInfo->data.size);
+      cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+   }
 }
 
 /* Clean everything which has been made available but we haven't actually
@@ -5889,10 +6174,14 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_pipeline, pipeline, _pipeline);
 
    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
-      cmd->state.shaders[MESA_SHADER_COMPUTE] =
-         pipeline->shaders[MESA_SHADER_COMPUTE];
-      tu_cs_emit_state_ib(&cmd->cs,
-                          pipeline->shaders[MESA_SHADER_COMPUTE]->state);
+      struct tu_shader *prev = cmd->state.shaders[MESA_SHADER_COMPUTE];
+      struct tu_shader *next = pipeline->shaders[MESA_SHADER_COMPUTE];
+      if ((prev && prev->const_state.uses_descriptor_heaps) ||
+          next->const_state.uses_descriptor_heaps) {
+         cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+      }
+      cmd->state.shaders[MESA_SHADER_COMPUTE] = next;
+      tu_cs_emit_state_ib(&cmd->cs, next->state);
       cmd->state.compute_load_state = pipeline->load_state;
       return;
    }
@@ -6603,6 +6892,7 @@ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd, const struct tu_render_pas
    dst->shared_viewport |= src->shared_viewport;
    dst->read_only_input_attachments |= src->read_only_input_attachments;
    dst->input_attachment_read_barrier |= src->input_attachment_read_barrier;
+   dst->unflushed_draw_writes |= src->unflushed_draw_writes;
 
    dst->drawcall_bandwidth_per_sample_sum +=
       src->drawcall_bandwidth_per_sample_sum;
@@ -7838,7 +8128,8 @@ tu_CmdSetRenderingAttachmentLocationsKHR(
    vk_common_CmdSetRenderingAttachmentLocationsKHR(commandBuffer, pLocationInfo);
 
    tu_emit_rendering_attachment_locations<CHIP>(cmd);
-   if (cmd->device->vk.enabled_extensions.EXT_blend_operation_advanced &&
+   if ((cmd->device->vk.enabled_extensions.EXT_blend_operation_advanced ||
+        cmd->device->vk.enabled_extensions.EXT_shader_tile_image) &&
        cmd->state.subpass->color_count > 0)
       tu_set_input_attachments<CHIP>(cmd, cmd->state.subpass);
 }
@@ -8268,6 +8559,12 @@ fill_bindless_base_addresses(const struct tu_const_state *const_state,
 {
    assert(const_state->num_bindless_base_addresses <= MAX_SETS);
 
+   if (const_state->uses_descriptor_heaps) {
+      if (const_state->num_bindless_base_addresses > TU_HEAP_RESOURCE)
+         addresses[TU_HEAP_RESOURCE] = descriptors->resource_heap_iova & ~0x3full;
+      return;
+   }
+
    for (unsigned i = 0; i < const_state->num_bindless_base_addresses; i++)
       addresses[i] = descriptors->set_iova[i] & ~0x3f;
 }
@@ -8637,6 +8934,17 @@ tu6_build_depth_plane_z_mode(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    /* User defined early tests take precedence above all else */
    if (fs->variant->fs.early_fragment_tests)
       zmode = A6XX_EARLY_Z;
+   else if (fs->variant->fs.early_and_late_fragment_tests) {
+      if (!fs_kill_fragments && !fs->variant->writes_pos &&
+          !fs->variant->writes_stencilref && !fs->fs.lrz.force_late_z)
+         zmode = A6XX_EARLY_Z;
+      else if (ds_test_enable && vk_format_has_depth(depth_format) &&
+               !cmd->state.stencil_written_on_depth_fail &&
+               !fs->variant->sample_shading &&
+               !(CHIP == A6XX && depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
+                 stencil_test_enable))
+         zmode = A6XX_EARLY_Z_LATE_Z;
+   }
 
    /* FS bypass requires early Z */
    if (cmd->state.disable_fs)
@@ -8846,55 +9154,125 @@ tu6_emit_fs_params(struct tu_cmd_buffer *cmd)
 }
 
 static void
+tu_emit_discard_rects_params(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   const auto &dr = cmd->vk.dynamic_graphics_state.dr;
+   uint32_t rect_count = MIN2(dr.rectangle_count, MESA_VK_MAX_DISCARD_RECTANGLES);
+
+   tu_cs_emit(cs, dr.enable ? 1u : 0u);
+   tu_cs_emit(cs, (dr.mode == VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT) ? 1u : 0u);
+   tu_cs_emit(cs, rect_count);
+   tu_cs_emit(cs, 0u);
+
+   for (unsigned i = 0; i < MESA_VK_MAX_DISCARD_RECTANGLES; i++) {
+      if (i < rect_count) {
+         const VkRect2D *r = &dr.rectangles[i];
+         int64_t x0 = r->offset.x;
+         int64_t y0 = r->offset.y;
+         int64_t x1 = x0 + (int64_t)r->extent.width;
+         int64_t y1 = y0 + (int64_t)r->extent.height;
+         tu_cs_emit(cs, (uint32_t)(int32_t)CLAMP(x0, INT32_MIN, INT32_MAX));
+         tu_cs_emit(cs, (uint32_t)(int32_t)CLAMP(y0, INT32_MIN, INT32_MAX));
+         tu_cs_emit(cs, (uint32_t)(int32_t)CLAMP(x1, INT32_MIN, INT32_MAX));
+         tu_cs_emit(cs, (uint32_t)(int32_t)CLAMP(y1, INT32_MIN, INT32_MAX));
+      } else {
+         tu_cs_emit(cs, 0u);
+         tu_cs_emit(cs, 0u);
+         tu_cs_emit(cs, 0u);
+         tu_cs_emit(cs, 0u);
+      }
+   }
+}
+
+static void
 tu7_emit_fs_params(struct tu_cmd_buffer *cmd)
 {
    struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
 
    int ubo_offset = fs->const_state.fdm_ubo.idx;
-   if (ubo_offset < 0) {
+   int dr_offset = fs->const_state.discard_rects_ubo.idx;
+   if (ubo_offset < 0 && dr_offset < 0) {
       cmd->state.fs_params = (struct tu_draw_state) {};
       return;
    }
 
-   unsigned num_units = DIV_ROUND_UP(fs->const_state.fdm_ubo.size, 4);
+   struct tu_draw_state fdm_ubo = {};
+   unsigned num_units = 0;
+   if (ubo_offset >= 0) {
+      num_units = DIV_ROUND_UP(fs->const_state.fdm_ubo.size, 4);
 
-   if (fs->fs.has_fdm)
-      tu_cs_set_writeable(&cmd->sub_cs, true);
+      if (fs->fs.has_fdm)
+         tu_cs_set_writeable(&cmd->sub_cs, true);
 
+      struct tu_cs cs;
+      VkResult result =
+         tu_cs_begin_sub_stream_aligned(&cmd->sub_cs, num_units, 4, &cs);
+      if (result != VK_SUCCESS) {
+         tu_cs_set_writeable(&cmd->sub_cs, false);
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return;
+      }
+
+      tu_emit_fdm_params(cmd, &cs, fs, num_units);
+
+      fdm_ubo = tu_cs_end_draw_state(&cmd->sub_cs, &cs);
+
+      if (fs->fs.has_fdm)
+         tu_cs_set_writeable(&cmd->sub_cs, false);
+   }
+
+   struct tu_draw_state dr_ubo = {};
+   unsigned dr_units = 0;
+   if (dr_offset >= 0) {
+      dr_units = DIV_ROUND_UP(fs->const_state.discard_rects_ubo.size, 4);
+      struct tu_cs cs;
+      VkResult result =
+         tu_cs_begin_sub_stream_aligned(&cmd->sub_cs, dr_units, 4, &cs);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return;
+      }
+      tu_emit_discard_rects_params(cmd, &cs);
+      dr_ubo = tu_cs_end_draw_state(&cmd->sub_cs, &cs);
+   }
+
+   unsigned pkt_dwords = 6 * ((ubo_offset >= 0 ? 1 : 0) + (dr_offset >= 0 ? 1 : 0));
    struct tu_cs cs;
-   VkResult result =
-      tu_cs_begin_sub_stream_aligned(&cmd->sub_cs, num_units, 4, &cs);
-   if (result != VK_SUCCESS) {
-      tu_cs_set_writeable(&cmd->sub_cs, false);
-      vk_command_buffer_set_error(&cmd->vk, result);
-      return;
-   }
-
-   tu_emit_fdm_params(cmd, &cs, fs, num_units);
-
-   struct tu_draw_state fdm_ubo = tu_cs_end_draw_state(&cmd->sub_cs, &cs);
-
-   if (fs->fs.has_fdm)
-      tu_cs_set_writeable(&cmd->sub_cs, false);
-
-   result = tu_cs_begin_sub_stream(&cmd->sub_cs, 6, &cs);
+   VkResult result = tu_cs_begin_sub_stream(&cmd->sub_cs, pkt_dwords, &cs);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
 
-   tu_cs_emit_pkt7(&cs, CP_LOAD_STATE6_FRAG, 5);
-   tu_cs_emit(&cs,
-              CP_LOAD_STATE6_0_DST_OFF(ubo_offset) |
-              CP_LOAD_STATE6_0_STATE_TYPE(ST6_UBO)|
-              CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
-              CP_LOAD_STATE6_0_STATE_BLOCK(SB6_FS_SHADER) |
-              CP_LOAD_STATE6_0_NUM_UNIT(1));
-   tu_cs_emit(&cs, CP_LOAD_STATE6_1_EXT_SRC_ADDR(0));
-   tu_cs_emit(&cs, CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(0));
-   tu_cs_emit_qw(&cs,
-                 fdm_ubo.iova |
-                 static_cast<uint64_t>(A6XX_UBO_1_SIZE(num_units)) << 32);
+   if (ubo_offset >= 0) {
+      tu_cs_emit_pkt7(&cs, CP_LOAD_STATE6_FRAG, 5);
+      tu_cs_emit(&cs,
+                 CP_LOAD_STATE6_0_DST_OFF(ubo_offset) |
+                 CP_LOAD_STATE6_0_STATE_TYPE(ST6_UBO)|
+                 CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
+                 CP_LOAD_STATE6_0_STATE_BLOCK(SB6_FS_SHADER) |
+                 CP_LOAD_STATE6_0_NUM_UNIT(1));
+      tu_cs_emit(&cs, CP_LOAD_STATE6_1_EXT_SRC_ADDR(0));
+      tu_cs_emit(&cs, CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(0));
+      tu_cs_emit_qw(&cs,
+                    fdm_ubo.iova |
+                    static_cast<uint64_t>(A6XX_UBO_1_SIZE(num_units)) << 32);
+   }
+
+   if (dr_offset >= 0) {
+      tu_cs_emit_pkt7(&cs, CP_LOAD_STATE6_FRAG, 5);
+      tu_cs_emit(&cs,
+                 CP_LOAD_STATE6_0_DST_OFF(dr_offset) |
+                 CP_LOAD_STATE6_0_STATE_TYPE(ST6_UBO) |
+                 CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
+                 CP_LOAD_STATE6_0_STATE_BLOCK(SB6_FS_SHADER) |
+                 CP_LOAD_STATE6_0_NUM_UNIT(1));
+      tu_cs_emit(&cs, CP_LOAD_STATE6_1_EXT_SRC_ADDR(0));
+      tu_cs_emit(&cs, CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(0));
+      tu_cs_emit_qw(&cs,
+                    dr_ubo.iova |
+                    static_cast<uint64_t>(A6XX_UBO_1_SIZE(dr_units)) << 32);
+   }
 
    cmd->state.fs_params = tu_cs_end_draw_state(&cmd->sub_cs, &cs);
 }
@@ -8918,7 +9296,8 @@ tu_flush_dynamic_input_attachments(struct tu_cmd_buffer *cmd)
       cmd->state.rp.read_only_input_attachments = true;
 
    if (!fs->fs.dynamic_input_attachments_used &&
-       !fs->variant->fs.uses_fbfetch_output)
+       !fs->variant->fs.uses_fbfetch_output &&
+       !fs->variant->fs.fbfetch_coherent)
       return;
 
    /* Input attachments may read data from a load op, so we have to invalidate
@@ -8987,6 +9366,25 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
 
    if (cmd->state.dirty & TU_CMD_DIRTY_FS)
       tu_flush_dynamic_input_attachments<CHIP>(cmd);
+
+   struct tu_shader *cur_fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+   bool cur_coherent_tile = cur_fs && cur_fs->variant && cur_fs->variant->fs.fbfetch_coherent;
+   if (cur_coherent_tile) {
+      if (rp->unflushed_draw_writes) {
+         tu_flush_for_access<CHIP>(
+            cmd->device, &cmd->state.renderpass_cache,
+            static_cast<enum tu_cmd_access_mask>(
+               TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE |
+               TU_ACCESS_CCU_DEPTH_INCOHERENT_WRITE),
+            TU_ACCESS_UCHE_READ_GMEM);
+         tu_flush_for_stage<CHIP>(cmd->device, &cmd->state.renderpass_cache,
+                                  TU_STAGE_BR, TU_STAGE_BR, true);
+         rp->unflushed_draw_writes = false;
+      }
+   } else if (!(cmd->state.raster_order_attachment_access ||
+                cmd->state.pipeline_sysmem_single_prim_mode)) {
+      rp->unflushed_draw_writes = true;
+   }
 
    tu_emit_cache_flush_renderpass<CHIP>(cmd);
 
@@ -9151,6 +9549,12 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
                    MESA_VK_DYNAMIC_CB_BLEND_ENABLES) ||
        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
                    MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP) ||
+       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+                   MESA_VK_DYNAMIC_DR_ENABLE) ||
+       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+                   MESA_VK_DYNAMIC_DR_MODE) ||
+       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+                   MESA_VK_DYNAMIC_DR_RECTANGLES) ||
        (cmd->state.dirty & (TU_CMD_DIRTY_PROGRAM | TU_CMD_DIRTY_FDM))) {
       tu_emit_fs_params(cmd);
       dirty_fs_params = true;
@@ -9756,15 +10160,12 @@ tu6_indirect_draw_quirk(struct tu_cmd_buffer *cmd, bool can_use_legacy)
 }
 
 template <chip CHIP>
-VKAPI_ATTR void VKAPI_CALL
-tu_CmdDrawIndirect(VkCommandBuffer commandBuffer,
-                   VkBuffer _buffer,
-                   VkDeviceSize offset,
-                   uint32_t drawCount,
-                   uint32_t stride)
+static void
+tu_draw_indirect_addr(struct tu_cmd_buffer *cmd,
+                      uint64_t indirect_va,
+                      uint32_t drawCount,
+                      uint32_t stride)
 {
-   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(tu_buffer, buf, _buffer);
    struct tu_cs *cs = &cmd->draw_cs;
 
    const bool legacy = tu6_indirect_draw_quirk<CHIP>(cmd, true);
@@ -9776,7 +10177,6 @@ tu_CmdDrawIndirect(VkCommandBuffer commandBuffer,
    tu6_draw_common<CHIP>(cmd, cs, false, 0);
 
    if (legacy) {
-      uint64_t indirect_va = vk_buffer_address(&buf->vk, offset);
       for (uint32_t i = 0; i < drawCount; i++) {
          tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT, 3);
          tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX));
@@ -9789,7 +10189,6 @@ tu_CmdDrawIndirect(VkCommandBuffer commandBuffer,
    const uint32_t dst_off = vs_params_offset(cmd);
    const uint32_t limit = tu_indirect_draw_max_count<CHIP>(stride);
    uint32_t remaining = drawCount;
-   uint64_t indirect_va = vk_buffer_address(&buf->vk, offset);
    uint32_t draw_id_offset = 0;
    do {
       uint32_t chunk = MIN2(remaining, limit);
@@ -9812,18 +10211,40 @@ tu_CmdDrawIndirect(VkCommandBuffer commandBuffer,
 
    trace_end_draw(&cmd->rp_trace, cs);
 }
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdDrawIndirect(VkCommandBuffer commandBuffer,
+                   VkBuffer _buffer,
+                   VkDeviceSize offset,
+                   uint32_t drawCount,
+                   uint32_t stride)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_buffer, buf, _buffer);
+   tu_draw_indirect_addr<CHIP>(cmd, vk_buffer_address(&buf->vk, offset),
+                               drawCount, stride);
+}
 TU_GENX(tu_CmdDrawIndirect);
 
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
-tu_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer,
-                          VkBuffer _buffer,
-                          VkDeviceSize offset,
-                          uint32_t drawCount,
-                          uint32_t stride)
+tu_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
+                       const VkDrawIndirect2InfoKHR *pInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(tu_buffer, buf, _buffer);
+   tu_draw_indirect_addr<CHIP>(cmd, pInfo->addressRange.address,
+                               pInfo->drawCount, pInfo->addressRange.stride);
+}
+TU_GENX(tu_CmdDrawIndirect2KHR);
+
+template <chip CHIP>
+static void
+tu_draw_indexed_indirect_addr(struct tu_cmd_buffer *cmd,
+                              uint64_t indirect_va,
+                              uint32_t drawCount,
+                              uint32_t stride)
+{
    struct tu_cs *cs = &cmd->draw_cs;
 
    const bool legacy = tu6_indirect_draw_quirk<CHIP>(cmd, true);
@@ -9835,7 +10256,6 @@ tu_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer,
    tu6_draw_common<CHIP>(cmd, cs, true, 0);
 
    if (legacy) {
-      uint64_t indirect_va = vk_buffer_address(&buf->vk, offset);
       for (uint32_t i = 0; i < drawCount; i++) {
          tu_cs_emit_pkt7(cs, CP_DRAW_INDX_INDIRECT, 6);
          tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
@@ -9850,7 +10270,6 @@ tu_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer,
    const uint32_t dst_off = vs_params_offset(cmd);
    const uint32_t limit = tu_indirect_draw_max_count<CHIP>(stride);
    uint32_t remaining = drawCount;
-   uint64_t indirect_va = vk_buffer_address(&buf->vk, offset);
    uint32_t draw_id_offset = 0;
    do {
       uint32_t chunk = MIN2(remaining, limit);
@@ -9875,7 +10294,32 @@ tu_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer,
 
    trace_end_draw(&cmd->rp_trace, cs);
 }
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer,
+                          VkBuffer _buffer,
+                          VkDeviceSize offset,
+                          uint32_t drawCount,
+                          uint32_t stride)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_buffer, buf, _buffer);
+   tu_draw_indexed_indirect_addr<CHIP>(cmd, vk_buffer_address(&buf->vk, offset),
+                                       drawCount, stride);
+}
 TU_GENX(tu_CmdDrawIndexedIndirect);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
+                              const VkDrawIndirect2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   tu_draw_indexed_indirect_addr<CHIP>(cmd, pInfo->addressRange.address,
+                                       pInfo->drawCount, pInfo->addressRange.stride);
+}
+TU_GENX(tu_CmdDrawIndexedIndirect2KHR);
 
 /* Split an *IndirectCount draw into multiple CP_DRAW_INDIRECT_MULTI packets,
  * each processing at most `limit` draws.
@@ -9978,18 +10422,13 @@ tu6_emit_indirect_count_split(struct tu_cmd_buffer *cmd,
 }
 
 template <chip CHIP>
-VKAPI_ATTR void VKAPI_CALL
-tu_CmdDrawIndirectCount(VkCommandBuffer commandBuffer,
-                        VkBuffer _buffer,
-                        VkDeviceSize offset,
-                        VkBuffer countBuffer,
-                        VkDeviceSize countBufferOffset,
-                        uint32_t drawCount,
-                        uint32_t stride)
+static void
+tu_draw_indirect_count_addr(struct tu_cmd_buffer *cmd,
+                            uint64_t indirect_va,
+                            uint64_t count_va,
+                            uint32_t drawCount,
+                            uint32_t stride)
 {
-   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(tu_buffer, buf, _buffer);
-   VK_FROM_HANDLE(tu_buffer, count_buf, countBuffer);
    struct tu_cs *cs = &cmd->draw_cs;
 
    tu6_indirect_draw_quirk<CHIP>(cmd, false);
@@ -10006,8 +10445,6 @@ tu_CmdDrawIndirectCount(VkCommandBuffer commandBuffer,
 
    const uint32_t dst_off = vs_params_offset(cmd);
    const uint32_t limit = tu_indirect_draw_max_count<CHIP>(stride);
-   const uint64_t indirect_va = vk_buffer_address(&buf->vk, offset);
-   const uint64_t count_va = vk_buffer_address(&count_buf->vk, countBufferOffset);
 
    if (limit < drawCount) {
       tu6_emit_indirect_count_split<CHIP>(cmd, cs,
@@ -10031,21 +10468,47 @@ tu_CmdDrawIndirectCount(VkCommandBuffer commandBuffer,
 
    trace_end_draw(&cmd->rp_trace, cs);
 }
-TU_GENX(tu_CmdDrawIndirectCount);
 
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
-tu_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer,
-                               VkBuffer _buffer,
-                               VkDeviceSize offset,
-                               VkBuffer countBuffer,
-                               VkDeviceSize countBufferOffset,
-                               uint32_t drawCount,
-                               uint32_t stride)
+tu_CmdDrawIndirectCount(VkCommandBuffer commandBuffer,
+                        VkBuffer _buffer,
+                        VkDeviceSize offset,
+                        VkBuffer countBuffer,
+                        VkDeviceSize countBufferOffset,
+                        uint32_t drawCount,
+                        uint32_t stride)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tu_buffer, buf, _buffer);
    VK_FROM_HANDLE(tu_buffer, count_buf, countBuffer);
+   tu_draw_indirect_count_addr<CHIP>(cmd, vk_buffer_address(&buf->vk, offset),
+                                     vk_buffer_address(&count_buf->vk, countBufferOffset),
+                                     drawCount, stride);
+}
+TU_GENX(tu_CmdDrawIndirectCount);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdDrawIndirectCount2KHR(VkCommandBuffer commandBuffer,
+                            const VkDrawIndirectCount2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   tu_draw_indirect_count_addr<CHIP>(cmd, pInfo->addressRange.address,
+                                     pInfo->countAddressRange.address,
+                                     pInfo->maxDrawCount,
+                                     pInfo->addressRange.stride);
+}
+TU_GENX(tu_CmdDrawIndirectCount2KHR);
+
+template <chip CHIP>
+static void
+tu_draw_indexed_indirect_count_addr(struct tu_cmd_buffer *cmd,
+                                    uint64_t indirect_va,
+                                    uint64_t count_va,
+                                    uint32_t drawCount,
+                                    uint32_t stride)
+{
    struct tu_cs *cs = &cmd->draw_cs;
 
    tu6_indirect_draw_quirk<CHIP>(cmd, false);
@@ -10057,8 +10520,6 @@ tu_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer,
 
    const uint32_t dst_off = vs_params_offset(cmd);
    const uint32_t limit = tu_indirect_draw_max_count<CHIP>(stride);
-   const uint64_t indirect_va = vk_buffer_address(&buf->vk, offset);
-   const uint64_t count_va = vk_buffer_address(&count_buf->vk, countBufferOffset);
 
    if (limit < drawCount) {
       tu6_emit_indirect_count_split<CHIP>(cmd, cs,
@@ -10084,20 +10545,48 @@ tu_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer,
 
    trace_end_draw(&cmd->rp_trace, cs);
 }
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer,
+                               VkBuffer _buffer,
+                               VkDeviceSize offset,
+                               VkBuffer countBuffer,
+                               VkDeviceSize countBufferOffset,
+                               uint32_t drawCount,
+                               uint32_t stride)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_buffer, buf, _buffer);
+   VK_FROM_HANDLE(tu_buffer, count_buf, countBuffer);
+   tu_draw_indexed_indirect_count_addr<CHIP>(cmd, vk_buffer_address(&buf->vk, offset),
+                                             vk_buffer_address(&count_buf->vk, countBufferOffset),
+                                             drawCount, stride);
+}
 TU_GENX(tu_CmdDrawIndexedIndirectCount);
 
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
-tu_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
-                               uint32_t instanceCount,
-                               uint32_t firstInstance,
-                               VkBuffer _counterBuffer,
-                               VkDeviceSize counterBufferOffset,
-                               uint32_t counterOffset,
-                               uint32_t vertexStride)
+tu_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer,
+                                   const VkDrawIndirectCount2InfoKHR *pInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(tu_buffer, buf, _counterBuffer);
+   tu_draw_indexed_indirect_count_addr<CHIP>(cmd, pInfo->addressRange.address,
+                                             pInfo->countAddressRange.address,
+                                             pInfo->maxDrawCount,
+                                             pInfo->addressRange.stride);
+}
+TU_GENX(tu_CmdDrawIndexedIndirectCount2KHR);
+
+template <chip CHIP>
+static void
+tu_draw_indirect_byte_count_addr(struct tu_cmd_buffer *cmd,
+                                 uint32_t instanceCount,
+                                 uint32_t firstInstance,
+                                 uint64_t counter_va,
+                                 uint32_t counterOffset,
+                                 uint32_t vertexStride)
+{
    struct tu_cs *cs = &cmd->draw_cs;
 
    /* All known firmware versions do not wait for WFI's with CP_DRAW_AUTO.
@@ -10128,13 +10617,46 @@ tu_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
       counterOffset = counterOffset << 2;
    }
    tu_cs_emit(cs, instanceCount);
-   tu_cs_emit_qw(cs, vk_buffer_address(&buf->vk, counterBufferOffset));
+   tu_cs_emit_qw(cs, counter_va);
    tu_cs_emit(cs, counterOffset);
    tu_cs_emit(cs, vertexStride);
 
    trace_end_draw(&cmd->rp_trace, cs);
 }
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
+                               uint32_t instanceCount,
+                               uint32_t firstInstance,
+                               VkBuffer _counterBuffer,
+                               VkDeviceSize counterBufferOffset,
+                               uint32_t counterOffset,
+                               uint32_t vertexStride)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_buffer, buf, _counterBuffer);
+   tu_draw_indirect_byte_count_addr<CHIP>(cmd, instanceCount, firstInstance,
+                                          vk_buffer_address(&buf->vk, counterBufferOffset),
+                                          counterOffset, vertexStride);
+}
 TU_GENX(tu_CmdDrawIndirectByteCountEXT);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdDrawIndirectByteCount2EXT(VkCommandBuffer commandBuffer,
+                                uint32_t instanceCount,
+                                uint32_t firstInstance,
+                                const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfo,
+                                uint32_t counterOffset,
+                                uint32_t vertexStride)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   tu_draw_indirect_byte_count_addr<CHIP>(cmd, instanceCount, firstInstance,
+                                          pCounterInfo->addressRange.address,
+                                          counterOffset, vertexStride);
+}
+TU_GENX(tu_CmdDrawIndirectByteCount2EXT);
 
 /* Devices without HW multiview emulate it by replaying every draw once per
  * view, with the view index handed to the VS through a driver param which the
@@ -10188,6 +10710,16 @@ tu_install_sw_multiview_draws(struct vk_device_dispatch_table *dispatch_table)
       tu_sw_multiview_draw<tu_CmdDrawIndexedIndirectCount<CHIP>>;
    dispatch_table->CmdDrawIndirectByteCountEXT =
       tu_sw_multiview_draw<tu_CmdDrawIndirectByteCountEXT<CHIP>>;
+   dispatch_table->CmdDrawIndirect2KHR =
+      tu_sw_multiview_draw<tu_CmdDrawIndirect2KHR<CHIP>>;
+   dispatch_table->CmdDrawIndexedIndirect2KHR =
+      tu_sw_multiview_draw<tu_CmdDrawIndexedIndirect2KHR<CHIP>>;
+   dispatch_table->CmdDrawIndirectCount2KHR =
+      tu_sw_multiview_draw<tu_CmdDrawIndirectCount2KHR<CHIP>>;
+   dispatch_table->CmdDrawIndexedIndirectCount2KHR =
+      tu_sw_multiview_draw<tu_CmdDrawIndexedIndirectCount2KHR<CHIP>>;
+   dispatch_table->CmdDrawIndirectByteCount2EXT =
+      tu_sw_multiview_draw<tu_CmdDrawIndirectByteCount2EXT<CHIP>>;
 }
 
 void
@@ -10759,6 +11291,20 @@ tu_CmdDispatchIndirect(VkCommandBuffer commandBuffer,
 }
 TU_GENX(tu_CmdDispatchIndirect);
 
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+                           const VkDispatchIndirect2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd_buffer, commandBuffer);
+   struct tu_dispatch_info info = {};
+
+   info.indirect = pInfo->addressRange.address;
+
+   tu_dispatch<CHIP>(cmd_buffer, &info);
+}
+TU_GENX(tu_CmdDispatchIndirect2KHR);
+
 void
 tu_dispatch_unaligned(VkCommandBuffer commandBuffer,
                       uint32_t x, uint32_t y, uint32_t z)
@@ -11173,12 +11719,11 @@ tu_write_event(struct tu_cmd_buffer *cmd, struct tu_event *event,
 TU_GENX(tu_write_event);
 
 template <chip CHIP>
-VKAPI_ATTR void VKAPI_CALL
-tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
-                                   const VkConditionalRenderingBeginInfoEXT *pConditionalRenderingBegin)
+static void
+tu_begin_conditional_rendering_addr(struct tu_cmd_buffer *cmd,
+                                    uint64_t iova,
+                                    VkConditionalRenderingFlagsEXT flags)
 {
-   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-
    cmd->state.predication_active = true;
 
    /* Conditional rendering inside a renderpass predicates only some of its draws,
@@ -11199,9 +11744,6 @@ tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
       tu_emit_cache_flush_renderpass<CHIP>(cmd);
    else
       tu_emit_cache_flush<CHIP>(cmd);
-
-   VK_FROM_HANDLE(tu_buffer, buf, pConditionalRenderingBegin->buffer);
-   uint64_t iova = vk_buffer_address(&buf->vk, pConditionalRenderingBegin->offset);
 
    /* qcom doesn't support 32-bit reference values, only 64-bit, but Vulkan
     * mandates 32-bit comparisons. Our workaround is to copy the the reference
@@ -11242,7 +11784,7 @@ tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
    tu_cs_emit_pkt7(cs, CP_DRAW_PRED_ENABLE_GLOBAL, 1);
    tu_cs_emit(cs, 1);
 
-   bool inv = pConditionalRenderingBegin->flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
+   bool inv = flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
 
    if (CHIP >= A7XX) {
       tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
@@ -11269,7 +11811,30 @@ tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
       tu7_set_thread_br_patchpoint(cmd, cs, false);
    }
 }
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
+                                   const VkConditionalRenderingBeginInfoEXT *pConditionalRenderingBegin)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_buffer, buf, pConditionalRenderingBegin->buffer);
+   uint64_t iova = vk_buffer_address(&buf->vk, pConditionalRenderingBegin->offset);
+   tu_begin_conditional_rendering_addr<CHIP>(cmd, iova, pConditionalRenderingBegin->flags);
+}
 TU_GENX(tu_CmdBeginConditionalRenderingEXT);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdBeginConditionalRendering2EXT(VkCommandBuffer commandBuffer,
+                                    const VkConditionalRenderingBeginInfo2EXT *pConditionalRenderingBegin)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   tu_begin_conditional_rendering_addr<CHIP>(cmd,
+                                           pConditionalRenderingBegin->addressRange.address,
+                                           pConditionalRenderingBegin->flags);
+}
+TU_GENX(tu_CmdBeginConditionalRendering2EXT);
 
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
@@ -11296,18 +11861,13 @@ tu_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
 TU_GENX(tu_CmdEndConditionalRenderingEXT);
 
 template <chip CHIP>
-void
-tu_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
-                            VkPipelineStageFlagBits2 pipelineStage,
-                            VkBuffer dstBuffer,
-                            VkDeviceSize dstOffset,
-                            uint32_t marker)
+static void
+tu_write_marker_addr(struct tu_cmd_buffer *cmd,
+                     VkPipelineStageFlagBits2 pipelineStage,
+                     uint64_t va,
+                     uint32_t marker)
 {
    /* Almost the same as tu_write_event, but also allowed in renderpass */
-   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
-
-   uint64_t va = vk_buffer_address(&buffer->vk, dstOffset);
 
    struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
    struct tu_cache_state *cache =
@@ -11376,7 +11936,34 @@ tu_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
    tu_flush_for_access<CHIP>(cmd->device, cache, TU_ACCESS_CP_WRITE,
                              TU_ACCESS_NONE);
 }
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
+                            VkPipelineStageFlagBits2 pipelineStage,
+                            VkBuffer dstBuffer,
+                            VkDeviceSize dstOffset,
+                            uint32_t marker)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
+
+   tu_write_marker_addr<CHIP>(cmd, pipelineStage,
+                              vk_buffer_address(&buffer->vk, dstOffset), marker);
+}
 TU_GENX(tu_CmdWriteBufferMarker2AMD);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer,
+                             const VkMemoryMarkerInfoAMD *pInfo)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+
+   tu_write_marker_addr<CHIP>(cmd, pInfo->stage, pInfo->dstRange.address,
+                              pInfo->marker);
+}
+TU_GENX(tu_CmdWriteMarkerToMemoryAMD);
 
 void
 tu_write_buffer_cp(VkCommandBuffer commandBuffer,
@@ -11714,6 +12301,26 @@ tu_CmdCopyMemoryIndirectKHR(
    tu_restore_compute_state(cmd, &saved_state);
 }
 TU_GENX(tu_CmdCopyMemoryIndirectKHR);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdCopyMemoryIndirectNV(VkCommandBuffer commandBuffer,
+                           VkDeviceAddress copyBufferAddress,
+                           uint32_t copyCount,
+                           uint32_t stride)
+{
+   const VkCopyMemoryIndirectInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_INDIRECT_INFO_KHR,
+      .copyCount = copyCount,
+      .copyAddressRange = {
+         .address = copyBufferAddress,
+         .size = copyCount ? (VkDeviceSize)stride * copyCount : 0,
+         .stride = stride,
+      },
+   };
+   tu_CmdCopyMemoryIndirectKHR<CHIP>(commandBuffer, &info);
+}
+TU_GENX(tu_CmdCopyMemoryIndirectNV);
 
 enum tu_copy_img_mode {
    TU_COPY_IMG_UINT_1 = 0,
@@ -12393,7 +13000,8 @@ tu_CmdCopyMemoryToImageIndirectKHR(
                       plane_fmt == PIPE_FORMAT_B10G10R10A2_UINT ||
                       plane_fmt == PIPE_FORMAT_B10G10R10A2_SNORM ||
                       plane_fmt == PIPE_FORMAT_B10G10R10A2_SINT ||
-                      plane_fmt == PIPE_FORMAT_B10G10R10X2_UNORM) {
+                      plane_fmt == PIPE_FORMAT_B10G10R10X2_UNORM ||
+                      plane_fmt == PIPE_FORMAT_R10G10B10X2_UNORM) {
                      view_fmt = PIPE_FORMAT_R10G10B10A2_UINT;
                      mode = TU_COPY_IMG_UINT_10_10_10_2;
                   } else if (plane_fmt == PIPE_FORMAT_R32_FLOAT ||
@@ -12517,3 +13125,29 @@ tu_CmdCopyMemoryToImageIndirectKHR(
    tu_restore_compute_state(cmd, &saved_state);
 }
 TU_GENX(tu_CmdCopyMemoryToImageIndirectKHR);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdCopyMemoryToImageIndirectNV(VkCommandBuffer commandBuffer,
+                                  VkDeviceAddress copyBufferAddress,
+                                  uint32_t copyCount,
+                                  uint32_t stride,
+                                  VkImage dstImage,
+                                  VkImageLayout dstImageLayout,
+                                  const VkImageSubresourceLayers *pImageSubresources)
+{
+   const VkCopyMemoryToImageIndirectInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INDIRECT_INFO_KHR,
+      .copyCount = copyCount,
+      .copyAddressRange = {
+         .address = copyBufferAddress,
+         .size = copyCount ? (VkDeviceSize)stride * copyCount : 0,
+         .stride = stride,
+      },
+      .dstImage = dstImage,
+      .dstImageLayout = dstImageLayout,
+      .pImageSubresources = pImageSubresources,
+   };
+   tu_CmdCopyMemoryToImageIndirectKHR<CHIP>(commandBuffer, &info);
+}
+TU_GENX(tu_CmdCopyMemoryToImageIndirectNV);

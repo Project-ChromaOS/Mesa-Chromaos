@@ -966,6 +966,7 @@ struct ir3_shader_variant {
       } gs;
       struct {
          bool early_fragment_tests : 1;
+         bool early_and_late_fragment_tests : 1;
          bool color_is_dual_source : 1;
          bool uses_fbfetch_output  : 1;
          bool fbfetch_coherent     : 1;

@@ -56,9 +56,11 @@ struct tu_const_state
    uint32_t bindless_base_const_offset_vec4;
 
    struct ir3_driver_ubo fdm_ubo;
+   struct ir3_driver_ubo discard_rects_ubo;
    struct ir3_driver_ubo dynamic_offsets_ubo;
    struct ir3_driver_ubo inline_uniforms_ubo;
    struct ir3_driver_ubo bindless_base_addrs_ubo;
+   bool uses_descriptor_heaps;
 };
 
 struct tu_shader
@@ -71,6 +73,10 @@ struct tu_shader
    struct tu_suballoc_bo bo;
    struct tu_cs cs;
    struct tu_bo *pvtmem_bo;
+
+   uint32_t embedded_sampler_count;
+   uint32_t (*embedded_samplers)[A6XX_TEX_SAMP_DWORDS];
+   uint64_t embedded_samplers_iova;
 
    struct tu_draw_state state;
    struct tu_draw_state safe_const_state;
@@ -111,6 +117,7 @@ struct tu_shader
          uint16_t dynamic_input_attachments_used;
          bool reads_input_attachments;
          bool uses_fbfetch_output;
+         bool fbfetch_coherent;
 
          struct {
             uint32_t status;
@@ -145,7 +152,8 @@ struct tu_shader_key {
    bool lower_view_index_to_device_index : 1;
    bool custom_resolve : 1;
    bool emulate_alpha_to_coverage : 1;
-   uint32_t padding : 23;
+   bool has_discard_rectangles : 1;
+   uint32_t padding : 22;
 
    uint8_t advanced_blend_mask;
    uint8_t advanced_blend_dyn_enable_mask;
@@ -167,8 +175,13 @@ struct tu_shader_key {
 /* Information needed for tu_shader creation that is gathered during NIR
  * lowering.
  */
+struct vk_sampler_state;
+
 struct tu_shader_info {
    bool per_layer_viewport;
+   bool uses_descriptor_heaps;
+   uint32_t embedded_sampler_count;
+   struct vk_sampler_state *embedded_samplers;
 };
 
 extern const struct vk_pipeline_cache_object_ops tu_shader_ops;
@@ -187,6 +200,11 @@ bool
 tu_nir_lower_multiview_sw_fs(nir_shader *nir);
 
 bool
+tu_nir_lower_cooperative_matrix(nir_shader *nir,
+                                unsigned subgroup_size,
+                                bool has_bffmad_mixed_ir3);
+
+bool
 tu_nir_lower_ray_queries(nir_shader *nir);
 
 bool
@@ -198,7 +216,8 @@ tu_spirv_to_nir(struct tu_device *dev,
                 VkPipelineCreateFlags2KHR pipeline_flags,
                 const VkPipelineShaderStageCreateInfo *stage_info,
                 const struct tu_shader_key *key,
-                mesa_shader_stage stage);
+                mesa_shader_stage stage,
+                struct tu_shader_info *info);
 
 template <chip CHIP>
 void

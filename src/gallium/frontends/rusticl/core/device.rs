@@ -39,6 +39,7 @@ use std::ops::Deref;
 use std::os::raw::*;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::OnceLock;
 
 /// Contains basic stuff we need to partially initialize Device
 pub struct DeviceBase {
@@ -64,6 +65,7 @@ pub struct Device {
     pub base: CLObjectBase<CL_INVALID_DEVICE>,
     dev_base: DeviceBase,
     pub lib_clc: NirShader,
+    softfp64: OnceLock<Option<NirShader>>,
 }
 
 impl Deref for Device {
@@ -961,11 +963,7 @@ impl DeviceBase {
     }
 
     pub fn fp64_supported(&self) -> bool {
-        if !Platform::features().fp64 {
-            return false;
-        }
-
-        self.screen.caps().doubles
+        self.screen.caps().doubles && (Platform::features().fp64 || self.fp64_is_softfp())
     }
 
     pub fn bda_supported(&self) -> bool {
@@ -1148,6 +1146,10 @@ impl DeviceBase {
 
     pub fn local_mem_size(&self) -> cl_ulong {
         self.screen.compute_caps().max_local_size as cl_ulong
+    }
+
+    pub fn has_local_mem(&self) -> bool {
+        self.screen.compute_caps().has_local_mem
     }
 
     pub fn max_block_sizes(&self) -> [usize; 3] {
@@ -1610,7 +1612,21 @@ impl Device {
             base: CLObjectBase::new_no_dispatch(RusticlTypes::Device),
             dev_base: dev_base,
             lib_clc: lib_clc?,
+            softfp64: OnceLock::new(),
         })
+    }
+
+    pub fn softfp64(&self) -> *const nir_shader {
+        self.softfp64
+            .get_or_init(|| {
+                let nir_options = self
+                    .screen
+                    .nir_shader_compiler_options(mesa_shader_stage::MESA_SHADER_COMPUTE);
+                let addr_bits = self.screen.compute_caps().address_bits;
+                NirShader::new(unsafe { rusticl_create_softfp64(nir_options, addr_bits) })
+            })
+            .as_ref()
+            .map_or(std::ptr::null(), |n| n.get_nir() as *const nir_shader)
     }
 
     pub fn all() -> Vec<Device> {

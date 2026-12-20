@@ -1410,7 +1410,8 @@ is_mov(struct ir3_instruction *instr)
 static inline bool
 is_sfu(struct ir3_instruction *instr)
 {
-   return (opc_cat(instr->opc) == 4) || instr->opc == OPC_GETFIBERID;
+   return (opc_cat(instr->opc) == 4) || instr->opc == OPC_GETFIBERID ||
+          instr->opc == OPC_GETSPID || instr->opc == OPC_GETWID;
 }
 
 static inline bool
@@ -1443,7 +1444,8 @@ is_tex_or_prefetch(struct ir3_instruction *instr)
 static inline bool
 is_mem(struct ir3_instruction *instr)
 {
-   return (opc_cat(instr->opc) == 6) && instr->opc != OPC_GETFIBERID;
+   return (opc_cat(instr->opc) == 6) && instr->opc != OPC_GETFIBERID &&
+          instr->opc != OPC_GETSPID && instr->opc != OPC_GETWID;
 }
 
 static inline bool
@@ -3157,6 +3159,8 @@ ir3_BRCST_ACTIVE(struct ir3_builder *build, unsigned cluster_size,
 
 /* cat6 instructions: */
 INSTR0(GETFIBERID)
+INSTR0(GETSPID)
+INSTR0(GETWID)
 INSTR2(LDLV)
 INSTR3(LDG)
 INSTR3(LDL)

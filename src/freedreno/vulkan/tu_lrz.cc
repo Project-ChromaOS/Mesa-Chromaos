@@ -1380,7 +1380,10 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
       cmd->state.lrz.force_late_z = disable_lrz_due_to_fs;
    } else if (fs->variant->writes_pos && !fs->variant->fs.early_fragment_tests) {
       disable_lrz_due_to_fs = true;
-      cmd->state.lrz.force_late_z = true;
+      cmd->state.lrz.force_late_z = !fs->variant->fs.early_and_late_fragment_tests;
+   } else if (fs->variant->fs.early_and_late_fragment_tests && fs->variant->writes_stencilref) {
+      disable_lrz_due_to_fs = true;
+      cmd->state.lrz.force_late_z = false;
    } else {
       cmd->state.lrz.force_late_z = false;
    }

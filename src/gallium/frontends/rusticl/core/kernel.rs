@@ -1062,10 +1062,6 @@ fn compile_nir_variant(
         shared_address_format,
     );
 
-    if nir_options.lower_int64_options.0 != 0 && !nir_options.late_lower_int64 {
-        nir_pass!(nir, nir_lower_int64);
-    }
-
     if nir_options.lower_uniforms_to_ubo {
         nir_pass!(nir, rusticl_lower_inputs);
     }
@@ -1078,7 +1074,38 @@ fn compile_nir_variant(
     );
     nir_pass!(nir, nir_opt_intrinsics);
 
+    /* Lower doubles before int64 so f2i64/f2u64/i2f64/u2f64 use softfp64 directly
+     * instead of nir_lower_int64 decomposing them into fdiv/frem.
+     */
+    if nir_options.lower_doubles_options.0 != 0 && nir.uses_float64() {
+        let softfp64 = if dev.fp64_is_softfp() {
+            dev.softfp64()
+        } else {
+            ptr::null()
+        };
+        nir_pass!(nir, rusticl_lower_doubles, softfp64);
+    }
+
+    if nir_options.lower_int64_options.0 != 0 && !nir_options.late_lower_int64 {
+        nir_pass!(nir, nir_lower_int64);
+    }
+
     opt_nir(nir, dev, true);
+
+    /* If algebraic opts or int64 lowering revealed new 64-bit float ops, lower again. */
+    if nir_options.lower_doubles_options.0 != 0 && nir.uses_float64() {
+        let softfp64 = if dev.fp64_is_softfp() {
+            dev.softfp64()
+        } else {
+            ptr::null()
+        };
+        if nir_pass!(nir, rusticl_lower_doubles, softfp64) {
+            if nir_options.lower_int64_options.0 != 0 && !nir_options.late_lower_int64 {
+                nir_pass!(nir, nir_lower_int64);
+            }
+            opt_nir(nir, dev, true);
+        }
+    }
 
     /* before passing it into drivers, assign locations as drivers might remove nir_variables or
      * other things we depend on

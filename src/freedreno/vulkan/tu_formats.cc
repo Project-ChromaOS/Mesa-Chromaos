@@ -428,6 +428,14 @@ tu_GetPhysicalDeviceFormatProperties2(
       vk_find_struct(pFormatProperties->pNext, FORMAT_PROPERTIES_3);
    if (!props3)
       props3 = &local_props3;
+
+   VkFormatProperties4KHR *props4 =
+      vk_find_struct(pFormatProperties->pNext, FORMAT_PROPERTIES_4_KHR);
+   if (props4) {
+      props4->linearTilingFeatures = 0;
+      props4->optimalTilingFeatures = 0;
+      props4->bufferFeatures = 0;
+   }
    VkSubpassResolvePerformanceQueryEXT *msrtss_out =
       vk_find_struct(pFormatProperties->pNext,
                      SUBPASS_RESOLVE_PERFORMANCE_QUERY_EXT);
@@ -535,6 +543,9 @@ tu_get_image_format_properties(
    uint32_t maxArraySize;
    BITMASK_ENUM(VkSampleCountFlagBits) sampleCounts = VK_SAMPLE_COUNT_1_BIT;
 
+   const VkImageCreateFlags2KHR flags = vk_image_format_info_2_flags(info);
+   const VkImageUsageFlags2KHR usage = vk_image_format_info_2_usage(info);
+
    tu_physical_device_get_format_properties(physical_device, info->format,
                                             &format_props, NULL);
 
@@ -550,11 +561,11 @@ tu_get_image_format_properties(
       /* Subsampled format isn't stable yet, so don't allow
        * importing/exporting with modifiers yet.
        */
-      if (info->flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT)
+      if (flags & VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT)
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
       /* Don't allow modifiers with sparse */
-      if (info->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
+      if (flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
       switch (drm_info->drmFormatModifier) {
@@ -577,7 +588,7 @@ tu_get_image_format_properties(
              !tiling_possible(info->format))
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-         if (info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
+         if (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
             const VkImageFormatListCreateInfo *format_list =
                vk_find_struct_const(info->pNext,
                                     IMAGE_FORMAT_LIST_CREATE_INFO);
@@ -586,8 +597,8 @@ tu_get_image_format_properties(
                return VK_ERROR_FORMAT_NOT_SUPPORTED;
          }
 
-         if (!ubwc_possible(NULL, info->format, info->type, info->flags,
-                            info->usage, info->usage, physical_device->info,
+         if (!ubwc_possible(NULL, info->format, info->type, flags,
+                            usage, usage, physical_device->info,
                             sampleCounts, 1, false)) {
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
          }
@@ -612,12 +623,12 @@ tu_get_image_format_properties(
    if (format_feature_flags == 0)
       return tu_image_unsupported_format(pImageFormatProperties);
 
-   if (info->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) {
+   if (flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) {
       if (!physical_device->has_sparse)
          return tu_image_unsupported_format(pImageFormatProperties);
    }
 
-   if (info->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) {
+   if (flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) {
       if (!(physical_device->has_sparse_prr && physical_device->info->props.ubwc_all_formats_compatible))
          return tu_image_unsupported_format(pImageFormatProperties);
 
@@ -626,7 +637,7 @@ tu_get_image_format_properties(
          return tu_image_unsupported_format(pImageFormatProperties);
 
       /* Sparse isn't compatible with HIC */
-      if (info->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT)
+      if (usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT)
          return tu_image_unsupported_format(pImageFormatProperties);
 
       /* We can't support sparse when we force linear tiling, so disable
@@ -636,7 +647,7 @@ tu_get_image_format_properties(
       if (info->type != VK_IMAGE_TYPE_2D ||
           info->tiling != VK_IMAGE_TILING_OPTIMAL ||
           !tiling_possible(info->format) ||
-          (info->usage & VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT))
+          (usage & VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT))
          return tu_image_unsupported_format(pImageFormatProperties);
    }
 
@@ -675,11 +686,11 @@ tu_get_image_format_properties(
        (format_feature_flags &
         (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
          VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
-       (!(info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ||
-        (info->flags & VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)) &&
-       !(info->usage & (VK_IMAGE_USAGE_STORAGE_BIT |
-                        VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT |
-                        VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))) {
+       (!(flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ||
+        (flags & VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)) &&
+       !(usage & (VK_IMAGE_USAGE_STORAGE_BIT |
+                  VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT |
+                  VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))) {
       sampleCounts |= VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
 
       /* a7xx supports 8x MSAA except for 128-bit formats. */
@@ -702,8 +713,8 @@ tu_get_image_format_properties(
     * Otherwise we'd unnecessarily disallow it.
     */
 
-   VkImageUsageFlags image_usage = info->usage;
-   if (info->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)
+   VkImageUsageFlags2KHR image_usage = usage;
+   if (flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)
       image_usage = 0;
 
    if (image_usage & VK_IMAGE_USAGE_SAMPLED_BIT) {
@@ -969,20 +980,22 @@ tu_GetPhysicalDeviceImageFormatProperties2(
        *    VK_SUCCESS, the implementation must return VK_TRUE in
        *    optimalDeviceAccess.
        */
+      const VkImageCreateFlags2KHR base_flags = vk_image_format_info_2_flags(base_info);
+      const VkImageUsageFlags2KHR base_usage = vk_image_format_info_2_usage(base_info);
       hic_props->optimalDeviceAccess = hic_props->identicalMemoryLayout =
          is_linear_tiling ||
          base_info->type == VK_IMAGE_TYPE_1D ||
          !tiling_possible(base_info->format) ||
-         (base_info->usage & VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT) ||
+         (base_usage & VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT) ||
          /* If UBWC is impossible, tiling is possible, but it's a swapped
           * format, we'd hit the force_linear_tile fallback.
           */
          (fd6_color_swap(vk_format_to_pipe_format(base_info->format),
                                                   TILE6_LINEAR, false) == WZYX &&
          !ubwc_possible(NULL, base_info->format, base_info->type,
-                        base_info->flags,
-                        (base_info->usage & ~VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT),
-                        (base_info->usage & ~VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT),
+                        base_flags,
+                        (base_usage & ~VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT),
+                        (base_usage & ~VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT),
                         physical_device->info, VK_SAMPLE_COUNT_1_BIT, 1,
                         physical_device->info->props.has_z24uint_s8uint));
    }
@@ -994,12 +1007,14 @@ tu_GetPhysicalDeviceImageFormatProperties2(
       compression_props->imageCompressionFixedRateFlags =
          VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
 
+      const VkImageCreateFlags2KHR base_flags = vk_image_format_info_2_flags(base_info);
+      const VkImageUsageFlags2KHR base_usage = vk_image_format_info_2_usage(base_info);
       bool ubwc_supported =
          !is_linear_tiling &&
          base_info->type != VK_IMAGE_TYPE_1D &&
          tiling_possible(base_info->format) &&
          ubwc_possible(NULL, base_info->format, base_info->type,
-                       base_info->flags, base_info->usage, base_info->usage,
+                       base_flags, base_usage, base_usage,
                        physical_device->info, VK_SAMPLE_COUNT_1_BIT, 1,
                        physical_device->info->props.has_z24uint_s8uint);
 

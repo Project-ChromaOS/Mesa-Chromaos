@@ -291,6 +291,11 @@ struct tu6_global
    uint64_t preemption_latency_cmp_scratch;
    uint64_t zero_64b;
 
+   struct {
+      volatile uint32_t offset;
+      uint8_t data[4096];
+   } shader_abort;
+
    struct bcolor_entry bcolor_builtin[TU_BORDER_COLOR_BUILTIN];
    struct bcolor_entry bcolor[];
 };
@@ -461,6 +466,8 @@ struct tu_device
    struct tu_autotune *autotune;
 
    bool a6xx_use_legacy_indirect_draws;
+   bool overallocation_disallowed;
+   bool overallocation_allowed;
 
    struct breadcrumbs_context *breadcrumbs_ctx;
 
@@ -475,6 +482,14 @@ struct tu_device
 
    /* Address space and global fault count for this local_fd with DRM backend */
    uint64_t fault_count;
+
+   struct {
+      mtx_t mtx;
+      bool msm_fault_seen;
+      bool fault_reported;
+      bool shader_abort_reported;
+      bool device_lost_reported;
+   } fault;
 
    /* Temporary storage for multisampled attachments backed by a
     * single-sampled image view in sysmem mode.
@@ -533,6 +548,7 @@ struct tu_device_memory
    uint64_t size;
 
    uint32_t refcnt;
+   float priority;
 
    /* For lazy memory */
    bool lazy;

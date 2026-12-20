@@ -960,6 +960,225 @@ __fmad64(uint64_t a, uint64_t b, uint64_t c)
    return __fadd64(__fmul64(a, b), c);
 }
 
+void
+__add128(uint a0, uint a1, uint a2, uint a3,
+         uint b0, uint b1, uint b2, uint b3,
+         out uint z0Ptr, out uint z1Ptr, out uint z2Ptr, out uint z3Ptr)
+{
+   uint z3 = a3 + b3;
+   uint c3 = uint(z3 < a3);
+   uint z2 = a2 + b2;
+   uint c2 = uint(z2 < a2);
+   z2 += c3;
+   c2 += uint(z2 < c3);
+   uint z1 = a1 + b1;
+   uint c1 = uint(z1 < a1);
+   z1 += c2;
+   c1 += uint(z1 < c2);
+   z0Ptr = a0 + b0 + c1;
+   z1Ptr = z1;
+   z2Ptr = z2;
+   z3Ptr = z3;
+}
+
+void
+__sub128(uint a0, uint a1, uint a2, uint a3,
+         uint b0, uint b1, uint b2, uint b3,
+         out uint z0Ptr, out uint z1Ptr, out uint z2Ptr, out uint z3Ptr)
+{
+   uint z3 = a3 - b3;
+   uint br3 = uint(a3 < b3);
+   uint z2 = a2 - b2;
+   uint br2 = uint(a2 < b2) + uint(z2 < br3);
+   z2 -= br3;
+   uint z1 = a1 - b1;
+   uint br1 = uint(a1 < b1) + uint(z1 < br2);
+   z1 -= br2;
+   z0Ptr = a0 - b0 - br1;
+   z1Ptr = z1;
+   z2Ptr = z2;
+   z3Ptr = z3;
+}
+
+void
+__shift128RightJamming(uint a0, uint a1, uint a2, uint a3,
+                       int count,
+                       out uint z0Ptr, out uint z1Ptr, out uint z2Ptr, out uint z3Ptr)
+{
+   uint t0 = a0, t1 = a1, t2 = a2, t3 = a3;
+   uint st = 0u;
+   int ws = count >> 5;
+   if (ws == 1) {
+      st = uint(t3 != 0u);
+      t3 = t2; t2 = t1; t1 = t0; t0 = 0u;
+   } else if (ws == 2) {
+      st = uint((t2 | t3) != 0u);
+      t3 = t1; t2 = t0; t1 = 0u; t0 = 0u;
+   } else if (ws == 3) {
+      st = uint((t1 | t2 | t3) != 0u);
+      t3 = t0; t2 = 0u; t1 = 0u; t0 = 0u;
+   } else if (ws >= 4) {
+      st = uint((t0 | t1 | t2 | t3) != 0u);
+      t0 = 0u; t1 = 0u; t2 = 0u; t3 = 0u;
+   }
+   int s = count & 31;
+   if (s != 0) {
+      int negS = 32 - s;
+      st |= uint((t3 << negS) != 0u);
+      t3 = (t2 << negS) | (t3 >> s);
+      t2 = (t1 << negS) | (t2 >> s);
+      t1 = (t0 << negS) | (t1 >> s);
+      t0 = t0 >> s;
+   }
+   z0Ptr = t0;
+   z1Ptr = t1;
+   z2Ptr = t2;
+   z3Ptr = t3 | st;
+}
+
+uint64_t
+__ffma64(uint64_t a, uint64_t b, uint64_t c)
+{
+   uint aFracLo = __extractFloat64FracLo(a);
+   uint aFracHi = __extractFloat64FracHi(a);
+   uint bFracLo = __extractFloat64FracLo(b);
+   uint bFracHi = __extractFloat64FracHi(b);
+   uint cFracLo = __extractFloat64FracLo(c);
+   uint cFracHi = __extractFloat64FracHi(c);
+   int aExp = __extractFloat64Exp(a);
+   int bExp = __extractFloat64Exp(b);
+   int cExp = __extractFloat64Exp(c);
+   uint aSign = __extractFloat64Sign(a);
+   uint bSign = __extractFloat64Sign(b);
+   uint cSign = __extractFloat64Sign(c);
+   uint pSign = aSign ^ bSign;
+
+   if (aExp == 0x7FF || bExp == 0x7FF || cExp == 0x7FF) {
+      if ((aExp == 0x7FF) && ((aFracHi | aFracLo) != 0u))
+         return a | 0x0008000000000000UL;
+      if ((bExp == 0x7FF) && ((bFracHi | bFracLo) != 0u))
+         return b | 0x0008000000000000UL;
+      if ((cExp == 0x7FF) && ((cFracHi | cFracLo) != 0u))
+         return c | 0x0008000000000000UL;
+
+      if ((aExp == 0x7FF) || (bExp == 0x7FF)) {
+         if ((aExp == 0x7FF && (uint(bExp) | bFracHi | bFracLo) == 0u) ||
+             (bExp == 0x7FF && (uint(aExp) | aFracHi | aFracLo) == 0u))
+            return 0x7FF8000000000000UL;
+         if ((cExp == 0x7FF) && (pSign != cSign))
+            return 0x7FF8000000000000UL;
+         return __packFloat64(pSign, 0x7FF, 0u, 0u);
+      }
+      return c;
+   }
+
+   bool aZero = (uint(aExp) | aFracHi | aFracLo) == 0u;
+   bool bZero = (uint(bExp) | bFracHi | bFracLo) == 0u;
+   bool cZero = (uint(cExp) | cFracHi | cFracLo) == 0u;
+   if (aZero || bZero) {
+      if (cZero) {
+         uint zeroSign = (FLOAT_ROUNDING_MODE == FLOAT_ROUND_DOWN)
+                            ? (pSign | cSign)
+                            : (pSign & cSign);
+         return __packFloat64(zeroSign, 0, 0u, 0u);
+      }
+      return c;
+   }
+
+   if (aExp == 0)
+      __normalizeFloat64Subnormal(aFracHi, aFracLo, aExp, aFracHi, aFracLo);
+   if (bExp == 0)
+      __normalizeFloat64Subnormal(bFracHi, bFracLo, bExp, bFracHi, bFracLo);
+   aFracHi |= 0x00100000u;
+   bFracHi |= 0x00100000u;
+
+   int pExp = aExp + bExp - 0x3FF;
+   uint a0, a1, b0, b1;
+   __shortShift64Left(aFracHi, aFracLo, 11, a0, a1);
+   __shortShift64Left(bFracHi, bFracLo, 10, b0, b1);
+
+   uint z0, z1, z2, z3;
+   __mul64To128(a0, a1, b0, b1, z0, z1, z2, z3);
+   if (z0 < 0x40000000u) {
+      z0 = (z0 << 1) | (z1 >> 31);
+      z1 = (z1 << 1) | (z2 >> 31);
+      z2 = (z2 << 1) | (z3 >> 31);
+      z3 = z3 << 1;
+   } else {
+      pExp++;
+   }
+
+   uint zSign = pSign;
+   int zExp = pExp;
+
+   if (!cZero) {
+      if (cExp == 0)
+         __normalizeFloat64Subnormal(cFracHi, cFracLo, cExp, cFracHi, cFracLo);
+      cFracHi |= 0x00100000u;
+      uint c0, c1, c2 = 0u, c3 = 0u;
+      __shortShift64Left(cFracHi, cFracLo, 10, c0, c1);
+
+      int expDiff = pExp - cExp;
+      if (pSign == cSign) {
+         if (expDiff >= 0) {
+            __shift128RightJamming(c0, c1, c2, c3, expDiff, c0, c1, c2, c3);
+         } else {
+            zExp = cExp;
+            __shift128RightJamming(z0, z1, z2, z3, -expDiff, z0, z1, z2, z3);
+         }
+         __add128(z0, z1, z2, z3, c0, c1, c2, c3, z0, z1, z2, z3);
+      } else {
+         if (expDiff > 0) {
+            __shift128RightJamming(c0, c1, c2, c3, expDiff, c0, c1, c2, c3);
+            __sub128(z0, z1, z2, z3, c0, c1, c2, c3, z0, z1, z2, z3);
+         } else if (expDiff < 0) {
+            zSign = cSign;
+            zExp = cExp;
+            __shift128RightJamming(z0, z1, z2, z3, -expDiff, z0, z1, z2, z3);
+            __sub128(c0, c1, c2, c3, z0, z1, z2, z3, z0, z1, z2, z3);
+         } else {
+            bool p_lt_c = (z0 < c0) || (z0 == c0 && (z1 < c1 || (z1 == c1 && (z2 < c2 || (z2 == c2 && z3 < c3)))));
+            if (p_lt_c) {
+               zSign = cSign;
+               __sub128(c0, c1, c2, c3, z0, z1, z2, z3, z0, z1, z2, z3);
+            } else {
+               __sub128(z0, z1, z2, z3, c0, c1, c2, c3, z0, z1, z2, z3);
+            }
+         }
+      }
+   }
+
+   if ((z0 | z1 | z2 | z3) == 0u)
+      return __packFloat64(uint(FLOAT_ROUNDING_MODE == FLOAT_ROUND_DOWN) << 31, 0, 0u, 0u);
+
+   while (z0 == 0u) {
+      z0 = z1;
+      z1 = z2;
+      z2 = z3;
+      z3 = 0u;
+      zExp -= 32;
+   }
+
+   int clz = __countLeadingZeros32(z0);
+   uint f0, f1, f2;
+   if (clz < 11) {
+      int rshift = 11 - clz;
+      __shift128RightJamming(z0, z1, z2, z3, rshift, f0, f1, f2, z3);
+      f2 |= uint(z3 != 0u);
+   } else if (clz > 11) {
+      int lshift = clz - 11;
+      int inv = 32 - lshift;
+      f0 = (z0 << lshift) | (z1 >> inv);
+      f1 = (z1 << lshift) | (z2 >> inv);
+      f2 = (z2 << lshift) | (z3 >> inv) | uint((z3 << lshift) != 0u);
+   } else {
+      f0 = z0;
+      f1 = z1;
+      f2 = z2 | uint(z3 != 0u);
+   }
+   return __roundAndPackFloat64(zSign, zExp - clz, f0, f1, f2);
+}
+
 /* Shifts the 64-bit value formed by concatenating `a0' and `a1' right by the
  * number of bits given in `count'.  Any bits shifted off are lost.  The value
  * of `count' can be arbitrarily large; in particular, if `count' is greater

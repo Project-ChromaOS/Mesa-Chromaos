@@ -185,6 +185,7 @@ struct tu_pipeline
 {
    struct vk_object_base base;
    enum tu_pipeline_type type;
+   uint8_t pipeline_identifier[VK_UUID_SIZE];
 
    struct tu_cs cs;
    struct tu_suballoc_bo bo;

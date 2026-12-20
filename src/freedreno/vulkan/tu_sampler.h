@@ -20,6 +20,12 @@ struct tu_sampler {
    uint32_t border_color_index;
 };
 
+void
+tu_sampler_descriptor_init(const struct tu_device *device,
+                           const struct vk_sampler_state *state,
+                           uint32_t border_color_idx,
+                           uint32_t *descriptor);
+
 VK_DEFINE_NONDISP_HANDLE_CASTS(tu_sampler, vk.base, VkSampler,
                                VK_OBJECT_TYPE_SAMPLER)
 

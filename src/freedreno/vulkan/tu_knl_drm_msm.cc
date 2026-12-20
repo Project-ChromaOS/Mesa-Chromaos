@@ -144,8 +144,10 @@ msm_device_check_status(struct tu_device *device)
    if (ret != 0)
       return vk_device_set_lost(&device->vk, "error getting GPU fault count: %d", ret);
 
-   if (last_fault_count != device->fault_count)
+   if (last_fault_count != device->fault_count) {
+      device->fault.msm_fault_seen = true;
       return vk_device_set_lost(&device->vk, "GPU faulted or hung");
+   }
 
    return VK_SUCCESS;
 }

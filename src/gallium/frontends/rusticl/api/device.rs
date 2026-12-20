@@ -192,8 +192,9 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
             }
             CL_DEVICE_LINKER_AVAILABLE => v.write::<bool>(true),
             CL_DEVICE_LOCAL_MEM_SIZE => v.write::<cl_ulong>(dev.local_mem_size()),
-            // TODO add query for CL_LOCAL vs CL_GLOBAL
-            CL_DEVICE_LOCAL_MEM_TYPE => v.write::<cl_device_local_mem_type>(CL_GLOBAL),
+            CL_DEVICE_LOCAL_MEM_TYPE => v.write::<cl_device_local_mem_type>(
+                if dev.has_local_mem() { CL_LOCAL } else { CL_GLOBAL },
+            ),
             CL_DEVICE_LUID => v.write::<[cl_uchar; CL_LUID_SIZE as usize]>(
                 dev.screen().device_luid().unwrap_or_default(),
             ),

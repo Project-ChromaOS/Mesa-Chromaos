@@ -260,6 +260,10 @@ tu_image_view_init(struct tu_device *device,
       break;
    case VK_IMAGE_VIEW_TYPE_3D:
       args.type = FDL_VIEW_TYPE_3D;
+      if (image->vk.image_type == VK_IMAGE_TYPE_3D) {
+         args.storage_z_slice_offset = iview->vk.storage.z_slice_offset;
+         args.storage_z_slice_count = iview->vk.storage.z_slice_count;
+      }
       break;
    default:
       UNREACHABLE("unknown view type");
@@ -586,7 +590,7 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
    /* Fragment density maps are sampled on the CPU and we don't support
     * sampling tiled images on the CPU or UBWC at the moment.
     */
-   if (pCreateInfo->usage & VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT) {
+   if (image->vk.usage & VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT) {
       force_linear_tile = true;
    }
 
@@ -596,13 +600,13 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
     *
     * TODO: should we add a fast path for BGRA8 and allow tiling for it?
     */
-   if ((pCreateInfo->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT) &&
+   if ((image->vk.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT) &&
        fd6_color_swap(vk_format_to_pipe_format(image->vk.format),
                                                TILE6_LINEAR, false) != WZYX)
       force_linear_tile = true;
 
    /* Some kind of HW limitation. */
-   if (pCreateInfo->usage &
+   if (image->vk.usage &
           VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR &&
        (image->vk.extent.width < 16 ||
         !device->physical_device->info->props.has_fsr_attachment_tile_mode)) {
@@ -611,7 +615,7 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
 
    if (force_linear_tile ||
        !ubwc_possible(device, image->vk.format, pCreateInfo->imageType,
-                      pCreateInfo->flags, pCreateInfo->usage,
+                      image->vk.create_flags, image->vk.usage,
                       image->vk.stencil_usage,
                       device->physical_device->info, pCreateInfo->samples,
                       pCreateInfo->mipLevels, device->use_z24uint_s8uint))
@@ -628,7 +632,7 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
     *   with each other (B8G8R8A8_UNORM and B8G8R8A8_UINT for example), then
     *   tiling is still possible
     */
-   if ((pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+   if ((image->vk.create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
        !vk_format_is_depth_or_stencil(image->vk.format)) {
       const VkImageFormatListCreateInfo *fmt_list =
          vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
@@ -699,7 +703,7 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
          if (!device->physical_device->info->props
                  .supports_linear_mipmap_threshold_in_blocks &&
              vk_format_is_compressed(image->vk.format) &&
-             pCreateInfo->flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT &&
+             image->vk.create_flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT &&
              format_list_has_uncompressed_format(fmt_list)) {
             force_disable_linear_fallback = true;
          }
@@ -717,6 +721,11 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
                     image->vk.extent.width, image->vk.extent.height,
                     util_format_name(vk_format_to_pipe_format(image->vk.format)));
       }
+      ubwc_enabled = false;
+   }
+
+   if (image->vk.tiling_control == VK_IMAGE_TILING_CONTROL_MIN_SIZE_EXT &&
+       modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED) {
       ubwc_enabled = false;
    }
 
@@ -1077,6 +1086,17 @@ tu_CreateImage(VkDevice _device,
                 sizeof(client_address));
       }
 
+      const VkOpaqueCaptureDataCreateInfoEXT *heap_replay_info =
+         vk_find_struct_const(pCreateInfo->pNext,
+                              OPAQUE_CAPTURE_DATA_CREATE_INFO_EXT);
+      if (heap_replay_info && heap_replay_info->pData &&
+          heap_replay_info->pData->address &&
+          heap_replay_info->pData->size >= sizeof(client_address)) {
+         flags |= TU_SPARSE_VMA_REPLAYABLE;
+         memcpy(&client_address, heap_replay_info->pData->address,
+                sizeof(client_address));
+      }
+
       result = tu_sparse_vma_init(device, &image->vk.base, &image->vma,
                                   &image->iova, flags, image->total_size, 0,
                                   client_address);
@@ -1296,8 +1316,13 @@ tu_GetPhysicalDeviceSparseImageFormatProperties2(
     * props.  The easiest way to do this is to just call
     * tu_GetPhysicalDeviceImageFormatProperties2()
     */
+   const VkImageUsageFlags2CreateInfoKHR usage2_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
+      .usage = vk_sparse_image_format_info_2_usage(pFormatInfo),
+   };
    const VkPhysicalDeviceImageFormatInfo2 img_fmt_info = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+      .pNext = &usage2_info,
       .format = pFormatInfo->format,
       .type = pFormatInfo->type,
       .tiling = pFormatInfo->tiling,
@@ -1647,6 +1672,24 @@ tu_GetImageOpaqueCaptureDescriptorDataEXT(VkDevice device,
    } else {
       memset(pData, 0, sizeof(image->iova));
    }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetImageOpaqueCaptureDataEXT(VkDevice device,
+                                uint32_t imageCount,
+                                const VkImage *pImages,
+                                VkHostAddressRangeEXT *pDatas)
+{
+   for (uint32_t i = 0; i < imageCount; i++) {
+      VK_FROM_HANDLE(tu_image, image, pImages[i]);
+
+      if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
+         memcpy(pDatas[i].address, &image->iova, sizeof(image->iova));
+      else
+         memset(pDatas[i].address, 0, sizeof(image->iova));
+   }
+
    return VK_SUCCESS;
 }
 

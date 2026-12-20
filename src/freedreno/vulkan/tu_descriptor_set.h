@@ -20,6 +20,11 @@
  */
 #define MAX_SETS 8
 
+#define TU_HEAP_RESOURCE      0
+#define TU_HEAP_SAMPLER       1
+#define TU_HEAP_EMBEDDED_BASE 2
+
+
 /* I have no idea what the maximum size is, but the hardware supports very
  * large numbers of descriptors (at least 2^16). This limit is based on
  * CP_LOAD_STATE6, which has a 28-bit field for the DWORD offset, so that

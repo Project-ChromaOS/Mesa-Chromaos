@@ -303,6 +303,113 @@ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
       this_progress;                                                           \
    })
 
+static bool
+ir3_nir_filter_bfloat16_alu(const nir_instr *instr, UNUSED const void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   switch (nir_instr_as_alu(instr)->op) {
+   case nir_op_bfdot2:
+   case nir_op_bfdot3:
+   case nir_op_bfdot4:
+   case nir_op_bfdot5:
+   case nir_op_bfdot8:
+   case nir_op_bfdot16:
+   case nir_op_bfdot2_fadd:
+   case nir_op_bfdot2_bfadd:
+   case nir_op_bfmul:
+   case nir_op_bffma:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static nir_def *
+ir3_nir_lower_bfloat16_alu_instr(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   bool has_bffmad = b->shader->options->has_bffmad_mixed_ir3;
+   b->fp_math_ctrl = alu->fp_math_ctrl;
+
+   switch (alu->op) {
+   case nir_op_bfdot2:
+   case nir_op_bfdot3:
+   case nir_op_bfdot4:
+   case nir_op_bfdot5:
+   case nir_op_bfdot8:
+   case nir_op_bfdot16: {
+      unsigned num_components = nir_op_infos[alu->op].input_sizes[0];
+      nir_def *src0 = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *src1 = nir_ssa_for_alu_src(b, alu, 1);
+      nir_def *acc = nir_imm_float(b, -0.0f);
+      for (unsigned i = 0; i < num_components; i++) {
+         nir_def *c0 = nir_channel(b, src0, i);
+         nir_def *c1 = nir_channel(b, src1, i);
+         if (has_bffmad)
+            acc = nir_bffmad_mixed_ir3(b, c0, c1, acc);
+         else
+            acc = nir_ffma_weak(b, nir_bf2f(b, c0), nir_bf2f(b, c1), acc);
+      }
+      return nir_f2bf(b, acc);
+   }
+   case nir_op_bfdot2_fadd: {
+      nir_def *src0 = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *src1 = nir_ssa_for_alu_src(b, alu, 1);
+      nir_def *acc = nir_ssa_for_alu_src(b, alu, 2);
+      for (unsigned i = 0; i < 2; i++) {
+         nir_def *c0 = nir_channel(b, src0, i);
+         nir_def *c1 = nir_channel(b, src1, i);
+         if (has_bffmad)
+            acc = nir_bffmad_mixed_ir3(b, c0, c1, acc);
+         else
+            acc = nir_ffma_weak(b, nir_bf2f(b, c0), nir_bf2f(b, c1), acc);
+      }
+      return acc;
+   }
+   case nir_op_bfdot2_bfadd: {
+      nir_def *src0 = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *src1 = nir_ssa_for_alu_src(b, alu, 1);
+      nir_def *acc = nir_bf2f(b, nir_ssa_for_alu_src(b, alu, 2));
+      for (unsigned i = 0; i < 2; i++) {
+         nir_def *c0 = nir_channel(b, src0, i);
+         nir_def *c1 = nir_channel(b, src1, i);
+         if (has_bffmad)
+            acc = nir_bffmad_mixed_ir3(b, c0, c1, acc);
+         else
+            acc = nir_ffma_weak(b, nir_bf2f(b, c0), nir_bf2f(b, c1), acc);
+      }
+      return nir_f2bf(b, acc);
+   }
+   case nir_op_bfmul: {
+      nir_def *src0 = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *src1 = nir_ssa_for_alu_src(b, alu, 1);
+      nir_def *res = has_bffmad
+         ? nir_bffmad_mixed_ir3(b, src0, src1, nir_imm_float(b, -0.0f))
+         : nir_fmul(b, nir_bf2f(b, src0), nir_bf2f(b, src1));
+      return nir_f2bf(b, res);
+   }
+   case nir_op_bffma: {
+      nir_def *src0 = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *src1 = nir_ssa_for_alu_src(b, alu, 1);
+      nir_def *src2 = nir_bf2f(b, nir_ssa_for_alu_src(b, alu, 2));
+      nir_def *res = has_bffmad
+         ? nir_bffmad_mixed_ir3(b, src0, src1, src2)
+         : nir_ffma(b, nir_bf2f(b, src0), nir_bf2f(b, src1), src2);
+      return nir_f2bf(b, res);
+   }
+   default:
+      UNREACHABLE("unexpected bf16 opcode");
+   }
+}
+
+static bool
+ir3_nir_lower_bfloat16_alu(nir_shader *s)
+{
+   return nir_shader_lower_instructions(s, ir3_nir_filter_bfloat16_alu,
+                                        ir3_nir_lower_bfloat16_alu_instr, NULL);
+}
+
 bool
 ir3_optimize_loop(struct ir3_compiler *compiler,
                   struct ir3_optimize_options *options, nir_shader *s)
@@ -319,6 +426,7 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
       progress = false;
 
       OPT(s, nir_lower_vars_to_ssa);
+      progress |= OPT(s, ir3_nir_lower_bfloat16_alu);
       progress |= OPT(s, nir_lower_alu_to_scalar, NULL, NULL);
       progress |= OPT(s, nir_lower_phis_to_scalar, NULL, NULL);
 

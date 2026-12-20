@@ -269,3 +269,206 @@ bool rusticl_fix_libclc(nir_shader *shader)
 
     return progress;
 }
+
+#ifdef HAVE_RUSTICL_FLOAT64_SPV
+#include "spirv/spirv_info.h"
+#include "spirv/nir_spirv.h"
+#include "rusticl_float64_spv.h"
+#endif
+
+static bool
+rusticl_def_is_64bit(nir_def *def, void *state)
+{
+    bool *lower = state;
+    if (def && def->bit_size == 64) {
+        *lower = true;
+        return false;
+    }
+    return true;
+}
+
+static bool
+rusticl_src_is_64bit(nir_src *src, void *state)
+{
+    bool *lower = state;
+    if (src && nir_src_bit_size(*src) == 64) {
+        *lower = true;
+        return false;
+    }
+    return true;
+}
+
+static bool
+rusticl_filter_64_bit_instr(const nir_instr *instr, UNUSED const void *data)
+{
+    bool lower = false;
+    nir_foreach_def((nir_instr *)instr, rusticl_def_is_64bit, &lower);
+    if (lower)
+        return true;
+    nir_foreach_src((nir_instr *)instr, rusticl_src_is_64bit, &lower);
+    return lower;
+}
+
+static bool
+rusticl_filter_double_subgroup(const nir_intrinsic_instr *intr, UNUSED const void *data)
+{
+    switch (intr->intrinsic) {
+    case nir_intrinsic_vote_feq:
+        return intr->src[0].ssa->bit_size == 64;
+    case nir_intrinsic_reduce:
+    case nir_intrinsic_exclusive_scan:
+    case nir_intrinsic_inclusive_scan: {
+        if (intr->src[0].ssa->bit_size != 64)
+            return false;
+        unsigned op = nir_intrinsic_reduction_op(intr);
+        return nir_op_infos[op].output_type == nir_type_float;
+    }
+    default:
+        return false;
+    }
+}
+
+nir_shader *
+rusticl_create_softfp64(const nir_shader_compiler_options *nir_options, uint32_t address_bits)
+{
+#ifdef HAVE_RUSTICL_FLOAT64_SPV
+    const struct spirv_capabilities spirv_caps = {
+        .Addresses = true,
+        .Float64 = true,
+        .Int8 = true,
+        .Int16 = true,
+        .Int64 = true,
+        .Shader = true,
+    };
+    struct spirv_to_nir_options spirv_options = {
+        .capabilities = &spirv_caps,
+        .environment = NIR_SPIRV_VULKAN,
+        .create_library = true,
+    };
+
+    nir_shader *nir = spirv_to_nir(
+        rusticl_float64_spv_source, ARRAY_SIZE(rusticl_float64_spv_source),
+        NULL, MESA_SHADER_COMPUTE, "main", &spirv_options, nir_options);
+    if (!nir)
+        return NULL;
+
+    NIR_PASS(_, nir, nir_lower_system_values);
+    NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
+    NIR_PASS(_, nir, nir_lower_returns);
+    NIR_PASS(_, nir, nir_inline_functions);
+    nir_remove_non_exported(nir);
+    NIR_PASS(_, nir, nir_opt_copy_prop);
+    NIR_PASS(_, nir, nir_opt_deref);
+
+    nir_lower_constant_to_temp(nir);
+    NIR_PASS(_, nir, nir_lower_variable_initializers, (nir_variable_mode)~0);
+    NIR_PASS(_, nir, nir_opt_find_array_copies);
+    NIR_PASS(_, nir, nir_opt_copy_prop_vars);
+    NIR_PASS(_, nir, nir_opt_dce);
+    NIR_PASS(_, nir, nir_lower_var_copies);
+    NIR_PASS(_, nir, nir_opt_copy_prop_vars);
+    NIR_PASS(_, nir, nir_opt_combine_stores, nir_var_all);
+
+    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+    NIR_PASS(_, nir, nir_opt_copy_prop);
+    NIR_PASS(_, nir, nir_opt_dce);
+    NIR_PASS(_, nir, nir_opt_cse);
+    NIR_PASS(_, nir, nir_opt_gcm, true);
+
+    nir_opt_peephole_select_options peephole_opts = { .limit = 1 };
+    NIR_PASS(_, nir, nir_opt_peephole_select, &peephole_opts);
+    NIR_PASS(_, nir, nir_opt_dce);
+
+    if (address_bits == 64) {
+        nir->info.stage = MESA_SHADER_KERNEL;
+        nir->info.cs.ptr_size = 64;
+        nir_foreach_function_impl(impl, nir) {
+            nir_foreach_block(block, impl) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type == nir_instr_type_intrinsic) {
+                        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                        if (intr->intrinsic == nir_intrinsic_load_param) {
+                            unsigned idx = nir_intrinsic_param_idx(intr);
+                            intr->def.bit_size = 64;
+                            if (idx < impl->function->num_params)
+                                impl->function->params[idx].bit_size = 64;
+                        }
+                    } else if (instr->type == nir_instr_type_deref) {
+                        nir_deref_instr *deref = nir_instr_as_deref(instr);
+                        deref->def.bit_size = 64;
+                    }
+                }
+            }
+        }
+    }
+
+    nir_sweep(nir);
+
+    return nir;
+#else
+    (void)nir_options;
+    (void)address_bits;
+    return NULL;
+#endif
+}
+
+bool
+rusticl_uses_float64(nir_shader *nir)
+{
+    nir_foreach_function_impl(impl, nir)
+        nir_no_progress(impl);
+
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    return (nir->info.bit_sizes_float & 64) != 0;
+}
+
+bool
+rusticl_lower_doubles(nir_shader *nir, const nir_shader *softfp64)
+{
+    nir_lower_doubles_options opts = nir->options->lower_doubles_options;
+    if (!opts)
+        return false;
+
+    if ((opts & nir_lower_fp64_full_software) && !softfp64)
+        return false;
+
+    bool progress = false;
+    bool scalarize = !nir->options->lower_to_scalar;
+
+    if (opts & nir_lower_fp64_full_software) {
+        nir_lower_subgroups_options subgroup_opts = {
+            .filter = rusticl_filter_double_subgroup,
+            .subgroup_size = 0,
+            .ballot_bit_size = 32,
+            .ballot_components = 4,
+            .lower_vote_feq = true,
+            .lower_reduce = true,
+        };
+        bool sub_prog = false;
+        NIR_PASS(sub_prog, nir, nir_lower_subgroups, &subgroup_opts);
+        progress |= sub_prog;
+        scalarize = true;
+    }
+
+    if (scalarize) {
+        NIR_PASS(progress, nir, nir_lower_alu_to_scalar, rusticl_filter_64_bit_instr, NULL);
+        NIR_PASS(progress, nir, nir_lower_phis_to_scalar, NULL, NULL);
+    }
+
+    NIR_PASS(progress, nir, nir_lower_frexp);
+
+    bool doubles_prog = false;
+    NIR_PASS(doubles_prog, nir, nir_lower_doubles, softfp64, opts);
+    progress |= doubles_prog;
+
+    if (doubles_prog) {
+        NIR_PASS(_, nir, nir_lower_var_copies);
+        NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
+        NIR_PASS(_, nir, nir_opt_deref);
+        NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+        NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+    }
+
+    return progress;
+}

@@ -503,6 +503,10 @@ impl NirShader {
     pub fn has_function(&self, name: &CStr) -> bool {
         unsafe { !nir_shader_get_function_for_name(self.nir.as_ptr(), name.as_ptr()).is_null() }
     }
+
+    pub fn uses_float64(&mut self) -> bool {
+        unsafe { rusticl_uses_float64(self.nir.as_ptr()) }
+    }
 }
 
 impl Clone for NirShader {

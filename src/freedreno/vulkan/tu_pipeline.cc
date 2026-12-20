@@ -1618,11 +1618,184 @@ tu_hash_compute(unsigned char *hash,
    _mesa_blake3_final(&ctx, hash);
 }
 
+#define TU_PIPELINE_BINARY_MAGIC 0x54555042u
+
+struct tu_pipeline_binary {
+   struct vk_object_base base;
+   blake3_hash key;
+   void *data;
+   size_t size;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(tu_pipeline_binary, base, VkPipelineBinaryKHR,
+                               VK_OBJECT_TYPE_PIPELINE_BINARY_KHR)
+
+struct tu_pipeline_binary_hdr {
+   uint32_t magic;
+   uint32_t stage;
+   uint32_t key_size;
+   uint8_t key_data[BLAKE3_KEY_LEN + 1];
+};
+
+static bool
+tu_pipeline_binary_deserialize_shader(struct tu_device *dev,
+                                      struct vk_pipeline_cache *cache,
+                                      const struct tu_pipeline_binary *binary,
+                                      mesa_shader_stage *stage_out,
+                                      struct tu_shader **shader_out)
+{
+   if (!binary || !binary->data ||
+       binary->size < sizeof(struct tu_pipeline_binary_hdr))
+      return false;
+
+   const struct tu_pipeline_binary_hdr *hdr =
+      static_cast<const struct tu_pipeline_binary_hdr *>(binary->data);
+   if (hdr->magic != TU_PIPELINE_BINARY_MAGIC ||
+       hdr->stage >= MESA_SHADER_STAGES ||
+       hdr->key_size > sizeof(hdr->key_data))
+      return false;
+
+   struct vk_pipeline_cache *deser_cache = cache ? cache : dev->mem_cache;
+   struct blob_reader reader;
+   blob_reader_init(&reader, hdr + 1,
+                    binary->size - sizeof(struct tu_pipeline_binary_hdr));
+
+   struct vk_pipeline_cache_object *obj =
+      tu_shader_ops.deserialize(deser_cache, hdr->key_data, hdr->key_size,
+                                &reader);
+   if (!obj || reader.overrun) {
+      if (obj)
+         vk_pipeline_cache_object_unref(&dev->vk, obj);
+      return false;
+   }
+
+   *stage_out = static_cast<mesa_shader_stage>(hdr->stage);
+   *shader_out = container_of(obj, struct tu_shader, base);
+   return true;
+}
+
+static VkResult
+tu_create_pipeline_binary_obj(struct tu_device *dev,
+                              const VkAllocationCallbacks *pAllocator,
+                              const blake3_hash key,
+                              void *data,
+                              size_t data_size,
+                              struct tu_pipeline_binary **out_bin)
+{
+   struct tu_pipeline_binary *bin =
+      static_cast<struct tu_pipeline_binary *>(
+         vk_zalloc2(&dev->vk.alloc, pAllocator, sizeof(*bin), 8,
+                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
+   if (!bin)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   vk_object_base_init(&dev->vk, &bin->base,
+                       VK_OBJECT_TYPE_PIPELINE_BINARY_KHR);
+   memcpy(bin->key, key, BLAKE3_OUT_LEN);
+   bin->data = data;
+   bin->size = data_size;
+   *out_bin = bin;
+   return VK_SUCCESS;
+}
+
+static void
+tu_destroy_pipeline_binary_obj(struct tu_device *dev,
+                               const VkAllocationCallbacks *pAllocator,
+                               struct tu_pipeline_binary *bin)
+{
+   if (!bin)
+      return;
+   free(bin->data);
+   vk_object_base_finish(&bin->base);
+   vk_free2(&dev->vk.alloc, pAllocator, bin);
+}
+
+static VkResult
+tu_create_pipeline_binary_from_shader(struct tu_device *dev,
+                                      const VkAllocationCallbacks *pAllocator,
+                                      mesa_shader_stage stage,
+                                      struct tu_shader *shader,
+                                      struct util_dynarray *binaries)
+{
+   struct blob blob;
+   blob_init(&blob);
+
+   struct tu_pipeline_binary_hdr hdr = {};
+   hdr.magic = TU_PIPELINE_BINARY_MAGIC;
+   hdr.stage = static_cast<uint32_t>(stage);
+   hdr.key_size = MIN2(shader->base.key_size, sizeof(hdr.key_data));
+   if (hdr.key_size > 0 && shader->base.key_data)
+      memcpy(hdr.key_data, shader->base.key_data, hdr.key_size);
+
+   blob_write_bytes(&blob, &hdr, sizeof(hdr));
+   if (!tu_shader_ops.serialize(&shader->base, &blob) || blob.out_of_memory) {
+      blob_finish(&blob);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   blake3_hash key;
+   blake3_hasher ctx;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, &hdr.stage, sizeof(hdr.stage));
+   _mesa_blake3_update(&ctx, hdr.key_data, hdr.key_size);
+   _mesa_blake3_update(&ctx, blob.data, blob.size);
+   _mesa_blake3_final(&ctx, key);
+
+   void *data = NULL;
+   size_t data_size = 0;
+   blob_finish_get_buffer(&blob, &data, &data_size);
+
+   struct tu_pipeline_binary *bin = NULL;
+   VkResult res = tu_create_pipeline_binary_obj(dev, pAllocator, key, data,
+                                                data_size, &bin);
+   if (res != VK_SUCCESS) {
+      free(data);
+      return res;
+   }
+
+   util_dynarray_append(binaries, bin);
+   return VK_SUCCESS;
+}
+
+static VkResult
+tu_collect_pipeline_binaries_from_pipeline(struct tu_device *dev,
+                                           const VkAllocationCallbacks *pAllocator,
+                                           struct tu_pipeline *pipeline,
+                                           struct util_dynarray *binaries)
+{
+   for (unsigned i = 0; i < MESA_SHADER_STAGES; i++) {
+      struct tu_shader *shader = pipeline->shaders[i];
+      if (!shader || !shader->variant || shader->base.key_size == 0)
+         continue;
+
+      VkResult res = tu_create_pipeline_binary_from_shader(
+         dev, pAllocator, static_cast<mesa_shader_stage>(i), shader, binaries);
+      if (res != VK_SUCCESS)
+         return res;
+   }
+   return VK_SUCCESS;
+}
+
+static bool
+tu_cache_skip(struct vk_pipeline_cache *cache)
+{
+   if (!cache)
+      return true;
+   struct tu_device *dev =
+      container_of(cache->base.device, struct tu_device, vk);
+   return cache == dev->mem_cache && dev->vk.disable_internal_cache;
+}
+
 static struct tu_shader *
 tu_pipeline_cache_lookup(struct vk_pipeline_cache *cache,
                          const void *key_data, size_t key_size,
                          bool *application_cache_hit)
 {
+   if (tu_cache_skip(cache)) {
+      if (application_cache_hit)
+         *application_cache_hit = false;
+      return NULL;
+   }
    struct vk_pipeline_cache_object *object =
       vk_pipeline_cache_lookup_object(cache, key_data, key_size,
                                       &tu_shader_ops, application_cache_hit);
@@ -1636,6 +1809,8 @@ static struct tu_shader *
 tu_pipeline_cache_insert(struct vk_pipeline_cache *cache,
                          struct tu_shader *shader)
 {
+   if (tu_cache_skip(cache))
+      return shader;
    struct vk_pipeline_cache_object *object =
       vk_pipeline_cache_add_object(cache, &shader->base);
    return container_of(object, struct tu_shader, base);
@@ -1737,6 +1912,11 @@ tu_nir_cache_lookup(struct vk_pipeline_cache *cache,
                     const void *key_data, size_t key_size,
                     bool *application_cache_hit)
 {
+   if (tu_cache_skip(cache)) {
+      if (application_cache_hit)
+         *application_cache_hit = false;
+      return NULL;
+   }
    struct vk_pipeline_cache_object *object =
       vk_pipeline_cache_lookup_object(cache, key_data, key_size,
                                       &tu_nir_shaders_ops, application_cache_hit);
@@ -1888,6 +2068,19 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
                keys[MESA_SHADER_FRAGMENT].emulate_alpha_to_coverage = false;
          }
       }
+
+      if ((builder->graphics_state.dr &&
+           builder->graphics_state.dr->rectangle_count > 0) ||
+          BITSET_TEST(builder->graphics_state.dynamic,
+                      MESA_VK_DYNAMIC_DR_ENABLE) ||
+          BITSET_TEST(builder->graphics_state.dynamic,
+                      MESA_VK_DYNAMIC_DR_MODE) ||
+          BITSET_TEST(builder->graphics_state.dynamic,
+                      MESA_VK_DYNAMIC_DR_RECTANGLES) ||
+          (builder->device->vk.enabled_extensions.EXT_discard_rectangles &&
+           !(builder->state & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT))) {
+         keys[MESA_SHADER_FRAGMENT].has_discard_rectangles = true;
+      }
    }
 
    if (builder->create_flags &
@@ -1973,6 +2166,25 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
          !builder->rasterizer_discard && msaa_info && msaa_info->sampleShadingEnable;
 
       if (!builder->rasterizer_discard &&
+          builder->device->vk.enabled_extensions.EXT_shader_tile_image) {
+         const struct vk_render_pass_state *rp = builder->graphics_state.rp;
+         uint8_t samples = 1;
+         if (builder->graphics_state.ms &&
+             !BITSET_TEST(builder->graphics_state.dynamic,
+                          MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)) {
+            samples = builder->graphics_state.ms->rasterization_samples;
+         } else if (rp) {
+            for (unsigned i = 0; i < rp->color_attachment_count; i++) {
+               if (rp->color_attachment_samples[i]) {
+                  samples = rp->color_attachment_samples[i];
+                  break;
+               }
+            }
+         }
+         keys[MESA_SHADER_FRAGMENT].advanced_blend_samples = samples;
+      }
+
+      if (!builder->rasterizer_discard &&
           builder->graphics_state.cb &&
           !BITSET_TEST(builder->graphics_state.dynamic,
                        MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS)) {
@@ -2034,12 +2246,58 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
    unsigned char pipeline_blake3[BLAKE3_KEY_LEN];
    tu_hash_shaders(pipeline_blake3, builder->create_flags, stage_infos, nir,
                    &builder->layout, keys, builder->state);
+   memcpy(pipeline->pipeline_identifier, pipeline_blake3, VK_UUID_SIZE);
 
    unsigned char nir_blake3[BLAKE3_KEY_LEN + 1];
    memcpy(nir_blake3, pipeline_blake3, sizeof(pipeline_blake3));
    nir_blake3[BLAKE3_KEY_LEN] = 'N';
 
-   if (!executable_info) {
+   if (!executable_info && builder->create_info &&
+       !(builder->create_flags &
+         VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT)) {
+      const VkPipelineBinaryInfoKHR *bin_info =
+         vk_find_struct_const(builder->create_info->pNext,
+                              PIPELINE_BINARY_INFO_KHR);
+      if (bin_info && bin_info->binaryCount > 0) {
+         bool all_loaded = true;
+         for (uint32_t bi = 0; bi < bin_info->binaryCount; bi++) {
+            VK_FROM_HANDLE(tu_pipeline_binary, binary,
+                           bin_info->pPipelineBinaries[bi]);
+            mesa_shader_stage bstage = MESA_SHADER_NONE;
+            struct tu_shader *bshader = NULL;
+            if (tu_pipeline_binary_deserialize_shader(
+                   builder->device, builder->cache, binary, &bstage, &bshader)) {
+               if (shaders[bstage])
+                  vk_pipeline_cache_object_unref(&builder->device->vk,
+                                                 &shaders[bstage]->base);
+               shaders[bstage] = bshader;
+            }
+         }
+         for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < ARRAY_SIZE(nir);
+              stage = static_cast<mesa_shader_stage>(stage + 1)) {
+            if ((stage_infos[stage] || nir[stage]) && !shaders[stage]) {
+               all_loaded = false;
+               break;
+            }
+         }
+         if (all_loaded) {
+            cache_hit = true;
+            pipeline_feedback.flags |=
+               VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+         } else {
+            for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < ARRAY_SIZE(nir);
+                 stage = static_cast<mesa_shader_stage>(stage + 1)) {
+               if (shaders[stage]) {
+                  vk_pipeline_cache_object_unref(&builder->device->vk,
+                                                 &shaders[stage]->base);
+                  shaders[stage] = NULL;
+               }
+            }
+         }
+      }
+   }
+
+   if (!executable_info && !cache_hit) {
       cache_hit = true;
       bool application_cache_hit = true;
 
@@ -2347,7 +2605,11 @@ tu_pipeline_builder_parse_layout(struct tu_pipeline_builder *builder,
 {
    VK_FROM_HANDLE(tu_pipeline_layout, layout, builder->create_info->layout);
 
-   if (layout) {
+   if (builder->create_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT) {
+      memset(&builder->layout, 0, sizeof(builder->layout));
+      builder->layout.push_constant_size = MAX_PUSH_CONSTANTS_SIZE;
+      tu_pipeline_layout_init(&builder->layout);
+   } else if (layout) {
       /* Note: it's still valid to have a layout even if there are libraries.
        * This allows the app to e.g. overwrite an INDEPENDENT_SET layout with
        * a non-INDEPENDENT_SET layout which may make us use a faster path,
@@ -2565,9 +2827,8 @@ tu6_emit_vertex_input(struct tu_cs *cs,
       tu_cs_emit_pkt4(cs, REG_A6XX_VFD_FETCH_INSTR_INSTR(0), attr_count * 2);
 
    for (uint32_t loc = 0; loc < attr_count; loc++) {
-      const struct vk_vertex_attribute_state *attr = &vi->attributes[loc];
-
-      if (vi->attributes_valid & (1u << loc)) {
+      if (vi && (vi->attributes_valid & (1u << loc))) {
+         const struct vk_vertex_attribute_state *attr = &vi->attributes[loc];
          const struct vk_vertex_binding_state *binding =
             &vi->bindings[attr->binding];
 
@@ -2599,14 +2860,14 @@ static unsigned
 tu6_vertex_stride_size(struct tu_device *dev,
                        const struct vk_vertex_input_state *vi)
 {
-   return 1 + 2 * util_last_bit(vi->bindings_valid);
+   return vi ? 1 + 2 * util_last_bit(vi->bindings_valid) : 1;
 }
 
 template <chip CHIP>
 static void
 tu6_emit_vertex_stride(struct tu_cs *cs, const struct vk_vertex_input_state *vi)
 {
-   if (vi->bindings_valid) {
+   if (vi && vi->bindings_valid) {
       unsigned bindings_count = util_last_bit(vi->bindings_valid);
       tu_crb crb = cs->crb(bindings_count);
       for (unsigned i = 0; i < bindings_count; i++) {
@@ -2746,7 +3007,9 @@ tu6_emit_viewport(struct tu_cs *cs,
     * VK_EXT_depth_clamp_zero_one we have to always enable clamp and manually
     * set range to [0,1] when rs->depth_clamp_enable is false.
     */
-   bool zero_one_depth_clamp = CHIP >= A7XX && !rs->depth_clamp_enable;
+   bool zero_one_depth_clamp =
+      CHIP >= A7XX && !rs->depth_clamp_enable &&
+      !cs->device->vk.enabled_extensions.EXT_depth_range_unrestricted;
 
    for (uint32_t i = 0; i < vp->viewport_count; i++) {
       const VkViewport *viewport = &vp->viewports[i];
@@ -2758,6 +3021,10 @@ tu6_emit_viewport(struct tu_cs *cs,
       } else if (zero_one_depth_clamp) {
          zmin = 0.0f;
          zmax = 1.0f;
+      } else if (!rs->depth_clamp_enable &&
+                 cs->device->vk.enabled_extensions.EXT_depth_range_unrestricted) {
+         zmin = -FLT_MAX;
+         zmax = FLT_MAX;
       } else {
          zmin = MIN2(viewport->minDepth, viewport->maxDepth);
          zmax = MAX2(viewport->minDepth, viewport->maxDepth);
@@ -3672,7 +3939,8 @@ tu6_emit_rast(struct tu_cs *cs,
                      .znear_clip_disable = !depth_clip_enable,
                      .zfar_clip_disable = !depth_clip_enable,
                      /* To support VK_EXT_depth_clamp_zero_one on a7xx+ */
-                     .z_clamp_enable = rs->depth_clamp_enable || CHIP >= A7XX,
+                     .z_clamp_enable = rs->depth_clamp_enable ||
+                        (CHIP >= A7XX && !cs->device->vk.enabled_extensions.EXT_depth_range_unrestricted),
                      .zero_gb_scale_z = vp->depth_clip_negative_one_to_one ? 0 : 1,
                      .vp_clip_code_ignore = 1));
 
@@ -3898,17 +4166,22 @@ tu6_emit_rb_depth_cntl(struct tu_cs *cs,
          zfunc = FUNC_ALWAYS;
       }
 
+      bool unrestricted_float_depth =
+         cs->device->vk.enabled_extensions.EXT_depth_range_unrestricted &&
+         (rp->depth_attachment_format == VK_FORMAT_UNDEFINED ||
+          vk_format_has_float_depth(rp->depth_attachment_format));
       tu_cs_emit_regs(cs, A6XX_RB_DEPTH_CNTL(
          .z_test_enable = depth_test,
          .z_write_enable = ds->depth.test_enable && ds->depth.write_enable,
          .zfunc = zfunc,
          /* To support VK_EXT_depth_clamp_zero_one on a7xx+ */
-         .z_clamp_enable = rs->depth_clamp_enable || CHIP >= A7XX,
+         .z_clamp_enable =
+            rs->depth_clamp_enable || (CHIP >= A7XX && !unrestricted_float_depth),
          .z_read_enable =
             (ds->depth.test_enable && (zfunc != FUNC_NEVER && zfunc != FUNC_ALWAYS)) ||
             ds->depth.bounds_test.enable,
          .z_bounds_enable = ds->depth.bounds_test.enable,
-         .o_depth_01_clamp_en = CHIP >= A8XX,
+         .o_depth_01_clamp_en = CHIP >= A8XX && !unrestricted_float_depth,
       ));
       tu_cs_emit_regs(cs, GRAS_SU_DEPTH_CNTL(CHIP, depth_test));
       tu_cs_emit_regs(cs,
@@ -3965,7 +4238,8 @@ tu6_emit_prim_mode_sysmem(struct tu_cs *cs,
    enum a6xx_single_prim_mode sysmem_prim_mode =
       (raster_order_attachment_access || feedback_loops ||
        fs->fs.dynamic_input_attachments_used ||
-       fs->fs.uses_fbfetch_output) ?
+       fs->fs.uses_fbfetch_output ||
+       fs->fs.fbfetch_coherent) ?
       FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH;
 
    if (sysmem_prim_mode == FLUSH_PER_OVERLAP_AND_OVERWRITE)
@@ -4605,7 +4879,8 @@ tu_pipeline_builder_parse_rasterization_order(
 
    bool uses_fbfetch =
       pipeline->shaders[MESA_SHADER_FRAGMENT] &&
-      pipeline->shaders[MESA_SHADER_FRAGMENT]->variant->fs.uses_fbfetch_output;
+      (pipeline->shaders[MESA_SHADER_FRAGMENT]->variant->fs.uses_fbfetch_output ||
+       pipeline->shaders[MESA_SHADER_FRAGMENT]->variant->fs.fbfetch_coherent);
 
    bool raster_order_attachment_access =
       pipeline->output.raster_order_attachment_access ||
@@ -4746,6 +5021,14 @@ tu_pipeline_builder_build(struct tu_pipeline_builder *builder,
          vk_object_free(&builder->device->vk, builder->alloc, *pipeline);
          return result;
       }
+   } else if (builder->num_libraries > 0) {
+      blake3_hasher ctx;
+      _mesa_blake3_init(&ctx);
+      for (unsigned i = 0; i < builder->num_libraries; i++)
+         _mesa_blake3_update(&ctx, builder->libraries[i]->base.pipeline_identifier, VK_UUID_SIZE);
+      unsigned char lib_hash[BLAKE3_KEY_LEN];
+      _mesa_blake3_final(&ctx, lib_hash);
+      memcpy((*pipeline)->pipeline_identifier, lib_hash, VK_UUID_SIZE);
    }
 
    result = tu_pipeline_allocate_cs(builder->device, *pipeline,
@@ -5112,6 +5395,12 @@ tu_compute_pipeline_create(VkDevice device,
    VK_FROM_HANDLE(tu_device, dev, device);
    VK_FROM_HANDLE(vk_pipeline_cache, cache, pipelineCache);
    VK_FROM_HANDLE(tu_pipeline_layout, layout, pCreateInfo->layout);
+   struct tu_pipeline_layout heap_layout = {};
+   if (flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT) {
+      heap_layout.push_constant_size = MAX_PUSH_CONSTANTS_SIZE;
+      tu_pipeline_layout_init(&heap_layout);
+      layout = &heap_layout;
+   }
    const VkPipelineShaderStageCreateInfo *stage_info = &pCreateInfo->stage;
    VkResult result;
    const struct ir3_shader_variant *v = NULL;
@@ -5164,15 +5453,35 @@ tu_compute_pipeline_create(VkDevice device,
 
    unsigned char pipeline_blake3[BLAKE3_KEY_LEN];
    tu_hash_compute(pipeline_blake3, flags, stage_info, layout, &key);
+   memcpy(pipeline->base.pipeline_identifier, pipeline_blake3, VK_UUID_SIZE);
 
    struct tu_shader *shader = NULL;
 
    const bool executable_info = flags &
       VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
 
+   const VkPipelineBinaryInfoKHR *bin_info =
+      vk_find_struct_const(pCreateInfo->pNext, PIPELINE_BINARY_INFO_KHR);
+
    bool application_cache_hit = false;
 
-   if (!executable_info) {
+   if (!executable_info && bin_info && bin_info->binaryCount > 0) {
+      VK_FROM_HANDLE(tu_pipeline_binary, binary, bin_info->pPipelineBinaries[0]);
+      mesa_shader_stage bstage = MESA_SHADER_NONE;
+      if (tu_pipeline_binary_deserialize_shader(dev, cache, binary,
+                                                &bstage, &shader) &&
+          bstage == MESA_SHADER_COMPUTE) {
+         pipeline_feedback.flags |=
+            VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+      } else {
+         if (shader) {
+            vk_pipeline_cache_object_unref(&dev->vk, &shader->base);
+            shader = NULL;
+         }
+      }
+   }
+
+   if (!executable_info && !shader) {
       shader =
          tu_pipeline_cache_lookup(cache, pipeline_blake3, sizeof(pipeline_blake3),
                                   &application_cache_hit);
@@ -5194,13 +5503,14 @@ tu_compute_pipeline_create(VkDevice device,
 
       struct ir3_shader_key ir3_key = {};
 
+      struct tu_shader_info info = {};
       nir_shader *nir = tu_spirv_to_nir(dev, pipeline_mem_ctx, flags,
-                                        stage_info, &key, MESA_SHADER_COMPUTE);
+                                        stage_info, &key, MESA_SHADER_COMPUTE,
+                                        &info);
 
       nir_initial_disasm = executable_info ?
          nir_shader_as_str(nir, pipeline->base.executables_mem_ctx) : NULL;
 
-      struct tu_shader_info info = {};
       tu_lower_nir(dev, nir, &key, &ir3_key, &info);
       result = tu_shader_create(dev, &shader, nir, &key, &info, &ir3_key,
                                 pipeline_blake3, sizeof(pipeline_blake3), layout,
@@ -5303,6 +5613,242 @@ tu_CreateComputePipelines(VkDevice device,
    return final_result;
 }
 TU_GENX(tu_CreateComputePipelines);
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetPipelineKeyKHR(VkDevice _device,
+                     const VkPipelineCreateInfoKHR *pPipelineCreateInfo,
+                     VkPipelineBinaryKeyKHR *pPipelineKey)
+{
+   VK_FROM_HANDLE(tu_device, dev, _device);
+   pPipelineKey->keySize = BLAKE3_KEY_LEN;
+
+   if (!pPipelineCreateInfo) {
+      blake3_hasher ctx;
+      _mesa_blake3_init(&ctx);
+      _mesa_blake3_update(&ctx, dev->physical_device->cache_uuid, VK_UUID_SIZE);
+      _mesa_blake3_final(&ctx, pPipelineKey->key);
+      return VK_SUCCESS;
+   }
+
+   const VkComputePipelineCreateInfo *compute_info =
+      vk_find_struct_const(pPipelineCreateInfo->pNext,
+                           COMPUTE_PIPELINE_CREATE_INFO);
+   if (compute_info) {
+      VkPipelineCreateFlags2KHR flags =
+         vk_compute_pipeline_create_flags(compute_info);
+      struct tu_shader_key key = {};
+      key.version = dev->instance->drirc.misc.override_compute_shader_version;
+      bool allow_varying =
+         compute_info->stage.flags &
+         VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT;
+      bool require_full =
+         compute_info->stage.flags &
+         VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
+      const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *subgroup_info =
+         vk_find_struct_const(compute_info->stage.pNext,
+                              PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO);
+      tu_shader_key_subgroup_size(&key, allow_varying, require_full,
+                                  subgroup_info, dev);
+      struct vk_pipeline_robustness_state rs;
+      vk_pipeline_robustness_state_fill(&dev->vk.robustness_state, &rs,
+                                        compute_info->pNext,
+                                        compute_info->stage.pNext);
+      tu_shader_key_robustness(&key, &rs);
+
+      const struct tu_pipeline_layout *layout = NULL;
+      struct tu_pipeline_layout heap_layout;
+      if (compute_info->layout != VK_NULL_HANDLE) {
+         layout = tu_pipeline_layout_from_handle(compute_info->layout);
+      } else {
+         memset(&heap_layout, 0, sizeof(heap_layout));
+         heap_layout.push_constant_size = MAX_PUSH_CONSTANTS_SIZE;
+         tu_pipeline_layout_init(&heap_layout);
+         layout = &heap_layout;
+      }
+
+      tu_hash_compute(pPipelineKey->key, flags, &compute_info->stage, layout,
+                      &key);
+      return VK_SUCCESS;
+   }
+
+   const VkGraphicsPipelineCreateInfo *gfx_info =
+      vk_find_struct_const(pPipelineCreateInfo->pNext,
+                           GRAPHICS_PIPELINE_CREATE_INFO);
+   if (gfx_info) {
+      blake3_hasher ctx;
+      _mesa_blake3_init(&ctx);
+      _mesa_blake3_update(&ctx, dev->physical_device->cache_uuid, VK_UUID_SIZE);
+      VkPipelineCreateFlags2KHR flags =
+         vk_graphics_pipeline_create_flags(gfx_info);
+      _mesa_blake3_update(&ctx, &flags, sizeof(flags));
+
+      if (gfx_info->layout != VK_NULL_HANDLE) {
+         VK_FROM_HANDLE(tu_pipeline_layout, layout, gfx_info->layout);
+         _mesa_blake3_update(&ctx, layout->blake3, sizeof(layout->blake3));
+      }
+
+      struct tu_shader_key dummy_key = {};
+      for (uint32_t i = 0; i < gfx_info->stageCount; i++) {
+         tu_hash_stage(&ctx, flags, &gfx_info->pStages[i], NULL, &dummy_key);
+      }
+      enum ir3_shader_debug ir3_debug_key = ir3_shader_debug_hash_key();
+      _mesa_blake3_update(&ctx, &ir3_debug_key, sizeof(ir3_debug_key));
+      _mesa_blake3_final(&ctx, pPipelineKey->key);
+      return VK_SUCCESS;
+   }
+
+   memset(pPipelineKey->key, 0, BLAKE3_KEY_LEN);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_CreatePipelineBinariesKHR(VkDevice _device,
+                             const VkPipelineBinaryCreateInfoKHR *pCreateInfo,
+                             const VkAllocationCallbacks *pAllocator,
+                             VkPipelineBinaryHandlesInfoKHR *pBinaries)
+{
+   VK_FROM_HANDLE(tu_device, dev, _device);
+   struct util_dynarray binaries = UTIL_DYNARRAY_INIT;
+   VkResult result = VK_SUCCESS;
+
+   if (pCreateInfo->pKeysAndDataInfo) {
+      const VkPipelineBinaryKeysAndDataKHR *kd = pCreateInfo->pKeysAndDataInfo;
+      if (!pBinaries->pPipelineBinaries) {
+         pBinaries->pipelineBinaryCount = kd->binaryCount;
+         return VK_SUCCESS;
+      }
+
+      for (uint32_t i = 0; i < kd->binaryCount; i++) {
+         void *data = malloc(kd->pPipelineBinaryData[i].dataSize);
+         if (!data) {
+            result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+            goto fail;
+         }
+         memcpy(data, kd->pPipelineBinaryData[i].pData,
+                kd->pPipelineBinaryData[i].dataSize);
+
+         struct tu_pipeline_binary *bin = NULL;
+         result = tu_create_pipeline_binary_obj(
+            dev, pAllocator, kd->pPipelineBinaryKeys[i].key, data,
+            kd->pPipelineBinaryData[i].dataSize, &bin);
+         if (result != VK_SUCCESS) {
+            free(data);
+            goto fail;
+         }
+         util_dynarray_append(&binaries, bin);
+      }
+   } else if (pCreateInfo->pipeline != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(tu_pipeline, pipeline, pCreateInfo->pipeline);
+      result = tu_collect_pipeline_binaries_from_pipeline(dev, pAllocator,
+                                                          pipeline, &binaries);
+      if (result != VK_SUCCESS)
+         goto fail;
+   } else if (pCreateInfo->pPipelineCreateInfo) {
+      const VkComputePipelineCreateInfo *compute_info =
+         vk_find_struct_const(pCreateInfo->pPipelineCreateInfo->pNext,
+                              COMPUTE_PIPELINE_CREATE_INFO);
+      const VkGraphicsPipelineCreateInfo *gfx_info =
+         vk_find_struct_const(pCreateInfo->pPipelineCreateInfo->pNext,
+                              GRAPHICS_PIPELINE_CREATE_INFO);
+
+      VkPipeline tmp_pipeline_h = VK_NULL_HANDLE;
+      if (compute_info) {
+         result = dev->vk.dispatch_table.CreateComputePipelines(
+            _device, VK_NULL_HANDLE, 1, compute_info, pAllocator,
+            &tmp_pipeline_h);
+      } else if (gfx_info) {
+         result = dev->vk.dispatch_table.CreateGraphicsPipelines(
+            _device, VK_NULL_HANDLE, 1, gfx_info, pAllocator,
+            &tmp_pipeline_h);
+      }
+
+      if (result == VK_PIPELINE_COMPILE_REQUIRED) {
+         pBinaries->pipelineBinaryCount = 0;
+         util_dynarray_fini(&binaries);
+         return VK_PIPELINE_BINARY_MISSING_KHR;
+      }
+      if (result != VK_SUCCESS)
+         goto fail;
+
+      VK_FROM_HANDLE(tu_pipeline, tmp_pipeline, tmp_pipeline_h);
+      result = tu_collect_pipeline_binaries_from_pipeline(
+         dev, pAllocator, tmp_pipeline, &binaries);
+      tu_DestroyPipeline(_device, tmp_pipeline_h, pAllocator);
+      if (result != VK_SUCCESS)
+         goto fail;
+   }
+
+   {
+      VK_OUTARRAY_MAKE_TYPED(VkPipelineBinaryKHR, out,
+                             pBinaries->pPipelineBinaries,
+                             &pBinaries->pipelineBinaryCount);
+      util_dynarray_foreach(&binaries, struct tu_pipeline_binary *, bptr) {
+         if (pBinaries->pPipelineBinaries) {
+            vk_outarray_append_typed(VkPipelineBinaryKHR, &out, handle) {
+               *handle = tu_pipeline_binary_to_handle(*bptr);
+               *bptr = NULL;
+            }
+         } else {
+            vk_outarray_append_typed(VkPipelineBinaryKHR, &out, handle) {
+               *handle = VK_NULL_HANDLE;
+            }
+         }
+      }
+      result = vk_outarray_status(&out);
+   }
+
+fail:
+   util_dynarray_foreach(&binaries, struct tu_pipeline_binary *, bptr) {
+      if (*bptr)
+         tu_destroy_pipeline_binary_obj(dev, pAllocator, *bptr);
+   }
+   util_dynarray_fini(&binaries);
+   return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tu_DestroyPipelineBinaryKHR(VkDevice _device,
+                            VkPipelineBinaryKHR pipelineBinary,
+                            const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(tu_device, dev, _device);
+   VK_FROM_HANDLE(tu_pipeline_binary, bin, pipelineBinary);
+   tu_destroy_pipeline_binary_obj(dev, pAllocator, bin);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetPipelineBinaryDataKHR(VkDevice _device,
+                            const VkPipelineBinaryDataInfoKHR *pInfo,
+                            VkPipelineBinaryKeyKHR *pPipelineBinaryKey,
+                            size_t *pPipelineBinaryDataSize,
+                            void *pPipelineBinaryData)
+{
+   VK_FROM_HANDLE(tu_pipeline_binary, bin, pInfo->pipelineBinary);
+
+   pPipelineBinaryKey->keySize = BLAKE3_OUT_LEN;
+   memcpy(pPipelineBinaryKey->key, bin->key, BLAKE3_OUT_LEN);
+
+   if (!pPipelineBinaryData) {
+      *pPipelineBinaryDataSize = bin->size;
+      return VK_SUCCESS;
+   }
+
+   if (*pPipelineBinaryDataSize < bin->size)
+      return VK_ERROR_NOT_ENOUGH_SPACE_KHR;
+
+   *pPipelineBinaryDataSize = bin->size;
+   memcpy(pPipelineBinaryData, bin->data, bin->size);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_ReleaseCapturedPipelineDataKHR(
+   VkDevice _device,
+   const VkReleaseCapturedPipelineDataInfoKHR *pInfo,
+   const VkAllocationCallbacks *pAllocator)
+{
+   return VK_SUCCESS;
+}
 
 VKAPI_ATTR void VKAPI_CALL
 tu_DestroyPipeline(VkDevice _device,
@@ -5475,4 +6021,28 @@ tu_GetPipelineExecutableInternalRepresentationsKHR(
    }
 
    return incomplete_text ? VK_INCOMPLETE : vk_outarray_status(&out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetPipelinePropertiesEXT(VkDevice _device,
+                            const VkPipelineInfoKHR *pPipelineInfo,
+                            VkBaseOutStructure *pPipelineProperties)
+{
+   VK_FROM_HANDLE(tu_pipeline, pipeline, pPipelineInfo->pipeline);
+
+   vk_foreach_struct (sType, ext, pPipelineProperties) {
+      switch (sType) {
+      case VK_STRUCTURE_TYPE_PIPELINE_PROPERTIES_IDENTIFIER_EXT: {
+         VkPipelinePropertiesIdentifierEXT *ident =
+            static_cast<VkPipelinePropertiesIdentifierEXT *>(ext);
+         memcpy(ident->pipelineIdentifier, pipeline->pipeline_identifier,
+                sizeof(ident->pipelineIdentifier));
+         break;
+      }
+      default:
+         break;
+      }
+   }
+
+   return VK_SUCCESS;
 }

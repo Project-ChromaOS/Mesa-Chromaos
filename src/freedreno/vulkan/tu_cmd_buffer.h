@@ -59,6 +59,8 @@ struct tu_descriptor_state
    uint64_t set_iova[MAX_SETS];
    uint32_t max_sets_bound;
    uint32_t max_dynamic_offset_size;
+   uint64_t resource_heap_iova;
+   uint64_t sampler_heap_iova;
 };
 
 enum tu_cmd_dirty_bits
@@ -358,6 +360,7 @@ struct tu_render_pass_state
     * attachments.
     */
    bool read_only_input_attachments;
+   bool unflushed_draw_writes;
 
    uint32_t drawcall_count;
 
@@ -1112,6 +1115,10 @@ tu_restore_compute_state(struct tu_cmd_buffer *cmd,
    }
    memcpy(cmd->push_constants, state->push_constants, sizeof(cmd->push_constants));
    cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+   if (state->compute_shader &&
+       state->compute_shader->const_state.uses_descriptor_heaps) {
+      cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   }
 }
 
 #endif /* TU_CMD_BUFFER_H */

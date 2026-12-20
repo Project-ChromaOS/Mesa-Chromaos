@@ -2156,7 +2156,9 @@ emit_intrinsic_barrier(struct ir3_context *ctx, nir_intrinsic_instr *intr)
       }
    }
 
-   if (exec_scope >= SCOPE_WORKGROUP) {
+   unsigned mem_sem = nir_intrinsic_memory_semantics(intr);
+   if (exec_scope >= SCOPE_WORKGROUP &&
+       (mem_sem & NIR_MEMORY_CONTROL_ARRIVE_WAIT) != NIR_MEMORY_CONTROL_ARRIVE) {
       emit_control_barrier(ctx);
    }
 }
@@ -3170,6 +3172,18 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_subgroup_invocation:
       assert(ctx->compiler->info->props.has_getfiberid);
       dst[0] = ir3_GETFIBERID(b);
+      dst[0]->cat6.type = TYPE_U32;
+      __ssa_dst(dst[0]);
+      break;
+   case nir_intrinsic_load_core_id:
+   case nir_intrinsic_load_sm_id_nv:
+      dst[0] = ir3_GETSPID(b);
+      dst[0]->cat6.type = TYPE_U32;
+      __ssa_dst(dst[0]);
+      break;
+   case nir_intrinsic_load_warp_id_arm:
+   case nir_intrinsic_load_warp_id_nv:
+      dst[0] = ir3_GETWID(b);
       dst[0]->cat6.type = TYPE_U32;
       __ssa_dst(dst[0]);
       break;
@@ -6325,7 +6339,8 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
    collect_tex_prefetches(ctx, ir);
 
    if ((ctx->so->type == MESA_SHADER_FRAGMENT) &&
-       !ctx->s->info.fs.early_fragment_tests)
+       !ctx->s->info.fs.early_fragment_tests &&
+       !ctx->s->info.fs.early_and_late_fragment_tests)
       ctx->so->no_earlyz |= ctx->s->info.writes_memory;
 
    if ((ctx->so->type == MESA_SHADER_FRAGMENT) &&

@@ -853,8 +853,7 @@ emit_copy_query_pool_results(struct tu_cmd_buffer *cmdbuf,
                              struct tu_query_pool *pool,
                              uint32_t firstQuery,
                              uint32_t queryCount,
-                             struct tu_buffer *buffer,
-                             VkDeviceSize dstOffset,
+                             uint64_t dst_iova,
                              VkDeviceSize stride,
                              VkQueryResultFlags flags)
 {
@@ -877,7 +876,7 @@ emit_copy_query_pool_results(struct tu_cmd_buffer *cmdbuf,
    for (uint32_t i = 0; i < queryCount; i++) {
       uint32_t query = firstQuery + i;
       uint64_t available_iova = query_available_iova(pool, query);
-      uint64_t buffer_iova = vk_buffer_address(&buffer->vk, dstOffset) + i * stride;
+      uint64_t buffer_iova = dst_iova + i * stride;
       uint32_t result_count = get_result_count(pool);
       uint32_t statistics = pool->vk.pipeline_statistics;
 
@@ -977,7 +976,8 @@ tu_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
       return emit_copy_query_pool_results<CHIP>(cmdbuf, cs, pool, firstQuery,
-                                                queryCount, buffer, dstOffset,
+                                                queryCount,
+                                                vk_buffer_address(&buffer->vk, dstOffset),
                                                 stride, flags);
    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:
       UNREACHABLE("allowCommandBufferQueryCopies is false");
@@ -986,6 +986,44 @@ tu_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
    }
 }
 TU_GENX(tu_CmdCopyQueryPoolResults);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdCopyQueryPoolResultsToMemoryKHR(VkCommandBuffer commandBuffer,
+                                     VkQueryPool queryPool,
+                                     uint32_t firstQuery,
+                                     uint32_t queryCount,
+                                     const VkStridedDeviceAddressRangeKHR *pDstRange,
+                                     VkAddressCommandFlagsKHR dstFlags,
+                                     VkQueryResultFlags queryResultFlags)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmdbuf, commandBuffer);
+   VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
+   struct tu_cs *cs = &cmdbuf->cs;
+   assert(firstQuery + queryCount <= pool->size);
+
+   switch (pool->vk.query_type) {
+   case VK_QUERY_TYPE_OCCLUSION:
+   case VK_QUERY_TYPE_TIMESTAMP:
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
+      return emit_copy_query_pool_results<CHIP>(cmdbuf, cs, pool, firstQuery,
+                                                queryCount,
+                                                pDstRange->address,
+                                                pDstRange->stride,
+                                                queryResultFlags);
+   case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:
+      UNREACHABLE("allowCommandBufferQueryCopies is false");
+   default:
+      assert(!"Invalid query type");
+   }
+}
+TU_GENX(tu_CmdCopyQueryPoolResultsToMemoryKHR);
 
 template <chip CHIP, typename ResetIova>
 static void

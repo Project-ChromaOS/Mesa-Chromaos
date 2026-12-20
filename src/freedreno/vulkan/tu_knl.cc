@@ -320,6 +320,12 @@ VkResult
 tu_device_check_status(struct vk_device *vk_device)
 {
    struct tu_device *dev = container_of(vk_device, struct tu_device, vk);
+
+   if (dev->vk.enabled_features.shaderAbort && dev->global_bo_map &&
+       p_atomic_read(&dev->global_bo_map->shader_abort.offset) > sizeof(uint32_t)) {
+      return vk_device_set_lost(&dev->vk, "shader executed OpAbortKHR");
+   }
+
    return dev->instance->knl->device_check_status(dev);
 }
 

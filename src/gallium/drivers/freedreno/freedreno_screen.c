@@ -383,6 +383,7 @@ fd_init_compute_caps(struct fd_screen *screen)
    caps->max_global_size = os_get_gpu_heap_size(1.0f, NULL);
 
    caps->max_local_size = screen->info->cs_shared_mem_size;
+   caps->has_local_mem = is_ir3(screen);
 
    caps->max_mem_alloc_size = caps->max_global_size;
 

@@ -856,6 +856,7 @@ struct pipe_compute_caps {
    unsigned max_variable_threads_per_block;
    uint64_t max_mem_alloc_size;
    uint64_t max_global_size;
+   bool has_local_mem;
 };
 
 struct pipe_mesh_caps {

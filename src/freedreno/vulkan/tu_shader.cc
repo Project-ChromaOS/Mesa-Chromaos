@@ -9,6 +9,7 @@
 
 extern "C" {
 #include "nir/nir_lower_blend.h"
+#include "vk_nir_lower_descriptor_heaps.h"
 }
 #include "nir/nir_xfb_info.h"
 #include "spirv/nir_spirv.h"
@@ -29,6 +30,245 @@ extern "C" {
 #include "tu_rmv.h"
 #include "tu_sampler.h"
 #include "tu_subsampled_image.h"
+
+static bool
+tu_nir_is_fp8_alu(const nir_instr *instr, UNUSED const void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   switch (nir_instr_as_alu(instr)->op) {
+   case nir_op_e4m3fn2f:
+   case nir_op_e5m22f:
+   case nir_op_f2e4m3fn:
+   case nir_op_f2e4m3fn_sat:
+   case nir_op_f2e4m3fn_satfn:
+   case nir_op_f2e5m2:
+   case nir_op_f2e5m2_sat:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static nir_def *
+tu_nir_lower_fp8_alu(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
+
+   switch (alu->op) {
+   case nir_op_e4m3fn2f: {
+      nir_def *val = nir_u2u32(b, src);
+      nir_def *sign32 = nir_ishl_imm(b, nir_iand_imm(b, val, 0x80), 24);
+      nir_def *e = nir_ubitfield_extract_imm(b, val, 3, 4);
+      nir_def *m = nir_iand_imm(b, val, 0x7);
+
+      nir_def *is_nan = nir_iand(b, nir_ieq_imm(b, e, 0xf), nir_ieq_imm(b, m, 0x7));
+      nir_def *is_zero = nir_iand(b, nir_ieq_imm(b, e, 0), nir_ieq_imm(b, m, 0));
+      nir_def *is_denorm = nir_iand(b, nir_ieq_imm(b, e, 0), nir_ine_imm(b, m, 0));
+
+      nir_def *msb = nir_ufind_msb(b, m);
+      nir_def *shift = nir_isub_imm(b, 3, msb);
+      nir_def *denorm_exp = nir_ishl_imm(b, nir_isub_imm(b, 127 - 6, shift), 23);
+      nir_def *denorm_mant =
+         nir_ishl_imm(b, nir_iand_imm(b, nir_ishl(b, m, shift), 0x7), 20);
+      nir_def *denorm_res = nir_ior(b, sign32, nir_ior(b, denorm_exp, denorm_mant));
+
+      nir_def *norm_exp = nir_ishl_imm(b, nir_iadd_imm(b, e, 127 - 7), 23);
+      nir_def *norm_res =
+         nir_ior(b, sign32, nir_ior(b, norm_exp, nir_ishl_imm(b, m, 20)));
+
+      return nir_bcsel(b, is_nan, nir_imm_int(b, 0xffc00000),
+                       nir_bcsel(b, is_zero, sign32,
+                                 nir_bcsel(b, is_denorm, denorm_res, norm_res)));
+   }
+   case nir_op_e5m22f: {
+      nir_def *val = nir_u2u32(b, src);
+      nir_def *sign32 = nir_ishl_imm(b, nir_iand_imm(b, val, 0x80), 24);
+      nir_def *e = nir_ubitfield_extract_imm(b, val, 2, 5);
+      nir_def *m = nir_iand_imm(b, val, 0x3);
+
+      nir_def *is_nan = nir_iand(b, nir_ieq_imm(b, e, 0x1f), nir_ine_imm(b, m, 0));
+      nir_def *is_inf = nir_iand(b, nir_ieq_imm(b, e, 0x1f), nir_ieq_imm(b, m, 0));
+      nir_def *is_zero = nir_iand(b, nir_ieq_imm(b, e, 0), nir_ieq_imm(b, m, 0));
+      nir_def *is_denorm = nir_iand(b, nir_ieq_imm(b, e, 0), nir_ine_imm(b, m, 0));
+
+      nir_def *msb = nir_ufind_msb(b, m);
+      nir_def *shift = nir_isub_imm(b, 2, msb);
+      nir_def *denorm_exp = nir_ishl_imm(b, nir_isub_imm(b, 127 - 14, shift), 23);
+      nir_def *denorm_mant =
+         nir_ishl_imm(b, nir_iand_imm(b, nir_ishl(b, m, shift), 0x3), 21);
+      nir_def *denorm_res = nir_ior(b, sign32, nir_ior(b, denorm_exp, denorm_mant));
+
+      nir_def *norm_exp = nir_ishl_imm(b, nir_iadd_imm(b, e, 127 - 15), 23);
+      nir_def *norm_res =
+         nir_ior(b, sign32, nir_ior(b, norm_exp, nir_ishl_imm(b, m, 21)));
+
+      return nir_bcsel(b, is_nan, nir_imm_int(b, 0xffc00000),
+                       nir_bcsel(b, is_inf, nir_ior(b, sign32, nir_imm_int(b, 0x7f800000)),
+                                 nir_bcsel(b, is_zero, sign32,
+                                           nir_bcsel(b, is_denorm, denorm_res, norm_res))));
+   }
+   case nir_op_f2e4m3fn:
+   case nir_op_f2e4m3fn_sat:
+   case nir_op_f2e4m3fn_satfn: {
+      nir_def *sign8 = nir_iand_imm(b, nir_ushr_imm(b, src, 24), 0x80);
+      nir_def *abs_u = nir_iand_imm(b, src, 0x7fffffff);
+      nir_def *e = nir_iadd_imm(b, nir_ubitfield_extract_imm(b, src, 23, 8), -127 + 7);
+      nir_def *m = nir_iand_imm(b, src, 0x7fffff);
+
+      nir_def *is_denorm = nir_ile_imm(b, e, 0);
+      nir_def *offset = nir_umin(b,
+         nir_bcsel(b, is_denorm, nir_isub_imm(b, 1, e), nir_imm_int(b, 0)),
+         nir_imm_int(b, 5));
+      nir_def *denorm_round =
+         nir_ine_imm(b, nir_iand(b, m, nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), offset), -1)), 0);
+      nir_def *denorm_m = nir_ushr(b, nir_ior_imm(b, m, 0x800000), offset);
+
+      nir_def *m_cur = nir_bcsel(b, is_denorm, denorm_m, m);
+      nir_def *round_up = nir_ior(b,
+         nir_bcsel(b, is_denorm, denorm_round, nir_imm_false(b)),
+         nir_ine_imm(b, nir_iand_imm(b, m_cur, 0x17ffff), 0));
+      nir_def *do_inc = nir_iand(b, nir_ine_imm(b, nir_iand_imm(b, m_cur, 0x080000), 0), round_up);
+      nir_def *m_inc = nir_iadd_imm(b, m_cur, 0x100000);
+      nir_def *overflow_m = nir_ine_imm(b, nir_iand_imm(b, m_inc, 0x800000), 0);
+
+      nir_def *m_final = nir_bcsel(b, do_inc,
+                                   nir_bcsel(b, overflow_m, nir_imm_int(b, 0), m_inc),
+                                   m_cur);
+      nir_def *e_final = nir_bcsel(b, nir_iand(b, do_inc, overflow_m),
+                                   nir_iadd_imm(b, e, 1), e);
+
+      nir_def *finite_bits = nir_ior(b, sign8,
+         nir_ior(b, nir_bcsel(b, nir_igt_imm(b, e_final, 0),
+                              nir_ishl_imm(b, e_final, 3), nir_imm_int(b, 0)),
+                 nir_ushr_imm(b, m_final, 20)));
+      nir_def *finite_or_zero = nir_bcsel(b, nir_ilt_imm(b, e, -3), sign8, finite_bits);
+
+      nir_def *res32;
+      if (alu->op == nir_op_f2e4m3fn) {
+         res32 = nir_bcsel(b, nir_ugt_imm(b, abs_u, 0x43e80000),
+                           nir_imm_int(b, 0xff), finite_or_zero);
+      } else if (alu->op == nir_op_f2e4m3fn_sat) {
+         res32 = nir_bcsel(b, nir_ugt_imm(b, abs_u, 0x7f800000),
+                           nir_imm_int(b, 0xff),
+                           nir_bcsel(b, nir_ugt_imm(b, abs_u, 0x43e00000),
+                                     nir_ior_imm(b, sign8, 0x7e), finite_or_zero));
+      } else {
+         res32 = nir_bcsel(b, nir_ugt_imm(b, abs_u, 0x7f800000),
+                           nir_imm_int(b, 0xff),
+                           nir_bcsel(b, nir_ieq_imm(b, abs_u, 0x7f800000),
+                                     nir_ior_imm(b, sign8, 0x7f),
+                                     nir_bcsel(b, nir_ugt_imm(b, abs_u, 0x43e00000),
+                                               nir_ior_imm(b, sign8, 0x7e), finite_or_zero)));
+      }
+      return nir_u2u8(b, res32);
+   }
+   case nir_op_f2e5m2:
+   case nir_op_f2e5m2_sat: {
+      nir_def *sign8 = nir_iand_imm(b, nir_ushr_imm(b, src, 24), 0x80);
+      nir_def *abs_u = nir_iand_imm(b, src, 0x7fffffff);
+      nir_def *e = nir_iadd_imm(b, nir_ubitfield_extract_imm(b, src, 23, 8), -127 + 15);
+      nir_def *m = nir_iand_imm(b, src, 0x7fffff);
+
+      nir_def *is_denorm = nir_ile_imm(b, e, 0);
+      nir_def *offset = nir_umin(b,
+         nir_bcsel(b, is_denorm, nir_isub_imm(b, 1, e), nir_imm_int(b, 0)),
+         nir_imm_int(b, 4));
+      nir_def *denorm_round =
+         nir_ine_imm(b, nir_iand(b, m, nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), offset), -1)), 0);
+      nir_def *denorm_m = nir_ushr(b, nir_ior_imm(b, m, 0x800000), offset);
+
+      nir_def *m_cur = nir_bcsel(b, is_denorm, denorm_m, m);
+      nir_def *round_up = nir_ior(b,
+         nir_bcsel(b, is_denorm, denorm_round, nir_imm_false(b)),
+         nir_ine_imm(b, nir_iand_imm(b, m_cur, 0x2fffff), 0));
+      nir_def *do_inc = nir_iand(b, nir_ine_imm(b, nir_iand_imm(b, m_cur, 0x100000), 0), round_up);
+      nir_def *m_inc = nir_iadd_imm(b, m_cur, 0x200000);
+      nir_def *overflow_m = nir_ine_imm(b, nir_iand_imm(b, m_inc, 0x800000), 0);
+
+      nir_def *m_final = nir_bcsel(b, do_inc,
+                                   nir_bcsel(b, overflow_m, nir_imm_int(b, 0), m_inc),
+                                   m_cur);
+      nir_def *e_final = nir_bcsel(b, nir_iand(b, do_inc, overflow_m),
+                                   nir_iadd_imm(b, e, 1), e);
+
+      nir_def *finite_bits = nir_ior(b, sign8,
+         nir_ior(b, nir_bcsel(b, nir_igt_imm(b, e_final, 0),
+                              nir_ishl_imm(b, e_final, 2), nir_imm_int(b, 0)),
+                 nir_ushr_imm(b, m_final, 21)));
+      nir_def *finite_or_zero = nir_bcsel(b, nir_ilt_imm(b, e, -2), sign8, finite_bits);
+
+      nir_def *res32;
+      if (alu->op == nir_op_f2e5m2) {
+         res32 = nir_bcsel(b, nir_ugt_imm(b, abs_u, 0x7f800000),
+                           nir_imm_int(b, 0xfe),
+                           nir_bcsel(b, nir_uge_imm(b, abs_u, 0x47700000),
+                                     nir_ior_imm(b, sign8, 0x7c), finite_or_zero));
+      } else {
+         res32 = nir_bcsel(b, nir_ugt_imm(b, abs_u, 0x7f800000),
+                           nir_imm_int(b, 0xfe),
+                           nir_bcsel(b, nir_ugt_imm(b, abs_u, 0x47600000),
+                                     nir_ior_imm(b, sign8, 0x7b), finite_or_zero));
+      }
+      return nir_u2u8(b, res32);
+   }
+   default:
+      UNREACHABLE("unhandled fp8 op");
+   }
+}
+
+static bool
+tu_nir_lower_fp8(nir_shader *nir)
+{
+   return nir_shader_lower_instructions(nir, tu_nir_is_fp8_alu,
+                                        tu_nir_lower_fp8_alu, NULL);
+}
+
+static void
+tu_nir_handle_abort(nir_shader *nir, struct tu_device *dev)
+{
+   bool has_abort = false;
+   if (dev->vk.enabled_features.shaderAbort && dev->global_bo_map) {
+      uint64_t abort_iova = dev->global_bo->iova +
+         offsetof(struct tu6_global, shader_abort);
+      const nir_lower_abort_options abort_opts = {
+         .buffer_addr = abort_iova,
+         .max_buffer_size = sizeof(dev->global_bo_map->shader_abort),
+         .ptr_bit_size = 64,
+      };
+      NIR_PASS(has_abort, nir, nir_lower_abort, &abort_opts);
+   }
+
+   bool lowered_jump = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_jump)
+               continue;
+            nir_jump_instr *jump = nir_instr_as_jump(instr);
+            if (jump->type == nir_jump_abort) {
+               if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+                  b.cursor = nir_before_instr(instr);
+                  nir_terminate(&b);
+               }
+               jump->type = nir_jump_halt;
+               impl_progress = true;
+               lowered_jump = true;
+            }
+         }
+      }
+      if (impl_progress)
+         nir_progress(true, impl, nir_metadata_control_flow);
+   }
+
+   if (has_abort || lowered_jump) {
+      NIR_PASS(_, nir, nir_lower_halt_to_return);
+      NIR_PASS(_, nir, nir_lower_returns);
+   }
+}
 
 static void
 init_ir3_nir_options(struct ir3_shader_nir_options *options,
@@ -171,6 +411,230 @@ tu_destroy_softfloat(struct tu_device *dev)
       ralloc_free(dev->float64_shader);
 }
 
+static bool
+tu_nir_lower_ffma_instr(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_ffma || alu->def.bit_size == 64)
+      return false;
+
+   unsigned bit_size = alu->def.bit_size;
+   if (bit_size != 16 && bit_size != 32)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   unsigned ncomp = alu->def.num_components;
+
+   nir_def *a = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *bb = nir_ssa_for_alu_src(b, alu, 1);
+   nir_def *c = nir_ssa_for_alu_src(b, alu, 2);
+
+   nir_def *out[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < ncomp; i++) {
+      nir_def *ai = ncomp > 1 ? nir_channel(b, a, i) : a;
+      nir_def *bi = ncomp > 1 ? nir_channel(b, bb, i) : bb;
+      nir_def *ci = ncomp > 1 ? nir_channel(b, c, i) : c;
+
+      nir_def *a32 = bit_size == 16 ? nir_f2f32(b, ai) : ai;
+      nir_def *b32 = bit_size == 16 ? nir_f2f32(b, bi) : bi;
+      nir_def *c32 = bit_size == 16 ? nir_f2f32(b, ci) : ci;
+
+      nir_def *da = nir_f2f64(b, a32);
+      nir_def *db = nir_f2f64(b, b32);
+      nir_def *dc = nir_f2f64(b, c32);
+
+      uint32_t old_fp_math_ctrl = b->fp_math_ctrl;
+      b->fp_math_ctrl = nir_fp_no_fast_math;
+      nir_def *p = nir_fmul(b, da, db);
+      nir_def *s = nir_fadd(b, p, dc);
+      nir_def *pp = nir_fadd(b, s, nir_fneg(b, dc));
+      nir_def *zp = nir_fadd(b, s, nir_fneg(b, pp));
+      nir_def *dp = nir_fadd(b, p, nir_fneg(b, pp));
+      nir_def *dz = nir_fadd(b, dc, nir_fneg(b, zp));
+      nir_def *err = nir_fadd(b, dp, dz);
+      b->fp_math_ctrl = old_fp_math_ctrl;
+
+      nir_def *su = s;
+      nir_def *eu = err;
+      nir_def *exp_mask = nir_imm_int64(b, 0x7FF0000000000000ULL);
+      nir_def *is_fin = nir_ine(b, nir_iand(b, su, exp_mask), exp_mask);
+      nir_def *err_nz = nir_ine(b, nir_ishl_imm(b, eu, 1), nir_imm_int64(b, 0));
+      nir_def *su_even = nir_ieq(b, nir_iand_imm(b, su, 1), nir_imm_int64(b, 0));
+      nir_def *do_adj = nir_iand(b, is_fin, nir_iand(b, err_nz, su_even));
+
+      nir_def *same_sign =
+         nir_ieq(b, nir_iand(b, nir_ixor(b, su, eu), nir_imm_int64(b, 1ULL << 63)),
+                 nir_imm_int64(b, 0));
+      nir_def *su_adj =
+         nir_bcsel(b, same_sign,
+                   nir_iadd_imm(b, su, 1),
+                   nir_iadd_imm(b, su, -1));
+      nir_def *s_rto = nir_bcsel(b, do_adj, su_adj, su);
+      nir_def *res32 = nir_f2f32(b, s_rto);
+      out[i] = bit_size == 16 ? nir_f2f16(b, res32) : res32;
+   }
+
+   nir_def *res = ncomp > 1 ? nir_vec(b, out, ncomp) : out[0];
+   nir_def_replace(&alu->def, res);
+   return true;
+}
+
+static bool
+tu_nir_lower_ffma(nir_shader *nir)
+{
+   bool progress = nir_shader_alu_pass(nir, tu_nir_lower_ffma_instr,
+                                       nir_metadata_control_flow, NULL);
+   if (progress)
+      nir->info.bit_sizes_float |= 64;
+   return progress;
+}
+
+static bool
+tu_nir_lower_cube_amd_instr(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_cube_amd)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *v = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *x = nir_channel(b, v, 0);
+   nir_def *y = nir_channel(b, v, 1);
+   nir_def *z = nir_channel(b, v, 2);
+
+   nir_def *ax = nir_fabs(b, x);
+   nir_def *ay = nir_fabs(b, y);
+   nir_def *az = nir_fabs(b, z);
+
+   nir_def *z_major = nir_iand(b, nir_fge(b, az, ax), nir_fge(b, az, ay));
+   nir_def *y_major = nir_iand(b, nir_inot(b, z_major), nir_fge(b, ay, ax));
+
+   nir_def *z_pos = nir_fge(b, z, nir_imm_float(b, 0.0f));
+   nir_def *y_pos = nir_fge(b, y, nir_imm_float(b, 0.0f));
+   nir_def *x_pos = nir_fge(b, x, nir_imm_float(b, 0.0f));
+
+   nir_def *ma_x = nir_fmul_imm(b, ax, 2.0f);
+   nir_def *ma_y = nir_fmul_imm(b, ay, 2.0f);
+   nir_def *ma_z = nir_fmul_imm(b, az, 2.0f);
+   nir_def *ma = nir_bcsel(b, z_major, ma_z, nir_bcsel(b, y_major, ma_y, ma_x));
+
+   nir_def *id_z = nir_bcsel(b, z_pos, nir_imm_float(b, 4.0f), nir_imm_float(b, 5.0f));
+   nir_def *id_y = nir_bcsel(b, y_pos, nir_imm_float(b, 2.0f), nir_imm_float(b, 3.0f));
+   nir_def *id_x = nir_bcsel(b, x_pos, nir_imm_float(b, 0.0f), nir_imm_float(b, 1.0f));
+   nir_def *id = nir_bcsel(b, z_major, id_z, nir_bcsel(b, y_major, id_y, id_x));
+
+   nir_def *neg_x = nir_fneg(b, x);
+   nir_def *neg_y = nir_fneg(b, y);
+   nir_def *neg_z = nir_fneg(b, z);
+
+   nir_def *sc_z = nir_bcsel(b, z_pos, x, neg_x);
+   nir_def *sc_y = x;
+   nir_def *sc_x = nir_bcsel(b, x_pos, neg_z, z);
+   nir_def *sc = nir_bcsel(b, z_major, sc_z, nir_bcsel(b, y_major, sc_y, sc_x));
+
+   nir_def *tc_z = neg_y;
+   nir_def *tc_y = nir_bcsel(b, y_pos, z, neg_z);
+   nir_def *tc_x = neg_y;
+   nir_def *tc = nir_bcsel(b, z_major, tc_z, nir_bcsel(b, y_major, tc_y, tc_x));
+
+   nir_def *res = nir_vec4(b, tc, sc, ma, id);
+   nir_def_replace(&alu->def, res);
+   return true;
+}
+
+static bool
+tu_nir_lower_cube_amd(nir_shader *nir)
+{
+   return nir_shader_alu_pass(nir, tu_nir_lower_cube_amd_instr,
+                              nir_metadata_control_flow, NULL);
+}
+
+static bool
+tu_nir_lower_f16dot2_instr(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_f16dot2_fadd)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *a = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *bb = nir_ssa_for_alu_src(b, alu, 1);
+   nir_def *c = nir_ssa_for_alu_src(b, alu, 2);
+
+   if (alu->def.bit_size == 32) {
+      a = nir_f2f32(b, a);
+      bb = nir_f2f32(b, bb);
+   }
+   nir_def *t = nir_ffma_weak(b, nir_channel(b, a, 0), nir_channel(b, bb, 0), c);
+   nir_def *res = nir_ffma_weak(b, nir_channel(b, a, 1), nir_channel(b, bb, 1), t);
+   nir_def_replace(&alu->def, res);
+   return true;
+}
+
+static bool
+tu_nir_lower_f16dot2(nir_shader *nir)
+{
+   return nir_shader_alu_pass(nir, tu_nir_lower_f16dot2_instr,
+                              nir_metadata_control_flow, NULL);
+}
+
+static bool
+tu_nir_lower_amd_ballot_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_mbcnt_amd: {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *lt_mask = nir_load_subgroup_lt_mask(b, 1, 64);
+      nir_def *masked = nir_iand(b, intr->src[0].ssa, lt_mask);
+      nir_def *lo = nir_unpack_64_2x32_split_x(b, masked);
+      nir_def *hi = nir_unpack_64_2x32_split_y(b, masked);
+      nir_def *cnt = nir_iadd(b, nir_bit_count(b, lo), nir_bit_count(b, hi));
+      nir_def *res = nir_iadd(b, cnt, intr->src[1].ssa);
+      nir_def_replace(&intr->def, res);
+      return true;
+   }
+   case nir_intrinsic_write_invocation_amd: {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *inv = nir_load_subgroup_invocation(b);
+      nir_def *eq = nir_ieq(b, inv, intr->src[2].ssa);
+      nir_def *res = nir_bcsel(b, eq, intr->src[1].ssa, intr->src[0].ssa);
+      nir_def_replace(&intr->def, res);
+      return true;
+   }
+   case nir_intrinsic_quad_swizzle_amd: {
+      b->cursor = nir_before_instr(&intr->instr);
+      unsigned mask = nir_intrinsic_swizzle_mask(intr);
+      nir_def *inv = nir_load_subgroup_invocation(b);
+      nir_def *quad_base = nir_iand_imm(b, inv, ~3u);
+      nir_def *quad_lane = nir_iand_imm(b, inv, 3u);
+      nir_def *shift = nir_imul_imm(b, quad_lane, 2u);
+      nir_def *sel = nir_iand_imm(b, nir_ushr(b, nir_imm_int(b, mask), shift), 3u);
+      nir_def *target = nir_ior(b, quad_base, sel);
+      nir_def *res = nir_shuffle(b, intr->src[0].ssa, target);
+      nir_def_replace(&intr->def, res);
+      return true;
+   }
+   case nir_intrinsic_masked_swizzle_amd: {
+      b->cursor = nir_before_instr(&intr->instr);
+      unsigned mask = nir_intrinsic_swizzle_mask(intr);
+      uint32_t and_mask = (mask & 0x1fu) | ~0x1fu;
+      uint32_t or_mask = (mask >> 5) & 0x1fu;
+      uint32_t xor_mask = (mask >> 10) & 0x1fu;
+      nir_def *inv = nir_load_subgroup_invocation(b);
+      nir_def *target = nir_ixor(b, nir_ior_imm(b, nir_iand_imm(b, inv, and_mask), or_mask), nir_imm_int(b, xor_mask));
+      nir_def *res = nir_shuffle(b, intr->src[0].ssa, target);
+      nir_def_replace(&intr->def, res);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+tu_nir_lower_amd_ballot(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, tu_nir_lower_amd_ballot_instr,
+                                     nir_metadata_control_flow, NULL);
+}
+
 static void
 tu_nir_lower_softfloat32(struct tu_device *dev, nir_shader *nir)
 {
@@ -202,18 +666,33 @@ tu_spirv_to_nir(struct tu_device *dev,
                 VkPipelineCreateFlags2KHR pipeline_flags,
                 const VkPipelineShaderStageCreateInfo *stage_info,
                 const struct tu_shader_key *key,
-                mesa_shader_stage stage)
+                mesa_shader_stage stage,
+                struct tu_shader_info *info)
 {
    const nir_shader_compiler_options *nir_options =
       ir3_get_compiler_options(dev->compiler);
+   const struct vk_properties *props = &dev->physical_device->vk.properties;
+
+   struct spirv_to_nir_options spirv_options = tu_spirv_options;
+   spirv_options.sampler_descriptor_size = props->samplerDescriptorSize;
+   spirv_options.sampler_descriptor_alignment = props->samplerDescriptorAlignment;
+   spirv_options.image_descriptor_size = props->imageDescriptorSize;
+   spirv_options.image_descriptor_alignment = props->imageDescriptorAlignment;
+   spirv_options.buffer_descriptor_size = props->bufferDescriptorSize;
+   spirv_options.buffer_descriptor_alignment = props->bufferDescriptorAlignment;
+   spirv_options.amd_gcn_shader = dev->vk.enabled_extensions.AMD_gcn_shader;
+   spirv_options.amd_shader_ballot = dev->vk.enabled_extensions.AMD_shader_ballot;
+   spirv_options.amd_trinary_minmax = dev->vk.enabled_extensions.AMD_shader_trinary_minmax;
 
    nir_shader *nir;
    VkResult result =
       vk_pipeline_shader_stage_to_nir(&dev->vk, pipeline_flags, stage_info,
-                                      &tu_spirv_options, nir_options,
+                                      &spirv_options, nir_options,
                                       mem_ctx, &nir);
    if (result != VK_SUCCESS)
       return NULL;
+
+   tu_nir_handle_abort(nir, dev);
 
    if (stage == MESA_SHADER_FRAGMENT) {
       bool progress = false;
@@ -230,6 +709,33 @@ tu_spirv_to_nir(struct tu_device *dev,
     */
    nir->info.num_ubos = 0;
    nir->info.num_ssbos = 0;
+
+   if (pipeline_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT) {
+      info->uses_descriptor_heaps = true;
+      const VkShaderDescriptorSetAndBindingMappingInfoEXT *desc_map =
+         vk_find_struct_const(stage_info->pNext,
+                              SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT);
+      const vk_nir_lower_descriptor_heaps_options heap_options = {
+         .max_push_data_size = MAX_PUSH_CONSTANTS_SIZE,
+      };
+      struct vk_sampler_state_array embedded_arr = {};
+      bool heaps_progress = false;
+      NIR_PASS(heaps_progress, nir, vk_nir_lower_descriptor_heaps,
+               desc_map, &heap_options, &embedded_arr);
+      if (heaps_progress) {
+         NIR_PASS(_, nir, nir_remove_dead_variables,
+                  nir_var_uniform | nir_var_image, NULL);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+      if (embedded_arr.sampler_count > 0) {
+         info->embedded_sampler_count = embedded_arr.sampler_count;
+         info->embedded_samplers = ralloc_array(mem_ctx, struct vk_sampler_state,
+                                                embedded_arr.sampler_count);
+         memcpy(info->embedded_samplers, embedded_arr.samplers,
+                embedded_arr.sampler_count * sizeof(struct vk_sampler_state));
+      }
+      vk_sampler_state_array_finish(&embedded_arr);
+   }
 
    if (dev->physical_device->compiler_options.compute_round_robin) {
       nir->info.occupancy_bounded_workgroup_fairness = true;
@@ -271,6 +777,15 @@ tu_spirv_to_nir(struct tu_device *dev,
       NIR_PASS(_, nir, tu_nir_lower_ray_queries);
    }
 
+   if (nir->info.stage == MESA_SHADER_COMPUTE &&
+       nir->info.cs.has_cooperative_matrix) {
+      const unsigned subgroup_size =
+         dev->physical_device->info->threadsize_base *
+         (dev->physical_device->expose_double_threadsize ? 2 : 1);
+      NIR_PASS(_, nir, tu_nir_lower_cooperative_matrix, subgroup_size,
+               dev->compiler->nir_options.has_bffmad_mixed_ir3);
+   }
+
    NIR_PASS(_, nir, nir_lower_var_copies);
 
    NIR_PASS(_, nir, nir_lower_mediump_vars,
@@ -279,10 +794,28 @@ tu_spirv_to_nir(struct tu_device *dev,
    NIR_PASS(_, nir, nir_opt_combine_stores, nir_var_all);
 
    NIR_PASS(_, nir, nir_lower_system_values);
+   {
+      const uint32_t core_count = MAX2(dev->physical_device->info->num_ccu, 1u);
+      const uint32_t sg_size = dev->physical_device->info->threadsize_base *
+         (dev->physical_device->expose_double_threadsize ? 2 : 1);
+      const uint32_t warps_per_core = dev->physical_device->info->fibers_per_sp
+         ? MAX2(dev->physical_device->info->fibers_per_sp / sg_size, 1u)
+         : MAX2(dev->physical_device->info->max_waves, 1u);
+      NIR_PASS(_, nir, nir_inline_sysval, nir_intrinsic_load_core_count_arm, core_count);
+      NIR_PASS(_, nir, nir_inline_sysval, nir_intrinsic_load_core_max_id_arm, core_count - 1);
+      NIR_PASS(_, nir, nir_inline_sysval, nir_intrinsic_load_sm_count_nv, core_count);
+      NIR_PASS(_, nir, nir_inline_sysval, nir_intrinsic_load_warps_per_sm_nv, warps_per_core);
+      NIR_PASS(_, nir, nir_inline_sysval, nir_intrinsic_load_warp_max_id_arm, warps_per_core - 1);
+   }
    NIR_PASS(_, nir, nir_lower_is_helper_invocation);
 
    if (key->lower_view_index_to_device_index)
       NIR_PASS(_, nir, nir_lower_view_index_to_device_index);
+
+   NIR_PASS(_, nir, tu_nir_lower_cube_amd);
+   NIR_PASS(_, nir, tu_nir_lower_f16dot2);
+   NIR_PASS(_, nir, tu_nir_lower_amd_ballot);
+   NIR_PASS(_, nir, tu_nir_lower_fp8);
 
    struct ir3_optimize_options optimize_options = {};
    ir3_optimize_loop(dev->compiler, &optimize_options, nir);
@@ -296,6 +829,8 @@ tu_spirv_to_nir(struct tu_device *dev,
    if (nir_is_denorm_preserve(nir->info.float_controls_execution_mode, 32)) {
       tu_nir_lower_softfloat32(dev, nir);
    }
+
+   NIR_PASS(_, nir, tu_nir_lower_ffma);
 
    if (nir->info.bit_sizes_float & 64) {
       tu_nir_lower_softfloat64(dev, nir);
@@ -777,6 +1312,38 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
       lower_load_vulkan_descriptor(b, instr);
       return true;
 
+   case nir_intrinsic_load_heap_descriptor: {
+      nir_def *desc_idx = nir_ishr_imm(b, instr->src[0].ssa, 6);
+      nir_def *val = instr->def.num_components == 2 ?
+         nir_vec2(b, nir_imm_int(b, TU_HEAP_RESOURCE), desc_idx) :
+         nir_vec3(b, nir_imm_int(b, TU_HEAP_RESOURCE), desc_idx, nir_imm_int(b, 0));
+      nir_def_replace(&instr->def, val);
+      return true;
+   }
+
+   case nir_intrinsic_load_resource_heap_data: {
+      nir_def *set_base;
+      if (dev->compiler->info->props.load_shader_consts_via_preamble) {
+         set_base = ir3_load_driver_ubo(
+            b, 2, &shader->const_state.bindless_base_addrs_ubo, TU_HEAP_RESOURCE * 2);
+      } else {
+         const unsigned dword_base =
+            shader->const_state.bindless_base_const_offset_vec4 * 4 +
+            TU_HEAP_RESOURCE * 2;
+         set_base = nir_load_const_ir3(b, 2, 32, nir_imm_int(b, 0),
+                                       .base = dword_base);
+      }
+      nir_def *val = nir_load_global_offset(
+         b, instr->def.num_components, instr->def.bit_size,
+         nir_pack_64_2x32(b, set_base), instr->src[0].ssa,
+         .access = static_cast<enum gl_access_qualifier>(
+            ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE),
+         .align_mul = nir_intrinsic_align_mul(instr),
+         .align_offset = nir_intrinsic_align_offset(instr));
+      nir_def_replace(&instr->def, val);
+      return true;
+   }
+
    case nir_intrinsic_vulkan_resource_index:
       lower_vulkan_resource_index(dev, b, instr, shader, layout);
       return true;
@@ -802,6 +1369,25 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
    case nir_intrinsic_image_deref_samples:
       lower_image_deref(dev, b, instr, shader, layout);
       return true;
+
+   case nir_intrinsic_image_heap_load:
+   case nir_intrinsic_image_heap_sparse_load:
+   case nir_intrinsic_image_heap_store:
+   case nir_intrinsic_image_heap_atomic:
+   case nir_intrinsic_image_heap_atomic_swap:
+   case nir_intrinsic_image_heap_size:
+   case nir_intrinsic_image_heap_samples: {
+      nir_def *bindless =
+         bindless_resource_ir3(b, TU_HEAP_RESOURCE,
+                               nir_ishr_imm(b, instr->src[0].ssa, 6), false);
+      nir_rewrite_image_intrinsic(instr, bindless,
+                                  nir_image_intrinsic_type_bindless);
+      if (dev->physical_device->compiler_options.enable_texel_buffer_emulation &&
+          nir_intrinsic_image_dim(instr) == GLSL_SAMPLER_DIM_BUF) {
+         lower_texel_buffers_to_image(b, instr, bindless, dev, shader);
+      }
+      return true;
+   }
 
    case nir_intrinsic_load_frag_size_ir3:
    case nir_intrinsic_load_frag_offset_ir3:
@@ -986,7 +1572,8 @@ lower_tex_immutable(struct tu_device *dev,
                     nir_tex_instr *tex)
 {
    int deref_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
-   assert(deref_src_idx >= 0);
+   if (deref_src_idx < 0)
+      return;
    nir_deref_instr *deref = nir_src_as_deref(tex->src[deref_src_idx].src);
 
    nir_variable *var = nir_deref_instr_get_variable(deref);
@@ -1064,6 +1651,28 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex, struct tu_device *dev,
                                          &descriptor_valid);
       nir_src_rewrite(&tex->src[sampler_src_idx].src, bindless);
       tex->src[sampler_src_idx].src_type = ref ? nir_tex_src_sampler_2_handle : nir_tex_src_sampler_handle;
+   } else {
+      int samp_heap_idx = nir_tex_instr_src_index(tex, ref ? nir_tex_src_sampler_2_heap_offset : nir_tex_src_sampler_heap_offset);
+      if (samp_heap_idx >= 0) {
+         nir_def *bindless = bindless_resource_ir3(
+            b, TU_HEAP_SAMPLER, nir_ishr_imm(b, tex->src[samp_heap_idx].src.ssa, 4), false);
+         nir_src_rewrite(&tex->src[samp_heap_idx].src, bindless);
+         tex->src[samp_heap_idx].src_type = ref ? nir_tex_src_sampler_2_handle : nir_tex_src_sampler_handle;
+         descriptor_valid = false;
+      } else if ((!ref && tex->embedded_sampler) || (ref && tex->embedded_sampler_2)) {
+         unsigned embedded_set = (b->shader->info.stage == MESA_SHADER_COMPUTE) ?
+            TU_HEAP_EMBEDDED_BASE : (TU_HEAP_EMBEDDED_BASE + b->shader->info.stage);
+         uint32_t samp_idx = ref ? tex->sampler_2_index : tex->sampler_index;
+         nir_def *bindless = bindless_resource_ir3(
+            b, embedded_set, nir_imm_int(b, samp_idx), true);
+         nir_tex_instr_add_src(
+            tex, ref ? nir_tex_src_sampler_2_handle : nir_tex_src_sampler_handle,
+            bindless);
+         if (ref)
+            tex->embedded_sampler_2 = false;
+         else
+            tex->embedded_sampler = false;
+      }
    }
 
    int tex_src_idx = nir_tex_instr_src_index(tex, ref ? nir_tex_src_texture_2_deref : nir_tex_src_texture_deref);
@@ -1079,6 +1688,16 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex, struct tu_device *dev,
       /* for the input attachment case: */
       if (!nir_def_is_intrinsic(bindless))
          tex->src[tex_src_idx].src_type = nir_tex_src_texture_offset;
+   } else {
+      int tex_heap_idx = nir_tex_instr_src_index(tex, ref ? nir_tex_src_texture_2_heap_offset : nir_tex_src_texture_heap_offset);
+      if (tex_heap_idx >= 0) {
+         nir_def *bindless = bindless_resource_ir3(
+            b, TU_HEAP_RESOURCE, nir_ishr_imm(b, tex->src[tex_heap_idx].src.ssa, 6), false);
+         nir_src_rewrite(&tex->src[tex_heap_idx].src, bindless);
+         tex->src[tex_heap_idx].src_type = ref ? nir_tex_src_texture_2_handle : nir_tex_src_texture_handle;
+         tex_src_idx = tex_heap_idx;
+         descriptor_valid = false;
+      }
    }
 
    if (dev->physical_device->compiler_options.enable_texel_buffer_emulation &&
@@ -1134,25 +1753,30 @@ lower_input_attachment(nir_builder *b, nir_tex_instr *tex,
    unsigned offset_range = 1;
    int offset_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
    int handle_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   int heap_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_heap_offset);
    nir_def *offset = NULL;
    if (offset_idx >= 0) {
       offset = tex->src[offset_idx].src.ssa;
       offset_range = tex->texture_array_size;
       if (offset_range == 0) {
-         /* If the array size is unspecified, it comes from the pipeline
-          * layout.
-          */
-         nir_deref_instr *deref =
-            nir_src_as_deref(tex->src[handle_idx].src);
-         nir_variable *var = nir_deref_instr_get_variable(deref);
+         if (handle_idx >= 0) {
+            /* If the array size is unspecified, it comes from the pipeline
+             * layout.
+             */
+            nir_deref_instr *deref =
+               nir_src_as_deref(tex->src[handle_idx].src);
+            nir_variable *var = nir_deref_instr_get_variable(deref);
 
-         unsigned set = var->data.descriptor_set;
-         unsigned binding = var->data.binding;
-         const struct tu_descriptor_set_layout *set_layout =
-            layout->set[set].layout;
-         const struct tu_descriptor_set_binding_layout *bind_layout =
-            &set_layout->binding[binding];
-         offset_range = bind_layout->array_size;
+            unsigned set = var->data.descriptor_set;
+            unsigned binding = var->data.binding;
+            const struct tu_descriptor_set_layout *set_layout =
+               layout->set[set].layout;
+            const struct tu_descriptor_set_binding_layout *bind_layout =
+               &set_layout->binding[binding];
+            offset_range = bind_layout->array_size;
+         } else {
+            offset_range = 1;
+         }
       }
    }
 
@@ -1171,7 +1795,10 @@ lower_input_attachment(nir_builder *b, nir_tex_instr *tex,
    else
       nir_tex_instr_add_src(tex, nir_tex_src_texture_offset, handle);
 
-   nir_tex_instr_remove_src(tex, handle_idx);
+   if (handle_idx >= 0)
+      nir_tex_instr_remove_src(tex, handle_idx);
+   else if (heap_idx >= 0)
+      nir_tex_instr_remove_src(tex, heap_idx);
    tex->texture_index = 0;
 
    return true;
@@ -1661,15 +2288,40 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
 
    ir3_const_alloc(const_allocs, IR3_CONST_ALLOC_INLINE_UNIFORM_ADDRS, ldgk_consts, 1);
 
+   bool needs_heap_base_addr = false;
+   if (const_state->uses_descriptor_heaps) {
+      nir_foreach_function_impl(impl, shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic ==
+                      nir_intrinsic_load_resource_heap_data) {
+                  needs_heap_base_addr = true;
+                  break;
+               }
+            }
+            if (needs_heap_base_addr)
+               break;
+         }
+         if (needs_heap_base_addr)
+            break;
+      }
+   }
+
    if (dev->physical_device->compiler_options.enable_ssbo_emulation ||
        (dev->physical_device->compiler_options.enable_texel_buffer_emulation &&
-        !dev->compiler->info->props.has_resbase)) {
-      const_state->num_bindless_base_addresses = layout->num_sets;
+        !dev->compiler->info->props.has_resbase) ||
+       needs_heap_base_addr) {
+      if (const_state->uses_descriptor_heaps) {
+         const_state->num_bindless_base_addresses = 1;
+      } else {
+         const_state->num_bindless_base_addresses = layout->num_sets;
 
-      if (dev->physical_device->reserved_set_idx >= 0) {
-         const_state->num_bindless_base_addresses =
-            MAX2(layout->num_sets,
-                 static_cast<unsigned>(dev->physical_device->reserved_set_idx) + 1);
+         if (dev->physical_device->reserved_set_idx >= 0) {
+            const_state->num_bindless_base_addresses =
+               MAX2(layout->num_sets,
+                    static_cast<unsigned>(dev->physical_device->reserved_set_idx) + 1);
+         }
       }
 
       if (!dev->compiler->info->props.load_shader_consts_via_preamble) {
@@ -3247,6 +3899,10 @@ tu_upload_shader(struct tu_device *dev,
    const unsigned xs_size = 128;
    const unsigned vpc_size = 64 + (v->stream_output.num_outputs != 0 ? 256 : 0);
 
+   if (shader->embedded_sampler_count > 0) {
+      size += shader->embedded_sampler_count * A6XX_TEX_SAMP_DWORDS + A6XX_TEX_SAMP_DWORDS;
+   }
+
    for (auto& variant : {v, binning, safe_const, safe_const_binning}) {
       if (variant) {
          size += xs_size + tu_xs_get_additional_cs_size_dwords(variant);
@@ -3308,6 +3964,16 @@ tu_upload_shader(struct tu_device *dev,
 
    TU_RMV(cmd_buffer_suballoc_bo_create, dev, &shader->bo);
    tu_cs_init_suballoc(&shader->cs, dev, &shader->bo);
+
+   if (shader->embedded_sampler_count > 0) {
+      struct tu_cs_memory embedded_mem;
+      if (tu_cs_alloc(&shader->cs, shader->embedded_sampler_count,
+                      A6XX_TEX_SAMP_DWORDS, &embedded_mem) == VK_SUCCESS) {
+         memcpy(embedded_mem.map, shader->embedded_samplers,
+                shader->embedded_sampler_count * sizeof(*shader->embedded_samplers));
+         shader->embedded_samplers_iova = embedded_mem.iova;
+      }
+   }
 
    uint64_t iova = tu_upload_variant(&shader->cs, v);
    uint64_t binning_iova = tu_upload_variant(&shader->cs, binning);
@@ -3427,6 +4093,7 @@ tu_shader_init(struct tu_device *dev, const void *key_data, size_t key_size)
                                  &tu_shader_ops, obj_key_data, key_size);
 
    shader->const_state.fdm_ubo.idx = -1;
+   shader->const_state.discard_rects_ubo.idx = -1;
    shader->const_state.dynamic_offsets_ubo.idx = -1;
    shader->const_state.dynamic_offset_loc = UINT32_MAX;
    shader->const_state.inline_uniforms_ubo.idx = -1;
@@ -3447,6 +4114,18 @@ tu_shader_cache_process_blob(IO &io, struct tu_shader *shader)
    io.u32(shader->view_mask);
    io.u8(shader->active_desc_sets);
    io.boolean(shader->per_layer_viewport);
+
+   io.u32(shader->embedded_sampler_count);
+   if (shader->embedded_sampler_count > 0) {
+      if constexpr (!IO::is_write()) {
+         shader->embedded_samplers =
+            static_cast<uint32_t (*)[A6XX_TEX_SAMP_DWORDS]>(
+               calloc(shader->embedded_sampler_count,
+                      sizeof(*shader->embedded_samplers)));
+      }
+      io.bytes(shader->embedded_samplers,
+               shader->embedded_sampler_count * sizeof(*shader->embedded_samplers));
+   }
 
    io.variant(shader->variant);
 
@@ -3506,6 +4185,26 @@ tu_shader_deserialize(struct vk_pipeline_cache *cache,
    return &shader->base;
 }
 
+static bool
+lower_embedded_ycbcr_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
+{
+   const struct tu_shader_info *info =
+      static_cast<const struct tu_shader_info *>(cb_data);
+   if (!tex->embedded_sampler ||
+       tex->op == nir_texop_txs ||
+       tex->op == nir_texop_query_levels ||
+       tex->op == nir_texop_lod)
+      return false;
+
+   assert(tex->sampler_index < info->embedded_sampler_count);
+   const struct vk_sampler_state *samp = &info->embedded_samplers[tex->sampler_index];
+   if (!samp->has_ycbcr_conversion)
+      return false;
+
+   lower_tex_ycbcr(&samp->ycbcr_conversion, b, tex);
+   return true;
+}
+
 void
 tu_lower_nir(struct tu_device *dev,
              nir_shader *nir,
@@ -3513,6 +4212,11 @@ tu_lower_nir(struct tu_device *dev,
              const struct ir3_shader_key *ir3_key,
              struct tu_shader_info *info)
 {
+   if (info->embedded_sampler_count > 0) {
+      NIR_PASS(_, nir, nir_shader_tex_pass, lower_embedded_ycbcr_tex,
+               nir_metadata_control_flow, info);
+   }
+
    const nir_opt_access_options access_options = {
       .is_vulkan = true,
    };
@@ -3571,6 +4275,7 @@ tu_lower_nir(struct tu_device *dev,
     * dEQP-VK.memory_model.message_passing.ext.u32.coherent.fence_atomic.atomicwrite.device.payload_local.image.guard_local.buffer.vert
     */
 
+   NIR_PASS(_, nir, nir_lower_disordered_control_barriers);
    NIR_PASS(_, nir, nir_opt_acquire_release_barriers, SCOPE_QUEUE_FAMILY);
 
    /* This needs to happen before multiview lowering which rewrites store
@@ -3685,6 +4390,227 @@ tu_lower_nir(struct tu_device *dev,
 
    if (key->emulate_alpha_to_coverage)
       lower_alpha_to_coverage(nir);
+}
+
+static bool
+tu_nir_lower_discard_rectangles(nir_shader *nir,
+                                struct tu_device *dev,
+                                struct tu_shader *shader,
+                                const struct tu_shader_key *key)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT || !key->has_discard_rectangles)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_create(impl);
+   b.cursor = nir_before_impl(impl);
+
+   nir_def *hdr =
+      ir3_load_driver_ubo(&b, 4, &shader->const_state.discard_rects_ubo, 0);
+   nir_def *enable = nir_i2b(&b, nir_channel(&b, hdr, 0));
+   nir_def *exclusive = nir_i2b(&b, nir_channel(&b, hdr, 1));
+   nir_def *count = nir_channel(&b, hdr, 2);
+
+   nir_def *frag_coord = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+   nir_def *px = nir_f2i32(&b, nir_ffloor(&b, frag_coord));
+   nir_def *px_x = nir_channel(&b, px, 0);
+   nir_def *px_y = nir_channel(&b, px, 1);
+
+   nir_def *any_match = nir_imm_false(&b);
+   for (unsigned i = 0; i < MESA_VK_MAX_DISCARD_RECTANGLES; i++) {
+      nir_def *rect =
+         ir3_load_driver_ubo(&b, 4, &shader->const_state.discard_rects_ubo,
+                             4 + i * 4);
+      nir_def *x0 = nir_channel(&b, rect, 0);
+      nir_def *y0 = nir_channel(&b, rect, 1);
+      nir_def *x1 = nir_channel(&b, rect, 2);
+      nir_def *y1 = nir_channel(&b, rect, 3);
+
+      nir_def *in_x = nir_iand(&b, nir_ige(&b, px_x, x0), nir_ilt(&b, px_x, x1));
+      nir_def *in_y = nir_iand(&b, nir_ige(&b, px_y, y0), nir_ilt(&b, px_y, y1));
+      nir_def *in_rect = nir_iand(&b, in_x, in_y);
+      nir_def *valid = nir_ult(&b, nir_imm_int(&b, i), count);
+      any_match = nir_ior(&b, any_match, nir_iand(&b, valid, in_rect));
+   }
+
+   /* Exclusive: discard if inside any rect. Inclusive: discard if not inside any rect. */
+   nir_def *should_discard = nir_iand(&b, enable, nir_ieq(&b, any_match, exclusive));
+   nir_demote_if(&b, should_discard);
+
+   nir->info.fs.uses_discard = true;
+
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
+struct tu_tile_image_info {
+   bool used;
+   bool coherent;
+   uint32_t color_mask;
+   bool dynamic_color;
+   bool uses_depth;
+   bool uses_stencil;
+};
+
+static bool
+tu_nir_lower_tile_image(nir_shader *nir,
+                        struct tu_device *dev,
+                        struct tu_shader *shader,
+                        const struct tu_shader_key *key,
+                        struct tu_tile_image_info *info)
+{
+   *info = {};
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool has_tile_image = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_tile_image) {
+            has_tile_image = true;
+            break;
+         }
+      }
+      if (has_tile_image)
+         break;
+   }
+   if (!has_tile_image)
+      return false;
+
+   nir_builder b = nir_builder_create(impl);
+   bool has_hw_multiview = dev->physical_device->info->props.has_hw_multiview;
+   unsigned layer_driver_loc = UINT_MAX;
+
+   if (key->multiview_mask) {
+      gl_varying_slot slot =
+         has_hw_multiview ? VARYING_SLOT_VIEW_INDEX : VARYING_SLOT_LAYER;
+      nir_variable *layer_var =
+         nir_find_variable_with_location(nir, nir_var_shader_in, slot);
+      if (!layer_var) {
+         layer_var = nir_variable_create(nir, nir_var_shader_in,
+                                         glsl_int_type(), NULL);
+         layer_var->data.location = slot;
+         layer_var->data.interpolation = INTERP_MODE_FLAT;
+         layer_var->data.driver_location = nir->num_inputs++;
+      }
+      layer_driver_loc = layer_var->data.driver_location;
+   }
+
+   bool is_msaa = key->advanced_blend_samples > 1;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_tile_image)
+            continue;
+
+         nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+         b.cursor = nir_before_instr(instr);
+
+         nir_def *frag = nir_load_frag_coord_unscaled_ir3(&b);
+         nir_def *xy = nir_f2i32(&b, nir_trim_vector(&b, frag, 2));
+         nir_def *layer;
+         if (key->multiview_mask) {
+            gl_varying_slot slot =
+               has_hw_multiview ? VARYING_SLOT_VIEW_INDEX : VARYING_SLOT_LAYER;
+            nir_io_semantics layer_sem = {};
+            layer_sem.location = slot;
+            layer_sem.num_slots = 1;
+            layer = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                   .base = layer_driver_loc,
+                                   .io_semantics = layer_sem);
+         } else {
+            layer = nir_imm_int(&b, 0);
+         }
+
+         nir_def *coord = nir_vec3(&b, nir_channel(&b, xy, 0),
+                                   nir_channel(&b, xy, 1), layer);
+
+         nir_alu_type dtype = nir_intrinsic_dest_type(intr);
+         nir_alu_type base_type = nir_alu_type_get_base_type(dtype);
+
+         if (nir_intrinsic_access(intr) & ACCESS_COHERENT)
+            info->coherent = true;
+
+         nir_def *tex_offset;
+         if (sem.location == FRAG_RESULT_DEPTH) {
+            tex_offset = nir_imm_int(&b, 0);
+            info->uses_depth = true;
+         } else if (sem.location == FRAG_RESULT_STENCIL) {
+            tex_offset = nir_imm_int(&b, 1);
+            info->uses_stencil = true;
+         } else {
+            assert(sem.location >= FRAG_RESULT_DATA0);
+            unsigned rt = sem.location - FRAG_RESULT_DATA0;
+            tex_offset = nir_iadd_imm(&b, intr->src[0].ssa, TU_FB_READ_TEX_BASE + rt);
+            if (nir_src_is_const(intr->src[0])) {
+               unsigned slot = rt + nir_src_as_uint(intr->src[0]);
+               if (slot < MAX_RTS)
+                  info->color_mask |= 1u << slot;
+            } else {
+               info->dynamic_color = true;
+               unsigned slots = MAX2(sem.num_slots, 1);
+               for (unsigned s = 0; s < slots && rt + s < MAX_RTS; s++)
+                  info->color_mask |= 1u << (rt + s);
+            }
+         }
+
+         nir_tex_instr *tex = nir_tex_instr_create(nir, 3);
+         tex->op = is_msaa ? nir_texop_txf_ms : nir_texop_txf;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->is_array = true;
+         tex->coord_components = 3;
+         if (sem.location == FRAG_RESULT_DEPTH)
+            tex->dest_type = nir_type_float32;
+         else if (sem.location == FRAG_RESULT_STENCIL)
+            tex->dest_type = nir_type_uint32;
+         else
+            tex->dest_type = static_cast<nir_alu_type>(base_type | 32);
+         tex->texture_index = 0;
+
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+         if (is_msaa) {
+            tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_ms_index,
+                                              intr->src[1].ssa);
+         } else {
+            tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod,
+                                              nir_imm_int(&b, 0));
+         }
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, tex_offset);
+
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+
+         unsigned comp = nir_intrinsic_component(intr);
+         nir_def *val = &tex->def;
+         if (comp != 0 || intr->def.num_components < 4) {
+            unsigned mask = BITFIELD_MASK(intr->def.num_components) << comp;
+            val = nir_channels(&b, val, mask);
+         }
+         if (intr->def.bit_size == 16) {
+            if (base_type == nir_type_float)
+               val = nir_f2f16(&b, val);
+            else if (base_type == nir_type_int)
+               val = nir_i2i16(&b, val);
+            else
+               val = nir_u2u16(&b, val);
+         }
+         nir_def_replace(&intr->def, val);
+      }
+   }
+
+   info->used = true;
+   if (info->uses_depth || info->uses_stencil) {
+      shader->fs.reads_input_attachments = true;
+      if (key->dynamic_renderpass)
+         shader->fs.dynamic_input_attachments_used |= 1u;
+   }
+
+   nir_progress(true, impl, nir_metadata_none);
+   return true;
 }
 
 static bool
@@ -3886,6 +4812,28 @@ tu_shader_create(struct tu_device *dev,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    shader->per_layer_viewport = info->per_layer_viewport;
+   shader->const_state.uses_descriptor_heaps = info->uses_descriptor_heaps;
+
+   if (info->embedded_sampler_count > 0) {
+      shader->embedded_sampler_count = info->embedded_sampler_count;
+      shader->embedded_samplers =
+         static_cast<uint32_t (*)[A6XX_TEX_SAMP_DWORDS]>(
+            calloc(info->embedded_sampler_count,
+                   sizeof(*shader->embedded_samplers)));
+      if (!shader->embedded_samplers) {
+         vk_free(&dev->vk.alloc, shader);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+      for (uint32_t i = 0; i < info->embedded_sampler_count; i++) {
+         const struct vk_sampler_state *samp = &info->embedded_samplers[i];
+         uint32_t border_idx =
+            (vk_border_color_is_custom(samp->border_color) &&
+             samp->border_color_index != MESA_VK_MAX_CUSTOM_BORDER_COLOR) ?
+            samp->border_color_index : 0;
+         tu_sampler_descriptor_init(dev, samp, border_idx,
+                                    shader->embedded_samplers[i]);
+      }
+   }
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        key->fdm_per_layer) {
@@ -3910,7 +4858,10 @@ tu_shader_create(struct tu_device *dev,
             key->read_only_input_attachments, key->dynamic_renderpass,
             &const_allocs);
 
+   NIR_PASS(_, nir, tu_nir_lower_discard_rectangles, dev, shader, key);
    bool uses_adv_blend = tu_nir_lower_advanced_blend(nir, dev, shader, key);
+   struct tu_tile_image_info tile_info = {};
+   tu_nir_lower_tile_image(nir, dev, shader, key, &tile_info);
 
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    if (uses_adv_blend) {
@@ -3919,6 +4870,21 @@ tu_shader_create(struct tu_device *dev,
       for (unsigned i = 0; i < MAX_RTS; i++) {
          if (key->advanced_blend_mask & (1u << i))
             BITSET_SET(nir->info.textures_used, TU_FB_READ_TEX_BASE + i);
+      }
+   }
+   if (tile_info.used) {
+      if (tile_info.uses_depth)
+         BITSET_SET(nir->info.textures_used, 0);
+      if (tile_info.uses_stencil)
+         BITSET_SET(nir->info.textures_used, 1);
+      if (tile_info.coherent)
+         nir->info.fs.fbfetch_coherent = true;
+      if (tile_info.color_mask || tile_info.dynamic_color) {
+         nir->info.fs.uses_fbfetch_output = true;
+         for (unsigned i = 0; i < MAX_RTS; i++) {
+            if (tile_info.color_mask & (1u << i))
+               BITSET_SET(nir->info.textures_used, TU_FB_READ_TEX_BASE + i);
+         }
       }
    }
 
@@ -4018,7 +4984,8 @@ tu_shader_create(struct tu_device *dev,
       shader->fs.sample_shading = fs->sample_shading;
       shader->fs.has_fdm = key->fragment_density_map;
       shader->fs.uses_fbfetch_output = fs->fs.uses_fbfetch_output;
-      if (fs->fs.uses_fbfetch_output)
+      shader->fs.fbfetch_coherent = fs->fs.fbfetch_coherent;
+      if (fs->fs.uses_fbfetch_output || fs->fs.fbfetch_coherent)
          shader->fs.reads_input_attachments = true;
       if (fs->has_kill || fs->writes_smask)
          shader->fs.lrz.status |= TU_LRZ_FORCE_DISABLE_WRITE;
@@ -4033,6 +5000,7 @@ tu_shader_create(struct tu_device *dev,
       if (key->fragment_density_map && dev->physical_device->info->chip < 7)
          shader->fs.lrz.status = TU_LRZ_FORCE_DISABLE_LRZ;
       if (!fs->fs.early_fragment_tests &&
+          !fs->fs.early_and_late_fragment_tests &&
           (fs->no_earlyz || fs->writes_stencilref)) {
          shader->fs.lrz.force_late_z = true;
       }
@@ -4138,7 +5106,8 @@ tu_compile_shaders(struct tu_device *device,
       int64_t stage_start = os_time_get_nano();
 
       nir[stage] = tu_spirv_to_nir(device, mem_ctx, pipeline_flags,
-                                   stage_info, &keys[stage], stage);
+                                   stage_info, &keys[stage], stage,
+                                   &info[stage]);
       if (!nir[stage]) {
          result = VK_ERROR_OUT_OF_HOST_MEMORY;
          goto fail;
@@ -4473,6 +5442,8 @@ tu_shader_destroy(struct tu_device *dev,
 
    if (shader->pvtmem_bo)
       tu_bo_finish(dev, shader->pvtmem_bo);
+
+   free(shader->embedded_samplers);
 
    if (shader->variant)
       ralloc_free(const_cast<struct ir3_shader_variant *>(shader->variant));

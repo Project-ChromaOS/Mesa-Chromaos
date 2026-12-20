@@ -22,3 +22,6 @@ bool rusticl_lower_intrinsics(nir_shader *nir, struct rusticl_lower_state *state
 bool rusticl_lower_inputs(nir_shader *nir);
 bool rusticl_insert_libclc_config(nir_shader *nir);
 bool rusticl_fix_libclc(nir_shader *nir);
+nir_shader *rusticl_create_softfp64(const nir_shader_compiler_options *options, uint32_t address_bits);
+bool rusticl_uses_float64(nir_shader *nir);
+bool rusticl_lower_doubles(nir_shader *nir, const nir_shader *softfp64);

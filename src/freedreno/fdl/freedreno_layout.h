@@ -376,6 +376,8 @@ struct fdl_view_args {
    uint32_t level_count;
    uint32_t base_array_layer;
    uint32_t layer_count;
+   uint32_t storage_z_slice_offset;
+   uint32_t storage_z_slice_count;
    float min_lod_clamp;
    unsigned char swiz[4];
    enum pipe_format format;

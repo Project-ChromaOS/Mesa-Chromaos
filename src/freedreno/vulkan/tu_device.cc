@@ -27,6 +27,7 @@
 #include "util/driconf.h"
 #include "util/hex.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
 #include "util/u_process.h"
@@ -48,6 +49,7 @@
 #include "tu_image.h"
 #include "tu_pass.h"
 #include "tu_query_pool.h"
+#include "tu_subsampled_image.h"
 #include "tu_queue.h"
 #include "tu_rmv.h"
 #include "tu_tracepoints.h"
@@ -220,6 +222,12 @@ get_device_extensions(const struct tu_physical_device *device,
       device->info->props.has_ray_intersection &&
       (!device->info->props.has_sw_fuse || device->has_raytracing);
    bool has_calibrated_timestamps = device->info->props.has_persistent_counter && device->has_gpu_timestamp;
+   bool has_coopmat =
+      !device->info->props.supports_double_threadsize &&
+      tu_subgroup_size(device) == 64 &&
+      device->info->chip >= 6 && device->info->props.has_getfiberid &&
+      device->info->props.storage_16bit &&
+      device->info->props.storage_8bit;
 
    *ext = (struct vk_device_extension_table) { .table = {
       .KHR_8bit_storage = device->info->props.storage_8bit,
@@ -229,6 +237,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_buffer_device_address = true,
       .KHR_calibrated_timestamps = has_calibrated_timestamps,
       .KHR_compute_shader_derivatives = true,
+      .KHR_cooperative_matrix = has_coopmat,
       .KHR_copy_commands2 = true,
       .KHR_copy_memory_indirect = true,
       .KHR_create_renderpass2 = true,
@@ -237,11 +246,14 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_depth_clamp_zero_one = true,
       .KHR_depth_stencil_resolve = true,
       .KHR_descriptor_update_template = true,
+      .KHR_device_address_commands = true,
+      .KHR_device_fault = true,
       .KHR_device_group = true,
       .KHR_draw_indirect_count = true,
       .KHR_driver_properties = true,
       .KHR_dynamic_rendering = true,
       .KHR_dynamic_rendering_local_read = true,
+      .KHR_extended_flags = true,
       .KHR_external_fence = true,
       .KHR_external_fence_fd = true,
       .KHR_external_memory = true,
@@ -272,9 +284,11 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_maintenance9 = true,
       .KHR_maintenance10 = true,
       .KHR_maintenance11 = true,
+      .KHR_maintenance12 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
       .KHR_performance_query = (TU_DEBUG(PERFC) || TU_DEBUG(PERFCRAW)) && device->is_perf_cntr_selectable,
+      .KHR_pipeline_binary = true,
       .KHR_pipeline_executable_properties = true,
       .KHR_pipeline_library = true,
 #ifdef TU_USE_WSI_PLATFORM
@@ -291,13 +305,17 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_sampler_mirror_clamp_to_edge = true,
       .KHR_sampler_ycbcr_conversion = true,
       .KHR_separate_depth_stencil_layouts = true,
+      .KHR_shader_abort = true,
       .KHR_shader_atomic_int64 = device->info->props.has_64b_ssbo_atomics,
+      .KHR_shader_bfloat16 = device->info->props.has_mad32_bf16 && device->info->props.storage_16bit,
       .KHR_shader_clock = true,
+      .KHR_shader_constant_data = true,
       .KHR_shader_draw_parameters = true,
       .KHR_shader_expect_assume = true,
       .KHR_shader_float16_int8 = true,
       .KHR_shader_float_controls = true,
       .KHR_shader_float_controls2 = true,
+      .KHR_shader_fma = true,
       .KHR_shader_integer_dot_product = true,
       .KHR_shader_maximal_reconvergence = device->info->props.has_getfiberid,
       .KHR_shader_non_semantic_info = true,
@@ -307,6 +325,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_shader_subgroup_rotate = true,
       .KHR_shader_subgroup_uniform_control_flow = true,
       .KHR_shader_terminate_invocation = true,
+      .KHR_shader_untyped_pointers = true,
       .KHR_spirv_1_4 = true,
       .KHR_storage_buffer_storage_class = true,
 #ifdef TU_USE_WSI_PLATFORM
@@ -323,16 +342,17 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_vulkan_memory_model = true,
       .KHR_workgroup_memory_explicit_layout = true,
       .KHR_zero_initialize_workgroup_memory = true,
-
       .EXT_4444_formats = true,
       .EXT_attachment_feedback_loop_dynamic_state = true,
       .EXT_attachment_feedback_loop_layout = true,
       .EXT_blend_operation_advanced = true,
       .EXT_border_color_swizzle = true,
+      .EXT_buffer_device_address = true,
       .EXT_calibrated_timestamps = has_calibrated_timestamps,
       .EXT_color_write_enable = true,
       .EXT_conditional_rendering = true,
       .EXT_conservative_rasterization = device->info->chip >= 7,
+      .EXT_cooperative_matrix_maintenance1 = has_coopmat,
       .EXT_custom_border_color = true,
       .EXT_custom_resolve = true,
       .EXT_debug_marker = true,
@@ -341,10 +361,14 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_depth_clamp_zero_one = true,
       .EXT_depth_clip_control = true,
       .EXT_depth_clip_enable = true,
+      .EXT_depth_range_unrestricted = true,
       .EXT_descriptor_buffer = true,
+      .EXT_descriptor_heap = device->info->props.max_sets >= 7,
       .EXT_descriptor_indexing = true,
       .EXT_device_address_binding_report = true,
+      .EXT_device_fault = true,
       .EXT_device_memory_report = true,
+      .EXT_discard_rectangles = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = true,
 #endif
@@ -352,10 +376,16 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_extended_dynamic_state = true,
       .EXT_extended_dynamic_state2 = true,
       .EXT_extended_dynamic_state3 = true,
+      .EXT_external_memory_acquire_unmodified = true,
       .EXT_external_memory_dma_buf = true,
       .EXT_external_memory_host = device->has_userptr,
+      .EXT_external_semaphore_drm_syncobj =
+         !is_kgsl(device->instance) &&
+         device->syncobj_type.import_syncobj &&
+         device->syncobj_type.export_syncobj,
       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
       .EXT_fragment_density_map = true,
+      .EXT_fragment_density_map2 = true,
       .EXT_fragment_density_map_offset = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
@@ -370,6 +400,8 @@ get_device_extensions(const struct tu_physical_device *device,
 #endif
       .EXT_image_drm_format_modifier = true,
       .EXT_image_robustness = true,
+      .EXT_image_sliced_view_of_3d = true,
+      .EXT_image_tiling_control = true,
       .EXT_image_view_min_lod = true,
       .EXT_index_type_uint8 = true,
       .EXT_inline_uniform_block = true,
@@ -379,14 +411,18 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_load_store_op_none = true,
       .EXT_map_memory_placed = true,
       .EXT_memory_budget = true,
+      .EXT_memory_priority = true,
       .EXT_multi_draw = true,
       .EXT_multisampled_render_to_single_sampled = true,
       .EXT_mutable_descriptor_type = true,
       .EXT_nested_command_buffer = true,
       .EXT_non_seamless_cube_map = true,
+      .EXT_pageable_device_local_memory = true,
       .EXT_physical_device_drm = !is_kgsl(device->instance),
       .EXT_pipeline_creation_cache_control = true,
       .EXT_pipeline_creation_feedback = true,
+      .EXT_pipeline_properties = true,
+      .EXT_pipeline_protected_access = true,
       .EXT_pipeline_robustness = true,
       .EXT_post_depth_coverage = true,
 #ifdef TU_USE_WSI_PLATFORM
@@ -407,16 +443,21 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_shader_atomic_float = true,
       .EXT_shader_atomic_float2 = true,
       .EXT_shader_demote_to_helper_invocation = true,
+      .EXT_shader_early_and_late_fragment_tests = true,
+      .EXT_shader_float8 = true,
       .EXT_shader_image_atomic_int64 = device->info->props.has_64b_image_atomics,
       .EXT_shader_module_identifier = true,
       .EXT_shader_replicated_composites = true,
+      .EXT_shader_split_barrier = true,
       .EXT_shader_stencil_export = true,
       .EXT_shader_subgroup_ballot =
          device->info->props.has_getfiberid && tu_subgroup_size(device) <= 64,
       .EXT_shader_subgroup_vote = device->info->props.has_getfiberid,
+      .EXT_shader_tile_image = true,
       .EXT_shader_uniform_buffer_unsized_array = true,
       .EXT_shader_viewport_index_layer = device->info->props.has_hw_multiview,
       .EXT_subgroup_size_control = true,
+      .EXT_subpass_merge_feedback = true,
 #ifdef TU_USE_WSI_PLATFORM
       .EXT_swapchain_maintenance1 = true,
 #endif
@@ -424,15 +465,28 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_texture_compression_astc_hdr = device->info->props.has_astc_hdr,
       .EXT_tooling_info = true,
       .EXT_transform_feedback = true,
+      .EXT_vertex_address_binding_unrestricted = true,
       .EXT_vertex_attribute_divisor = true,
+      .EXT_vertex_attribute_robustness = true,
       .EXT_vertex_input_dynamic_state = true,
       .EXT_zero_initialize_device_memory = true,
-
       /* For Graphics Flight Recorder (GFR) */
       .AMD_buffer_marker = true,
+      .AMD_draw_indirect_count = true,
+      .AMD_gcn_shader = true,
+      .AMD_gpu_shader_half_float = true,
+      .AMD_gpu_shader_int16 = true,
+      .AMD_memory_overallocation_behavior = true,
+      .AMD_shader_ballot = true,
+      .AMD_shader_core_properties = true,
+      .AMD_shader_core_properties2 = true,
+      .AMD_shader_early_and_late_fragment_tests = true,
+      .AMD_shader_trinary_minmax = true,
       .ANDROID_external_memory_android_hardware_buffer = has_gralloc,
       .ANDROID_native_buffer = has_gralloc,
       .ARM_rasterization_order_attachment_access = true,
+      .ARM_shader_core_builtins = true,
+      .ARM_shader_core_properties = true,
       .GOOGLE_decorate_string = true,
 #ifdef TU_USE_WSI_PLATFORM
       .GOOGLE_display_timing = wsi_instance_supports_google_display_timing(&device->instance->vk, &device->instance->drirc.options),
@@ -440,19 +494,25 @@ get_device_extensions(const struct tu_physical_device *device,
       .GOOGLE_hlsl_functionality1 = true,
       .GOOGLE_user_type = true,
       .IMG_filter_cubic = device->info->props.has_tex_filter_cubic,
+      .INTEL_shader_integer_functions2 = true,
       .MESA_image_alignment_control = true,
       .NV_compute_shader_derivatives = true,
+      .NV_copy_memory_indirect = true,
+      .NV_shader_sm_builtins = true,
       .QCOM_fragment_density_map_offset = true,
       .QCOM_image_processing = device->info->props.has_image_processing,
       .QCOM_multiview_per_view_render_areas = true,
       .QCOM_multiview_per_view_viewports =
          device->info->props.has_per_view_viewport,
       .QCOM_render_pass_shader_resolve = true,
+      .QCOM_render_pass_store_ops = true,
       .QCOM_rotated_copy_commands = true,
+      .QCOM_tile_properties = true,
       .VALVE_buffer_device_address_allocation_alignment =
          device->has_iova_align,
       .VALVE_fragment_density_map_layered = device->info->props.has_hw_multiview,
       .VALVE_mutable_descriptor_type = true,
+      .VALVE_shader_mixed_float_dot_product = true,
    } };
 }
 
@@ -766,6 +826,11 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->descriptorBufferImageLayoutIgnored = true;
    features->descriptorBufferPushDescriptors = true;
 
+   /* VK_EXT_descriptor_heap */
+   bool has_desc_heap = pdevice->vk.supported_extensions.EXT_descriptor_heap;
+   features->descriptorHeap = has_desc_heap;
+   features->descriptorHeapCaptureReplay = has_desc_heap && pdevice->has_set_iova;
+
    /* VK_EXT_device_address_binding_report */
    features->reportAddressBinding = true;
 
@@ -963,6 +1028,43 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->transformFeedback = true;
    features->geometryStreams = pdevice->info->props.num_xfb_streams > 1;
 
+   /* VK_EXT_fragment_density_map2 */
+   features->fragmentDensityMapDeferred = false;
+
+   /* VK_EXT_shader_split_barrier */
+   features->shaderSplitBarrier = true;
+
+   /* VK_QCOM_tile_properties */
+   features->tileProperties = true;
+
+   /* VK_KHR_pipeline_binary */
+   features->pipelineBinaries = true;
+
+   /* VK_KHR_shader_constant_data */
+   features->shaderConstantData = true;
+
+   /* VK_KHR_shader_fma */
+   features->shaderFmaFloat16 = true;
+   features->shaderFmaFloat32 = true;
+   features->shaderFmaFloat64 = true;
+
+   /* VK_KHR_shader_untyped_pointers */
+   features->shaderUntypedPointers = true;
+
+   /* VK_EXT/AMD_shader_early_and_late_fragment_tests */
+   features->shaderEarlyAndLateFragmentTests = true;
+   features->shaderEarlyAndLateFragmentTestsAMD = true;
+
+   /* VK_INTEL_shader_integer_functions2 */
+   features->shaderIntegerFunctions2 = true;
+
+   /* VK_VALVE_shader_mixed_float_dot_product */
+   features->shaderMixedFloatDotProductFloat16AccFloat32 = true;
+   features->shaderMixedFloatDotProductFloat16AccFloat16 = true;
+   features->shaderMixedFloatDotProductBFloat16Acc =
+      pdevice->vk.supported_extensions.KHR_shader_bfloat16;
+   features->shaderMixedFloatDotProductFloat8AccFloat32 = false;
+
    /* VK_EXT_vertex_input_dynamic_state */
    features->vertexInputDynamicState = true;
 
@@ -1013,8 +1115,86 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->presentAtAbsoluteTime = true;
 #endif
 
+   /* VK_KHR_cooperative_matrix */
+   bool has_coopmat = pdevice->vk.supported_extensions.KHR_cooperative_matrix;
+   features->cooperativeMatrix = has_coopmat;
+   features->cooperativeMatrixRobustBufferAccess = false;
+
+   /* VK_KHR_shader_bfloat16 */
+   bool has_bf16 = pdevice->vk.supported_extensions.KHR_shader_bfloat16;
+   features->shaderBFloat16Type = has_bf16;
+   features->shaderBFloat16DotProduct = has_bf16;
+   features->shaderBFloat16CooperativeMatrix = has_bf16 && has_coopmat;
+
    /* VALVE_buffer_device_address_allocation_alignment */
    features->bufferDeviceAddressAllocationAlignment = true;
+
+   /* VK_EXT_buffer_device_address */
+   features->bufferDeviceAddressCaptureReplayEXT = pdevice->has_set_iova;
+
+   /* VK_KHR_maintenance12 */
+   features->maintenance12 = true;
+
+   /* VK_KHR_extended_flags */
+   features->extendedFlags = true;
+
+   /* VK_EXT_external_semaphore_drm_syncobj */
+   features->externalSemaphoreDrmSyncobj =
+      pdevice->vk.supported_extensions.EXT_external_semaphore_drm_syncobj;
+
+   /* VK_EXT_memory_priority / VK_EXT_pageable_device_local_memory */
+   features->memoryPriority = true;
+   features->pageableDeviceLocalMemory = true;
+
+   /* VK_EXT_image_tiling_control / VK_EXT_image_sliced_view_of_3d */
+   features->imageTilingControl = true;
+   features->imageSlicedViewOf3D = true;
+
+   /* VK_EXT_vertex_attribute_robustness */
+   features->vertexAttributeRobustness = true;
+
+   /* VK_EXT_subpass_merge_feedback */
+   features->subpassMergeFeedback = true;
+
+   /* VK_EXT_cooperative_matrix_maintenance1 */
+   features->cooperativeMatrixProperties2 = has_coopmat;
+
+   /* VK_KHR_device_fault & VK_EXT_device_fault */
+   features->deviceFault = true;
+   features->deviceFaultVendorBinary = false;
+   features->deviceFaultReportMasked = false;
+   features->deviceFaultDeviceLostOnMasked = false;
+   features->deviceFaultEXT = true;
+   features->deviceFaultVendorBinaryEXT = false;
+
+   /* VK_KHR_shader_abort */
+   features->shaderAbort = true;
+
+   /* VK_KHR_device_address_commands & VK_EXT_vertex_address_binding_unrestricted */
+   features->deviceAddressCommands = true;
+   features->vertexAddressBindingUnrestricted = true;
+
+   /* VK_NV_copy_memory_indirect */
+   features->indirectCopy = true;
+
+   /* VK_EXT_pipeline_protected_access */
+   features->pipelineProtectedAccess = true;
+
+   /* VK_EXT_pipeline_properties */
+   features->pipelinePropertiesIdentifier = true;
+
+   /* VK_EXT_shader_tile_image */
+   features->shaderTileImageColorReadAccess = true;
+   features->shaderTileImageDepthReadAccess = true;
+   features->shaderTileImageStencilReadAccess = true;
+
+   /* VK_ARM_shader_core_builtins & VK_NV_shader_sm_builtins */
+   features->shaderCoreBuiltins = true;
+   features->shaderSMBuiltins = true;
+
+   /* VK_EXT_shader_float8 */
+   features->shaderFloat8 = true;
+   features->shaderFloat8CooperativeMatrix = false;
 }
 
 static void
@@ -1563,12 +1743,53 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->descriptorBufferAddressSpaceSize = ~0ull;
    props->combinedImageSamplerDensityMapDescriptorSize = 3 * FDL6_TEX_CONST_DWORDS * 4;
 
+   /* VK_EXT_descriptor_heap */
+   props->samplerHeapAlignment = 64;
+   props->resourceHeapAlignment = 64;
+   props->maxSamplerHeapSize = UINT32_MAX;
+   props->maxResourceHeapSize = UINT32_MAX;
+   props->minSamplerHeapReservedRange = 0;
+   props->minSamplerHeapReservedRangeWithEmbedded = 0;
+   props->minResourceHeapReservedRange = 0;
+   props->samplerDescriptorSize = A6XX_TEX_SAMP_DWORDS * 4;
+   props->imageDescriptorSize = FDL6_TEX_CONST_DWORDS * 4;
+   props->bufferDescriptorSize = props->storageBufferDescriptorSize;
+   props->samplerDescriptorAlignment = A6XX_TEX_SAMP_DWORDS * 4;
+   props->imageDescriptorAlignment = FDL6_TEX_CONST_DWORDS * 4;
+   props->bufferDescriptorAlignment = FDL6_TEX_CONST_DWORDS * 4;
+   props->maxPushDataSize = MAX_PUSH_CONSTANTS_SIZE;
+   props->imageCaptureReplayOpaqueDataSize = sizeof(uint64_t);
+   props->maxDescriptorHeapEmbeddedSamplers = 2048;
+   props->samplerYcbcrConversionCount = 3;
+   props->sparseDescriptorHeaps = false;
+   props->protectedDescriptorHeaps = false;
+
    /* VK_EXT_legacy_vertex_attributes */
    props->nativeUnalignedPerformance = true;
 
    /* VK_EXT_fragment_density_map*/
    props->minFragmentDensityTexelSize = (VkExtent2D) { MIN_FDM_TEXEL_SIZE, MIN_FDM_TEXEL_SIZE };
    props->maxFragmentDensityTexelSize = (VkExtent2D) { MAX_FDM_TEXEL_SIZE, MAX_FDM_TEXEL_SIZE };
+
+   /* VK_EXT_fragment_density_map2 */
+   props->subsampledLoads = true;
+   props->subsampledCoarseReconstructionEarlyAccess = false;
+   props->maxSubsampledArrayLayers = TU_SUBSAMPLED_MAX_LAYERS;
+   props->maxDescriptorSetSubsampledSamplers =
+      MAX_SET_SIZE / (3 * FDL6_TEX_CONST_DWORDS * 4);
+
+   /* VK_EXT_discard_rectangles */
+   props->maxDiscardRectangles = MESA_VK_MAX_DISCARD_RECTANGLES;
+
+   /* VK_EXT_shader_split_barrier */
+   props->splitBarrierReservedSharedMemory = 0;
+
+   /* VK_KHR_pipeline_binary */
+   props->pipelineBinaryInternalCache = true;
+   props->pipelineBinaryInternalCacheControl = true;
+   props->pipelineBinaryPrefersInternalCache = true;
+   props->pipelineBinaryPrecompiledInternalCache = false;
+   props->pipelineBinaryCompressedData = false;
    props->fragmentDensityInvocations = false;
 
    /* VK_KHR_maintenance5 */
@@ -1739,11 +1960,72 @@ tu_get_properties(struct tu_physical_device *pdevice,
    /* VK_ANDROID_native_buffer */
    props->sharedImage = vk_android_get_front_buffer_usage() != 0;
 
+   /* VK_KHR_cooperative_matrix */
+   props->cooperativeMatrixSupportedStages =
+      pdevice->vk.supported_extensions.KHR_cooperative_matrix
+         ? VK_SHADER_STAGE_COMPUTE_BIT
+         : 0;
+
    /* VALVE_buffer_device_address_allocation_alignment */
    /* The limit is determined by kgsl, but there's not much point in exposing
     * larger alignments anyway.
     */
    props->maxBufferDeviceAddressAllocationAlignment = 1 << 20;
+
+   /* VK_KHR_maintenance12 */
+   props->maxInputAttachmentIndex = MAX_RTS - 1;
+
+   /* VK_KHR_device_fault & VK_KHR_shader_abort */
+   props->maxDeviceFaultCount = 1;
+   props->maxShaderAbortMessageSize = 4096;
+
+   /* VK_EXT_shader_tile_image */
+   props->shaderTileImageCoherentReadAccelerated = true;
+   props->shaderTileImageReadSampleFromPixelRateInvocation = true;
+   props->shaderTileImageReadFromHelperInvocation = false;
+
+   /* Adreno compute/SP topology for AMD/ARM/NV shader core queries */
+   const uint32_t core_count = MAX2(pdevice->info->num_ccu, 1u);
+   const uint32_t slices = MAX2(pdevice->info->num_slices, 1u);
+   const uint32_t cus_per_sa = MAX2(core_count / slices, 1u);
+   const uint32_t simd_per_cu = MAX2(pdevice->info->wave_granularity, 1u);
+   const uint32_t sg_size = tu_subgroup_size(pdevice);
+   const uint32_t warps_per_core = pdevice->info->fibers_per_sp
+      ? MAX2(pdevice->info->fibers_per_sp / sg_size, 1u)
+      : MAX2(pdevice->info->max_waves, 1u);
+   const uint32_t vec4_regs = pdevice->info->props.reg_size_vec4 ?: 96;
+
+   /* VK_ARM_shader_core_properties */
+   props->pixelRate = core_count * 4;
+   props->texelRate = core_count * 4;
+   props->fmaRate = core_count * 64;
+
+   /* VK_ARM_shader_core_builtins */
+   props->shaderCoreMask = BITFIELD64_MASK(core_count);
+   props->shaderCoreCount = core_count;
+   props->shaderWarpsPerCore = warps_per_core;
+
+   /* VK_NV_shader_sm_builtins */
+   props->shaderSMCount = core_count;
+   props->shaderWarpsPerSM = warps_per_core;
+
+   /* VK_AMD_shader_core_properties & VK_AMD_shader_core_properties2 */
+   props->shaderEngineCount = slices;
+   props->shaderArraysPerEngineCount = 1;
+   props->computeUnitsPerShaderArray = cus_per_sa;
+   props->simdPerComputeUnit = simd_per_cu;
+   props->wavefrontsPerSimd = MAX2(warps_per_core / simd_per_cu, 1u);
+   props->wavefrontSize = sg_size;
+   props->sgprsPerSimd = 64;
+   props->minSgprAllocation = 4;
+   props->maxSgprAllocation = 64;
+   props->sgprAllocationGranularity = 4;
+   props->vgprsPerSimd = vec4_regs * 4;
+   props->minVgprAllocation = 4;
+   props->maxVgprAllocation = vec4_regs * 4;
+   props->vgprAllocationGranularity = 4;
+   props->shaderCoreFeatures = 0;
+   props->activeComputeUnitCount = core_count;
 }
 
 static const struct vk_pipeline_cache_object_ops *const cache_import_ops[] = {
@@ -2306,6 +2588,125 @@ tu_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice pdev,
          break;
       }
    }
+}
+
+struct tu_cmat_type_combo {
+   VkComponentTypeKHR a;
+   VkComponentTypeKHR b;
+   VkComponentTypeKHR c;
+   VkComponentTypeKHR r;
+   bool needs_bf16;
+};
+
+static const struct tu_cmat_type_combo tu_cmat_combos[] = {
+   { VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR,
+     VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, false },
+   { VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
+     VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, false },
+   { VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
+     VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, false },
+   { VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR,
+     VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, true },
+   { VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR,
+     VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, true },
+   { VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR,
+     VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT32_KHR, false },
+   { VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR,
+     VK_COMPONENT_TYPE_UINT32_KHR, VK_COMPONENT_TYPE_UINT32_KHR, false },
+   { VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR,
+     VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT32_KHR, false },
+   { VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR,
+     VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT32_KHR, false },
+};
+
+static const uint32_t tu_cmat_dims[] = { 8, 16 };
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+   VkPhysicalDevice physicalDevice,
+   uint32_t *pPropertyCount,
+   VkCooperativeMatrixPropertiesKHR *pProperties)
+{
+   VK_FROM_HANDLE(tu_physical_device, pdevice, physicalDevice);
+   VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixPropertiesKHR, out, pProperties,
+                          pPropertyCount);
+
+   if (!pdevice->vk.supported_extensions.KHR_cooperative_matrix)
+      return VK_SUCCESS;
+
+   const bool has_bf16 = pdevice->vk.supported_extensions.KHR_shader_bfloat16;
+
+   for (unsigned d = 0; d < ARRAY_SIZE(tu_cmat_dims); d++) {
+      for (unsigned i = 0; i < ARRAY_SIZE(tu_cmat_combos); i++) {
+         if (tu_cmat_combos[i].needs_bf16 && !has_bf16)
+            continue;
+
+         vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
+            *p = (VkCooperativeMatrixPropertiesKHR) {
+               .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+               .pNext = NULL,
+               .MSize = tu_cmat_dims[d],
+               .NSize = tu_cmat_dims[d],
+               .KSize = tu_cmat_dims[d],
+               .AType = tu_cmat_combos[i].a,
+               .BType = tu_cmat_combos[i].b,
+               .CType = tu_cmat_combos[i].c,
+               .ResultType = tu_cmat_combos[i].r,
+               .saturatingAccumulation = VK_FALSE,
+               .scope = VK_SCOPE_SUBGROUP_KHR,
+            };
+         }
+      }
+   }
+
+   return vk_outarray_status(&out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetPhysicalDeviceCooperativeMatrixProperties2EXT(
+   VkPhysicalDevice physicalDevice,
+   const VkPhysicalDeviceCooperativeMatrixInfo2EXT *pCooperativeMatrixInfo,
+   uint32_t *pPropertyCount,
+   VkCooperativeMatrixProperties2EXT *pProperties)
+{
+   VK_FROM_HANDLE(tu_physical_device, pdevice, physicalDevice);
+   VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixProperties2EXT, out, pProperties,
+                          pPropertyCount);
+
+   const uint32_t sg_size = tu_subgroup_size(pdevice);
+   if (!pdevice->vk.supported_extensions.KHR_cooperative_matrix ||
+       pCooperativeMatrixInfo->scope != VK_SCOPE_SUBGROUP_KHR ||
+       (pCooperativeMatrixInfo->invocations &&
+        pCooperativeMatrixInfo->invocations != sg_size) ||
+       (pCooperativeMatrixInfo->subgroupSize &&
+        pCooperativeMatrixInfo->subgroupSize != sg_size) ||
+       (pCooperativeMatrixInfo->flags & VK_COOPERATIVE_MATRIX_SATURATING_ACCUMULATION_BIT_EXT))
+      return VK_SUCCESS;
+
+   const bool has_bf16 = pdevice->vk.supported_extensions.KHR_shader_bfloat16;
+
+   for (unsigned d = 0; d < ARRAY_SIZE(tu_cmat_dims); d++) {
+      for (unsigned i = 0; i < ARRAY_SIZE(tu_cmat_combos); i++) {
+         if (tu_cmat_combos[i].needs_bf16 && !has_bf16)
+            continue;
+
+         vk_outarray_append_typed(VkCooperativeMatrixProperties2EXT, &out, p) {
+            *p = (VkCooperativeMatrixProperties2EXT) {
+               .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_2_EXT,
+               .pNext = NULL,
+               .MGranularity = tu_cmat_dims[d],
+               .NGranularity = tu_cmat_dims[d],
+               .KGranularity = tu_cmat_dims[d],
+               .AType = tu_cmat_combos[i].a,
+               .BType = tu_cmat_combos[i].b,
+               .CType = tu_cmat_combos[i].c,
+               .ResultType = tu_cmat_combos[i].r,
+            };
+         }
+      }
+   }
+
+   return vk_outarray_status(&out);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -2938,6 +3339,7 @@ tu_device_destroy_mutexes(struct tu_device *device)
    u_rwlock_destroy(&device->dma_bo_lock);
    u_rwlock_destroy(&device->vm_bind_fence_lock);
    mtx_destroy(&device->submit_mutex);
+   mtx_destroy(&device->fault.mtx);
 
    if (device->physical_device->has_set_iova) {
       mtx_destroy(&device->vma_mutex);
@@ -2955,6 +3357,8 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    struct tu_device *device;
    bool border_color_without_format = false;
    bool autotune_disable_preempt_optimize = false;
+   bool overallocation_disallowed = false;
+   bool overallocation_allowed = false;
 
    vk_foreach_struct_const (sType, ext, pCreateInfo->pNext) {
       switch (sType) {
@@ -2963,6 +3367,18 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
             static_cast<const VkPhysicalDeviceCustomBorderColorFeaturesEXT *>(ext)
                ->customBorderColorWithoutFormat;
          break;
+      case VK_STRUCTURE_TYPE_DEVICE_MEMORY_OVERALLOCATION_CREATE_INFO_AMD: {
+         const VkDeviceMemoryOverallocationCreateInfoAMD *overalloc =
+            static_cast<const VkDeviceMemoryOverallocationCreateInfoAMD *>(ext);
+         if (overalloc->overallocationBehavior ==
+             VK_MEMORY_OVERALLOCATION_BEHAVIOR_DISALLOWED_AMD) {
+            overallocation_disallowed = true;
+         } else if (overalloc->overallocationBehavior ==
+                    VK_MEMORY_OVERALLOCATION_BEHAVIOR_ALLOWED_AMD) {
+            overallocation_allowed = true;
+         }
+         break;
+      }
       default:
          break;
       }
@@ -3030,6 +3446,8 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    device->physical_device = physical_device;
    device->device_idx = device->physical_device->device_count++;
    device->vm_bind_fence_fd = -1;
+   device->overallocation_disallowed = overallocation_disallowed;
+   device->overallocation_allowed = overallocation_allowed;
 
    result = tu_drm_device_init(device);
    if (result != VK_SUCCESS) {
@@ -3063,6 +3481,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    u_rwlock_init(&device->dma_bo_lock);
    u_rwlock_init(&device->vm_bind_fence_lock);
    mtx_init(&device->submit_mutex, mtx_plain);
+   mtx_init(&device->fault.mtx, mtx_plain);
 
    if (physical_device->has_set_iova) {
       mtx_init(&device->vma_mutex, mtx_plain);
@@ -3183,7 +3602,8 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
       device->vsc_prim_strm_pitch = 0x4000 + VSC_PAD;
    }
 
-   if (device->vk.enabled_features.customBorderColors)
+   if (device->vk.enabled_features.customBorderColors ||
+       device->vk.enabled_features.descriptorHeap)
       global_size += TU_BORDER_COLOR_COUNT * sizeof(struct bcolor_entry);
 
    tu_bo_suballocator_init(
@@ -3254,6 +3674,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    global->dbg_gmem_taken_stores = 0;
 
    global->zero_64b = 0;
+   global->shader_abort.offset = sizeof(uint32_t);
 
    for (int i = 0; i < TU_BORDER_COLOR_BUILTIN; i++) {
       VkClearColorValue border_color = vk_border_color_value(static_cast<VkBorderColor>(i));
@@ -3829,8 +4250,13 @@ tu_AllocateMemory(VkDevice _device,
    struct tu_memory_heap *mem_heap = &device->physical_device->heap;
    uint64_t mem_heap_used =
       vk_memory_budget_used(device->physical_device->memory_budget, 0);
-   if (mem_heap_used > mem_heap->size)
-      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   if (device->overallocation_disallowed) {
+      if (mem_heap_used + pAllocateInfo->allocationSize > mem_heap->size)
+         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   } else if (!device->overallocation_allowed) {
+      if (mem_heap_used > mem_heap->size)
+         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
 
    mem = static_cast<struct tu_device_memory *>(vk_device_memory_create(
       &device->vk, pAllocateInfo, pAllocator, sizeof(*mem)));
@@ -3844,6 +4270,9 @@ tu_AllocateMemory(VkDevice _device,
       return VK_SUCCESS;
    }
 
+   const VkMemoryPriorityAllocateInfoEXT *priority_info =
+      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_PRIORITY_ALLOCATE_INFO_EXT);
+   mem->priority = priority_info ? CLAMP(priority_info->priority, 0.0f, 1.0f) : 0.5f;
    mem->size = pAllocateInfo->allocationSize;
    mem->refcnt = 1;
 
@@ -4001,6 +4430,16 @@ tu_AllocateMemory(VkDevice _device,
    *pMem = tu_device_memory_to_handle(mem);
 
    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+tu_SetDeviceMemoryPriorityEXT(VkDevice _device,
+                              VkDeviceMemory _memory,
+                              float priority)
+{
+   VK_FROM_HANDLE(tu_device_memory, mem, _memory);
+   if (mem)
+      mem->priority = CLAMP(priority, 0.0f, 1.0f);
 }
 
 VkResult
@@ -4886,4 +5325,178 @@ tu_SetDebugUtilsObjectNameEXT(
 #endif
 
    return result;
+}
+
+static bool
+tu_shader_abort_occurred(struct tu_device *device)
+{
+   if (!device->vk.enabled_features.shaderAbort || !device->global_bo_map)
+      return false;
+
+   return p_atomic_read(&device->global_bo_map->shader_abort.offset) > sizeof(uint32_t);
+}
+
+static void
+tu_shader_abort_get_data(struct tu_device *device,
+                         uint64_t *msg_data_size,
+                         const uint8_t **msg_data)
+{
+   *msg_data_size = 0;
+   *msg_data = NULL;
+
+   if (!tu_shader_abort_occurred(device))
+      return;
+
+   device->vk.dispatch_table.DeviceWaitIdle(tu_device_to_handle(device));
+
+   uint32_t total = p_atomic_read(&device->global_bo_map->shader_abort.offset);
+   uint32_t max_bytes = sizeof(device->global_bo_map->shader_abort);
+   total = MIN2(total, max_bytes);
+   if (total > sizeof(uint32_t)) {
+      *msg_data_size = total - sizeof(uint32_t);
+      *msg_data = device->global_bo_map->shader_abort.data;
+   }
+}
+
+static bool
+tu_has_unreported_fault(struct tu_device *device)
+{
+   tu_device_check_status(&device->vk);
+
+   const bool msm_fault = device->fault.msm_fault_seen;
+   const bool shader_abort = tu_shader_abort_occurred(device);
+   const bool device_lost = !shader_abort && !msm_fault && vk_device_is_lost(&device->vk);
+
+   if (!msm_fault && !shader_abort && !device_lost)
+      return false;
+
+   mtx_lock(&device->fault.mtx);
+   bool unreported = (msm_fault && !device->fault.fault_reported) ||
+                     (shader_abort && !device->fault.shader_abort_reported) ||
+                     (device_lost && !device->fault.device_lost_reported);
+   mtx_unlock(&device->fault.mtx);
+
+   return unreported;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetDeviceFaultInfoEXT(VkDevice _device,
+                         VkDeviceFaultCountsEXT *pFaultCounts,
+                         VkDeviceFaultInfoEXT *pFaultInfo)
+{
+   VK_FROM_HANDLE(tu_device, device, _device);
+   tu_device_check_status(&device->vk);
+
+   pFaultCounts->addressInfoCount = 0;
+   pFaultCounts->vendorInfoCount = 0;
+   pFaultCounts->vendorBinarySize = 0;
+
+   if (pFaultInfo) {
+      if (tu_shader_abort_occurred(device)) {
+         snprintf(pFaultInfo->description, sizeof(pFaultInfo->description),
+                  "A shader OpAbortKHR execution fault was detected");
+      } else if (device->fault.msm_fault_seen || vk_device_is_lost(&device->vk)) {
+         snprintf(pFaultInfo->description, sizeof(pFaultInfo->description),
+                  "A ChromaVK Adreno GPU fault or hang has been detected");
+      } else {
+         pFaultInfo->description[0] = '\0';
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetDeviceFaultDebugInfoKHR(VkDevice _device,
+                              VkDeviceFaultDebugInfoKHR *pDebugInfo)
+{
+   VK_FROM_HANDLE(tu_device, device, _device);
+
+   pDebugInfo->vendorBinarySize = 0;
+
+   VkDeviceFaultShaderAbortMessageInfoKHR *abort_msg_info =
+      vk_find_struct(pDebugInfo->pNext, DEVICE_FAULT_SHADER_ABORT_MESSAGE_INFO_KHR);
+   if (abort_msg_info) {
+      uint64_t msg_data_size = 0;
+      const uint8_t *msg_data = NULL;
+
+      tu_shader_abort_get_data(device, &msg_data_size, &msg_data);
+
+      uint64_t dst_cap = abort_msg_info->messageDataSize;
+      abort_msg_info->messageDataSize = msg_data_size;
+      if (abort_msg_info->pMessageData && msg_data && msg_data_size > 0) {
+         uint64_t copy_size = dst_cap > 0 ? MIN2(dst_cap, msg_data_size) : msg_data_size;
+         memcpy(abort_msg_info->pMessageData, msg_data, copy_size);
+         abort_msg_info->messageDataSize = copy_size;
+         if (copy_size < msg_data_size)
+            return VK_INCOMPLETE;
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_GetDeviceFaultReportsKHR(VkDevice _device,
+                            uint64_t timeout,
+                            uint32_t *pFaultCounts,
+                            VkDeviceFaultInfoKHR *pFaultInfo)
+{
+   VK_OUTARRAY_MAKE_TYPED(VkDeviceFaultInfoKHR, out, pFaultInfo, pFaultCounts);
+   VK_FROM_HANDLE(tu_device, device, _device);
+
+   bool new_fault_occurred = false;
+   bool timed_out = false;
+   uint64_t abs_timeout = os_time_get_absolute_timeout(timeout);
+   do {
+      new_fault_occurred = tu_has_unreported_fault(device);
+   } while (timeout > 0 && !new_fault_occurred && !(timed_out = (abs_timeout < os_time_get_nano())));
+
+   if (!new_fault_occurred)
+      return VK_TIMEOUT;
+
+   mtx_lock(&device->fault.mtx);
+
+   const bool msm_fault = device->fault.msm_fault_seen;
+   const bool shader_abort = tu_shader_abort_occurred(device);
+   const bool device_lost = !shader_abort && !msm_fault && vk_device_is_lost(&device->vk);
+
+   if (shader_abort && !device->fault.shader_abort_reported) {
+      VkDeviceFaultInfoKHR fault_info = {
+         .sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_KHR,
+         .flags = VK_DEVICE_FAULT_FLAG_DEVICE_LOST_KHR,
+      };
+      snprintf(fault_info.description, sizeof(fault_info.description),
+               "A device lost due to OpAbortKHR has been detected");
+      vk_outarray_append_typed(VkDeviceFaultInfoKHR, &out, elem) {
+         *elem = fault_info;
+         device->fault.shader_abort_reported = true;
+      }
+   } else if (msm_fault && !device->fault.fault_reported) {
+      VkDeviceFaultInfoKHR fault_info = {
+         .sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_KHR,
+         .flags = VK_DEVICE_FAULT_FLAG_DEVICE_LOST_KHR,
+      };
+      snprintf(fault_info.description, sizeof(fault_info.description),
+               "A GPU fault or hang has been detected");
+      vk_outarray_append_typed(VkDeviceFaultInfoKHR, &out, elem) {
+         *elem = fault_info;
+         device->fault.fault_reported = true;
+      }
+   } else if (device_lost && !device->fault.device_lost_reported) {
+      VkDeviceFaultInfoKHR fault_info = {
+         .sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_KHR,
+         .flags = VK_DEVICE_FAULT_FLAG_DEVICE_LOST_KHR,
+      };
+      snprintf(fault_info.description, sizeof(fault_info.description),
+               "A device lost has been detected");
+      vk_outarray_append_typed(VkDeviceFaultInfoKHR, &out, elem) {
+         *elem = fault_info;
+         device->fault.device_lost_reported = true;
+      }
+   }
+
+   mtx_unlock(&device->fault.mtx);
+
+   return vk_outarray_status(&out);
 }

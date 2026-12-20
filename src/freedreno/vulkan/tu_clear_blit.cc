@@ -2937,24 +2937,29 @@ copy_compressed(VkFormat format,
 
 template <chip CHIP>
 static void
-tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
-                        struct tu_buffer *src_buffer,
-                        struct tu_image *dst_image,
-                        const VkBufferImageCopy2 *info)
+tu_copy_buffer_to_image_addr(struct tu_cmd_buffer *cmd,
+                             uint64_t base_va,
+                             uint32_t row_length,
+                             uint32_t image_height,
+                             const void *pNext,
+                             const VkImageSubresourceLayers *subresource,
+                             VkOffset3D offset,
+                             VkExtent3D extent,
+                             struct tu_image *dst_image)
 {
    struct tu_cs *cs = &cmd->cs;
-   uint32_t layers = MAX2(info->imageExtent.depth,
+   uint32_t layers = MAX2(extent.depth,
                           vk_image_subresource_layer_count(&dst_image->vk,
-                                                           &info->imageSubresource));
+                                                           subresource));
    enum pipe_format src_format =
-      tu_copy_format(dst_image->vk.format, info->imageSubresource.aspectMask);
+      tu_copy_format(dst_image->vk.format, subresource->aspectMask);
    enum pipe_format dst_format =
-      tu_copy_format(dst_image->vk.format, info->imageSubresource.aspectMask);
+      tu_copy_format(dst_image->vk.format, subresource->aspectMask);
    const struct blit_ops *ops = &r2d_ops<CHIP>;
 
    /* special case for buffer to stencil */
    if (dst_image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT &&
-       info->imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT) {
+       subresource->aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT) {
       src_format = PIPE_FORMAT_S8_UINT;
    }
 
@@ -2967,10 +2972,8 @@ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
       has_unaligned = false;
    }
 
-   VkOffset3D offset = info->imageOffset;
-   VkExtent3D extent = info->imageExtent;
-   uint32_t src_width = info->bufferRowLength ?: extent.width;
-   uint32_t src_height = info->bufferImageHeight ?: extent.height;
+   uint32_t src_width = row_length ?: extent.width;
+   uint32_t src_height = image_height ?: extent.height;
 
    copy_compressed(dst_image->vk.format, &offset, &extent, &src_width, &src_height);
 
@@ -2979,7 +2982,7 @@ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
    uint32_t layer_size = src_height * pitch;
 
    /* only the 2d path can rotate, a6xx still needs the per-row loop for unaligned buffers */
-   const enum a6xx_rotation copy_rot = tu_copy_transform_rotation(info->pNext);
+   const enum a6xx_rotation copy_rot = tu_copy_transform_rotation(pNext);
    const VkOffset2D rot_origin = tu_rotated_region_origin(copy_rot, offset, extent);
    VkExtent2D img_extent = { extent.width, extent.height };
    if (copy_rot != ROTATE_0) {
@@ -2990,18 +2993,18 @@ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
    }
 
    ops->setup(cmd, cs, src_format, dst_format,
-              info->imageSubresource.aspectMask, blit_param, false, dst_image->layout[0].ubwc,
+              subresource->aspectMask, blit_param, false, dst_image->layout[0].ubwc,
               static_cast<VkSampleCountFlagBits>(dst_image->layout[0].nr_samples),
               static_cast<VkSampleCountFlagBits>(dst_image->layout[0].nr_samples));
 
    struct fdl6_view dst;
    tu_image_view_copy<CHIP>(&dst, dst_image, dst_format,
-                            &info->imageSubresource, offset.z);
+                            subresource, offset.z);
 
    for (uint32_t i = 0; i < layers; i++) {
       ops->dst(cs, &dst, i, src_format);
 
-      uint64_t src_va = vk_buffer_address(&src_buffer->vk, info->bufferOffset) + layer_size * i;
+      uint64_t src_va = base_va + (uint64_t)layer_size * i;
       bool unaligned = (src_va & 63) || (pitch & 63);
       if (!has_unaligned && unaligned) {
          for (uint32_t y = 0; y < extent.height; y++) {
@@ -3072,9 +3075,18 @@ tu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
 
    trace_start_copy_buffer_to_image(&cmd->trace, &cmd->cs, cmd, dst_image->vk.format);
 
-   for (unsigned i = 0; i < pCopyBufferToImageInfo->regionCount; ++i)
-      tu_copy_buffer_to_image<CHIP>(cmd, src_buffer, dst_image,
-                              pCopyBufferToImageInfo->pRegions + i);
+   for (unsigned i = 0; i < pCopyBufferToImageInfo->regionCount; ++i) {
+      const VkBufferImageCopy2 *region = &pCopyBufferToImageInfo->pRegions[i];
+      tu_copy_buffer_to_image_addr<CHIP>(cmd,
+                                         vk_buffer_address(&src_buffer->vk, region->bufferOffset),
+                                         region->bufferRowLength,
+                                         region->bufferImageHeight,
+                                         region->pNext,
+                                         &region->imageSubresource,
+                                         region->imageOffset,
+                                         region->imageExtent,
+                                         dst_image);
+   }
 
    if (dst_image->lrz_layout.lrz_total_size) {
       tu_disable_lrz<CHIP>(cmd, &cmd->cs, dst_image);
@@ -3083,6 +3095,37 @@ tu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    trace_end_copy_buffer_to_image(&cmd->trace, &cmd->cs);
 }
 TU_GENX(tu_CmdCopyBufferToImage2);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer,
+                           const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_image, dst_image, pCopyMemoryInfo->image);
+
+   trace_start_copy_buffer_to_image(&cmd->trace, &cmd->cs, cmd, dst_image->vk.format);
+
+   for (unsigned i = 0; i < pCopyMemoryInfo->regionCount; ++i) {
+      const VkDeviceMemoryImageCopyKHR *region = &pCopyMemoryInfo->pRegions[i];
+      tu_copy_buffer_to_image_addr<CHIP>(cmd,
+                                         region->addressRange.address,
+                                         region->addressRowLength,
+                                         region->addressImageHeight,
+                                         region->pNext,
+                                         &region->imageSubresource,
+                                         region->imageOffset,
+                                         region->imageExtent,
+                                         dst_image);
+   }
+
+   if (dst_image->lrz_layout.lrz_total_size) {
+      tu_disable_lrz<CHIP>(cmd, &cmd->cs, dst_image);
+   }
+
+   trace_end_copy_buffer_to_image(&cmd->trace, &cmd->cs);
+}
+TU_GENX(tu_CmdCopyMemoryToImageKHR);
 
 static void
 tu_copy_memory_to_image(struct tu_device *device,
@@ -3174,24 +3217,29 @@ tu_CopyMemoryToImageEXT(VkDevice _device,
 
 template <chip CHIP>
 static void
-tu_copy_image_to_buffer(struct tu_cmd_buffer *cmd,
-                        struct tu_image *src_image,
-                        struct tu_buffer *dst_buffer,
-                        const VkBufferImageCopy2 *info,
-                        bool *unaligned_store)
+tu_copy_image_to_buffer_addr(struct tu_cmd_buffer *cmd,
+                             struct tu_image *src_image,
+                             uint64_t base_va,
+                             uint32_t row_length,
+                             uint32_t image_height,
+                             const void *pNext,
+                             const VkImageSubresourceLayers *subresource,
+                             VkOffset3D offset,
+                             VkExtent3D extent,
+                             bool *unaligned_store)
 {
    struct tu_cs *cs = &cmd->cs;
-   uint32_t layers = MAX2(info->imageExtent.depth,
+   uint32_t layers = MAX2(extent.depth,
                           vk_image_subresource_layer_count(&src_image->vk,
-                                                           &info->imageSubresource));
+                                                           subresource));
    enum pipe_format dst_format =
-      tu_copy_format(src_image->vk.format, info->imageSubresource.aspectMask);
+      tu_copy_format(src_image->vk.format, subresource->aspectMask);
    enum pipe_format src_format =
-      tu_copy_format(src_image->vk.format, info->imageSubresource.aspectMask);
+      tu_copy_format(src_image->vk.format, subresource->aspectMask);
    const struct blit_ops *ops = &r2d_ops<CHIP>;
 
    if (src_image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT &&
-       info->imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT) {
+       subresource->aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT) {
       dst_format = PIPE_FORMAT_S8_UINT;
    }
 
@@ -3202,10 +3250,8 @@ tu_copy_image_to_buffer(struct tu_cmd_buffer *cmd,
       blit_param = R3D_COPY;
    }
 
-   VkOffset3D offset = info->imageOffset;
-   VkExtent3D extent = info->imageExtent;
-   uint32_t dst_width = info->bufferRowLength ?: extent.width;
-   uint32_t dst_height = info->bufferImageHeight ?: extent.height;
+   uint32_t dst_width = row_length ?: extent.width;
+   uint32_t dst_height = image_height ?: extent.height;
 
    copy_compressed(src_image->vk.format, &offset, &extent, &dst_width, &dst_height);
 
@@ -3214,7 +3260,7 @@ tu_copy_image_to_buffer(struct tu_cmd_buffer *cmd,
    uint32_t layer_size = pitch * dst_height;
 
    /* only the 2d path can rotate, reading back into the buffer needs the inverse */
-   const enum a6xx_rotation copy_rot = tu_copy_transform_rotation(info->pNext);
+   const enum a6xx_rotation copy_rot = tu_copy_transform_rotation(pNext);
    const VkOffset2D rot_origin = tu_rotated_region_origin(copy_rot, offset, extent);
    VkExtent2D img_extent = { extent.width, extent.height };
    if (copy_rot != ROTATE_0) {
@@ -3224,21 +3270,21 @@ tu_copy_image_to_buffer(struct tu_cmd_buffer *cmd,
          img_extent = (VkExtent2D) { extent.height, extent.width };
    }
 
-   handle_buffer_unaligned_store<CHIP>(cmd,
-                                       vk_buffer_address(&dst_buffer->vk, info->bufferOffset),
-                                       layer_size * layers, unaligned_store);
+   handle_buffer_unaligned_store<CHIP>(cmd, base_va,
+                                       (uint64_t)layer_size * layers,
+                                       unaligned_store);
 
    ops->setup(cmd, cs, src_format, dst_format, VK_IMAGE_ASPECT_COLOR_BIT, blit_param, false, false,
               VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
 
    struct fdl6_view src;
    tu_image_view_copy<CHIP>(&src, src_image, src_format,
-                            &info->imageSubresource, offset.z);
+                            subresource, offset.z);
 
    for (uint32_t i = 0; i < layers; i++) {
       ops->src(cmd, cs, &src, i, VK_FILTER_NEAREST, dst_format);
 
-      uint64_t dst_va = vk_buffer_address(&dst_buffer->vk, info->bufferOffset) + layer_size * i;
+      uint64_t dst_va = base_va + (uint64_t)layer_size * i;
       if ((dst_va & 63) || (pitch & 63)) {
          for (uint32_t y = 0; y < extent.height; y++) {
             uint32_t x = (dst_va & 63) / block_size;
@@ -3294,16 +3340,54 @@ tu_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    trace_start_copy_image_to_buffer(&cmd->trace, &cmd->cs, cmd, src_image->vk.format);
 
    bool unaligned_store = false;
-   for (unsigned i = 0; i < pCopyImageToBufferInfo->regionCount; ++i)
-      tu_copy_image_to_buffer<CHIP>(cmd, src_image, dst_buffer,
-                              pCopyImageToBufferInfo->pRegions + i,
-                              &unaligned_store);
+   for (unsigned i = 0; i < pCopyImageToBufferInfo->regionCount; ++i) {
+      const VkBufferImageCopy2 *region = &pCopyImageToBufferInfo->pRegions[i];
+      tu_copy_image_to_buffer_addr<CHIP>(cmd, src_image,
+                                         vk_buffer_address(&dst_buffer->vk, region->bufferOffset),
+                                         region->bufferRowLength,
+                                         region->bufferImageHeight,
+                                         region->pNext,
+                                         &region->imageSubresource,
+                                         region->imageOffset,
+                                         region->imageExtent,
+                                         &unaligned_store);
+   }
 
    after_buffer_unaligned_buffer_store<CHIP>(cmd, unaligned_store);
 
    trace_end_copy_image_to_buffer(&cmd->trace, &cmd->cs);
 }
 TU_GENX(tu_CmdCopyImageToBuffer2);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer,
+                           const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_image, src_image, pCopyMemoryInfo->image);
+
+   trace_start_copy_image_to_buffer(&cmd->trace, &cmd->cs, cmd, src_image->vk.format);
+
+   bool unaligned_store = false;
+   for (unsigned i = 0; i < pCopyMemoryInfo->regionCount; ++i) {
+      const VkDeviceMemoryImageCopyKHR *region = &pCopyMemoryInfo->pRegions[i];
+      tu_copy_image_to_buffer_addr<CHIP>(cmd, src_image,
+                                         region->addressRange.address,
+                                         region->addressRowLength,
+                                         region->addressImageHeight,
+                                         region->pNext,
+                                         &region->imageSubresource,
+                                         region->imageOffset,
+                                         region->imageExtent,
+                                         &unaligned_store);
+   }
+
+   after_buffer_unaligned_buffer_store<CHIP>(cmd, unaligned_store);
+
+   trace_end_copy_image_to_buffer(&cmd->trace, &cmd->cs);
+}
+TU_GENX(tu_CmdCopyImageToMemoryKHR);
 
 static void
 tu_copy_image_to_memory(struct tu_device *device,
@@ -3971,15 +4055,53 @@ TU_GENX(tu_CmdCopyBuffer2);
 
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
-tu_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
-                   VkBuffer dstBuffer,
-                   VkDeviceSize dstOffset,
-                   VkDeviceSize dataSize,
-                   const void *pData)
+tu_CmdCopyMemoryKHR(VkCommandBuffer commandBuffer,
+                    const VkCopyDeviceMemoryInfoKHR *pCopyMemoryInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
 
+   trace_start_copy_buffer(&cmd->trace, &cmd->cs, cmd);
+
+   uint32_t block_size = 16;
+   for (unsigned i = 0; i < pCopyMemoryInfo->regionCount; ++i) {
+      const VkDeviceMemoryCopyKHR *region = &pCopyMemoryInfo->pRegions[i];
+      uint64_t alignment_target = region->srcRange.size |
+                                  region->srcRange.address |
+                                  region->dstRange.address;
+
+      uint32_t region_block_size = 1;
+      if (!(alignment_target & 15))
+         region_block_size = 16;
+      else if (!(alignment_target & 3))
+         region_block_size = 4;
+
+      block_size = MIN2(block_size, region_block_size);
+   }
+
+   bool unaligned_store = false;
+   uint32_t total_size = 0;
+   for (unsigned i = 0; i < pCopyMemoryInfo->regionCount; ++i) {
+      const VkDeviceMemoryCopyKHR *region = &pCopyMemoryInfo->pRegions[i];
+      total_size += region->srcRange.size;
+      copy_buffer<CHIP>(cmd,
+                        region->dstRange.address,
+                        region->srcRange.address,
+                        region->srcRange.size, block_size, &unaligned_store);
+   }
+
+   after_buffer_unaligned_buffer_store<CHIP>(cmd, unaligned_store);
+
+   trace_end_copy_buffer(&cmd->trace, &cmd->cs, total_size, unaligned_store);
+}
+TU_GENX(tu_CmdCopyMemoryKHR);
+
+template <chip CHIP>
+static void
+tu_update_memory_addr(struct tu_cmd_buffer *cmd,
+                      uint64_t dst_va,
+                      VkDeviceSize dataSize,
+                      const void *pData)
+{
    struct tu_cs_memory tmp;
    VkResult result = tu_cs_alloc(&cmd->sub_cs, DIV_ROUND_UP(dataSize, 64), 64 / 4, &tmp);
    if (result != VK_SUCCESS) {
@@ -3990,7 +4112,7 @@ tu_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
    trace_start_update_buffer(&cmd->trace, &cmd->cs, cmd);
 
    /* As in tu_CmdCopyBuffer2(), the largest viable block size is used. */
-   uint64_t alignment_target = dataSize | vk_buffer_address(&buffer->vk, dstOffset);
+   uint64_t alignment_target = dataSize | dst_va;
    uint32_t block_size = 1;
    if (!(alignment_target & 15))
       block_size = 16;
@@ -3999,14 +4121,42 @@ tu_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
 
    bool unaligned_store = false;
    memcpy(tmp.map, pData, dataSize);
-   copy_buffer<CHIP>(cmd, vk_buffer_address(&buffer->vk, dstOffset),
-                     tmp.iova, dataSize, block_size, &unaligned_store);
+   copy_buffer<CHIP>(cmd, dst_va, tmp.iova, dataSize, block_size, &unaligned_store);
 
    after_buffer_unaligned_buffer_store<CHIP>(cmd, unaligned_store);
 
    trace_end_update_buffer(&cmd->trace, &cmd->cs, dataSize, unaligned_store);
 }
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
+                   VkBuffer dstBuffer,
+                   VkDeviceSize dstOffset,
+                   VkDeviceSize dataSize,
+                   const void *pData)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
+
+   tu_update_memory_addr<CHIP>(cmd, vk_buffer_address(&buffer->vk, dstOffset),
+                               dataSize, pData);
+}
 TU_GENX(tu_CmdUpdateBuffer);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdUpdateMemoryKHR(VkCommandBuffer commandBuffer,
+                      const VkDeviceAddressRangeKHR *pDstRange,
+                      VkAddressCommandFlagsKHR dstFlags,
+                      VkDeviceSize dataSize,
+                      const void *pData)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+
+   tu_update_memory_addr<CHIP>(cmd, pDstRange->address, dataSize, pData);
+}
+TU_GENX(tu_CmdUpdateMemoryKHR);
 
 template <chip CHIP>
 static void
@@ -4082,6 +4232,18 @@ tu_CmdFillBuffer(VkCommandBuffer commandBuffer,
    tu_cmd_fill_buffer<CHIP>(commandBuffer, dst_va, fillSize, data);
 }
 TU_GENX(tu_CmdFillBuffer);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdFillMemoryKHR(VkCommandBuffer commandBuffer,
+                    const VkDeviceAddressRangeKHR *pDstRange,
+                    VkAddressCommandFlagsKHR dstFlags,
+                    uint32_t data)
+{
+   tu_cmd_fill_buffer<CHIP>(commandBuffer, pDstRange->address,
+                            pDstRange->size, data);
+}
+TU_GENX(tu_CmdFillMemoryKHR);
 
 /* a702's texture pipe silently returns one sample instead of averaging. */
 static bool

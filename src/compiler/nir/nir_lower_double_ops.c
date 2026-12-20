@@ -674,6 +674,10 @@ lower_doubles_instr_to_soft(nir_builder *b, nir_alu_instr *instr,
       name = "__fmad64";
       mangled_name = "__fmad64(u641;u641;u641;";
       break;
+   case nir_op_ffma:
+      name = "__ffma64";
+      mangled_name = "__ffma64(u641;u641;u641;";
+      break;
    case nir_op_fsat:
       name = "__fsat64";
       mangled_name = "__fsat64(u641;";

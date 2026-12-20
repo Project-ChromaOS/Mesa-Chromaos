@@ -352,17 +352,39 @@ rusticl_mesa_bindings = rust.bindgen(
   ],
 )
 
+rusticl_c_sources = [
+  'rusticl_nir.c',
+  'rusticl_nir.h',
+  'rusticl_system_bindings.c',
+  'rusticl_system_bindings.h',
+  rusticl_mesa_bindings[1],
+  'rusticl_mesa_bindings.h',
+  sha1_h,
+  spirv_info_h,
+]
+rusticl_c_extra_args = []
+if prog_glslang.found()
+  rusticl_float64_spv_h = custom_target(
+    'rusticl_float64_spv.h',
+    input : [glsl2spirv, float64_glsl_file],
+    output : 'rusticl_float64_spv.h',
+    command : [
+      prog_python, '@INPUT@', '@OUTPUT@',
+      prog_glslang,
+      '--vn', 'rusticl_float64_spv_source',
+      '--glsl-version', '450',
+      '-Olib',
+      glslang_depfile,
+    ],
+    depfile : 'rusticl_float64_spv.h.d',
+  )
+  rusticl_c_sources += [rusticl_float64_spv_h]
+  rusticl_c_extra_args += ['-DHAVE_RUSTICL_FLOAT64_SPV=1']
+endif
+
 rusticl_c = static_library(
   'rusticl_c',
-  [
-    'rusticl_nir.c',
-    'rusticl_nir.h',
-    'rusticl_system_bindings.c',
-    'rusticl_system_bindings.h',
-    rusticl_mesa_bindings[1],
-    'rusticl_mesa_bindings.h',
-    sha1_h,
-  ],
+  rusticl_c_sources,
   gnu_symbol_visibility : 'hidden',
   include_directories : [
     fs.relative_to(meson.project_build_root(), meson.current_source_dir()),
@@ -375,6 +397,7 @@ rusticl_c = static_library(
   c_args : [
     pre_args,
     cl_c_args,
+    rusticl_c_extra_args,
     cc.get_supported_arguments('-Wno-missing-prototypes'),
   ],
   dependencies: [
