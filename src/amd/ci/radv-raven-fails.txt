@@ -1,0 +1,2 @@
+dEQP-VK.wsi.direct_drm.colorspace.basic,Fail
+dEQP-VK.wsi.display.create_display_mode,Fail

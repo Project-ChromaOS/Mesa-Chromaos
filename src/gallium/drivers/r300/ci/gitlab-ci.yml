@@ -1,0 +1,93 @@
+include:
+  - local: 'src/gallium/drivers/r300/ci/gitlab-ci-inc.yml'
+
+.ondracka-generic:
+  extends:
+    - .r300-manual-rules
+  variables:
+    FDO_CI_CONCURRENT: 2
+    RUNNER_FARM_LOCATION: ondracka
+    KERNEL_TAG: "v7.3-mesa-1cea"
+    FIRMWARE_TAG: "fa484585"
+    CI_TRON_KERNEL__URL: "$KERNEL_IMAGE_BASE/x86_64/bzImage"
+    CI_TRON_INITRAMFS_CATEGORY__50_PLATFORM__MODULES__URL: '$KERNEL_IMAGE_BASE/x86_64/modules.tar'
+    CI_TRON_INITRAMFS_CATEGORY__50_PLATFORM__MODULES__FORMAT__0__ARCHIVE__EXTENSION: 'cpio'
+    CI_TRON_KERNEL_CMDLINE__LOAD_MODULES: 'modules_load=radeon'
+    CI_TRON_INITRAMFS_CATEGORY__50_PLATFORM__FW__URL: 'https://${S3_BASE_PATH}/${FIRMWARE_REPO}/radeon-${FIRMWARE_TAG}.tar'
+    CI_TRON_INITRAMFS_CATEGORY__50_PLATFORM__FW__FORMAT__0__ARCHIVE__EXTENSION: 'cpio'
+
+.ondracka-rv530:
+  extends:
+    - .ci-tron-x86_64-test-gl-manual  # use debian-build-x86_64 rather than debian-x86_64
+    - .ondracka-generic
+  variables:
+    CI_TRON_DUT_SETUP_TAGS: radeon:codename:RV530
+
+.ondracka-rv380:
+  extends:
+    - .ci-tron-x86_64-test-gl-manual  # use debian-build-x86_64 rather than debian-x86_64
+    - .ondracka-generic
+  variables:
+    CI_TRON_DUT_SETUP_TAGS: radeon:codename:RV380
+
+r300-rv530-deqp-gles2-asan:
+  extends:
+    - .ci-tron-x86_64-test-gl-asan-manual
+    - .ondracka-generic
+  variables:
+    CI_TRON_DUT_SETUP_TAGS: radeon:codename:RV530
+    DEQP_SUITE: r300-rv530
+    GPU_VERSION: r300-rv530
+
+r300-rv380-deqp-gles2-asan:
+  extends:
+    - .ci-tron-x86_64-test-gl-asan-manual
+    - .ondracka-generic
+  variables:
+    CI_TRON_DUT_SETUP_TAGS: radeon:codename:RV380
+    DEQP_SUITE: r300-rv380
+    GPU_VERSION: r300-rv380
+
+r300-rv410-deqp-piglit:
+  extends:
+    - .ci-tron-x86_64-test-gl-manual  # use debian-build-x86_64 rather than debian-x86_64
+    - .ondracka-generic
+    - .test-piglit
+  variables:
+    DEQP_SUITE: r300-rv410
+    GPU_VERSION: r300-rv410
+    PIGLIT_PLATFORM: gbm
+    CI_TRON_DUT_SETUP_TAGS: radeon:codename:RV410
+    HWCI_START_WESTON: 1
+
+r300-rv380-piglit:
+  extends:
+    - .ondracka-rv380
+    - .test-piglit
+  variables:
+    DEQP_SUITE: r300-piglit
+    GPU_VERSION: r300-rv380
+    PIGLIT_PLATFORM: gbm
+    HWCI_START_WESTON: 1
+
+r300-rs740-deqp-piglit:
+  extends:
+    - .ci-tron-x86_64-test-gl-manual  # use debian-build-x86_64 rather than debian-x86_64
+    - .ondracka-generic
+    - .test-piglit
+  variables:
+    DEQP_SUITE: r300-rs740
+    GPU_VERSION: r300-rs740
+    PIGLIT_PLATFORM: gbm
+    CI_TRON_DUT_SETUP_TAGS: radeon:codename:RS740
+    HWCI_START_WESTON: 1
+
+r300-rv530-piglit:
+  extends:
+    - .ondracka-rv530
+    - .test-piglit
+  variables:
+    DEQP_SUITE: r300-piglit
+    PIGLIT_PLATFORM: gbm
+    GPU_VERSION: r300-rv530
+    HWCI_START_WESTON: 1

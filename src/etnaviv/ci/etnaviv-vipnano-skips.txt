@@ -1,0 +1,10 @@
+# These cause NPU hangs
+teflon/ds_cnn.0014
+teflon/ds_cnn.whole
+teflon/micronet_vww.0032
+teflon/micronet_vww.0037
+teflon/micronet_vww.0042
+teflon/micronet_vww.whole
+
+# It takes a long time, so better skip for now.
+teflon/efficientdet_lite3x.whole
