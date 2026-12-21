@@ -164,7 +164,7 @@ ir3_nir_should_scalarize_mem(const nir_intrinsic_instr *intrin, const void *data
    return false;
 }
 
-static bool
+bool
 ir3_nir_should_vectorize_mem(unsigned align_mul, unsigned align_offset,
                              unsigned bit_size, unsigned num_components,
                              int64_t hole_size, nir_intrinsic_instr *low,

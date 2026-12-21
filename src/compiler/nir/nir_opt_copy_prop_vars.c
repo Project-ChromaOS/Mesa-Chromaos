@@ -204,7 +204,12 @@ gather_vars_written(struct copy_prop_var_state *state,
          case nir_intrinsic_trace_ray:
          case nir_intrinsic_execute_callable:
          case nir_intrinsic_rt_trace_ray:
-         case nir_intrinsic_rt_execute_callable: {
+         case nir_intrinsic_rt_execute_callable:
+         case nir_intrinsic_ho_trace_ray_op:
+         case nir_intrinsic_ho_execute_shader_op:
+         case nir_intrinsic_ho_trace_ray:
+         case nir_intrinsic_ho_execute_shader:
+         case nir_intrinsic_rt_ho_execute_shader: {
             nir_deref_instr *payload =
                nir_src_as_deref(*nir_get_shader_call_payload_src(intrin));
 
@@ -240,6 +245,10 @@ gather_vars_written(struct copy_prop_var_state *state,
              * cmat_store may write beyond it.
              */
             written->modes |= nir_src_as_deref(intrin->src[0])->modes;
+            break;
+
+         case nir_intrinsic_ho_get_attributes:
+            written->modes |= nir_src_as_deref(intrin->src[1])->modes;
             break;
 
          case nir_intrinsic_deref_atomic:
@@ -1437,7 +1446,12 @@ copy_prop_vars_block(struct copy_prop_var_state *state,
       case nir_intrinsic_trace_ray:
       case nir_intrinsic_execute_callable:
       case nir_intrinsic_rt_trace_ray:
-      case nir_intrinsic_rt_execute_callable: {
+      case nir_intrinsic_rt_execute_callable:
+      case nir_intrinsic_ho_trace_ray_op:
+      case nir_intrinsic_ho_execute_shader_op:
+      case nir_intrinsic_ho_trace_ray:
+      case nir_intrinsic_ho_execute_shader:
+      case nir_intrinsic_rt_ho_execute_shader: {
          if (debug)
             dump_instr(instr);
 
@@ -1460,6 +1474,15 @@ copy_prop_vars_block(struct copy_prop_var_state *state,
          unsigned full_mask = (1 << num_components) - 1;
          kill_aliases(state, copies, &dst, full_mask);
          break;
+
+      case nir_intrinsic_ho_get_attributes: {
+         if (debug)
+            dump_instr(instr);
+
+         nir_deref_and_path dst = { nir_src_as_deref(intrin->src[1]), NULL };
+         kill_aliases(state, copies, &dst, ~0u);
+         break;
+      }
 
       case nir_intrinsic_store_deref_block_intel: {
          if (debug)

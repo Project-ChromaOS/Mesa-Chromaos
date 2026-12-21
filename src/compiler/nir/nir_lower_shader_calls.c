@@ -69,7 +69,8 @@ instr_is_shader_call(nir_instr *instr)
    nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
    return intrin->intrinsic == nir_intrinsic_trace_ray ||
           intrin->intrinsic == nir_intrinsic_report_ray_intersection ||
-          intrin->intrinsic == nir_intrinsic_execute_callable;
+          intrin->intrinsic == nir_intrinsic_execute_callable ||
+          intrin->intrinsic == nir_intrinsic_ho_execute_shader;
 }
 
 static bool
@@ -644,6 +645,11 @@ spill_ssa_defs_and_lower_shader_calls(nir_shader *shader, uint32_t num_calls,
 
          case nir_intrinsic_execute_callable: {
             nir_rt_execute_callable(b, call->src[0].ssa, call->src[1].ssa, .call_idx = call_idx, .stack_size = offset);
+            break;
+         }
+
+         case nir_intrinsic_ho_execute_shader: {
+            nir_rt_ho_execute_shader(b, call->src[0].ssa, call->src[1].ssa, .call_idx = call_idx, .stack_size = offset);
             break;
          }
 
@@ -1475,8 +1481,11 @@ nir_opt_trim_stack_values(nir_shader *shader)
          if (read_mask == 0)
             continue;
 
-         /* Matching read/write mask, nothing to do, remove from the table. */
-         if (write_mask == read_mask) {
+         /* Matching read/write mask, or trimming would yield an invalid NIR
+          * vector component count, nothing to do, remove from the table.
+          */
+         if (write_mask == read_mask ||
+             !nir_num_components_valid(util_bitcount(read_mask))) {
             _mesa_hash_table_u64_remove(value_id_to_mask, value_id);
             continue;
          }
@@ -1673,6 +1682,7 @@ nir_opt_sort_and_pack_stack(nir_shader *shader,
 
             case nir_intrinsic_rt_trace_ray:
             case nir_intrinsic_rt_execute_callable:
+            case nir_intrinsic_rt_ho_execute_shader:
             case nir_intrinsic_rt_resume:
                if (nir_intrinsic_call_idx(intrin) != call_idx)
                   continue;

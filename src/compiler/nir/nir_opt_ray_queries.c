@@ -36,11 +36,8 @@
  */
 
 static void
-mark_query_read(struct set *queries,
-                nir_intrinsic_instr *intrin)
+mark_query_read_def(struct set *queries, nir_def *rq_def)
 {
-   nir_def *rq_def = intrin->src[0].ssa;
-
    nir_variable *query;
    if (nir_def_is_intrinsic(rq_def)) {
       nir_intrinsic_instr *load_deref =
@@ -56,6 +53,13 @@ mark_query_read(struct set *queries,
    assert(query);
 
    _mesa_set_add(queries, query);
+}
+
+static void
+mark_query_read(struct set *queries,
+                nir_intrinsic_instr *intrin)
+{
+   mark_query_read_def(queries, intrin->src[0].ssa);
 }
 
 static void
@@ -76,6 +80,9 @@ nir_find_ray_queries_read(struct set *queries,
                break;
             case nir_intrinsic_rq_load:
                mark_query_read(queries, intrin);
+               break;
+            case nir_intrinsic_ho_record_from_query:
+               mark_query_read_def(queries, intrin->src[1].ssa);
                break;
             default:
                break;
@@ -276,6 +283,15 @@ nir_opt_ray_query_ranges(nir_shader *shader)
             continue;
 
          nir_intrinsic_instr *intrinsic = nir_instr_as_intrinsic(instr);
+         if (intrinsic->intrinsic == nir_intrinsic_ho_record_from_query) {
+            nir_deref_instr *rq_deref = nir_def_as_deref(intrinsic->src[1].ssa);
+            nir_variable *rq_v = nir_deref_instr_get_variable(rq_deref);
+            for (uint32_t i = 0; i < ray_query_count; i++) {
+               if (ray_queries[i] == rq_v)
+                  ray_queries[i] = NULL;
+            }
+            continue;
+         }
          if (!nir_intrinsic_is_ray_query(intrinsic->intrinsic))
             continue;
 

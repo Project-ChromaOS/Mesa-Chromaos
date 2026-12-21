@@ -213,7 +213,10 @@ remove_dead_write_vars_local(nir_shader *shader, nir_block *block,
       }
 
       case nir_intrinsic_execute_callable:
-      case nir_intrinsic_rt_execute_callable: {
+      case nir_intrinsic_rt_execute_callable:
+      case nir_intrinsic_ho_execute_shader_op:
+      case nir_intrinsic_ho_execute_shader:
+      case nir_intrinsic_rt_ho_execute_shader: {
          /* Mark payload as it can be used by the callee */
          nir_deref_instr *src = nir_src_as_deref(intrin->src[1]);
          clear_unused_for_read(unused_writes, src);
@@ -221,9 +224,28 @@ remove_dead_write_vars_local(nir_shader *shader, nir_block *block,
       }
 
       case nir_intrinsic_trace_ray:
-      case nir_intrinsic_rt_trace_ray: {
+      case nir_intrinsic_rt_trace_ray:
+      case nir_intrinsic_ho_trace_ray: {
          /* Mark payload as it can be used by the callees */
          nir_deref_instr *src = nir_src_as_deref(intrin->src[10]);
+         clear_unused_for_read(unused_writes, src);
+         break;
+      }
+
+      case nir_intrinsic_ho_trace_ray_op: {
+         nir_deref_instr *src = nir_src_as_deref(intrin->src[12]);
+         clear_unused_for_read(unused_writes, src);
+         break;
+      }
+
+      case nir_intrinsic_ho_record_hit: {
+         nir_deref_instr *src = nir_src_as_deref(intrin->src[13]);
+         clear_unused_for_read(unused_writes, src);
+         break;
+      }
+
+      case nir_intrinsic_ho_record_from_query: {
+         nir_deref_instr *src = nir_src_as_deref(intrin->src[3]);
          clear_unused_for_read(unused_writes, src);
          break;
       }

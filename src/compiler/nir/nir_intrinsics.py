@@ -790,6 +790,31 @@ intrinsic("rt_execute_callable", src_comp=[1, -1], indices=[CALL_IDX,STACK_SIZE]
 intrinsic("rt_trace_ray", src_comp=[-1, 1, 1, 1, 1, 1, 3, 1, 3, 1, -1],
           indices=[CALL_IDX, STACK_SIZE])
 
+# Shader Execution Reordering (VK_EXT_ray_tracing_invocation_reorder)
+# SPIR-V frontend intrinsics (lowered by tu_nir_lower_hit_objects)
+intrinsic("ho_record_empty", src_comp=[-1])
+intrinsic("ho_record_miss", src_comp=[-1, 1, 1, 3, 1, 3, 1, 1])
+intrinsic("ho_record_hit", src_comp=[-1, -1, 1, 1, 1, 1, 1, 1, 3, 1, 3, 1, 1, -1],
+          indices=[FLAGS])
+intrinsic("ho_record_from_query", src_comp=[-1, -1, 1, -1, 1])
+intrinsic("ho_set_sbt_record_index", src_comp=[-1, 1])
+intrinsic("ho_get_attributes", src_comp=[-1, -1])
+intrinsic("ho_load", src_comp=[-1], dest_comp=0, indices=[BASE, COLUMN])
+intrinsic("ho_trace_ray_op", src_comp=[-1, -1, 1, 1, 1, 1, 1, 3, 1, 3, 1, 1, -1])
+intrinsic("ho_execute_shader_op", src_comp=[-1, -1])
+
+# Turnip SER lowering intrinsics (consumed by tu_pipeline_rt)
+intrinsic("ho_trace_ray", src_comp=[-1, 1, 1, 1, 1, 1, 3, 1, 3, 1, -1],
+          dest_comp=16, bit_sizes=[32])
+intrinsic("ho_load_trace_attribs", src_comp=[16], dest_comp=8, bit_sizes=[32],
+          flags=[CAN_ELIMINATE])
+intrinsic("ho_shader_record_handle", src_comp=[1, 1], dest_comp=2, bit_sizes=[32],
+          flags=[CAN_ELIMINATE, CAN_REORDER])
+intrinsic("ho_prepare_exec", src_comp=[4, 4, 4, 4, 4, 4, 4, 4, 4],
+          dest_comp=2, bit_sizes=[32])
+intrinsic("ho_execute_shader", src_comp=[2, -1])
+intrinsic("rt_ho_execute_shader", src_comp=[2, -1], indices=[CALL_IDX, STACK_SIZE])
+
 
 # Atomic counters
 #

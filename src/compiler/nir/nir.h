@@ -260,6 +260,33 @@ typedef enum {
 } nir_ray_query_value;
 
 /**
+ * Hit object values that can be read from a HitObjectEXT/NV object.
+ */
+typedef enum {
+   nir_ho_value_is_empty,
+   nir_ho_value_is_hit,
+   nir_ho_value_is_miss,
+   nir_ho_value_current_time,
+   nir_ho_value_ray_flags,
+   nir_ho_value_tmin,
+   nir_ho_value_tmax,
+   nir_ho_value_world_ray_origin,
+   nir_ho_value_world_ray_direction,
+   nir_ho_value_object_ray_origin,
+   nir_ho_value_object_ray_direction,
+   nir_ho_value_instance_id,
+   nir_ho_value_instance_custom_index,
+   nir_ho_value_geometry_index,
+   nir_ho_value_primitive_index,
+   nir_ho_value_hit_kind,
+   nir_ho_value_sbt_record_index,
+   nir_ho_value_shader_record_buffer_handle,
+   nir_ho_value_object_to_world,
+   nir_ho_value_world_to_object,
+   nir_ho_value_triangle_vertex_positions,
+} nir_ho_value;
+
+/**
  * Intel resource flags
  */
 typedef enum {
@@ -568,6 +595,11 @@ typedef struct nir_variable {
        * Is the variable a ray query?
        */
       unsigned ray_query : 1;
+
+      /**
+       * Is the variable a hit object (SER)?
+       */
+      unsigned hit_object : 1;
 
       /**
        * Precision qualifier.
@@ -2304,7 +2336,7 @@ typedef struct nir_ps_input_info_amd {
 unsigned
 nir_instr_xfb_write_mask(nir_intrinsic_instr *instr);
 
-#define NIR_INTRINSIC_MAX_INPUTS 11
+#define NIR_INTRINSIC_MAX_INPUTS 14
 
 typedef struct nir_intrinsic_info {
    const char *name;
@@ -2458,6 +2490,25 @@ nir_intrinsic_is_ray_query(nir_intrinsic_op intrinsic)
    case nir_intrinsic_rq_load:
    case nir_intrinsic_rq_proceed:
    case nir_intrinsic_rq_terminate:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static inline bool
+nir_intrinsic_is_hit_object(nir_intrinsic_op intrinsic)
+{
+   switch (intrinsic) {
+   case nir_intrinsic_ho_record_empty:
+   case nir_intrinsic_ho_record_miss:
+   case nir_intrinsic_ho_record_hit:
+   case nir_intrinsic_ho_record_from_query:
+   case nir_intrinsic_ho_set_sbt_record_index:
+   case nir_intrinsic_ho_get_attributes:
+   case nir_intrinsic_ho_load:
+   case nir_intrinsic_ho_trace_ray_op:
+   case nir_intrinsic_ho_execute_shader_op:
       return true;
    default:
       return false;

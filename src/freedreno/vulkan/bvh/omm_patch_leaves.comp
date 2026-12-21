@@ -1,0 +1,65 @@
+/*
+ * Copyright © 2026 ChromaOS Project
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "tu_bvh_defines.h"
+
+layout(push_constant) uniform CONSTS {
+   tu_omm_patch_args args;
+};
+
+void
+main(void)
+{
+   uint32_t node_idx = gl_GlobalInvocationID.x;
+   if (node_idx >= DEREF(args.ir_header).dst_node_offset)
+      return;
+
+   uint64_t node_addr = args.output_bvh + uint64_t(node_idx) * SIZEOF(tu_leaf_node);
+   REF(tu_leaf_node) node = REF(tu_leaf_node)(node_addr);
+   uint32_t tflags = DEREF(node).type_flags;
+   if ((tflags & (TU_NODE_TYPE_LEAF | TU_NODE_TYPE_AABB | TU_NODE_TYPE_TLAS)) != TU_NODE_TYPE_LEAF)
+      return;
+
+   uint32_t geom_id = DEREF(node).geometry_id;
+   if (geom_id >= args.geom_count)
+      return;
+
+   tu_omm_geom_info gi = DEREF(INDEX(tu_omm_geom_info, args.omm_geoms, geom_id));
+   if (gi.has_omm == 0u)
+      return;
+
+   uint32_t orig_opaque = (tflags & TU_NODE_TYPE_NONOPAQUE) == 0u ? TU_LEAF_ORIG_OPAQUE : 0u;
+   uint32_t prim_id = DEREF(node).id;
+   int32_t omm_idx;
+
+   if (gi.index_type == VK_INDEX_TYPE_NONE_KHR) {
+      omm_idx = int32_t(prim_id + gi.base_triangle);
+   } else {
+      uint64_t elem_addr = gi.index_buffer + uint64_t(prim_id) * gi.index_stride;
+      if (gi.index_type == VK_INDEX_TYPE_UINT32) {
+         uint32_t raw = DEREF(REF(uint32_t)(elem_addr));
+         omm_idx = raw >= 0xfffffffcu ? int32_t(raw) : int32_t(raw + gi.base_triangle);
+      } else if (gi.index_type == VK_INDEX_TYPE_UINT16) {
+         uint32_t raw = uint32_t(DEREF(REF(uint16_t)(elem_addr)));
+         omm_idx = raw >= 0xfffcu ? int32_t(raw | 0xffff0000u) : int32_t(raw + gi.base_triangle);
+      } else {
+         uint32_t raw = uint32_t(DEREF(REF(uint8_t)(elem_addr)));
+         omm_idx = raw >= 0xfcu ? int32_t(raw | 0xffffff00u) : int32_t(raw + gi.base_triangle);
+      }
+   }
+
+   DEREF(node).padding[0] = uint32_t(gi.omm_va & uint64_t(0xffffffffu));
+   DEREF(node).padding[1] = uint32_t(gi.omm_va >> 32u);
+   DEREF(node).padding[2] = uint32_t(omm_idx);
+   DEREF(node).padding[3] = TU_LEAF_HAS_OMM | orig_opaque;
+   DEREF(node).type_flags = tflags | TU_NODE_TYPE_NONOPAQUE;
+
+   atomicOr(DEREF(args.dst_header).instance_flags, TU_INSTANCE_HAS_OMM);
+   atomicAnd(DEREF(args.dst_header).instance_flags, ~TU_INSTANCE_ALL_OPAQUE);
+}

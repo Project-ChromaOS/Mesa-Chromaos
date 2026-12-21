@@ -301,6 +301,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_maintenance12 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
+      .KHR_opacity_micromap = has_raytracing,
       .KHR_performance_query = (TU_DEBUG(PERFC) || TU_DEBUG(PERFCRAW)) && device->is_perf_cntr_selectable,
       .KHR_pipeline_binary = true,
       .KHR_pipeline_executable_properties = true,
@@ -453,6 +454,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
       .EXT_rasterization_order_attachment_access = true,
+      .EXT_ray_tracing_invocation_reorder = has_raytracing,
       .EXT_robustness2 = true,
       .EXT_sample_locations = device->info->props.has_sample_locations,
       .EXT_sampler_filter_minmax = device->info->props.has_sampler_minmax,
@@ -517,6 +519,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .MESA_image_alignment_control = true,
       .NV_compute_shader_derivatives = true,
       .NV_copy_memory_indirect = true,
+      .NV_ray_tracing_invocation_reorder = has_raytracing,
       .NV_shader_sm_builtins = true,
       .QCOM_fragment_density_map_offset = true,
       .QCOM_image_processing = device->info->props.has_image_processing,
@@ -1008,6 +1011,13 @@ tu_get_features(struct tu_physical_device *pdevice,
 
    /* VK_KHR_ray_tracing_position_fetch */
    features->rayTracingPositionFetch = true;
+
+   /* VK_KHR_opacity_micromap */
+   features->micromap = true;
+
+   /* VK_EXT_ray_tracing_invocation_reorder / VK_NV_ray_tracing_invocation_reorder */
+   features->rayTracingInvocationReorder = true;
+   features->rayTracingInvocationReorderNV = true;
 
    /* VK_KHR_robustness2 */
    features->robustBufferAccess2 = true;
@@ -1998,6 +2008,17 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->maxRayDispatchInvocationCount = (1u << 30);
    props->shaderGroupHandleAlignment = 32;
    props->maxRayHitAttributeSize = 32;
+
+   /* VK_KHR_opacity_micromap */
+   props->maxOpacity2StateSubdivisionLevel = 12;
+   props->maxOpacity4StateSubdivisionLevel = 12;
+   props->maxOpacityLossy4StateSubdivisionLevel = 0;
+   props->maxMicromapTriangles = (1u << 27);
+
+   /* VK_EXT_ray_tracing_invocation_reorder */
+   props->rayTracingInvocationReorderReorderingHint =
+      VK_RAY_TRACING_INVOCATION_REORDER_MODE_NONE_EXT;
+   props->maxShaderBindingTableRecordIndex = (1u << 24) - 1;
 
    /* VK_EXT_blend_operation_advanced */
    props->advancedBlendMaxColorAttachments = MAX_RTS;

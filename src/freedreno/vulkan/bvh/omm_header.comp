@@ -1,0 +1,38 @@
+/*
+ * Copyright © 2026 ChromaOS Project
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#version 460
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+#include "tu_bvh_defines.h"
+
+layout(push_constant) uniform CONSTS {
+   tu_omm_header_args args;
+};
+
+void
+main(void)
+{
+   uint32_t words = DEREF(REF(uint32_t)(args.scratch_addr));
+   uint64_t total_size = uint64_t(args.data_base_offset) + uint64_t(words) * uint64_t(4);
+   total_size = (total_size + uint64_t(15)) & ~uint64_t(15);
+
+   REF(tu_accel_struct_header) hdr = REF(tu_accel_struct_header)(args.dst_header);
+   uint64_t ser_size = uint64_t(SIZEOF(vk_accel_struct_serialization_header)) + total_size;
+
+   DEREF(hdr).bvh_ptr = uint64_t(0);
+   DEREF(hdr).instance_flags = 0u;
+   DEREF(hdr).compacted_size = total_size;
+   DEREF(hdr).size = total_size;
+   DEREF(hdr).serialization_size = ser_size;
+   DEREF(hdr).copy_dispatch_size[0] = uint32_t((total_size + uint64_t(16 * 128 - 1)) / uint64_t(16 * 128));
+   DEREF(hdr).copy_dispatch_size[1] = 1u;
+   DEREF(hdr).copy_dispatch_size[2] = 1u;
+   DEREF(hdr).instance_count = uint64_t(0);
+   DEREF(hdr).self_ptr = args.dst_header;
+   DEREF(hdr).padding[0] = TU_AS_MAGIC_OMM;
+   DEREF(hdr).padding[1] = args.triangle_count;
+}

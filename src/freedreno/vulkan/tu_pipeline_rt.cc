@@ -21,6 +21,7 @@
 #include "tu_cs.h"
 #include "tu_device.h"
 #include "tu_shader.h"
+#include "ir3/ir3_nir.h"
 #include "common/freedreno_gpu_event.h"
 
 #define TU_RT_FRAME_HEADER_SIZE 16
@@ -226,6 +227,31 @@ tu_find_next_intrinsic(nir_function_impl *impl, nir_intrinsic_op op1,
    return NULL;
 }
 
+static nir_intrinsic_instr *
+tu_find_next_mono_call_intrinsic(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_rt_trace_ray:
+         case nir_intrinsic_rt_execute_callable:
+         case nir_intrinsic_ho_trace_ray:
+         case nir_intrinsic_ho_load_trace_attribs:
+         case nir_intrinsic_ho_shader_record_handle:
+         case nir_intrinsic_ho_prepare_exec:
+         case nir_intrinsic_rt_ho_execute_shader:
+            return intr;
+         default:
+            break;
+         }
+      }
+   }
+   return NULL;
+}
+
 static nir_def *
 tu_unwrap_as_descriptor(nir_def *def)
 {
@@ -261,7 +287,8 @@ tu_lower_trace_ray_accel_struct(nir_shader *nir)
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic != nir_intrinsic_trace_ray)
+         if (intr->intrinsic != nir_intrinsic_trace_ray &&
+             intr->intrinsic != nir_intrinsic_ho_trace_ray)
             continue;
 
          nir_def *tlas = intr->src[0].ssa;
@@ -535,6 +562,8 @@ tu_preprocess_rt_stage(struct tu_device *dev,
       call_opts.address_format = nir_address_format_32bit_offset;
       call_opts.stack_alignment = 16;
       call_opts.localized_loads = true;
+      call_opts.vectorizer_callback = ir3_nir_should_vectorize_mem;
+      call_opts.vectorizer_data = dev->compiler;
 
       nir_shader **resumes = NULL;
       uint32_t num_resumes = 0;
@@ -1288,20 +1317,276 @@ tu_push_rt_call_frame_pc(nir_builder *b, struct tu_rt_mono_state *st,
 }
 
 static void
-tu_lower_monolithic_calls(struct tu_rt_mono_state *st, uint32_t stage_idx)
+tu_lower_monolithic_calls(struct tu_rt_mono_state *st, uint32_t stage_idx,
+                          uint32_t part_preserve)
 {
    nir_shader *cs = st->cs;
    nir_function_impl *impl = nir_shader_get_entrypoint(cs);
    uint32_t resume_base = st->stage_pcs[stage_idx].resume_base;
 
    nir_intrinsic_instr *intr;
-   while ((intr = tu_find_next_intrinsic(
-              impl, nir_intrinsic_rt_trace_ray,
-              nir_intrinsic_rt_execute_callable)) != NULL) {
+   while ((intr = tu_find_next_mono_call_intrinsic(impl)) != NULL) {
       nir_builder rb = nir_builder_at(nir_before_instr(&intr->instr));
+
+      if (intr->intrinsic == nir_intrinsic_ho_load_trace_attribs) {
+         nir_def *ha[8];
+         for (unsigned k = 0; k < 8; k++)
+            ha[k] = nir_load_var(&rb, st->hit_attribs[k]);
+         nir_def_rewrite_uses(&intr->def, nir_vec(&rb, ha, 8));
+         nir_instr_remove(&intr->instr);
+         continue;
+      }
+
+      if (intr->intrinsic == nir_intrinsic_ho_shader_record_handle) {
+         nir_def *ho_st = intr->src[0].ssa;
+         nir_def *sbt_idx = intr->src[1].ssa;
+         nir_def *cmd2 = nir_load_var(&rb, st->cmd2_iova);
+         nir_def *z64 = nir_imm_int64(&rb, 0);
+         nir_def *rec_hit = z64;
+         nir_def *rec_else = z64;
+         nir_push_if(&rb, nir_ieq_imm(&rb, ho_st, 1));
+         {
+            nir_def *hit_base = nir_load_global(
+               &rb, 1, 64, nir_iadd_imm(&rb, cmd2, offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableAddress)),
+               .access = ACCESS_NON_WRITEABLE, .align_mul = 8);
+            nir_def *hit_size = nir_load_global(
+               &rb, 1, 64, nir_iadd_imm(&rb, cmd2, offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableSize)),
+               .access = ACCESS_NON_WRITEABLE, .align_mul = 8);
+            nir_def *hit_stride = nir_load_global(
+               &rb, 1, 64, nir_iadd_imm(&rb, cmd2, offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableStride)),
+               .access = ACCESS_NON_WRITEABLE, .align_mul = 8);
+            nir_def *dummy_id = NULL, *rec_ptr = NULL;
+            tu_lookup_sbt_entry(&rb, hit_base, hit_size, hit_stride, sbt_idx,
+                                &dummy_id, NULL, NULL, &rec_ptr);
+            rec_hit = rec_ptr;
+         }
+         nir_push_else(&rb, NULL);
+         {
+            nir_def *rec_miss = z64;
+            nir_push_if(&rb, nir_ieq_imm(&rb, ho_st, 2));
+            {
+               nir_def *miss_base = nir_load_global(
+                  &rb, 1, 64, nir_iadd_imm(&rb, cmd2, offsetof(VkTraceRaysIndirectCommand2KHR, missShaderBindingTableAddress)),
+                  .access = ACCESS_NON_WRITEABLE, .align_mul = 8);
+               nir_def *miss_size = nir_load_global(
+                  &rb, 1, 64, nir_iadd_imm(&rb, cmd2, offsetof(VkTraceRaysIndirectCommand2KHR, missShaderBindingTableSize)),
+                  .access = ACCESS_NON_WRITEABLE, .align_mul = 8);
+               nir_def *miss_stride = nir_load_global(
+                  &rb, 1, 64, nir_iadd_imm(&rb, cmd2, offsetof(VkTraceRaysIndirectCommand2KHR, missShaderBindingTableStride)),
+                  .access = ACCESS_NON_WRITEABLE, .align_mul = 8);
+               nir_def *dummy_id = NULL, *rec_ptr = NULL;
+               tu_lookup_sbt_entry(&rb, miss_base, miss_size, miss_stride, sbt_idx,
+                                   &dummy_id, NULL, NULL, &rec_ptr);
+               rec_miss = rec_ptr;
+            }
+            nir_pop_if(&rb, NULL);
+            rec_else = nir_if_phi(&rb, rec_miss, z64);
+         }
+         nir_pop_if(&rb, NULL);
+         nir_def *rec = nir_if_phi(&rb, rec_hit, rec_else);
+         nir_def_rewrite_uses(&intr->def, nir_unpack_64_2x32(&rb, rec));
+         nir_instr_remove(&intr->instr);
+         continue;
+      }
+
+      if (intr->intrinsic == nir_intrinsic_ho_prepare_exec) {
+         nir_def *s0 = intr->src[0].ssa;
+         nir_def *s1 = intr->src[1].ssa;
+         nir_def *s2 = intr->src[2].ssa;
+         nir_def *s3 = intr->src[3].ssa;
+         nir_def *s4 = intr->src[4].ssa;
+         nir_def *s5 = intr->src[5].ssa;
+         nir_def *s6 = intr->src[6].ssa;
+         nir_def *s7 = intr->src[7].ssa;
+         nir_def *s8 = intr->src[8].ssa;
+
+         nir_def *meta = nir_channel(&rb, s0, 0);
+         nir_store_var(&rb, st->hit_kind, nir_ubitfield_extract_imm(&rb, meta, 8, 8), 0x1);
+         nir_store_var(&rb, st->tmax, nir_channel(&rb, s0, 2), 0x1);
+         nir_store_var(&rb, st->prim_id, nir_channel(&rb, s0, 3), 0x1);
+         nir_store_var(&rb, st->geom_id, nir_channel(&rb, s1, 0), 0x1);
+         nir_store_var(&rb, st->inst_id, nir_channel(&rb, s1, 1), 0x1);
+         nir_store_var(&rb, st->inst_custom_idx, nir_channel(&rb, s1, 2), 0x1);
+         nir_store_var(&rb, st->ray_flags, nir_channel(&rb, s1, 3), 0x1);
+         nir_store_var(&rb, st->inst_addr, nir_pack_64_2x32(&rb, nir_channels(&rb, s2, 0x3)), 0x1);
+         nir_store_var(&rb, st->prim_addr, nir_pack_64_2x32(&rb, nir_channels(&rb, s2, 0xc)), 0x1);
+         nir_store_var(&rb, st->cull_mask, nir_channel(&rb, s3, 0), 0x1);
+         nir_store_var(&rb, st->tmin, nir_channel(&rb, s3, 1), 0x1);
+         nir_store_var(&rb, st->world_origin,
+                       nir_vec3(&rb, nir_channel(&rb, s3, 2), nir_channel(&rb, s3, 3), nir_channel(&rb, s4, 0)), 0x7);
+         nir_store_var(&rb, st->world_direction,
+                       nir_vec3(&rb, nir_channel(&rb, s4, 1), nir_channel(&rb, s4, 2), nir_channel(&rb, s4, 3)), 0x7);
+         nir_store_var(&rb, st->obj_origin,
+                       nir_vec3(&rb, nir_channel(&rb, s5, 0), nir_channel(&rb, s5, 1), nir_channel(&rb, s5, 2)), 0x7);
+         nir_store_var(&rb, st->obj_direction,
+                       nir_vec3(&rb, nir_channel(&rb, s5, 3), nir_channel(&rb, s6, 0), nir_channel(&rb, s6, 1)), 0x7);
+         nir_store_var(&rb, st->hit_attribs[0], nir_channel(&rb, s6, 2), 0x1);
+         nir_store_var(&rb, st->hit_attribs[1], nir_channel(&rb, s6, 3), 0x1);
+         nir_store_var(&rb, st->hit_attribs[2], nir_channel(&rb, s7, 0), 0x1);
+         nir_store_var(&rb, st->hit_attribs[3], nir_channel(&rb, s7, 1), 0x1);
+         nir_store_var(&rb, st->hit_attribs[4], nir_channel(&rb, s7, 2), 0x1);
+         nir_store_var(&rb, st->hit_attribs[5], nir_channel(&rb, s7, 3), 0x1);
+         nir_store_var(&rb, st->hit_attribs[6], nir_channel(&rb, s8, 0), 0x1);
+         nir_store_var(&rb, st->hit_attribs[7], nir_channel(&rb, s8, 1), 0x1);
+
+         nir_def_rewrite_uses(&intr->def,
+                              nir_vec2(&rb, nir_iand_imm(&rb, meta, 0xffu), nir_channel(&rb, s0, 1)));
+         nir_instr_remove(&intr->instr);
+         continue;
+      }
+
+      if (intr->intrinsic == nir_intrinsic_ho_trace_ray) {
+         nir_def *accel = intr->src[0].ssa;
+         nir_def *rflags = intr->src[1].ssa;
+         nir_def *cmask = intr->src[2].ssa;
+         nir_def *sbt_off = intr->src[3].ssa;
+         nir_def *sbt_stride = intr->src[4].ssa;
+         nir_def *miss_idx = intr->src[5].ssa;
+         nir_def *worig = intr->src[6].ssa;
+         nir_def *tmin_v = intr->src[7].ssa;
+         nir_def *wdir = intr->src[8].ssa;
+         nir_def *tmax_v = intr->src[9].ssa;
+         nir_def *payload_off = intr->src[10].ssa;
+
+         if (st->create_flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR)
+            rflags = nir_ior_imm(&rb, rflags, SpvRayFlagsSkipTrianglesKHRMask);
+         if (st->create_flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR)
+            rflags = nir_ior_imm(&rb, rflags, SpvRayFlagsSkipAABBsKHRMask);
+
+         nir_store_var(&rb, st->ray_flags, rflags, 0x1);
+         nir_store_var(&rb, st->cull_mask, cmask, 0x1);
+         nir_store_var(&rb, st->world_origin, worig, 0x7);
+         nir_store_var(&rb, st->tmin, tmin_v, 0x1);
+         nir_store_var(&rb, st->world_direction, wdir, 0x7);
+         nir_store_var(&rb, st->ahit_payload_offset,
+                       nir_iadd(&rb, nir_load_var(&rb, st->sp), payload_off), 0x1);
+
+         uint32_t max_isec_scratch = 0;
+         for (uint32_t k = 0; k < st->pipeline->stage_count; k++) {
+            if (st->pipeline->stages[k].stage == MESA_SHADER_INTERSECTION)
+               max_isec_scratch = MAX2(max_isec_scratch, st->pipeline->stages[k].stack_size);
+         }
+
+         st->cur_sbt_offset = sbt_off;
+         st->cur_sbt_stride = sbt_stride;
+         st->cur_caller_preserve = part_preserve;
+         st->cur_isec_scratch = max_isec_scratch;
+
+         struct tu_rt_traversal_cbs cbs = {};
+         cbs.run_any_hit = tu_rt_cb_any_hit;
+         cbs.run_intersection = tu_rt_cb_intersection;
+
+         struct tu_rt_traversal_result trav = {};
+         tu_nir_build_hw_ray_traversal(
+            &rb, nir_var_function_temp, accel, rflags, cmask, worig, tmin_v,
+            wdir, tmax_v, &cbs, st, &trav);
+
+         nir_def *has_hit = nir_ine_imm(&rb, trav.committed_type, 0);
+         nir_def *z1 = nir_imm_int(&rb, 0);
+         nir_def *z64 = nir_imm_int64(&rb, 0);
+
+         for (unsigned k = 0; k < 8; k++)
+            nir_store_var(&rb, st->hit_attribs[k], nir_bcsel(&rb, has_hit, trav.hit_attribs[k], z1), 0x1);
+
+         nir_def *state_val = nir_bcsel(&rb, has_hit, nir_imm_int(&rb, 1), nir_imm_int(&rb, 2));
+         nir_def *hk = nir_bcsel(&rb, has_hit, trav.hit_kind, z1);
+         nir_def *meta = nir_ior(&rb, state_val, nir_ishl_imm(&rb, nir_iand_imm(&rb, hk, 0xffu), 8));
+         nir_def *hit_sbt = nir_iadd(&rb, nir_iadd(&rb, sbt_off, nir_imul(&rb, sbt_stride, trav.geom_id)),
+                                     trav.sbt_offset);
+         nir_def *sbt_idx = nir_bcsel(&rb, has_hit, hit_sbt, miss_idx);
+         nir_def *t_out = nir_bcsel(&rb, has_hit, trav.t, tmax_v);
+         nir_def *pid = nir_bcsel(&rb, has_hit, trav.prim_id, z1);
+         nir_def *gid = nir_bcsel(&rb, has_hit, trav.geom_id, z1);
+         nir_def *iid = nir_bcsel(&rb, has_hit, trav.inst_id, z1);
+         nir_def *icid = nir_bcsel(&rb, has_hit, trav.inst_custom_idx, z1);
+         nir_def *ia = nir_unpack_64_2x32(&rb, nir_bcsel(&rb, has_hit, trav.inst_addr, z64));
+         nir_def *pa = nir_unpack_64_2x32(&rb, nir_bcsel(&rb, has_hit, trav.prim_addr, z64));
+         nir_def *tlas_u = nir_unpack_64_2x32(&rb, accel);
+
+         nir_def *comps[16] = {
+            meta, sbt_idx, t_out, pid, gid, iid, icid,
+            nir_channel(&rb, ia, 0), nir_channel(&rb, ia, 1),
+            nir_channel(&rb, pa, 0), nir_channel(&rb, pa, 1),
+            nir_channel(&rb, tlas_u, 0), nir_channel(&rb, tlas_u, 1),
+            z1, z1, z1,
+         };
+         nir_def_rewrite_uses(&intr->def, nir_vec(&rb, comps, 16));
+         nir_instr_remove(&intr->instr);
+         continue;
+      }
+
       uint32_t call_idx = nir_intrinsic_call_idx(intr);
       uint32_t preserve = ALIGN_POT(nir_intrinsic_stack_size(intr), 16);
       uint32_t ret_pc = resume_base + call_idx;
+
+      if (intr->intrinsic == nir_intrinsic_rt_ho_execute_shader) {
+         nir_def *token = intr->src[0].ssa;
+         nir_def *payload_off = intr->src[1].ssa;
+         nir_def *ho_st = nir_channel(&rb, token, 0);
+         nir_def *sbt_idx = nir_channel(&rb, token, 1);
+
+         nir_def *cmd2 = nir_load_var(&rb, st->cmd2_iova);
+         nir_variable *callee_pc = nir_local_variable_create(impl, glsl_uint_type(), "ser_pc");
+         nir_variable *callee_rec = nir_local_variable_create(impl, glsl_uint64_t_type(), "ser_rec");
+         nir_store_var(&rb, callee_pc, nir_imm_int(&rb, 0), 0x1);
+         nir_store_var(&rb, callee_rec, nir_imm_int64(&rb, 0), 0x1);
+
+         nir_push_if(&rb, nir_ieq_imm(&rb, ho_st, 1));
+         {
+            nir_def *hit_base = nir_load_global(
+               &rb, 1, 64, nir_iadd_imm(&rb, cmd2, offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableAddress)),
+               .access = ACCESS_NON_WRITEABLE, .align_mul = 8);
+            nir_def *hit_size = nir_load_global(
+               &rb, 1, 64, nir_iadd_imm(&rb, cmd2, offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableSize)),
+               .access = ACCESS_NON_WRITEABLE, .align_mul = 8);
+            nir_def *hit_stride = nir_load_global(
+               &rb, 1, 64, nir_iadd_imm(&rb, cmd2, offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableStride)),
+               .access = ACCESS_NON_WRITEABLE, .align_mul = 8);
+            nir_def *chit_id = NULL, *rec_ptr = NULL;
+            tu_lookup_sbt_entry(&rb, hit_base, hit_size, hit_stride, sbt_idx,
+                                &chit_id, NULL, NULL, &rec_ptr);
+            nir_store_var(&rb, callee_rec, rec_ptr, 0x1);
+            tu_emit_resolve_pc(&rb, st, MESA_SHADER_CLOSEST_HIT, chit_id, callee_pc);
+         }
+         nir_push_else(&rb, NULL);
+         {
+            nir_push_if(&rb, nir_ieq_imm(&rb, ho_st, 2));
+            {
+               nir_def *miss_base = nir_load_global(
+                  &rb, 1, 64, nir_iadd_imm(&rb, cmd2, offsetof(VkTraceRaysIndirectCommand2KHR, missShaderBindingTableAddress)),
+                  .access = ACCESS_NON_WRITEABLE, .align_mul = 8);
+               nir_def *miss_size = nir_load_global(
+                  &rb, 1, 64, nir_iadd_imm(&rb, cmd2, offsetof(VkTraceRaysIndirectCommand2KHR, missShaderBindingTableSize)),
+                  .access = ACCESS_NON_WRITEABLE, .align_mul = 8);
+               nir_def *miss_stride = nir_load_global(
+                  &rb, 1, 64, nir_iadd_imm(&rb, cmd2, offsetof(VkTraceRaysIndirectCommand2KHR, missShaderBindingTableStride)),
+                  .access = ACCESS_NON_WRITEABLE, .align_mul = 8);
+               nir_def *miss_id = NULL, *rec_ptr = NULL;
+               tu_lookup_sbt_entry(&rb, miss_base, miss_size, miss_stride, sbt_idx,
+                                   &miss_id, NULL, NULL, &rec_ptr);
+               nir_store_var(&rb, callee_rec, rec_ptr, 0x1);
+               tu_emit_resolve_pc(&rb, st, MESA_SHADER_MISS, miss_id, callee_pc);
+            }
+            nir_pop_if(&rb, NULL);
+         }
+         nir_pop_if(&rb, NULL);
+
+         nir_def *cpc = nir_load_var(&rb, callee_pc);
+         nir_push_if(&rb, nir_ine_imm(&rb, cpc, 0));
+         {
+            tu_push_rt_call_frame_pc(&rb, st, ret_pc, preserve, payload_off,
+                                     nir_load_var(&rb, callee_rec), cpc);
+         }
+         nir_push_else(&rb, NULL);
+         {
+            nir_store_var(&rb, st->pc, nir_imm_int(&rb, ret_pc), 0x1);
+            nir_store_var(&rb, st->did_call, nir_imm_true(&rb), 0x1);
+         }
+         nir_pop_if(&rb, NULL);
+
+         nir_instr_remove(&intr->instr);
+         continue;
+      }
 
       if (intr->intrinsic == nir_intrinsic_rt_execute_callable) {
          nir_def *sbt_idx = intr->src[0].ssa;
@@ -1705,7 +1990,7 @@ tu_compile_monolithic_rt_shader(struct tu_device *dev,
                   _mesa_hash_table_destroy(remap, NULL);
                   ralloc_free(tmp);
 
-                  tu_lower_monolithic_calls(&st, i);
+                  tu_lower_monolithic_calls(&st, i, s->stack_size);
                   b.cursor = nir_after_cf_list(&pc_if->then_list);
                   tu_emit_rt_stage_return(&b, &st, s->stage);
                }

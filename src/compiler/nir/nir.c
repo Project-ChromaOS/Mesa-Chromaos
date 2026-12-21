@@ -3050,6 +3050,9 @@ nir_instr_can_change_active_invocations(nir_instr *instr)
       return true;
    case nir_intrinsic_trace_ray:
    case nir_intrinsic_execute_callable:
+   case nir_intrinsic_ho_trace_ray_op:
+   case nir_intrinsic_ho_execute_shader_op:
+   case nir_intrinsic_ho_execute_shader:
    case nir_intrinsic_report_ray_intersection:
       /* These are allowed to completely change the set of active invocations. */
       return true;
@@ -3062,11 +3065,17 @@ nir_src *
 nir_get_shader_call_payload_src(nir_intrinsic_instr *call)
 {
    switch (call->intrinsic) {
+   case nir_intrinsic_ho_trace_ray_op:
+      return &call->src[12];
    case nir_intrinsic_trace_ray:
    case nir_intrinsic_rt_trace_ray:
+   case nir_intrinsic_ho_trace_ray:
       return &call->src[10];
    case nir_intrinsic_execute_callable:
    case nir_intrinsic_rt_execute_callable:
+   case nir_intrinsic_ho_execute_shader_op:
+   case nir_intrinsic_ho_execute_shader:
+   case nir_intrinsic_rt_ho_execute_shader:
       return &call->src[1];
    default:
       UNREACHABLE("Not a call intrinsic");

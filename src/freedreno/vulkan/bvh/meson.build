@@ -35,6 +35,21 @@ bvh_shaders = [
     'copy',
     []
   ],
+  [
+    'omm_build.comp',
+    'omm_build',
+    []
+  ],
+  [
+    'omm_header.comp',
+    'omm_header',
+    []
+  ],
+  [
+    'omm_patch_leaves.comp',
+    'omm_patch_leaves',
+    []
+  ],
 ]
 
 tu_bvh_include_dir = dir_source_root + '/src/freedreno/vulkan/bvh'

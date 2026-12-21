@@ -48,6 +48,10 @@ bool ir3_nir_lower_gs(nir_shader *shader);
 
 bool ir3_supports_vectorized_nir_op(nir_op op);
 uint8_t ir3_nir_vectorize_filter(const nir_instr *instr, const void *data);
+bool ir3_nir_should_vectorize_mem(unsigned align_mul, unsigned align_offset,
+                                  unsigned bit_size, unsigned num_components,
+                                  int64_t hole_size, nir_intrinsic_instr *low,
+                                  nir_intrinsic_instr *high, void *data);
 
 /*
  * 64b related lowering:

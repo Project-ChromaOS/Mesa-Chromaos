@@ -87,6 +87,16 @@ struct tu_accel_struct_header {
 #define TU_INSTANCE_ALL_OPAQUE    (1u << 2)
 #define TU_INSTANCE_ALL_NONOPAQUE (1u << 3)
 #define TU_INSTANCE_ALL_AABB      (1u << 6)
+#define TU_INSTANCE_HAS_OMM       (1u << 8)
+
+#define TU_AS_MAGIC_OMM 0x4f4d4d31u
+
+#define TU_LEAF_HAS_OMM     (1u << 0)
+#define TU_LEAF_ORIG_OPAQUE (1u << 1)
+
+#define TU_OMM_FORMAT_2_STATE   1u
+#define TU_OMM_FORMAT_4_STATE   2u
+#define TU_OMM_MAX_SUBDIV_LEVEL 12u
 
 struct tu_leaf_node {
    uint32_t id;
@@ -135,12 +145,82 @@ struct tu_instance_descriptor {
 };
 
 #ifdef VULKAN
+struct tu_vk_micromap_triangle {
+   uint32_t data_offset;
+   uint16_t subdivision_level;
+   uint16_t format;
+};
+
+struct tu_omm_desc {
+   uint64_t data_offset;
+   uint16_t subdivision_level;
+   uint16_t format;
+   uint32_t reserved;
+};
+
+struct tu_omm_geom_info {
+   uint64_t omm_va;
+   uint64_t index_buffer;
+   uint64_t index_stride;
+   uint32_t index_type;
+   uint32_t base_triangle;
+   uint32_t has_omm;
+   uint32_t pad;
+};
+
 TYPE(tu_accel_struct_header, 8);
 TYPE(tu_leaf_node, 4);
 TYPE(tu_internal_node, 4);
 TYPE(tu_compressed_node, 4);
 TYPE(tu_instance_descriptor, 8);
+TYPE(tu_vk_micromap_triangle, 4);
+TYPE(tu_omm_desc, 8);
+TYPE(tu_omm_geom_info, 8);
+#else
+struct tu_omm_desc {
+   uint64_t data_offset;
+   uint16_t subdivision_level;
+   uint16_t format;
+   uint32_t reserved;
+};
+
+struct tu_omm_geom_info {
+   uint64_t omm_va;
+   uint64_t index_buffer;
+   uint64_t index_stride;
+   uint32_t index_type;
+   uint32_t base_triangle;
+   uint32_t has_omm;
+   uint32_t pad;
+};
 #endif
+
+struct tu_omm_build_args {
+   VOID_REF dst_header;
+   VOID_REF src_triangles;
+   VOID_REF src_data;
+   VOID_REF scratch_addr;
+   uint32_t triangle_count;
+   uint32_t triangle_stride;
+   uint32_t desc_offset;
+   uint32_t data_base_offset;
+};
+
+struct tu_omm_header_args {
+   VOID_REF dst_header;
+   VOID_REF scratch_addr;
+   uint32_t triangle_count;
+   uint32_t data_base_offset;
+};
+
+struct tu_omm_patch_args {
+   VOID_REF output_bvh;
+   REF(tu_accel_struct_header) dst_header;
+   REF(vk_ir_header) ir_header;
+   VOID_REF omm_geoms;
+   uint32_t geom_count;
+   uint32_t pad;
+};
 
 struct encode_args {
    VOID_REF intermediate_bvh;

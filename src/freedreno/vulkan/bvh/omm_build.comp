@@ -1,0 +1,76 @@
+/*
+ * Copyright © 2026 ChromaOS Project
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "tu_bvh_defines.h"
+
+layout(push_constant) uniform CONSTS {
+   tu_omm_build_args args;
+};
+
+void
+main(void)
+{
+   uint32_t id = gl_GlobalInvocationID.x;
+   if (id >= args.triangle_count)
+      return;
+
+   uint64_t tri_ptr = args.src_triangles + uint64_t(id) * uint64_t(args.triangle_stride);
+   tu_vk_micromap_triangle tri = DEREF(REF(tu_vk_micromap_triangle)(tri_ptr));
+
+   REF(tu_omm_desc) dst_desc =
+      REF(tu_omm_desc)(args.dst_header + uint64_t(args.desc_offset) + uint64_t(id) * SIZEOF(tu_omm_desc));
+
+   uint32_t fmt = uint32_t(tri.format);
+   uint32_t level = uint32_t(tri.subdivision_level);
+   if ((fmt != TU_OMM_FORMAT_2_STATE && fmt != TU_OMM_FORMAT_4_STATE) || level > TU_OMM_MAX_SUBDIV_LEVEL) {
+      DEREF(dst_desc).data_offset = uint64_t(0);
+      DEREF(dst_desc).subdivision_level = uint16_t(0);
+      DEREF(dst_desc).format = uint16_t(0);
+      DEREF(dst_desc).reserved = 0u;
+      return;
+   }
+
+   uint32_t bits_per_micro = fmt == TU_OMM_FORMAT_4_STATE ? 2u : 1u;
+   uint32_t total_bits = bits_per_micro << (2u * level);
+   uint32_t raw_bytes = max(1u, (total_bits + 7u) >> 3u);
+   uint32_t copy_dwords = (raw_bytes + 3u) >> 2u;
+
+   uint32_t word_offset = atomicAdd(DEREF(REF(uint32_t)(args.scratch_addr)), copy_dwords);
+   uint64_t dst_rel_offset = uint64_t(args.data_base_offset) + uint64_t(word_offset) * uint64_t(4);
+
+   DEREF(dst_desc).data_offset = dst_rel_offset;
+   DEREF(dst_desc).subdivision_level = tri.subdivision_level;
+   DEREF(dst_desc).format = tri.format;
+   DEREF(dst_desc).reserved = 0u;
+
+   uint64_t src_addr = args.src_data + uint64_t(tri.data_offset);
+   uint64_t dst_addr = args.dst_header + dst_rel_offset;
+
+   if (raw_bytes < 4u) {
+      uint32_t packed = 0u;
+      for (uint32_t b = 0u; b < raw_bytes; ++b) {
+         uint32_t v = uint32_t(DEREF(REF(uint8_t)(src_addr + uint64_t(b))));
+         packed |= (v << (b * 8u));
+      }
+      DEREF(REF(uint32_t)(dst_addr)) = packed;
+   } else if ((src_addr & uint64_t(3)) == uint64_t(0)) {
+      for (uint32_t w = 0u; w < copy_dwords; ++w) {
+         DEREF(INDEX(uint32_t, dst_addr, w)) = DEREF(INDEX(uint32_t, src_addr, w));
+      }
+   } else {
+      for (uint32_t w = 0u; w < copy_dwords; ++w) {
+         uint64_t base = src_addr + uint64_t(w) * uint64_t(4);
+         uint32_t b0 = uint32_t(DEREF(REF(uint8_t)(base + uint64_t(0))));
+         uint32_t b1 = uint32_t(DEREF(REF(uint8_t)(base + uint64_t(1))));
+         uint32_t b2 = uint32_t(DEREF(REF(uint8_t)(base + uint64_t(2))));
+         uint32_t b3 = uint32_t(DEREF(REF(uint8_t)(base + uint64_t(3))));
+         DEREF(INDEX(uint32_t, dst_addr, w)) = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+      }
+   }
+}

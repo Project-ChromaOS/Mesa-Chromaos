@@ -148,6 +148,8 @@ static const struct spirv_capabilities implemented_capabilities = {
    .RayQueryKHR = true,
    .RayQueryPositionFetchKHR = true,
    .RayTracingKHR = true,
+   .RayTracingOpacityMicromapExecutionModeKHR = true,
+   .RayTracingOpacityMicromapKHR = true,
    .RayTracingPositionFetchKHR = true,
    .RayTraversalPrimitiveCullingKHR = true,
    .ReplicatedCompositesEXT = true,
@@ -166,6 +168,8 @@ static const struct spirv_capabilities implemented_capabilities = {
    .ShaderClockKHR = true,
    .ShaderEarlyAndLateFragmentTestsEXT = true,
    .ShaderEnqueueAMDX = true,
+   .ShaderInvocationReorderEXT = true,
+   .ShaderInvocationReorderNV = true,
    .ShaderLayer = true,
    .ShaderNonUniformEXT = true,
    .ShaderSMBuiltinsNV = true,
@@ -457,6 +461,7 @@ vtn_base_type_to_string(enum vtn_base_type t)
    CASE(sampled_image);
    CASE(accel_struct);
    CASE(ray_query);
+   CASE(hit_object);
    CASE(function);
    CASE(event);
    CASE(cooperative_matrix);
@@ -1351,6 +1356,7 @@ vtn_types_compatible(struct vtn_builder *b,
       return true;
    case vtn_base_type_accel_struct:
    case vtn_base_type_ray_query:
+   case vtn_base_type_hit_object:
       return true;
 
    case vtn_base_type_function:
@@ -1392,6 +1398,7 @@ vtn_type_copy(struct vtn_builder *b, struct vtn_type *src)
    case vtn_base_type_event:
    case vtn_base_type_accel_struct:
    case vtn_base_type_ray_query:
+   case vtn_base_type_hit_object:
    case vtn_base_type_cooperative_matrix:
    case vtn_base_type_buffer:
       /* Nothing more to do */
@@ -2525,6 +2532,12 @@ vtn_handle_type(struct vtn_builder *b, SpvOp opcode,
          val->type->access = ACCESS_INCLUDE_HELPERS;
       break;
    }
+
+   case SpvOpTypeHitObjectEXT:
+   case SpvOpTypeHitObjectNV:
+      val->type->base_type = vtn_base_type_hit_object;
+      val->type->type = glsl_uint64_t_type();
+      break;
 
    case SpvOpTypeTensorLayoutNV:
    case SpvOpTypeTensorViewNV:
@@ -5550,6 +5563,7 @@ vtn_handle_execution_mode(struct vtn_builder *b, struct vtn_value *entry_point,
    case SpvExecutionModeStaticNumWorkgroupsAMDX:
    case SpvExecutionModeMaxNumWorkgroupsAMDX:
    case SpvExecutionModeShaderIndexAMDX:
+   case SpvExecutionModeOpacityMicromapIdKHR:
       /* Handled later by vtn_handle_execution_mode_id(). */
       break;
 
@@ -5721,6 +5735,9 @@ vtn_handle_execution_mode_id(struct vtn_builder *b, struct vtn_value *entry_poin
       b->shader->info.cs.shader_index = vtn_constant_uint(b, mode->operands[0]);
       break;
 
+   case SpvExecutionModeOpacityMicromapIdKHR:
+      break;
+
    default:
       /* Nothing to do.  Literal execution modes already handled by
        * vtn_handle_execution_mode(). */
@@ -5794,6 +5811,8 @@ vtn_handle_variable_or_type_instruction(struct vtn_builder *b, SpvOp opcode,
    case SpvOpTypePipe:
    case SpvOpTypeAccelerationStructureKHR:
    case SpvOpTypeRayQueryKHR:
+   case SpvOpTypeHitObjectEXT:
+   case SpvOpTypeHitObjectNV:
    case SpvOpTypeCooperativeMatrixKHR:
    case SpvOpTypeUntypedPointerKHR:
    case SpvOpTypeBufferEXT:
@@ -6084,6 +6103,266 @@ vtn_handle_ray_intrinsic(struct vtn_builder *b, SpvOp opcode,
 
    default:
       vtn_fail_with_opcode("Unhandled opcode", opcode);
+   }
+}
+
+static nir_deref_instr *
+vtn_get_ser_payload_deref(struct vtn_builder *b, uint32_t operand_id)
+{
+   struct vtn_type *type = vtn_get_value_type(b, operand_id);
+   if (type->base_type == vtn_base_type_pointer)
+      return vtn_nir_deref(b, operand_id);
+   return vtn_get_call_payload_for_location(b, operand_id);
+}
+
+static void
+vtn_handle_hit_object_intrinsic(struct vtn_builder *b, SpvOp opcode,
+                                const uint32_t *w, unsigned count)
+{
+   switch (opcode) {
+   case SpvOpHitObjectRecordEmptyEXT:
+   case SpvOpHitObjectRecordEmptyNV:
+      nir_ho_record_empty(&b->nb, &vtn_nir_deref(b, w[1])->def);
+      break;
+
+   case SpvOpHitObjectRecordMissEXT:
+   case SpvOpHitObjectRecordMissMotionEXT: {
+      nir_def *cur_time = opcode == SpvOpHitObjectRecordMissMotionEXT
+         ? vtn_ssa_value(b, w[8])->def : nir_imm_float(&b->nb, 0.0f);
+      nir_ho_record_miss(&b->nb, &vtn_nir_deref(b, w[1])->def,
+                         vtn_ssa_value(b, w[2])->def,
+                         vtn_ssa_value(b, w[3])->def,
+                         vtn_ssa_value(b, w[4])->def,
+                         vtn_ssa_value(b, w[5])->def,
+                         vtn_ssa_value(b, w[6])->def,
+                         vtn_ssa_value(b, w[7])->def,
+                         cur_time);
+      break;
+   }
+
+   case SpvOpHitObjectRecordMissNV:
+   case SpvOpHitObjectRecordMissMotionNV: {
+      nir_def *cur_time = opcode == SpvOpHitObjectRecordMissMotionNV
+         ? vtn_ssa_value(b, w[7])->def : nir_imm_float(&b->nb, 0.0f);
+      nir_ho_record_miss(&b->nb, &vtn_nir_deref(b, w[1])->def,
+                         nir_imm_int(&b->nb, 0),
+                         vtn_ssa_value(b, w[2])->def,
+                         vtn_ssa_value(b, w[3])->def,
+                         vtn_ssa_value(b, w[4])->def,
+                         vtn_ssa_value(b, w[5])->def,
+                         vtn_ssa_value(b, w[6])->def,
+                         cur_time);
+      break;
+   }
+
+   case SpvOpHitObjectRecordHitNV:
+   case SpvOpHitObjectRecordHitMotionNV:
+   case SpvOpHitObjectRecordHitWithIndexNV:
+   case SpvOpHitObjectRecordHitWithIndexMotionNV: {
+      bool with_idx = opcode == SpvOpHitObjectRecordHitWithIndexNV ||
+                      opcode == SpvOpHitObjectRecordHitWithIndexMotionNV;
+      bool motion = opcode == SpvOpHitObjectRecordHitMotionNV ||
+                    opcode == SpvOpHitObjectRecordHitWithIndexMotionNV;
+      nir_def *sbt_off = vtn_ssa_value(b, w[7])->def;
+      nir_def *sbt_stride = with_idx ? nir_imm_int(&b->nb, 0) : vtn_ssa_value(b, w[8])->def;
+      unsigned r_off = with_idx ? 8 : 9;
+      nir_def *cur_time = motion ? vtn_ssa_value(b, w[r_off + 4])->def : nir_imm_float(&b->nb, 0.0f);
+      unsigned attr_idx = r_off + (motion ? 5 : 4);
+      nir_ho_record_hit(&b->nb, &vtn_nir_deref(b, w[1])->def,
+                        vtn_ssa_value(b, w[2])->def,
+                        vtn_ssa_value(b, w[3])->def,
+                        vtn_ssa_value(b, w[4])->def,
+                        vtn_ssa_value(b, w[5])->def,
+                        vtn_ssa_value(b, w[6])->def,
+                        sbt_off, sbt_stride,
+                        vtn_ssa_value(b, w[r_off])->def,
+                        vtn_ssa_value(b, w[r_off + 1])->def,
+                        vtn_ssa_value(b, w[r_off + 2])->def,
+                        vtn_ssa_value(b, w[r_off + 3])->def,
+                        cur_time,
+                        &vtn_nir_deref(b, w[attr_idx])->def,
+                        .flags = with_idx ? 1u : 0u);
+      break;
+   }
+
+   case SpvOpHitObjectRecordFromQueryEXT: {
+      nir_def *hit_kind = count > 5 ? vtn_ssa_value(b, w[5])->def : nir_imm_int(&b->nb, 0);
+      nir_ho_record_from_query(&b->nb, &vtn_nir_deref(b, w[1])->def,
+                               &vtn_nir_deref(b, w[2])->def,
+                               vtn_ssa_value(b, w[3])->def,
+                               &vtn_nir_deref(b, w[4])->def,
+                               hit_kind);
+      break;
+   }
+
+   case SpvOpHitObjectSetShaderBindingTableRecordIndexEXT:
+      nir_ho_set_sbt_record_index(&b->nb, &vtn_nir_deref(b, w[1])->def,
+                                  vtn_ssa_value(b, w[2])->def);
+      break;
+
+   case SpvOpHitObjectGetAttributesEXT:
+   case SpvOpHitObjectGetAttributesNV:
+      nir_ho_get_attributes(&b->nb, &vtn_nir_deref(b, w[1])->def,
+                            &vtn_nir_deref(b, w[2])->def);
+      break;
+
+   case SpvOpHitObjectTraceRayEXT:
+   case SpvOpHitObjectTraceRayMotionEXT:
+   case SpvOpHitObjectTraceRayNV:
+   case SpvOpHitObjectTraceRayMotionNV:
+   case SpvOpHitObjectTraceReorderExecuteEXT:
+   case SpvOpHitObjectTraceMotionReorderExecuteEXT: {
+      bool motion = opcode == SpvOpHitObjectTraceRayMotionEXT ||
+                    opcode == SpvOpHitObjectTraceRayMotionNV ||
+                    opcode == SpvOpHitObjectTraceMotionReorderExecuteEXT;
+      bool execute = opcode == SpvOpHitObjectTraceReorderExecuteEXT ||
+                     opcode == SpvOpHitObjectTraceMotionReorderExecuteEXT;
+      nir_def *cur_time = motion ? vtn_ssa_value(b, w[12])->def : nir_imm_float(&b->nb, 0.0f);
+      unsigned payload_word = motion ? 13 : 12;
+      nir_deref_instr *ho_d = vtn_nir_deref(b, w[1]);
+      nir_deref_instr *payload_d = vtn_get_ser_payload_deref(b, w[payload_word]);
+      if (execute && count >= payload_word + 3) {
+         (void)vtn_ssa_value(b, w[payload_word + 1]);
+         (void)vtn_ssa_value(b, w[payload_word + 2]);
+      }
+      nir_ho_trace_ray_op(&b->nb, &ho_d->def,
+                          vtn_ssa_value(b, w[2])->def,
+                          vtn_ssa_value(b, w[3])->def,
+                          vtn_ssa_value(b, w[4])->def,
+                          vtn_ssa_value(b, w[5])->def,
+                          vtn_ssa_value(b, w[6])->def,
+                          vtn_ssa_value(b, w[7])->def,
+                          vtn_ssa_value(b, w[8])->def,
+                          vtn_ssa_value(b, w[9])->def,
+                          vtn_ssa_value(b, w[10])->def,
+                          vtn_ssa_value(b, w[11])->def,
+                          cur_time, &payload_d->def);
+      if (execute)
+         nir_ho_execute_shader_op(&b->nb, &ho_d->def, &payload_d->def);
+      break;
+   }
+
+   case SpvOpHitObjectExecuteShaderEXT:
+   case SpvOpHitObjectExecuteShaderNV:
+   case SpvOpHitObjectReorderExecuteShaderEXT: {
+      if (opcode == SpvOpHitObjectReorderExecuteShaderEXT && count >= 5) {
+         (void)vtn_ssa_value(b, w[3]);
+         (void)vtn_ssa_value(b, w[4]);
+      }
+      nir_deref_instr *ho_d = vtn_nir_deref(b, w[1]);
+      nir_deref_instr *payload_d = vtn_get_ser_payload_deref(b, w[2]);
+      nir_ho_execute_shader_op(&b->nb, &ho_d->def, &payload_d->def);
+      break;
+   }
+
+   case SpvOpReorderThreadWithHintEXT:
+   case SpvOpReorderThreadWithHintNV:
+      (void)vtn_ssa_value(b, w[1]);
+      (void)vtn_ssa_value(b, w[2]);
+      break;
+
+   case SpvOpReorderThreadWithHitObjectEXT:
+   case SpvOpReorderThreadWithHitObjectNV:
+      (void)vtn_nir_deref(b, w[1]);
+      if (count >= 4) {
+         (void)vtn_ssa_value(b, w[2]);
+         (void)vtn_ssa_value(b, w[3]);
+      }
+      break;
+
+   default: {
+      nir_ho_value ho_val;
+      const struct glsl_type *vtype;
+      switch (opcode) {
+      case SpvOpHitObjectIsEmptyEXT:
+      case SpvOpHitObjectIsEmptyNV:
+         ho_val = nir_ho_value_is_empty; vtype = glsl_bool_type(); break;
+      case SpvOpHitObjectIsHitEXT:
+      case SpvOpHitObjectIsHitNV:
+         ho_val = nir_ho_value_is_hit; vtype = glsl_bool_type(); break;
+      case SpvOpHitObjectIsMissEXT:
+      case SpvOpHitObjectIsMissNV:
+         ho_val = nir_ho_value_is_miss; vtype = glsl_bool_type(); break;
+      case SpvOpHitObjectGetCurrentTimeEXT:
+      case SpvOpHitObjectGetCurrentTimeNV:
+         ho_val = nir_ho_value_current_time; vtype = glsl_floatN_t_type(32); break;
+      case SpvOpHitObjectGetRayFlagsEXT:
+         ho_val = nir_ho_value_ray_flags; vtype = glsl_uint_type(); break;
+      case SpvOpHitObjectGetRayTMinEXT:
+      case SpvOpHitObjectGetRayTMinNV:
+         ho_val = nir_ho_value_tmin; vtype = glsl_floatN_t_type(32); break;
+      case SpvOpHitObjectGetRayTMaxEXT:
+      case SpvOpHitObjectGetRayTMaxNV:
+         ho_val = nir_ho_value_tmax; vtype = glsl_floatN_t_type(32); break;
+      case SpvOpHitObjectGetWorldRayOriginEXT:
+      case SpvOpHitObjectGetWorldRayOriginNV:
+         ho_val = nir_ho_value_world_ray_origin; vtype = glsl_vec_type(3); break;
+      case SpvOpHitObjectGetWorldRayDirectionEXT:
+      case SpvOpHitObjectGetWorldRayDirectionNV:
+         ho_val = nir_ho_value_world_ray_direction; vtype = glsl_vec_type(3); break;
+      case SpvOpHitObjectGetObjectRayOriginEXT:
+      case SpvOpHitObjectGetObjectRayOriginNV:
+         ho_val = nir_ho_value_object_ray_origin; vtype = glsl_vec_type(3); break;
+      case SpvOpHitObjectGetObjectRayDirectionEXT:
+      case SpvOpHitObjectGetObjectRayDirectionNV:
+         ho_val = nir_ho_value_object_ray_direction; vtype = glsl_vec_type(3); break;
+      case SpvOpHitObjectGetInstanceIdEXT:
+      case SpvOpHitObjectGetInstanceIdNV:
+         ho_val = nir_ho_value_instance_id; vtype = glsl_int_type(); break;
+      case SpvOpHitObjectGetInstanceCustomIndexEXT:
+      case SpvOpHitObjectGetInstanceCustomIndexNV:
+         ho_val = nir_ho_value_instance_custom_index; vtype = glsl_int_type(); break;
+      case SpvOpHitObjectGetGeometryIndexEXT:
+      case SpvOpHitObjectGetGeometryIndexNV:
+         ho_val = nir_ho_value_geometry_index; vtype = glsl_int_type(); break;
+      case SpvOpHitObjectGetPrimitiveIndexEXT:
+      case SpvOpHitObjectGetPrimitiveIndexNV:
+         ho_val = nir_ho_value_primitive_index; vtype = glsl_int_type(); break;
+      case SpvOpHitObjectGetHitKindEXT:
+      case SpvOpHitObjectGetHitKindNV:
+         ho_val = nir_ho_value_hit_kind; vtype = glsl_uint_type(); break;
+      case SpvOpHitObjectGetShaderBindingTableRecordIndexEXT:
+      case SpvOpHitObjectGetShaderBindingTableRecordIndexNV:
+         ho_val = nir_ho_value_sbt_record_index; vtype = glsl_uint_type(); break;
+      case SpvOpHitObjectGetShaderRecordBufferHandleEXT:
+      case SpvOpHitObjectGetShaderRecordBufferHandleNV:
+         ho_val = nir_ho_value_shader_record_buffer_handle; vtype = glsl_uvec2_type(); break;
+      case SpvOpHitObjectGetObjectToWorldEXT:
+      case SpvOpHitObjectGetObjectToWorldNV:
+         ho_val = nir_ho_value_object_to_world; vtype = glsl_matrix_type(GLSL_TYPE_FLOAT, 3, 4); break;
+      case SpvOpHitObjectGetWorldToObjectEXT:
+      case SpvOpHitObjectGetWorldToObjectNV:
+         ho_val = nir_ho_value_world_to_object; vtype = glsl_matrix_type(GLSL_TYPE_FLOAT, 3, 4); break;
+      case SpvOpHitObjectGetIntersectionTriangleVertexPositionsEXT:
+         ho_val = nir_ho_value_triangle_vertex_positions;
+         vtype = glsl_array_type(glsl_vec_type(3), 3, glsl_get_explicit_stride(glsl_vec_type(3)));
+         break;
+      default:
+         vtn_fail_with_opcode("Unhandled hit object opcode", opcode);
+      }
+
+      nir_def *ho_def = &vtn_nir_deref(b, w[3])->def;
+      if (glsl_type_is_array_or_matrix(vtype)) {
+         const struct glsl_type *elem_type = glsl_get_array_element(vtype);
+         const unsigned elems = glsl_get_length(vtype);
+         struct vtn_ssa_value *ssa = vtn_create_ssa_value(b, vtype);
+         for (unsigned i = 0; i < elems; i++) {
+            ssa->elems[i]->def = nir_ho_load(&b->nb, glsl_get_vector_elements(elem_type),
+                                             glsl_get_bit_size(elem_type), ho_def,
+                                             .base = ho_val, .column = i);
+         }
+         vtn_push_ssa_value(b, w[2], ssa);
+      } else {
+         struct vtn_type *res_vtype = vtn_get_value_type(b, w[2]);
+         nir_def *res = nir_ho_load(&b->nb, glsl_get_vector_elements(vtype),
+                                    glsl_get_bit_size(vtype), ho_def, .base = ho_val);
+         if (ho_val == nir_ho_value_shader_record_buffer_handle &&
+             glsl_type_is_scalar(res_vtype->type) && glsl_get_bit_size(res_vtype->type) == 64)
+            res = nir_pack_64_2x32(&b->nb, res);
+         vtn_push_nir_ssa(b, w[2], res);
+      }
+      break;
+   }
    }
 }
 
@@ -6850,6 +7129,76 @@ vtn_handle_body_instruction(struct vtn_builder *b, SpvOp opcode,
    case SpvOpRayQueryGetIntersectionWorldToObjectKHR:
    case SpvOpRayQueryGetIntersectionTriangleVertexPositionsKHR:
       vtn_handle_ray_query_intrinsic(b, opcode, w, count);
+      break;
+
+   case SpvOpHitObjectRecordHitMotionNV:
+   case SpvOpHitObjectRecordHitWithIndexMotionNV:
+   case SpvOpHitObjectRecordMissMotionNV:
+   case SpvOpHitObjectGetWorldToObjectNV:
+   case SpvOpHitObjectGetObjectToWorldNV:
+   case SpvOpHitObjectGetObjectRayDirectionNV:
+   case SpvOpHitObjectGetObjectRayOriginNV:
+   case SpvOpHitObjectTraceRayMotionNV:
+   case SpvOpHitObjectGetShaderRecordBufferHandleNV:
+   case SpvOpHitObjectGetShaderBindingTableRecordIndexNV:
+   case SpvOpHitObjectRecordEmptyNV:
+   case SpvOpHitObjectTraceRayNV:
+   case SpvOpHitObjectRecordHitNV:
+   case SpvOpHitObjectRecordHitWithIndexNV:
+   case SpvOpHitObjectRecordMissNV:
+   case SpvOpHitObjectExecuteShaderNV:
+   case SpvOpHitObjectGetCurrentTimeNV:
+   case SpvOpHitObjectGetAttributesNV:
+   case SpvOpHitObjectGetHitKindNV:
+   case SpvOpHitObjectGetPrimitiveIndexNV:
+   case SpvOpHitObjectGetGeometryIndexNV:
+   case SpvOpHitObjectGetInstanceIdNV:
+   case SpvOpHitObjectGetInstanceCustomIndexNV:
+   case SpvOpHitObjectGetWorldRayDirectionNV:
+   case SpvOpHitObjectGetWorldRayOriginNV:
+   case SpvOpHitObjectGetRayTMaxNV:
+   case SpvOpHitObjectGetRayTMinNV:
+   case SpvOpHitObjectIsEmptyNV:
+   case SpvOpHitObjectIsHitNV:
+   case SpvOpHitObjectIsMissNV:
+   case SpvOpReorderThreadWithHitObjectNV:
+   case SpvOpReorderThreadWithHintNV:
+   case SpvOpHitObjectRecordFromQueryEXT:
+   case SpvOpHitObjectRecordMissEXT:
+   case SpvOpHitObjectRecordMissMotionEXT:
+   case SpvOpHitObjectGetIntersectionTriangleVertexPositionsEXT:
+   case SpvOpHitObjectGetRayFlagsEXT:
+   case SpvOpHitObjectSetShaderBindingTableRecordIndexEXT:
+   case SpvOpHitObjectReorderExecuteShaderEXT:
+   case SpvOpHitObjectTraceReorderExecuteEXT:
+   case SpvOpHitObjectTraceMotionReorderExecuteEXT:
+   case SpvOpReorderThreadWithHintEXT:
+   case SpvOpReorderThreadWithHitObjectEXT:
+   case SpvOpHitObjectTraceRayEXT:
+   case SpvOpHitObjectTraceRayMotionEXT:
+   case SpvOpHitObjectRecordEmptyEXT:
+   case SpvOpHitObjectExecuteShaderEXT:
+   case SpvOpHitObjectGetCurrentTimeEXT:
+   case SpvOpHitObjectGetAttributesEXT:
+   case SpvOpHitObjectGetHitKindEXT:
+   case SpvOpHitObjectGetPrimitiveIndexEXT:
+   case SpvOpHitObjectGetGeometryIndexEXT:
+   case SpvOpHitObjectGetInstanceIdEXT:
+   case SpvOpHitObjectGetInstanceCustomIndexEXT:
+   case SpvOpHitObjectGetObjectRayOriginEXT:
+   case SpvOpHitObjectGetObjectRayDirectionEXT:
+   case SpvOpHitObjectGetWorldRayDirectionEXT:
+   case SpvOpHitObjectGetWorldRayOriginEXT:
+   case SpvOpHitObjectGetObjectToWorldEXT:
+   case SpvOpHitObjectGetWorldToObjectEXT:
+   case SpvOpHitObjectGetRayTMaxEXT:
+   case SpvOpHitObjectGetRayTMinEXT:
+   case SpvOpHitObjectGetShaderBindingTableRecordIndexEXT:
+   case SpvOpHitObjectGetShaderRecordBufferHandleEXT:
+   case SpvOpHitObjectIsEmptyEXT:
+   case SpvOpHitObjectIsHitEXT:
+   case SpvOpHitObjectIsMissEXT:
+      vtn_handle_hit_object_intrinsic(b, opcode, w, count);
       break;
 
    case SpvOpLifetimeStart:

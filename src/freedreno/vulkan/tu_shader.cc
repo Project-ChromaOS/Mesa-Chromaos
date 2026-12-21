@@ -778,8 +778,8 @@ tu_spirv_to_nir(struct tu_device *dev,
    if (nir->info.ray_queries > 0) {
       NIR_PASS(_, nir, nir_opt_ray_queries);
       NIR_PASS(_, nir, nir_opt_ray_query_ranges);
-      NIR_PASS(_, nir, tu_nir_lower_ray_queries);
    }
+   NIR_PASS(_, nir, tu_nir_lower_ray_queries);
 
    if (mesa_shader_stage_uses_workgroup(nir->info.stage) &&
        nir->info.cs.has_cooperative_matrix) {

@@ -44,10 +44,24 @@ static const uint32_t copy_spv[] = {
 #include "bvh/copy.spv.h"
 };
 
+static const uint32_t omm_build_spv[] = {
+#include "bvh/omm_build.spv.h"
+};
+
+static const uint32_t omm_header_spv[] = {
+#include "bvh/omm_header.spv.h"
+};
+
+static const uint32_t omm_patch_leaves_spv[] = {
+#include "bvh/omm_patch_leaves.spv.h"
+};
+
 static_assert(sizeof(struct tu_instance_descriptor) == AS_RECORD_SIZE);
 static_assert(sizeof(struct tu_accel_struct_header) == AS_RECORD_SIZE);
 static_assert(sizeof(struct tu_internal_node) == AS_NODE_SIZE);
 static_assert(sizeof(struct tu_leaf_node) == AS_NODE_SIZE);
+static_assert(offsetof(struct tu_accel_struct_header, self_ptr) == 80);
+static_assert(sizeof(struct tu_omm_geom_info) % 8 == 0);
 
 static VkResult
 get_pipeline_spv(struct tu_device *device,
@@ -206,6 +220,7 @@ tu_encode(VkCommandBuffer commandBuffer,
    tu_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
 
    bool has_compaction = false;
+   bool has_omm = false;
    for (uint32_t i = 0; i < build_count; i++) {
       const struct vk_acceleration_structure_build_state *state = &states[i];
 
@@ -214,6 +229,19 @@ tu_encode(VkCommandBuffer commandBuffer,
 
       VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
       VkGeometryTypeKHR geometry_type = vk_get_as_geometry_type(state->build_info);
+
+      if (geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+         for (uint32_t g = 0; g < state->build_info->geometryCount; g++) {
+            const VkAccelerationStructureGeometryKHR *geom =
+               state->build_info->pGeometries ? &state->build_info->pGeometries[g]
+                                              : state->build_info->ppGeometries[g];
+            if (vk_find_struct_const(geom->geometry.triangles.pNext,
+                                     ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_KHR)) {
+               has_omm = true;
+               break;
+            }
+         }
+      }
 
       uint64_t intermediate_header_addr = state->build_info->scratchData.deviceAddress + state->scratch.header_offset;
       uint64_t intermediate_bvh_addr = state->build_info->scratchData.deviceAddress + state->scratch.ir_offset;
@@ -235,6 +263,98 @@ tu_encode(VkCommandBuffer commandBuffer,
                                      intermediate_header_addr + offsetof(struct vk_ir_header, ir_internal_node_count));
    }
 
+   if (has_compaction || has_omm) {
+      static const VkMemoryBarrier mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+      };
+
+      vk_common_CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+   }
+
+   if (has_omm) {
+      result = get_pipeline_spv(device, "omm_patch_leaves", omm_patch_leaves_spv,
+                                sizeof(omm_patch_leaves_spv), sizeof(tu_omm_patch_args),
+                                &pipeline, &layout);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmdbuf->vk, result);
+         return;
+      }
+
+      tu_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+
+      for (uint32_t i = 0; i < build_count; i++) {
+         const struct vk_acceleration_structure_build_state *state = &states[i];
+         if (vk_get_as_geometry_type(state->build_info) != VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+            continue;
+
+         uint32_t geom_count = state->build_info->geometryCount;
+         if (!geom_count)
+            continue;
+
+         bool state_has_omm = false;
+         for (uint32_t g = 0; g < geom_count; g++) {
+            const VkAccelerationStructureGeometryKHR *geom =
+               state->build_info->pGeometries ? &state->build_info->pGeometries[g]
+                                              : state->build_info->ppGeometries[g];
+            if (vk_find_struct_const(geom->geometry.triangles.pNext,
+                                     ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_KHR)) {
+               state_has_omm = true;
+               break;
+            }
+         }
+         if (!state_has_omm)
+            continue;
+
+         struct tu_cs_memory mem;
+         result = tu_cs_alloc(&cmdbuf->sub_cs,
+                              geom_count * (sizeof(struct tu_omm_geom_info) / 8),
+                              2, &mem);
+         if (result != VK_SUCCESS) {
+            vk_command_buffer_set_error(&cmdbuf->vk, result);
+            return;
+         }
+
+         struct tu_omm_geom_info *gi = reinterpret_cast<struct tu_omm_geom_info *>(mem.map);
+         for (uint32_t g = 0; g < geom_count; g++) {
+            const VkAccelerationStructureGeometryKHR *geom =
+               state->build_info->pGeometries ? &state->build_info->pGeometries[g]
+                                              : state->build_info->ppGeometries[g];
+            const VkAccelerationStructureTrianglesOpacityMicromapKHR *omm =
+               vk_find_struct_const(geom->geometry.triangles.pNext,
+                                    ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_KHR);
+            memset(&gi[g], 0, sizeof(gi[g]));
+            if (omm) {
+               VK_FROM_HANDLE(vk_acceleration_structure, omm_as, omm->micromap);
+               gi[g].omm_va = omm_as ? vk_acceleration_structure_get_va(omm_as) : 0;
+               gi[g].index_buffer = omm->indexBuffer;
+               gi[g].index_stride = omm->indexStride;
+               gi[g].index_type = omm->indexType;
+               gi[g].base_triangle = omm->baseTriangle;
+               gi[g].has_omm = 1u;
+            }
+         }
+
+         VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
+         struct bvh_layout bvh_layout;
+         get_bvh_layout(VK_GEOMETRY_TYPE_TRIANGLES_KHR, state->leaf_node_count, &bvh_layout);
+
+         const struct tu_omm_patch_args pargs = {
+            .output_bvh = vk_acceleration_structure_get_va(dst) + bvh_layout.bvh_offset,
+            .dst_header = vk_acceleration_structure_get_va(dst),
+            .ir_header = state->build_info->scratchData.deviceAddress + state->scratch.header_offset,
+            .omm_geoms = mem.iova,
+            .geom_count = geom_count,
+         };
+         vk_common_CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pargs), &pargs);
+
+         uint32_t max_nodes = (MAX2(state->leaf_node_count, 2) - 1) + state->leaf_node_count;
+         vk_common_CmdDispatch(commandBuffer, DIV_ROUND_UP(max_nodes, 64), 1, 1);
+      }
+   }
+
    if (has_compaction) {
       result =
          get_pipeline_spv(device, "header", header_spv, sizeof(header_spv), sizeof(header_args), &pipeline, &layout);
@@ -242,15 +362,6 @@ tu_encode(VkCommandBuffer commandBuffer,
          vk_command_buffer_set_error(&cmdbuf->vk, result);
          return;
       }
-
-      static const VkMemoryBarrier mb = {
-         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-      };
-
-      vk_common_CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
 
       tu_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
    }
@@ -323,6 +434,179 @@ const struct vk_acceleration_structure_build_ops tu_as_build_ops = {
 };
 
 
+static void
+get_omm_build_layout(const VkAccelerationStructureBuildGeometryInfoKHR *pBuildInfo,
+                     uint32_t *out_tri_count,
+                     uint32_t *out_desc_offset,
+                     uint32_t *out_data_base_offset,
+                     VkDeviceSize *out_size,
+                     VkDeviceSize *out_scratch_size)
+{
+   uint64_t total_triangles = 0;
+   uint64_t max_data_bytes = 0;
+
+   for (uint32_t i = 0; i < pBuildInfo->geometryCount; i++) {
+      const VkAccelerationStructureGeometryKHR *geom =
+         pBuildInfo->pGeometries ? &pBuildInfo->pGeometries[i] : pBuildInfo->ppGeometries[i];
+      if (geom->geometryType != VK_GEOMETRY_TYPE_MICROMAP_KHR)
+         continue;
+
+      const VkAccelerationStructureGeometryMicromapDataKHR *mm =
+         vk_find_struct_const(geom->pNext, ACCELERATION_STRUCTURE_GEOMETRY_MICROMAP_DATA_KHR);
+      if (!mm)
+         continue;
+
+      for (uint32_t u = 0; u < mm->usageCountsCount; u++) {
+         const VkMicromapUsageKHR *usage =
+            mm->ppUsageCounts ? mm->ppUsageCounts[u] : &mm->pUsageCounts[u];
+         uint32_t bits_per_micro = (usage->format == VK_OPACITY_MICROMAP_FORMAT_4_STATE_KHR) ? 2u : 1u;
+         uint32_t level = MIN2(usage->subdivisionLevel, TU_OMM_MAX_SUBDIV_LEVEL);
+         uint32_t total_bits = bits_per_micro << (2u * level);
+         uint32_t raw_bytes = MAX2(1u, DIV_ROUND_UP(total_bits, 8u));
+         uint32_t aligned_bytes = ALIGN_POT(raw_bytes, 4u);
+         total_triangles += usage->count;
+         max_data_bytes += (uint64_t)usage->count * aligned_bytes;
+      }
+   }
+
+   uint32_t desc_offset = sizeof(struct tu_accel_struct_header);
+   uint64_t data_base = align64(desc_offset + total_triangles * sizeof(struct tu_omm_desc), 16);
+   uint64_t total_size = align64(data_base + max_data_bytes, 16);
+
+   if (out_tri_count)
+      *out_tri_count = (uint32_t)total_triangles;
+   if (out_desc_offset)
+      *out_desc_offset = desc_offset;
+   if (out_data_base_offset)
+      *out_data_base_offset = (uint32_t)data_base;
+   if (out_size)
+      *out_size = total_size;
+   if (out_scratch_size)
+      *out_scratch_size = 64;
+}
+
+static void
+tu_build_opacity_micromap_cmd(VkCommandBuffer commandBuffer,
+                              struct tu_cmd_buffer *cmd,
+                              const VkAccelerationStructureBuildGeometryInfoKHR *info)
+{
+   VK_FROM_HANDLE(vk_acceleration_structure, dst, info->dstAccelerationStructure);
+   VkDeviceAddress dst_addr = vk_acceleration_structure_get_va(dst);
+
+   uint32_t total_triangles = 0;
+   uint32_t desc_offset = 0;
+   uint32_t data_base_offset = 0;
+   get_omm_build_layout(info, &total_triangles, &desc_offset, &data_base_offset, NULL, NULL);
+
+   if (total_triangles == 0) {
+      struct tu_accel_struct_header hdr = {};
+      hdr.compacted_size = data_base_offset;
+      hdr.size = data_base_offset;
+      hdr.serialization_size = sizeof(struct vk_accel_struct_serialization_header) + data_base_offset;
+      hdr.copy_dispatch_size[0] = DIV_ROUND_UP(data_base_offset, 16 * 128);
+      hdr.copy_dispatch_size[1] = 1;
+      hdr.copy_dispatch_size[2] = 1;
+      hdr.instance_count = 0;
+      hdr.self_ptr = dst_addr;
+      hdr.padding[0] = TU_AS_MAGIC_OMM;
+      hdr.padding[1] = 0;
+      tu_write_buffer_cp(commandBuffer, dst_addr, &hdr, sizeof(hdr));
+      tu_flush_buffer_write_cp(commandBuffer);
+      return;
+   }
+
+   VkDeviceAddress scratch_addr = info->scratchData.deviceAddress;
+   uint32_t zero_words[4] = {};
+   tu_write_buffer_cp(commandBuffer, scratch_addr, zero_words, sizeof(zero_words));
+   tu_flush_buffer_write_cp(commandBuffer);
+
+   VkMemoryBarrier init_barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = 0,
+      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+   };
+   vk_common_CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                1, &init_barrier, 0, NULL, 0, NULL);
+
+   VkPipeline pipeline;
+   VkPipelineLayout layout;
+   VkResult result = get_pipeline_spv(cmd->device, "omm_build", omm_build_spv,
+                                      sizeof(omm_build_spv), sizeof(tu_omm_build_args),
+                                      &pipeline, &layout);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   tu_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+
+   uint32_t cur_desc_offset = desc_offset;
+   for (uint32_t g = 0; g < info->geometryCount; g++) {
+      const VkAccelerationStructureGeometryKHR *geom =
+         info->pGeometries ? &info->pGeometries[g] : info->ppGeometries[g];
+      if (geom->geometryType != VK_GEOMETRY_TYPE_MICROMAP_KHR)
+         continue;
+
+      const VkAccelerationStructureGeometryMicromapDataKHR *mm =
+         vk_find_struct_const(geom->pNext, ACCELERATION_STRUCTURE_GEOMETRY_MICROMAP_DATA_KHR);
+      if (!mm)
+         continue;
+
+      uint32_t geom_tris = 0;
+      for (uint32_t u = 0; u < mm->usageCountsCount; u++) {
+         const VkMicromapUsageKHR *usage =
+            mm->ppUsageCounts ? mm->ppUsageCounts[u] : &mm->pUsageCounts[u];
+         geom_tris += usage->count;
+      }
+      if (!geom_tris)
+         continue;
+
+      const struct tu_omm_build_args bargs = {
+         .dst_header = dst_addr,
+         .src_triangles = mm->triangleArray,
+         .src_data = mm->data,
+         .scratch_addr = scratch_addr,
+         .triangle_count = geom_tris,
+         .triangle_stride = mm->triangleArrayStride ? (uint32_t)mm->triangleArrayStride : 8u,
+         .desc_offset = cur_desc_offset,
+         .data_base_offset = data_base_offset,
+      };
+      vk_common_CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bargs), &bargs);
+      vk_common_CmdDispatch(commandBuffer, DIV_ROUND_UP(geom_tris, 64), 1, 1);
+
+      cur_desc_offset += geom_tris * sizeof(struct tu_omm_desc);
+   }
+
+   static const VkMemoryBarrier mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+   };
+   vk_common_CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                1, &mb, 0, NULL, 0, NULL);
+
+   result = get_pipeline_spv(cmd->device, "omm_header", omm_header_spv,
+                             sizeof(omm_header_spv), sizeof(tu_omm_header_args),
+                             &pipeline, &layout);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   tu_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+
+   const struct tu_omm_header_args hargs = {
+      .dst_header = dst_addr,
+      .scratch_addr = scratch_addr,
+      .triangle_count = total_triangles,
+      .data_base_offset = data_base_offset,
+   };
+   vk_common_CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hargs), &hargs);
+   vk_common_CmdDispatch(commandBuffer, 1, 1, 1);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdBuildAccelerationStructuresKHR(VkCommandBuffer commandBuffer, uint32_t infoCount,
                                      const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
@@ -334,22 +618,68 @@ tu_CmdBuildAccelerationStructuresKHR(VkCommandBuffer commandBuffer, uint32_t inf
 
    tu_save_compute_state(cmd, &state);
 
-   struct vk_acceleration_structure_build_args args = {
-      .subgroup_size = device->physical_device->info->threadsize_base *
-                       (device->physical_device->expose_double_threadsize ? 2 : 1),
-      .bvh_bounds_offset = offsetof(tu_accel_struct_header, aabb),
-      .morton_sort_workgroup_size = 512,
-      .morton_sort_kvs_per_thread = 2,
-      .emit_markers = false,
-   };
+   uint32_t omm_count = 0;
+   for (uint32_t i = 0; i < infoCount; i++) {
+      if (pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
+         omm_count++;
+   }
 
-   vk_cmd_build_acceleration_structures(commandBuffer,
-                                        &device->vk,
-                                        &device->meta,
-                                        infoCount,
-                                        pInfos,
-                                        ppBuildRangeInfos,
-                                        &args);
+   if (omm_count > 0) {
+      for (uint32_t i = 0; i < infoCount; i++) {
+         if (pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
+            tu_build_opacity_micromap_cmd(commandBuffer, cmd, &pInfos[i]);
+      }
+
+      if (omm_count < infoCount) {
+         uint32_t bvh_count = infoCount - omm_count;
+         STACK_ARRAY(VkAccelerationStructureBuildGeometryInfoKHR, bvh_infos, bvh_count);
+         STACK_ARRAY(const VkAccelerationStructureBuildRangeInfoKHR *, bvh_ranges, bvh_count);
+         uint32_t idx = 0;
+         for (uint32_t i = 0; i < infoCount; i++) {
+            if (pInfos[i].type != VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR) {
+               bvh_infos[idx] = pInfos[i];
+               bvh_ranges[idx] = ppBuildRangeInfos[i];
+               idx++;
+            }
+         }
+
+         struct vk_acceleration_structure_build_args args = {
+            .subgroup_size = device->physical_device->info->threadsize_base *
+                             (device->physical_device->expose_double_threadsize ? 2 : 1),
+            .bvh_bounds_offset = offsetof(tu_accel_struct_header, aabb),
+            .morton_sort_workgroup_size = 512,
+            .morton_sort_kvs_per_thread = 2,
+            .emit_markers = false,
+         };
+
+         vk_cmd_build_acceleration_structures(commandBuffer,
+                                              &device->vk,
+                                              &device->meta,
+                                              bvh_count,
+                                              bvh_infos,
+                                              bvh_ranges,
+                                              &args);
+         STACK_ARRAY_FINISH(bvh_ranges);
+         STACK_ARRAY_FINISH(bvh_infos);
+      }
+   } else {
+      struct vk_acceleration_structure_build_args args = {
+         .subgroup_size = device->physical_device->info->threadsize_base *
+                          (device->physical_device->expose_double_threadsize ? 2 : 1),
+         .bvh_bounds_offset = offsetof(tu_accel_struct_header, aabb),
+         .morton_sort_workgroup_size = 512,
+         .morton_sort_kvs_per_thread = 2,
+         .emit_markers = false,
+      };
+
+      vk_cmd_build_acceleration_structures(commandBuffer,
+                                           &device->vk,
+                                           &device->meta,
+                                           infoCount,
+                                           pInfos,
+                                           ppBuildRangeInfos,
+                                           &args);
+   }
 
    tu_restore_compute_state(cmd, &state);
 }
@@ -386,9 +716,14 @@ tu_CmdCopyAccelerationStructureKHR(VkCommandBuffer commandBuffer, const VkCopyAc
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(consts),
                               &consts);
 
-   TU_CALLX(cmd->device, tu_CmdDispatchIndirect)(
-      commandBuffer, vk_buffer_to_handle(src->buffer),
-      src->offset + offsetof(struct tu_accel_struct_header, copy_dispatch_size));
+   const VkDispatchIndirect2InfoKHR dispatch_info = {
+      .sType = VK_STRUCTURE_TYPE_DISPATCH_INDIRECT_2_INFO_KHR,
+      .addressRange = {
+         .address = consts.src_addr + offsetof(struct tu_accel_struct_header, copy_dispatch_size),
+         .size = sizeof(uint32_t) * 3,
+      },
+   };
+   TU_CALLX(cmd->device, tu_CmdDispatchIndirect2KHR)(commandBuffer, &dispatch_info);
 
    tu_restore_compute_state(cmd, &state);
 }
@@ -462,9 +797,14 @@ tu_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(consts),
                               &consts);
 
-   TU_CALLX(cmd->device, tu_CmdDispatchIndirect)(
-      commandBuffer, vk_buffer_to_handle(src->buffer),
-      src->offset + offsetof(struct tu_accel_struct_header, copy_dispatch_size));
+   const VkDispatchIndirect2InfoKHR dispatch_info = {
+      .sType = VK_STRUCTURE_TYPE_DISPATCH_INDIRECT_2_INFO_KHR,
+      .addressRange = {
+         .address = consts.src_addr + offsetof(struct tu_accel_struct_header, copy_dispatch_size),
+         .size = sizeof(uint32_t) * 3,
+      },
+   };
+   TU_CALLX(cmd->device, tu_CmdDispatchIndirect2KHR)(commandBuffer, &dispatch_info);
 
    tu_restore_compute_state(cmd, &state);
 
@@ -487,6 +827,16 @@ tu_GetAccelerationStructureBuildSizesKHR(VkDevice _device, VkAccelerationStructu
                                          VkAccelerationStructureBuildSizesInfoKHR *pSizeInfo)
 {
    VK_FROM_HANDLE(tu_device, device, _device);
+
+   if (pBuildInfo->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR) {
+      VkDeviceSize as_size = 0, scratch_size = 0;
+      get_omm_build_layout(pBuildInfo, NULL, NULL, NULL, &as_size, &scratch_size);
+      pSizeInfo->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+      pSizeInfo->accelerationStructureSize = as_size;
+      pSizeInfo->buildScratchSize = scratch_size;
+      pSizeInfo->updateScratchSize = scratch_size;
+      return;
+   }
 
    struct vk_acceleration_structure_build_args args = {
       .subgroup_size = device->physical_device->info->threadsize_base *
