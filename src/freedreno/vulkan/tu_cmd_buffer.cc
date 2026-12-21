@@ -10038,6 +10038,7 @@ static void
 tu_emit_mesh_stage_ib(struct tu_cmd_buffer *cmd,
                       mesa_shader_stage stage,
                       uint32_t draw_id,
+                      uint32_t view_index,
                       struct tu_draw_state *state_out)
 {
    struct tu_shader *shader = cmd->state.shaders[stage];
@@ -10059,6 +10060,7 @@ tu_emit_mesh_stage_ib(struct tu_cmd_buffer *cmd,
          .work_dim = draw_id,
          .subgroup_size = subgroup_size,
          .subgroup_id_shift = subgroup_shift,
+         .view_index = view_index,
       };
       dp_vec4s = DIV_ROUND_UP(num_consts, 4);
       if (tu_cs_alloc(&cmd->sub_cs, MAX2(dp_vec4s, 1u), 4, &dp_mem) == VK_SUCCESS) {
@@ -10180,6 +10182,8 @@ static void
 tu_emit_mesh_aqe_dispatch(struct tu_cmd_buffer *cmd,
                           struct tu_cs *cs,
                           uint32_t draw_id,
+                          uint32_t view_index,
+                          bool multiview_en,
                           bool indirect,
                           uint64_t indirect_iova,
                           uint32_t groupCountX,
@@ -10191,7 +10195,7 @@ tu_emit_mesh_aqe_dispatch(struct tu_cmd_buffer *cmd,
    struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
    assert(ms && ms->variant);
 
-   bool has_siv = (ms->mesh.layer_attr >= 0 || ms->mesh.viewport_attr >= 0);
+   bool has_siv = (ms->mesh.layer_attr >= 0 || ms->mesh.viewport_attr >= 0 || ms->mesh.writes_shading_rate);
    uint32_t idx_prim_bytes =
       ms->mesh.prim_type == MESA_PRIM_TRIANGLES ? 8 :
       (ms->mesh.prim_type == MESA_PRIM_LINES ? (has_siv ? 6 : 4) : 2);
@@ -10239,8 +10243,8 @@ tu_emit_mesh_aqe_dispatch(struct tu_cmd_buffer *cmd,
 
    struct tu_draw_state tib_entry = {}, mib_entry = {};
    if (ts)
-      tu_emit_mesh_stage_ib<CHIP>(cmd, MESA_SHADER_TASK, draw_id, &tib_entry);
-   tu_emit_mesh_stage_ib<CHIP>(cmd, MESA_SHADER_MESH, draw_id, &mib_entry);
+      tu_emit_mesh_stage_ib<CHIP>(cmd, MESA_SHADER_TASK, draw_id, view_index, &tib_entry);
+   tu_emit_mesh_stage_ib<CHIP>(cmd, MESA_SHADER_MESH, draw_id, view_index, &mib_entry);
 
    struct tu_cs_memory desc_mem;
    if (tu_cs_alloc(&cmd->sub_cs, 26, 4, &desc_mem) != VK_SUCCESS) {
@@ -10283,10 +10287,12 @@ tu_emit_mesh_aqe_dispatch(struct tu_cmd_buffer *cmd,
    d[REG_A8XX_MESH_SHADER_PRIMITIVE_VARYING_MESH_STRIDE] = spv_mesh_stride;
    d[REG_A8XX_MESH_SHADER_MESH_VIS_MESH_STRIDE] = vis_stride;
    d[REG_A8XX_MESH_SHADER_VERTEX_OFFSET_VIEW_STRIDE] = ms->mesh.max_vertices_out;
+   bool uses_idx_siv = (ms->mesh.prim_type != MESA_PRIM_POINTS);
    d[REG_A8XX_MESH_SHADER_17] =
       A8XX_MESH_SHADER_17_MESHSHADEREN |
-      COND(ms->mesh.viewport_attr >= 0, A8XX_MESH_SHADER_17_VIEW) |
-      COND(ms->mesh.layer_attr >= 0, A8XX_MESH_SHADER_17_LAYER);
+      COND(uses_idx_siv && ms->mesh.viewport_attr >= 0, A8XX_MESH_SHADER_17_VIEW) |
+      COND(uses_idx_siv && ms->mesh.layer_attr >= 0, A8XX_MESH_SHADER_17_LAYER) |
+      COND(uses_idx_siv && ms->mesh.writes_shading_rate, A8XX_MESH_SHADER_17_SHADINGRATE);
    d[REG_A8XX_MESH_SHADER_MESH_NDRANGE_0] =
       A8XX_MESH_SHADER_MESH_NDRANGE_0_KERNELDIM(3) |
       A8XX_MESH_SHADER_MESH_NDRANGE_0_LOCALSIZEX(MAX2(ms->variant->local_size[0], 1u) - 1) |
@@ -10301,12 +10307,14 @@ tu_emit_mesh_aqe_dispatch(struct tu_cmd_buffer *cmd,
    tu_cs_emit_wfi(cs);
    tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
 
+   uint32_t stereo_cntl = 0;
+
    if (indirect) {
       tu_cs_emit_pkt7(cs, CP_SEND_ME_TO_AQE, 30);
       tu_cs_emit(cs, CP_SEND_ME_TO_AQE_0_OPCODE(AQE_DISPATCH_MESH_INDIRECT));
       tu_cs_emit_qw(cs, indirect_iova);
       tu_cs_emit_qw(cs, desc_mem.iova);
-      tu_cs_emit(cs, 0);
+      tu_cs_emit(cs, stereo_cntl);
       tu_cs_emit(cs, 0);
       tu_cs_emit(cs, tpc);
       tu_cs_emit(cs, mpc);
@@ -10317,7 +10325,7 @@ tu_emit_mesh_aqe_dispatch(struct tu_cmd_buffer *cmd,
       tu_cs_emit(cs, groupCountY);
       tu_cs_emit(cs, groupCountZ);
       tu_cs_emit_qw(cs, desc_mem.iova);
-      tu_cs_emit(cs, 0);
+      tu_cs_emit(cs, stereo_cntl);
       tu_cs_emit(cs, 0);
       tu_cs_emit(cs, tpc);
       tu_cs_emit(cs, mpc);
@@ -10381,8 +10389,16 @@ tu_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer,
 
    tu6_draw_common<CHIP>(cmd, cs, false, 1);
    tu_apply_mesh_draw_states(cmd, cs);
-   tu_emit_mesh_aqe_dispatch<CHIP>(cmd, cs, 0, false, 0,
-                                   groupCountX, groupCountY, groupCountZ);
+   uint32_t view_mask = cmd->state.vk_mv.view_mask;
+   if (!view_mask) {
+      tu_emit_mesh_aqe_dispatch<CHIP>(cmd, cs, 0, 0, false, false, 0,
+                                      groupCountX, groupCountY, groupCountZ);
+   } else {
+      u_foreach_bit(view, view_mask) {
+         tu_emit_mesh_aqe_dispatch<CHIP>(cmd, cs, 0, view, true, false, 0,
+                                         groupCountX, groupCountY, groupCountZ);
+      }
+   }
    trace_end_draw(&cmd->rp_trace, cs);
 }
 TU_GENX(tu_CmdDrawMeshTasksEXT);
@@ -10405,10 +10421,21 @@ tu_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer,
    uint64_t base_iova = vk_buffer_address(&buffer->vk, offset);
    tu6_draw_common<CHIP>(cmd, cs, false, 0);
    tu_apply_mesh_draw_states(cmd, cs);
-   for (uint32_t i = 0; i < drawCount; i++) {
-      tu_emit_mesh_aqe_dispatch<CHIP>(cmd, cs, i, true,
-                                      base_iova + (uint64_t)i * stride,
-                                      0, 0, 0);
+   uint32_t view_mask = cmd->state.vk_mv.view_mask;
+   if (!view_mask) {
+      for (uint32_t i = 0; i < drawCount; i++) {
+         tu_emit_mesh_aqe_dispatch<CHIP>(cmd, cs, i, 0, false, true,
+                                         base_iova + (uint64_t)i * stride,
+                                         0, 0, 0);
+      }
+   } else {
+      u_foreach_bit(view, view_mask) {
+         for (uint32_t i = 0; i < drawCount; i++) {
+            tu_emit_mesh_aqe_dispatch<CHIP>(cmd, cs, i, view, true, true,
+                                            base_iova + (uint64_t)i * stride,
+                                            0, 0, 0);
+         }
+      }
    }
    trace_end_draw(&cmd->rp_trace, cs);
 }
@@ -10444,19 +10471,39 @@ tu_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer,
    tu6_draw_common<CHIP>(cmd, cs, false, 0);
    tu_apply_mesh_draw_states(cmd, cs);
 
-   for (uint32_t i = 0; i < maxDrawCount; i++) {
-      tu_cs_reserve(cs, 48);
-      tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
-      tu_cs_emit_qw(cs, one_mem.iova);
-      tu_cs_emit_qw(cs, count_iova);
-      tu_cs_emit(cs, 0x80000000u + i);
-      uint32_t *dwords_ptr = cs->cur;
-      tu_cs_emit(cs, 0);
-      uint32_t *body_start = cs->cur;
-      tu_emit_mesh_aqe_dispatch<CHIP>(cmd, cs, i, true,
-                                      base_iova + (uint64_t)i * stride,
-                                      0, 0, 0);
-      *dwords_ptr = static_cast<uint32_t>(cs->cur - body_start);
+   uint32_t view_mask = cmd->state.vk_mv.view_mask;
+   if (!view_mask) {
+      for (uint32_t i = 0; i < maxDrawCount; i++) {
+         tu_cs_reserve(cs, 48);
+         tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
+         tu_cs_emit_qw(cs, one_mem.iova);
+         tu_cs_emit_qw(cs, count_iova);
+         tu_cs_emit(cs, 0x80000000u + i);
+         uint32_t *dwords_ptr = cs->cur;
+         tu_cs_emit(cs, 0);
+         uint32_t *body_start = cs->cur;
+         tu_emit_mesh_aqe_dispatch<CHIP>(cmd, cs, i, 0, false, true,
+                                         base_iova + (uint64_t)i * stride,
+                                         0, 0, 0);
+         *dwords_ptr = static_cast<uint32_t>(cs->cur - body_start);
+      }
+   } else {
+      u_foreach_bit(view, view_mask) {
+         for (uint32_t i = 0; i < maxDrawCount; i++) {
+            tu_cs_reserve(cs, 48);
+            tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
+            tu_cs_emit_qw(cs, one_mem.iova);
+            tu_cs_emit_qw(cs, count_iova);
+            tu_cs_emit(cs, 0x80000000u + i);
+            uint32_t *dwords_ptr = cs->cur;
+            tu_cs_emit(cs, 0);
+            uint32_t *body_start = cs->cur;
+            tu_emit_mesh_aqe_dispatch<CHIP>(cmd, cs, i, view, true, true,
+                                            base_iova + (uint64_t)i * stride,
+                                            0, 0, 0);
+            *dwords_ptr = static_cast<uint32_t>(cs->cur - body_start);
+         }
+      }
    }
    trace_end_draw(&cmd->rp_trace, cs);
 }

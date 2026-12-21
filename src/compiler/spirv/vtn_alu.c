@@ -619,7 +619,7 @@ vtn_handle_deriv(struct vtn_builder *b, SpvOp opcode, nir_def *src)
     * execution mode that was specified for the entry point.
     * If neither derivative group mode was specified, the derivatives return zero.
     */
-   if (b->nb.shader->info.stage == MESA_SHADER_COMPUTE &&
+   if (mesa_shader_stage_uses_workgroup(b->nb.shader->info.stage) &&
        b->nb.shader->info.derivative_group == DERIVATIVE_GROUP_NONE) {
       return nir_imm_zero(&b->nb, src->num_components, src->bit_size);
    }

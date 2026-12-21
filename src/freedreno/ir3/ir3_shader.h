@@ -50,7 +50,7 @@ struct ir3_driver_params_cs {
    uint32_t workgroup_id_x;
    uint32_t workgroup_id_y;
    uint32_t workgroup_id_z;
-   uint32_t __pad;
+   uint32_t view_index;
 };
 #define IR3_DP_CS(name) dword_offsetof(struct ir3_driver_params_cs, name)
 

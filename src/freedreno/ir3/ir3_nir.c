@@ -2042,6 +2042,10 @@ ir3_get_driver_param_info(const nir_shader *shader,
          param_info->offset = IR3_DP_VS(view_index);
          break;
       }
+      if (mesa_shader_stage_is_mesh(shader->info.stage)) {
+         param_info->offset = IR3_DP_CS(view_index);
+         break;
+      }
       return false;
    default:
       return false;

@@ -179,10 +179,12 @@ struct tu_shader
          int8_t layer_attr;
          int8_t prim_id_attr;
          int8_t viewport_attr;
+         int8_t shading_rate_attr;
          uint8_t clip_dist_mask;
          uint8_t cull_dist_mask;
          bool writes_clip_dist;
          bool writes_cull_primitive;
+         bool writes_shading_rate;
          bool uses_task_payload;
       } mesh;
    };
@@ -200,6 +202,7 @@ struct tu_shader_key {
    bool dynamic_renderpass : 1;
    bool robust_storage_access2 : 1;
    bool robust_uniform_access2 : 1;
+   bool mesh_multiview : 1;
    bool lower_view_index_to_device_index : 1;
    bool custom_resolve : 1;
    bool emulate_alpha_to_coverage : 1;
@@ -339,6 +342,7 @@ tu_nir_lower_ray_queries(nir_shader *nir);
 
 bool
 tu_nir_lower_mesh_shader(nir_shader *nir,
+                         struct tu_device *dev,
                          struct tu_shader *shader,
                          const struct tu_shader_key *key);
 

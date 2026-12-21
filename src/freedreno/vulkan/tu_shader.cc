@@ -4289,7 +4289,8 @@ tu_lower_nir(struct tu_device *dev,
    NIR_PASS(_, nir, nir_opt_access, &access_options);
 
    bool has_hw_multiview =
-      dev->physical_device->info->props.has_hw_multiview;
+      dev->physical_device->info->props.has_hw_multiview &&
+      !key->mesh_multiview;
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       const nir_input_attachment_options att_options = {
@@ -4562,7 +4563,9 @@ tu_nir_lower_tile_image(nir_shader *nir,
       return false;
 
    nir_builder b = nir_builder_create(impl);
-   bool has_hw_multiview = dev->physical_device->info->props.has_hw_multiview;
+   bool has_hw_multiview =
+      dev->physical_device->info->props.has_hw_multiview &&
+      !key->mesh_multiview;
    unsigned layer_driver_loc = UINT_MAX;
 
    if (key->multiview_mask) {
@@ -4784,7 +4787,9 @@ tu_nir_lower_advanced_blend(nir_shader *nir,
       }
    }
    util_dynarray_fini(&orig_stores);
-   bool has_hw_multiview = dev->physical_device->info->props.has_hw_multiview;
+   bool has_hw_multiview =
+      dev->physical_device->info->props.has_hw_multiview &&
+      !key->mesh_multiview;
    unsigned layer_driver_loc = UINT_MAX;
 
    if (key->multiview_mask) {
@@ -4941,8 +4946,10 @@ tu_shader_create(struct tu_device *dev,
             key->read_only_input_attachments, key->dynamic_renderpass,
             &const_allocs);
 
+   shader->view_mask = key->multiview_mask;
+
    if (mesa_shader_stage_is_mesh(nir->info.stage))
-      NIR_PASS(_, nir, tu_nir_lower_mesh_shader, shader, key);
+      NIR_PASS(_, nir, tu_nir_lower_mesh_shader, dev, shader, key);
 
    NIR_PASS(_, nir, tu_nir_lower_discard_rectangles, dev, shader, key);
    bool uses_adv_blend = tu_nir_lower_advanced_blend(nir, dev, shader, key);

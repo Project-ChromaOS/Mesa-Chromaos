@@ -9,6 +9,8 @@
 #include "util/u_math.h"
 
 #include "ir3/ir3_shader.h"
+#include "freedreno_vrs.h"
+#include "tu_device.h"
 #include "tu_shader.h"
 
 namespace {
@@ -430,14 +432,76 @@ emit_masked_store_32bit(nir_builder *b, nir_def *val32, nir_def *base64,
    }
 }
 
+static bool
+tu_nir_lower_mesh_multiview(nir_shader *nir)
+{
+   if (nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_LAYER))
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_create(impl);
+   bool progress = false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_per_primitive_output &&
+             intr->intrinsic != nir_intrinsic_store_output)
+            continue;
+
+         nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+         if (sem.location != VARYING_SLOT_PRIMITIVE_INDICES)
+            continue;
+
+         if (nir_intrinsic_component(intr) != 0 ||
+             !(nir_intrinsic_write_mask(intr) & 0x1))
+            continue;
+
+         b.cursor = nir_before_instr(instr);
+         nir_def *arr_idx = intr->intrinsic == nir_intrinsic_store_per_primitive_output
+                               ? intr->src[1].ssa
+                               : nir_imm_int(&b, 0);
+         nir_def *view_idx = nir_load_view_index(&b);
+         nir_store_per_primitive_output(
+            &b, view_idx, arr_idx, nir_imm_int(&b, 0),
+            .base = 0,
+            .write_mask = 0x1,
+            .component = 0,
+            .src_type = nir_type_int32,
+            .io_semantics = {
+               .location = VARYING_SLOT_LAYER,
+               .num_slots = 1,
+            });
+         progress = true;
+      }
+   }
+
+   if (progress) {
+      nir->info.outputs_written |= BITFIELD64_BIT(VARYING_SLOT_LAYER);
+      nir->info.per_primitive_outputs |= BITFIELD64_BIT(VARYING_SLOT_LAYER);
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
+
 void
 lower_mesh_shader(nir_shader *nir,
+                  struct tu_device *dev,
                   struct tu_shader *shader,
                   const struct tu_shader_key *key)
 {
    unsigned prim_type = nir->info.mesh.primitive_type;
    if (prim_type != MESA_PRIM_POINTS && prim_type != MESA_PRIM_LINES)
       prim_type = MESA_PRIM_TRIANGLES;
+
+   /* On A8xx, POINTS mesh shaders route SIV outputs (gl_Layer, gl_ViewportIndex,
+    * gl_PrimitiveShadingRateEXT) through PV (VBE -> VFD -> VPC_VS_SIV_CNTL)
+    * with VPC_MESH_CNTL.meshshaderen disabled, preserving VPC_VS_CNTL.psizeloc.
+    */
+   bool pt_pv_siv = (prim_type == MESA_PRIM_POINTS);
 
    unsigned max_verts = nir->info.mesh.max_vertices_out;
    unsigned max_prims = nir->info.mesh.max_primitives_out;
@@ -453,6 +517,8 @@ lower_mesh_shader(nir_shader *nir,
    shader->mesh.layer_attr = -1;
    shader->mesh.prim_id_attr = -1;
    shader->mesh.viewport_attr = -1;
+   shader->mesh.shading_rate_attr = -1;
+   shader->mesh.writes_shading_rate = false;
    shader->mesh.clip_dist_mask = BITFIELD_MASK(nir->info.clip_distance_array_size);
    shader->mesh.cull_dist_mask = BITFIELD_MASK(nir->info.cull_distance_array_size);
    shader->mesh.writes_clip_dist =
@@ -473,9 +539,12 @@ lower_mesh_shader(nir_shader *nir,
          continue;
       if (loc == VARYING_SLOT_PRIMITIVE_INDICES ||
           loc == VARYING_SLOT_CULL_PRIMITIVE ||
-          loc == VARYING_SLOT_PRIMITIVE_COUNT ||
-          loc == VARYING_SLOT_LAYER ||
-          loc == VARYING_SLOT_VIEWPORT)
+          loc == VARYING_SLOT_PRIMITIVE_COUNT)
+         continue;
+      if (!pt_pv_siv &&
+          (loc == VARYING_SLOT_LAYER ||
+           loc == VARYING_SLOT_VIEWPORT ||
+           loc == VARYING_SLOT_PRIMITIVE_SHADING_RATE))
          continue;
 
       const struct glsl_type *elem = glsl_get_array_element(var->type);
@@ -494,7 +563,12 @@ lower_mesh_shader(nir_shader *nir,
       }
       slots = MAX2(slots, 1u);
 
-      bool is_pp = var->data.per_primitive;
+      bool is_pp =
+         (pt_pv_siv && (loc == VARYING_SLOT_LAYER ||
+                        loc == VARYING_SLOT_VIEWPORT ||
+                        loc == VARYING_SLOT_PRIMITIVE_SHADING_RATE))
+            ? false
+            : var->data.per_primitive;
       struct mesh_var_range *vr = is_pp ? &var_ranges_pp[loc] : &var_ranges_pv[loc];
       vr->per_primitive = is_pp;
       vr->base_slot = loc;
@@ -519,6 +593,11 @@ lower_mesh_shader(nir_shader *nir,
 
    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_out, ir3_glsl_type_size,
             nir_lower_io_lower_64bit_to_32);
+
+   if (key && key->multiview_mask &&
+       !(nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_LAYER))) {
+      NIR_PASS(_, nir, tu_nir_lower_mesh_multiview);
+   }
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    bool has_set_counts = false;
@@ -552,17 +631,28 @@ lower_mesh_shader(nir_shader *nir,
             }
             if (sem.location == VARYING_SLOT_LAYER) {
                writes_layer = true;
-               break;
+               if (!pt_pv_siv)
+                  break;
             }
             if (sem.location == VARYING_SLOT_VIEWPORT) {
                writes_viewport = true;
-               break;
+               if (!pt_pv_siv)
+                  break;
+            }
+            if (sem.location == VARYING_SLOT_PRIMITIVE_SHADING_RATE) {
+               shader->mesh.writes_shading_rate = true;
+               if (!pt_pv_siv)
+                  break;
             }
             if (sem.location == VARYING_SLOT_PRIMITIVE_INDICES)
                break;
             bool is_pp =
-               (intr->intrinsic == nir_intrinsic_store_per_primitive_output ||
-                intr->intrinsic == nir_intrinsic_load_per_primitive_output);
+               (pt_pv_siv && (sem.location == VARYING_SLOT_LAYER ||
+                              sem.location == VARYING_SLOT_VIEWPORT ||
+                              sem.location == VARYING_SLOT_PRIMITIVE_SHADING_RATE))
+                  ? false
+                  : (intr->intrinsic == nir_intrinsic_store_per_primitive_output ||
+                     intr->intrinsic == nir_intrinsic_load_per_primitive_output);
             struct mesh_var_range *vr =
                is_pp ? &var_ranges_pp[sem.location] : &var_ranges_pv[sem.location];
             struct mesh_slot_meta *tbl = is_pp ? pp_slots : pv_slots;
@@ -628,6 +718,8 @@ lower_mesh_shader(nir_shader *nir,
          shader->mesh.pos_attr = idx;
       else if (slot == VARYING_SLOT_PSIZ)
          shader->mesh.psiz_attr = idx;
+      else if (slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE)
+         shader->mesh.writes_shading_rate = true;
    };
 
    if (pv_slots[VARYING_SLOT_POS].used)
@@ -660,7 +752,8 @@ lower_mesh_shader(nir_shader *nir,
       uint8_t slot = key->mesh_pp.pp[k].slot;
       if (slot >= NUM_TOTAL_VARYING_SLOTS ||
           slot == VARYING_SLOT_LAYER ||
-          slot == VARYING_SLOT_VIEWPORT)
+          slot == VARYING_SLOT_VIEWPORT ||
+          slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE)
          continue;
       if (slot == VARYING_SLOT_PRIMITIVE_ID && !ms_writes_primid)
          continue;
@@ -685,13 +778,19 @@ lower_mesh_shader(nir_shader *nir,
          };
          if (slot == VARYING_SLOT_PRIMITIVE_ID)
             shader->mesh.prim_id_attr = idx;
+         else if (slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE) {
+            shader->mesh.shading_rate_attr = idx;
+            shader->mesh.writes_shading_rate = true;
+         }
       }
    }
 
    for (unsigned s = 0; s < NUM_TOTAL_VARYING_SLOTS; s++) {
       if (!pp_slots[s].used || pp_slots[s].has_fs_pp_override)
          continue;
-      if (s == VARYING_SLOT_LAYER || s == VARYING_SLOT_VIEWPORT)
+      if (s == VARYING_SLOT_LAYER ||
+          s == VARYING_SLOT_VIEWPORT ||
+          s == VARYING_SLOT_PRIMITIVE_SHADING_RATE)
          continue;
       if (shader->mesh.pp_count >= ARRAY_SIZE(shader->mesh.pp))
          break;
@@ -712,6 +811,10 @@ lower_mesh_shader(nir_shader *nir,
       };
       if (s == VARYING_SLOT_PRIMITIVE_ID)
          shader->mesh.prim_id_attr = idx;
+      else if (s == VARYING_SLOT_PRIMITIVE_SHADING_RATE) {
+         shader->mesh.shading_rate_attr = idx;
+         shader->mesh.writes_shading_rate = true;
+      }
    }
    /* A8xx VPC_PA_CNTL drops the trailing partial vec4 unless 16B/4-dword aligned. */
    if (pp_dwords > 0)
@@ -722,7 +825,7 @@ lower_mesh_shader(nir_shader *nir,
    if (writes_viewport)
       shader->mesh.viewport_attr = 0;
 
-   bool has_siv = writes_layer || writes_viewport;
+   bool has_siv = writes_layer || writes_viewport || shader->mesh.writes_shading_rate;
    bool supports_idx_siv =
       (prim_type == MESA_PRIM_TRIANGLES || prim_type == MESA_PRIM_LINES);
    uint32_t siv_off = (prim_type == MESA_PRIM_TRIANGLES) ? 6 : 4;
@@ -958,8 +1061,9 @@ lower_mesh_shader(nir_shader *nir,
                break;
             }
 
-            if (sem.location == VARYING_SLOT_LAYER ||
-                sem.location == VARYING_SLOT_VIEWPORT) {
+            if (!pt_pv_siv &&
+                (sem.location == VARYING_SLOT_LAYER ||
+                 sem.location == VARYING_SLOT_VIEWPORT)) {
                if (supports_idx_siv) {
                   nir_def *idx_base = nir_pack_64_2x32(&b, load_hw_const(&b, 2, 0, 2));
                   nir_def *wg_base = nir_iadd(
@@ -974,6 +1078,17 @@ lower_mesh_shader(nir_shader *nir,
                      nir_store_global_offset(&b, v8, wg_base,
                                              nir_iadd_imm(&b, prim_off, siv_off + 1),
                                              .align_mul = 1);
+                  } else if (shader->mesh.writes_shading_rate) {
+                     /* Both gl_ViewportIndex [3:0] and gl_PrimitiveShadingRateEXT [7:4]
+                      * share byte siv_off: update bits [3:0] atomically on the 4B-aligned word. */
+                     nir_def *byte_off = nir_iadd_imm(&b, prim_off, siv_off);
+                     nir_def *aligned_off = nir_iand_imm(&b, byte_off, ~3u);
+                     nir_def *addr = nir_iadd(&b, wg_base, nir_u2u64(&b, aligned_off));
+                     nir_def *shift = nir_ishl_imm(&b, nir_iand_imm(&b, byte_off, 2u), 3);
+                     nir_def *clear_mask = nir_inot(&b, nir_ishl(&b, nir_imm_int(&b, 0xf), shift));
+                     nir_def *vp_bits = nir_ishl(&b, nir_iand_imm(&b, val32, 0xf), shift);
+                     nir_global_atomic(&b, 32, addr, clear_mask, .atomic_op = nir_atomic_op_iand);
+                     nir_global_atomic(&b, 32, addr, vp_bits, .atomic_op = nir_atomic_op_ior);
                   } else {
                      nir_def *v8 = nir_u2u8(&b, nir_iand_imm(&b, val32, 0xf));
                      nir_store_global_offset(&b, v8, wg_base,
@@ -985,12 +1100,52 @@ lower_mesh_shader(nir_shader *nir,
                break;
             }
 
-            bool is_pp = (intr->intrinsic == nir_intrinsic_store_per_primitive_output);
+            bool is_pp =
+               (pt_pv_siv && (sem.location == VARYING_SLOT_LAYER ||
+                              sem.location == VARYING_SLOT_VIEWPORT ||
+                              sem.location == VARYING_SLOT_PRIMITIVE_SHADING_RATE))
+                  ? false
+                  : (intr->intrinsic == nir_intrinsic_store_per_primitive_output ||
+                     sem.location == VARYING_SLOT_PRIMITIVE_SHADING_RATE);
             nir_def *data32 = convert_to_32bit_for_mesh_out(
                &b, data, nir_intrinsic_src_type(intr));
 
+            if (sem.location == VARYING_SLOT_PRIMITIVE_SHADING_RATE &&
+                !dev->physical_device->info->props.shading_rate_matches_vk) {
+               uint64_t lut = 0;
+               for (unsigned i = 0; i < ARRAY_SIZE(vk_to_hw_shading_rate_lut); i++)
+                  lut |= (uint64_t)(vk_to_hw_shading_rate_lut[i] & 0xfu) << (i * 4);
+               nir_def *sr_idx = nir_umin_imm(&b, nir_channel(&b, data32, 0), 15);
+               nir_def *hw_sr = nir_iand_imm(
+                  &b, nir_u2u32(&b, nir_ushr(&b, nir_imm_int64(&b, lut), nir_ishl_imm(&b, sr_idx, 2))),
+                  0xf);
+               data32 = hw_sr;
+            }
+
             if (is_pp) {
-               if (pp_dwords > 0) {
+               if (sem.location == VARYING_SLOT_PRIMITIVE_SHADING_RATE && supports_idx_siv) {
+                  nir_def *idx_base = nir_pack_64_2x32(&b, load_hw_const(&b, 2, 0, 2));
+                  nir_def *wg_base = nir_iadd(
+                     &b, idx_base,
+                     nir_u2u64(&b, nir_imul_imm(&b, get_local_mid(), index_mesh_stride)));
+                  nir_def *prim_off = nir_imul_imm(&b, arr_idx, idx_prim_bytes);
+                  nir_def *sr_val = nir_iand_imm(&b, nir_channel(&b, data32, 0), 0xf);
+                  if (writes_viewport) {
+                     nir_def *byte_off = nir_iadd_imm(&b, prim_off, siv_off);
+                     nir_def *aligned_off = nir_iand_imm(&b, byte_off, ~3u);
+                     nir_def *addr = nir_iadd(&b, wg_base, nir_u2u64(&b, aligned_off));
+                     nir_def *shift = nir_iadd_imm(&b, nir_ishl_imm(&b, nir_iand_imm(&b, byte_off, 2u), 3), 4);
+                     nir_def *clear_mask = nir_inot(&b, nir_ishl(&b, nir_imm_int(&b, 0xf), shift));
+                     nir_def *sr_bits = nir_ishl(&b, sr_val, shift);
+                     nir_global_atomic(&b, 32, addr, clear_mask, .atomic_op = nir_atomic_op_iand);
+                     nir_global_atomic(&b, 32, addr, sr_bits, .atomic_op = nir_atomic_op_ior);
+                  } else {
+                     nir_def *v8 = nir_u2u8(&b, nir_ishl_imm(&b, sr_val, 4));
+                     nir_store_global_offset(&b, v8, wg_base,
+                                             nir_iadd_imm(&b, prim_off, siv_off),
+                                             .align_mul = 2);
+                  }
+               } else if (pp_dwords > 0) {
                   nir_def *spv_base = nir_pack_64_2x32(&b, load_hw_const(&b, 1, 2, 2));
                   nir_def *wg_base = nir_iadd(
                      &b, spv_base,
@@ -1053,8 +1208,9 @@ lower_mesh_shader(nir_shader *nir,
                break;
             }
 
-            if (sem.location == VARYING_SLOT_LAYER ||
-                sem.location == VARYING_SLOT_VIEWPORT) {
+            if (!pt_pv_siv &&
+                (sem.location == VARYING_SLOT_LAYER ||
+                 sem.location == VARYING_SLOT_VIEWPORT)) {
                nir_def *res32;
                if (supports_idx_siv) {
                   nir_def *idx_base = nir_pack_64_2x32(&b, load_hw_const(&b, 2, 0, 2));
@@ -1078,7 +1234,13 @@ lower_mesh_shader(nir_shader *nir,
                break;
             }
 
-            bool is_pp = (intr->intrinsic == nir_intrinsic_load_per_primitive_output);
+            bool is_pp =
+               (pt_pv_siv && (sem.location == VARYING_SLOT_LAYER ||
+                              sem.location == VARYING_SLOT_VIEWPORT ||
+                              sem.location == VARYING_SLOT_PRIMITIVE_SHADING_RATE))
+                  ? false
+                  : (intr->intrinsic == nir_intrinsic_load_per_primitive_output ||
+                     sem.location == VARYING_SLOT_PRIMITIVE_SHADING_RATE);
             nir_def *loaded32;
             if (is_pp && pp_dwords > 0) {
                nir_def *spv_base = nir_pack_64_2x32(&b, load_hw_const(&b, 1, 2, 2));
@@ -1131,6 +1293,7 @@ lower_mesh_shader(nir_shader *nir,
 
 bool
 tu_nir_lower_mesh_shader(nir_shader *nir,
+                         struct tu_device *dev,
                          struct tu_shader *shader,
                          const struct tu_shader_key *key)
 {
@@ -1139,7 +1302,7 @@ tu_nir_lower_mesh_shader(nir_shader *nir,
       return true;
    }
    if (nir->info.stage == MESA_SHADER_MESH) {
-      lower_mesh_shader(nir, shader, key);
+      lower_mesh_shader(nir, dev, shader, key);
       return true;
    }
    return false;

@@ -951,8 +951,9 @@ tu_get_features(struct tu_physical_device *pdevice,
    bool has_mesh_shader = pdevice->info->chip >= 8;
    features->taskShader = has_mesh_shader;
    features->meshShader = has_mesh_shader;
-   features->multiviewMeshShader = false;
-   features->primitiveFragmentShadingRateMeshShader = false;
+   features->multiviewMeshShader = has_mesh_shader;
+   features->primitiveFragmentShadingRateMeshShader =
+      has_mesh_shader && pdevice->info->props.has_primitive_shading_rate;
    features->meshShaderQueries = has_mesh_shader;
 
    /* VK_EXT_multi_draw */
@@ -1636,7 +1637,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
    tu_get_physical_device_properties_1_3(pdevice, props);
 
    /* VK_KHR_compute_shader_derivatives */
-   props->meshAndTaskShaderDerivatives = false;
+   props->meshAndTaskShaderDerivatives = pdevice->info->chip >= 8;
 
    /* VK_KHR_fragment_shading_rate */
    if (pdevice->info->props.has_attachment_shading_rate) {
@@ -1859,7 +1860,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->maxMeshOutputVertices = 256;
    props->maxMeshOutputPrimitives = 256;
    props->maxMeshOutputLayers = (1u << (pdevice->info->props.is_a702 ? 8 : 10));
-   props->maxMeshMultiviewViewCount = 1;
+   props->maxMeshMultiviewViewCount = (pdevice->info->chip >= 8) ? MAX_VIEWS : 1;
    props->meshOutputPerVertexGranularity = 1;
    props->meshOutputPerPrimitiveGranularity = 1;
    props->maxPreferredTaskWorkGroupInvocations = tu_subgroup_size(pdevice);

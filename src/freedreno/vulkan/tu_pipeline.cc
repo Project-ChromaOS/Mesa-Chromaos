@@ -1210,6 +1210,13 @@ tu6_emit_mesh_vpc(struct tu_cs *cs,
       view_loc = next_vpc_loc++;
       max_vpc_loc = MAX2(max_vpc_loc, next_vpc_loc);
    }
+   uint8_t sr_loc = 255;
+   if (ms->mesh.writes_shading_rate) {
+      sr_loc = next_vpc_loc++;
+      max_vpc_loc = MAX2(max_vpc_loc, next_vpc_loc);
+   }
+
+   bool pt_pv_siv = (ms->mesh.prim_type == MESA_PRIM_POINTS);
 
    struct { uint8_t pv_idx; uint8_t loc; uint8_t compmask; } active_pv[32];
    uint32_t out_cnt = 0;
@@ -1219,7 +1226,16 @@ tu6_emit_mesh_vpc(struct tu_cs *cs,
       uint8_t ms_comps = MAX2(ms->mesh.pv[k].components, 1u);
       uint8_t loc = 255;
       uint8_t compmask = BITFIELD_MASK(ms_comps);
-      if (fs) {
+      if (slot == VARYING_SLOT_LAYER) {
+         loc = layer_loc;
+         compmask = 0x1;
+      } else if (slot == VARYING_SLOT_VIEWPORT) {
+         loc = view_loc;
+         compmask = 0x1;
+      } else if (slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE) {
+         loc = sr_loc;
+         compmask = 0x1;
+      } else if (fs) {
          for (unsigned j = 0; j < fs->inputs_count; j++) {
             if (fs->inputs[j].bary && !fs->inputs[j].per_primitive && fs->inputs[j].slot == slot) {
                loc = fs->inputs[j].inloc;
@@ -1342,22 +1358,27 @@ tu6_emit_mesh_vpc(struct tu_cs *cs,
       .layer = (layer_loc < 255),
       .view = (view_loc < 255),
       .primitive_id = (prim_id_loc < 255 || ms->mesh.prim_id_attr >= 0),
-      .clip_mask = clip_cull_mask));
+      .clip_mask = clip_cull_mask,
+      .shadingrate = (sr_loc < 255)));
    crb.add(VPC_VS_SIV_CNTL(CHIP,
       .layerloc = layer_loc,
       .viewloc = view_loc,
-      .shadingrateloc = 255));
+      .shadingrateloc = sr_loc));
    crb.add(GRAS_SU_VS_SIV_CNTL(CHIP,
       .writes_layer = (layer_loc < 255),
       .writes_view = (view_loc < 255)));
    if (CHIP >= A7XX) {
       /* A8xx VPC suppresses VPC_VS_CNTL.psizeloc when VPC_MESH_CNTL.meshshaderen is set. */
-      bool vpc_mesh_en =
-         (pp_dwords > 0) || (layer_loc < 255) || (view_loc < 255) || (psiz_loc == 255);
+      bool mesh_sr_en = (sr_loc < 255);
+      bool vpc_mesh_en = pt_pv_siv
+         ? (pp_dwords > 0)
+         : ((pp_dwords > 0) || (layer_loc < 255) || (view_loc < 255) ||
+            mesh_sr_en || (psiz_loc == 255));
       crb.add(VPC_MESH_CNTL(CHIP,
          .meshshaderen = vpc_mesh_en,
-         .view = (view_loc < 255),
-         .layer = (layer_loc < 255)));
+         .view = (!pt_pv_siv && view_loc < 255),
+         .layer = (!pt_pv_siv && layer_loc < 255),
+         .shadingrate = (!pt_pv_siv && mesh_sr_en)));
       crb.add(VPC_PA_CNTL(CHIP,
          .numtotalpavar = pp_dwords,
          .startvaryid4pa = pv_end,
@@ -1365,6 +1386,12 @@ tu6_emit_mesh_vpc(struct tu_cs *cs,
       crb.add(VPC_PA_BUFFER_STRIDE(CHIP, pp_dwords * 4));
       crb.add(PC_PA_CNTL(CHIP,
          .mesh_primiden = (pp_dwords > 0 || ms->mesh.prim_id_attr >= 0 || prim_id_loc < 255)));
+
+      /* Ensure stereo state is reset/disabled when mesh multiview uses SW SIV layer routing. */
+      crb.add(PC_STEREO_RENDERING_CNTL(CHIP, .enable = false, .disablemultipos = true, .views = 1));
+      crb.add(PC_STEREO_RENDERING_VIEWMASK(CHIP, 0));
+      crb.add(VPC_STEREO_RENDERING_CNTL(CHIP, .enable = false, .disablemultipos = true, .views = 1));
+      crb.add(VPC_STEREO_RENDERING_VIEWMASK(CHIP, 0));
    }
    crb.flush();
 
@@ -2342,8 +2369,13 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
    }
 
    if (builder->state & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) {
+      bool has_mesh = (builder->active_stages & VK_SHADER_STAGE_MESH_BIT_EXT) ||
+                      (pipeline->active_stages & VK_SHADER_STAGE_MESH_BIT_EXT) ||
+                      nir[MESA_SHADER_MESH] || stage_infos[MESA_SHADER_MESH];
       keys[MESA_SHADER_FRAGMENT].multiview_mask =
          builder->graphics_state.mv->view_mask;
+      keys[MESA_SHADER_FRAGMENT].mesh_multiview =
+         has_mesh && (builder->graphics_state.mv->view_mask != 0);
       keys[MESA_SHADER_FRAGMENT].fragment_density_map =
          builder->fragment_density_map;
       keys[MESA_SHADER_FRAGMENT].fdm_per_layer =
@@ -3047,8 +3079,10 @@ tu_emit_program_state(struct tu_cs *sub_cs,
       (prog->per_view_viewport &&
        !dev->vk.enabled_features.multiviewPerViewViewports) ||
       prog->per_layer_viewport;
-   prog->writes_shading_rate = last_variant->writes_shading_rate;
-   prog->reads_shading_rate = fs->reads_shading_rate;
+   prog->writes_shading_rate = shaders[MESA_SHADER_MESH]
+      ? last_shader->mesh.writes_shading_rate
+      : last_variant->writes_shading_rate;
+   prog->reads_shading_rate = fs ? fs->reads_shading_rate : false;
 }
 
 static const enum mesa_vk_dynamic_graphics_state tu_vertex_input_state[] = {
@@ -4744,7 +4778,8 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
                       pipeline->disable_fs.valid,
                    builder->graphics_state.rs, builder->graphics_state.vp,
                    builder->graphics_state.mv->view_mask != 0 &&
-                      builder->device->physical_device->info->props.has_hw_multiview,
+                      builder->device->physical_device->info->props.has_hw_multiview &&
+                      !(pipeline->active_stages & VK_SHADER_STAGE_MESH_BIT_EXT),
                    pipeline->program.per_view_viewport,
                    pipeline->disable_fs.disable_fs,
                    builder->fragment_density_map);
@@ -5020,7 +5055,8 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
     * registers -- the driver handles multiview via draw duplication.
     */
    bool hw_multiview = cmd->state.vk_mv.view_mask != 0 &&
-      cmd->device->physical_device->info->props.has_hw_multiview;
+      cmd->device->physical_device->info->props.has_hw_multiview &&
+      !cmd->state.shaders[MESA_SHADER_MESH];
    DRAW_STATE_COND(rast, TU_DYNAMIC_STATE_RAST,
                    cmd->state.dirty & (TU_CMD_DIRTY_SUBPASS |
                                        TU_CMD_DIRTY_FDM |
