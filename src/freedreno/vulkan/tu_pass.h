@@ -46,6 +46,7 @@ struct tu_subpass_attachment
     */
    bool patch_input_gmem;
    bool resolve_skip_transfer_function;
+   VkImageAspectFlags resolve_aspect_mask;
 };
 
 struct tu_subpass

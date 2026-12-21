@@ -606,7 +606,7 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->storageBuffer16BitAccess            = pdevice->info->props.storage_16bit;
    features->uniformAndStorageBuffer16BitAccess  = pdevice->info->props.storage_16bit;
    features->storagePushConstant16               = true;
-   features->storageInputOutput16                = false;
+   features->storageInputOutput16                = pdevice->info->props.storage_16bit;
    features->multiview                           = true;
    /* Multiview + GS seems to hang on a6xx. We also don't yet support the
     * required emulation of multiview masks with geometry shaders on early
@@ -1385,8 +1385,8 @@ tu_get_physical_device_properties_1_2(struct tu_physical_device *pdevice,
    p->supportedStencilResolveModes  =
       VK_RESOLVE_MODE_SAMPLE_ZERO_BIT |
       VK_RESOLVE_MODE_CUSTOM_BIT_EXT;
-   p->independentResolveNone  = false;
-   p->independentResolve      = false;
+   p->independentResolveNone  = true;
+   p->independentResolve      = true;
 
    p->filterMinmaxSingleComponentFormats  = true;
    p->filterMinmaxImageComponentMapping   = true;

@@ -1117,6 +1117,94 @@ ir3_nir_lower_subgroup_id_cs(nir_shader *nir, struct ir3_shader *shader)
                                         lower_subgroup_id, shader);
 }
 
+static nir_alu_type
+alu_type32_for_16bit_io(nir_alu_type base)
+{
+   switch (base) {
+   case nir_type_float:
+      return nir_type_float32;
+   case nir_type_int:
+      return nir_type_int32;
+   default:
+      return nir_type_uint32;
+   }
+}
+
+static bool
+lower_16bit_io_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+   case nir_intrinsic_load_input_vertex:
+   case nir_intrinsic_load_per_vertex_input:
+   case nir_intrinsic_load_per_primitive_input:
+   case nir_intrinsic_load_output:
+   case nir_intrinsic_load_per_vertex_output:
+   case nir_intrinsic_load_per_view_output:
+   case nir_intrinsic_load_per_primitive_output: {
+      if (b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+          (intr->intrinsic == nir_intrinsic_load_output ||
+           intr->intrinsic == nir_intrinsic_load_per_view_output ||
+           intr->intrinsic == nir_intrinsic_load_per_primitive_output))
+         return false;
+
+      if (intr->def.bit_size != 16)
+         return false;
+
+      /* Adreno VFD, VPC/LM, stlw/ldlw, and stg/ldg stage varyings operate on
+       * 32-bit components; widen 16-bit IO to 32-bit and narrow back in ALU.
+       */
+      nir_alu_type base = nir_intrinsic_has_dest_type(intr)
+         ? nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr))
+         : nir_type_uint;
+      b->cursor = nir_after_instr(&intr->instr);
+      intr->def.bit_size = 32;
+      if (nir_intrinsic_has_dest_type(intr))
+         nir_intrinsic_set_dest_type(intr, alu_type32_for_16bit_io(base));
+
+      nir_def *narrowed = (base == nir_type_float) ? nir_f2f16(b, &intr->def) :
+                          (base == nir_type_int)   ? nir_i2i16(b, &intr->def) :
+                                                     nir_u2u16(b, &intr->def);
+      nir_def_rewrite_uses_after(&intr->def, narrowed);
+      return true;
+   }
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output:
+   case nir_intrinsic_store_per_view_output:
+   case nir_intrinsic_store_per_primitive_output: {
+      /* FS color outputs use SP_PS_OUTPUT_REG_HALF_PRECISION natively. */
+      if (b->shader->info.stage == MESA_SHADER_FRAGMENT)
+         return false;
+
+      nir_src *src = nir_get_io_data_src(intr);
+      if (src->ssa->bit_size != 16)
+         return false;
+
+      nir_alu_type base = nir_intrinsic_has_src_type(intr)
+         ? nir_alu_type_get_base_type(nir_intrinsic_src_type(intr))
+         : nir_type_uint;
+      b->cursor = nir_before_instr(&intr->instr);
+      if (nir_intrinsic_has_src_type(intr))
+         nir_intrinsic_set_src_type(intr, alu_type32_for_16bit_io(base));
+      nir_def *widened = (base == nir_type_float) ? nir_f2f32(b, src->ssa) :
+                         (base == nir_type_int)   ? nir_i2i32(b, src->ssa) :
+                                                    nir_u2u32(b, src->ssa);
+      nir_src_rewrite(src, widened);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+ir3_nir_lower_16bit_io(nir_shader *s)
+{
+   return nir_shader_intrinsics_pass(s, lower_16bit_io_instr,
+                                     nir_metadata_control_flow, NULL);
+}
+
 /**
  * Call nir_lower_io with the appropriate arguments.
  */
@@ -1127,6 +1215,7 @@ ir3_nir_lower_io(nir_shader *s)
             ir3_glsl_type_size,
             nir_lower_io_lower_64bit_to_32 |
                nir_lower_io_use_interpolated_input_intrinsics);
+   NIR_PASS(_, s, ir3_nir_lower_16bit_io);
    NIR_PASS(_, s, nir_opt_dce);
    NIR_PASS(_, s, nir_remove_dead_variables,
             nir_var_shader_in | nir_var_shader_out,

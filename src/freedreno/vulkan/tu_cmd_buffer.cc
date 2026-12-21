@@ -2080,7 +2080,8 @@ tu6_emit_sysmem_resolve(struct tu_cmd_buffer *cmd,
                         uint32_t layer_mask,
                         uint32_t a,
                         uint32_t gmem_a,
-                        bool resolve_skip_transfer_function)
+                        bool resolve_skip_transfer_function,
+                        VkImageAspectFlags resolve_aspect_mask)
 {
    const struct tu_framebuffer *fb = cmd->state.framebuffer;
    const struct tu_image_view *dst = cmd->state.attachments[a];
@@ -2089,7 +2090,8 @@ tu6_emit_sysmem_resolve(struct tu_cmd_buffer *cmd,
    tu_resolve_sysmem<CHIP>(cmd, cs, src, dst, layer_mask, fb->layers,
                            cmd->state.per_layer_render_area,
                            cmd->state.render_areas,
-                           resolve_skip_transfer_function);
+                           resolve_skip_transfer_function,
+                           resolve_aspect_mask);
 }
 
 template <chip CHIP>
@@ -2137,7 +2139,8 @@ tu6_emit_sysmem_resolves(struct tu_cmd_buffer *cmd,
          uint32_t gmem_a = tu_subpass_get_attachment_to_resolve(subpass, i);
          bool skip_tf = subpass->resolve_attachments[i].resolve_skip_transfer_function;
 
-         tu6_emit_sysmem_resolve<CHIP>(cmd, cs, subpass->multiview_mask, a, gmem_a, skip_tf);
+         tu6_emit_sysmem_resolve<CHIP>(cmd, cs, subpass->multiview_mask, a, gmem_a, skip_tf,
+                                       subpass->resolve_attachments[i].resolve_aspect_mask);
       }
    }
 }
@@ -2222,7 +2225,8 @@ tu6_emit_gmem_resolves(struct tu_cmd_buffer *cmd,
          tu_store_gmem_attachment<CHIP>(cmd, cs, resolve_group, a, gmem_a,
                                         fb->layers, subpass->multiview_mask,
                                         per_layer_render_area, false,
-                                        subpass->resolve_attachments[i].resolve_skip_transfer_function);
+                                        subpass->resolve_attachments[i].resolve_skip_transfer_function,
+                                        subpass->resolve_attachments[i].resolve_aspect_mask);
 
          if (pass->attachments[a].gmem) {
             /* check if the resolved attachment is needed by later subpasses,

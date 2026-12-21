@@ -48,7 +48,8 @@ tu_resolve_sysmem(struct tu_cmd_buffer *cmd,
                   uint32_t layers,
                   bool per_layer_rect,
                   const VkRect2D *rect,
-                  bool resolve_skip_transfer_function = false);
+                  bool resolve_skip_transfer_function = false,
+                  VkImageAspectFlags resolve_aspect_mask = 0);
 
 struct tu_resolve_group {
    uint32_t color_buffer_id;
@@ -105,7 +106,8 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
                          uint32_t layer_mask,
                          bool per_layer_render_area,
                          bool cond_exec_allowed,
-                         bool resolve_skip_transfer_function = false);
+                         bool resolve_skip_transfer_function = false,
+                         VkImageAspectFlags resolve_aspect_mask = 0);
 
 void
 tu_choose_gmem_layout(struct tu_cmd_buffer *cmd);

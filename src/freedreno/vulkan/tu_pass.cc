@@ -1038,7 +1038,9 @@ is_depth_stencil_resolve_enabled(const VkSubpassDescriptionDepthStencilResolve *
 {
    if (depth_stencil_resolve &&
        depth_stencil_resolve->pDepthStencilResolveAttachment &&
-       depth_stencil_resolve->pDepthStencilResolveAttachment->attachment != VK_ATTACHMENT_UNUSED) {
+       depth_stencil_resolve->pDepthStencilResolveAttachment->attachment != VK_ATTACHMENT_UNUSED &&
+       (depth_stencil_resolve->depthResolveMode != VK_RESOLVE_MODE_NONE ||
+        depth_stencil_resolve->stencilResolveMode != VK_RESOLVE_MODE_NONE)) {
       return true;
    }
    return false;
@@ -1377,10 +1379,23 @@ tu_CreateRenderPass2(VkDevice _device,
       if (subpass->resolve_depth_stencil) {
          uint32_t a = ds_resolve->pDepthStencilResolveAttachment->attachment;
          uint32_t src_a = desc->pDepthStencilAttachment->attachment;
-         subpass->resolve_attachments[subpass->resolve_count - 1].attachment = a;
+         VkImageAspectFlags resolve_aspects =
+            ((ds_resolve->depthResolveMode != VK_RESOLVE_MODE_NONE &&
+              ds_resolve->depthResolveMode != VK_RESOLVE_MODE_CUSTOM_BIT_EXT) ?
+                VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+            ((ds_resolve->stencilResolveMode != VK_RESOLVE_MODE_NONE &&
+              ds_resolve->stencilResolveMode != VK_RESOLVE_MODE_CUSTOM_BIT_EXT) ?
+                VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+         subpass->resolve_attachments[subpass->resolve_count - 1].attachment =
+            resolve_aspects ? a : VK_ATTACHMENT_UNUSED;
          subpass->resolve_attachments[subpass->resolve_count - 1].resolve_skip_transfer_function = false;
+         subpass->resolve_attachments[subpass->resolve_count - 1].resolve_aspect_mask =
+            resolve_aspects;
 
-         tu_subpass_resolve_attachment(pass, i, a, src_a, false);
+         if (resolve_aspects)
+            tu_subpass_resolve_attachment(pass, i, a, src_a, false);
+         else
+            subpass->resolve_depth_stencil = false;
       }
 
       uint32_t a = desc->pDepthStencilAttachment ?
@@ -1801,36 +1816,65 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
          }
 
          if (!att_is_msrtss) {
-            if (common_info->resolveMode != VK_RESOLVE_MODE_NONE &&
-                common_info->resolveImageView) {
+            VkResolveModeFlagBits depth_resolve_mode =
+               (info->pDepthAttachment &&
+                info->pDepthAttachment->imageView != VK_NULL_HANDLE &&
+                info->pDepthAttachment->resolveImageView != VK_NULL_HANDLE) ?
+               info->pDepthAttachment->resolveMode : VK_RESOLVE_MODE_NONE;
+            VkResolveModeFlagBits stencil_resolve_mode =
+               (info->pStencilAttachment &&
+                info->pStencilAttachment->imageView != VK_NULL_HANDLE &&
+                info->pStencilAttachment->resolveImageView != VK_NULL_HANDLE) ?
+               info->pStencilAttachment->resolveMode : VK_RESOLVE_MODE_NONE;
+            VkImageView ds_resolve_view =
+               (depth_resolve_mode != VK_RESOLVE_MODE_NONE) ?
+               info->pDepthAttachment->resolveImageView :
+               (stencil_resolve_mode != VK_RESOLVE_MODE_NONE ?
+                info->pStencilAttachment->resolveImageView : VK_NULL_HANDLE);
+
+            if (ds_resolve_view != VK_NULL_HANDLE) {
                struct tu_render_pass_attachment *resolve_att = &pass->attachments[a];
-               VK_FROM_HANDLE(tu_image_view, resolve_view,
-                              common_info->resolveImageView);
+               VK_FROM_HANDLE(tu_image_view, resolve_view, ds_resolve_view);
                tu_setup_dynamic_attachment(resolve_att, resolve_view,
                                            VK_SAMPLE_COUNT_1_BIT);
                resolve_att->gmem = false;
                attachment_set_ops(device, resolve_att,
                                   VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                                   VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-                                  VK_ATTACHMENT_STORE_OP_STORE,
-                                  VK_ATTACHMENT_STORE_OP_STORE);
-               if (common_info->resolveMode == VK_RESOLVE_MODE_CUSTOM_BIT_EXT) {
-                  resolve_subpass->depth_stencil_attachment.attachment = a++;
-                  att->will_be_resolved = false;
+                                  depth_resolve_mode != VK_RESOLVE_MODE_NONE ?
+                                     VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_NONE,
+                                  stencil_resolve_mode != VK_RESOLVE_MODE_NONE ?
+                                     VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_NONE);
+               bool has_custom_ds =
+                  depth_resolve_mode == VK_RESOLVE_MODE_CUSTOM_BIT_EXT ||
+                  stencil_resolve_mode == VK_RESOLVE_MODE_CUSTOM_BIT_EXT;
+               VkImageAspectFlags fixed_aspects =
+                  ((depth_resolve_mode != VK_RESOLVE_MODE_NONE &&
+                    depth_resolve_mode != VK_RESOLVE_MODE_CUSTOM_BIT_EXT) ?
+                      VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+                  ((stencil_resolve_mode != VK_RESOLVE_MODE_NONE &&
+                    stencil_resolve_mode != VK_RESOLVE_MODE_CUSTOM_BIT_EXT) ?
+                      VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+
+               uint32_t res_a = a++;
+               if (has_custom_ds) {
+                  resolve_subpass->depth_stencil_attachment.attachment = res_a;
                   resolve_att->used_views = info->viewMask;
-                  resolve_att->resolve_views = 0;
-               } else {
+               } else if (pass->subpass_count > 1) {
+                  resolve_subpass->depth_stencil_attachment.attachment =
+                     VK_ATTACHMENT_UNUSED;
+               }
+               if (fixed_aspects) {
                   unsigned i = subpass->resolve_count++;
-                  subpass->resolve_attachments[i].attachment = a++;
+                  subpass->resolve_attachments[i].attachment = res_a;
                   subpass->resolve_attachments[i].resolve_skip_transfer_function = false;
+                  subpass->resolve_attachments[i].resolve_aspect_mask = fixed_aspects;
                   att->will_be_resolved = true;
                   subpass->resolve_depth_stencil = true;
                   resolve_att->resolve_views = info->viewMask;
-                  resolve_att->used_views = 0;
-                  if (pass->subpass_count > 1) {
-                     resolve_subpass->depth_stencil_attachment.attachment =
-                        VK_ATTACHMENT_UNUSED;
-                  }
+               } else {
+                  att->will_be_resolved = false;
+                  resolve_att->resolve_views = 0;
                }
             } else {
                att->will_be_resolved = false;
@@ -1913,10 +1957,22 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
 
       /* Even though content of any depth/stencil resolve attachment is
        * undefined at the start of custom resolve, we still have to be
-       * able to write depth/stencil for depth/stencil resolve.
+       * able to write depth/stencil for depth/stencil resolve. Only enable
+       * aspects that actually use CUSTOM resolve when a resolve view exists.
        */
-      resolve_subpass->depth_used = subpass->depth_used;
-      resolve_subpass->stencil_used = subpass->stencil_used;
+      if (resolve_subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED) {
+         resolve_subpass->depth_used =
+            info->pDepthAttachment &&
+            info->pDepthAttachment->resolveImageView != VK_NULL_HANDLE &&
+            info->pDepthAttachment->resolveMode == VK_RESOLVE_MODE_CUSTOM_BIT_EXT;
+         resolve_subpass->stencil_used =
+            info->pStencilAttachment &&
+            info->pStencilAttachment->resolveImageView != VK_NULL_HANDLE &&
+            info->pStencilAttachment->resolveMode == VK_RESOLVE_MODE_CUSTOM_BIT_EXT;
+      } else {
+         resolve_subpass->depth_used = subpass->depth_used;
+         resolve_subpass->stencil_used = subpass->stencil_used;
+      }
    }
 
    if (TU_DEBUG(FDM) && !tu_render_pass_disable_fdm(device, pass))
