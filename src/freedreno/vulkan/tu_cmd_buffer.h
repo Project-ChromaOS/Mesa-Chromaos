@@ -1154,4 +1154,87 @@ tu_restore_compute_state(struct tu_cmd_buffer *cmd,
    }
 }
 
+struct tu_dgc_mesh_template_info {
+   uint32_t template_bytes;
+   uint32_t desc_rel_off_bytes;
+   uint32_t desc_reloc_mask;
+   uint32_t aqe_pkt[40];
+   uint32_t aqe_pkt_dw;
+   uint32_t aqe_desc_lo_dw;
+   uint32_t aqe_ind_lo_dw;
+   uint32_t pc_patch_count;
+   uint32_t pc_patch_ib_dw[160];
+   uint32_t pc_patch_idx[160];
+   void *template_cpu_copy;
+};
+
+template <chip CHIP>
+void tu_dgc_dispatch_prep_cs(struct tu_cmd_buffer *cmd,
+                             struct tu_compute_pipeline *cp,
+                             const void *pc_data,
+                             uint32_t pc_size,
+                             uint32_t gx,
+                             uint32_t gy,
+                             uint32_t gz);
+
+template <chip CHIP>
+void tu_dgc_emit_gfx_execute(struct tu_cmd_buffer *cmd,
+                             bool indexed,
+                             bool has_ies,
+                             bool has_vb,
+                             bool has_pc,
+                             bool update_global_bindless,
+                             uint64_t ib3_iova,
+                             uint32_t ib3_dwords,
+                             uint32_t *out_draw_initiator,
+                             uint32_t *out_vs_dst_off,
+                             uint64_t *out_index_va,
+                             uint32_t *out_max_index_count,
+                             uint32_t *out_index_hw_size);
+
+template <chip CHIP>
+void tu_dgc_emit_cs_execute(struct tu_cmd_buffer *cmd,
+                            bool has_ies,
+                            bool has_pc,
+                            bool update_global_bindless,
+                            uint64_t ib3_iova,
+                            uint32_t ib3_dwords,
+                            uint32_t *out_ndrange0,
+                            uint32_t *out_wge_cntl,
+                            uint32_t *out_ndrange7,
+                            int32_t *out_driver_params_ubo_idx);
+
+template <chip CHIP>
+void tu_dgc_emit_mesh_execute(struct tu_cmd_buffer *cmd,
+                              struct tu_shader *ts,
+                              struct tu_shader *ms,
+                              struct tu_shader *fs,
+                              uint64_t preprocess_addr,
+                              uint32_t exec_slot_offset_bytes,
+                              uint32_t scratch_offset_bytes,
+                              uint32_t max_draws,
+                              bool per_seq_pc);
+
+template <chip CHIP>
+VkResult tu_dgc_capture_mesh_template(struct tu_cmd_buffer *cmd,
+                                      struct tu_shader *ts,
+                                      struct tu_shader *ms,
+                                      struct tu_shader *fs,
+                                      const uint32_t *push_constants,
+                                      uint64_t indirect_va_if_static,
+                                      bool per_seq_pc,
+                                      bool is_preprocessed,
+                                      struct tu_dgc_mesh_template_info *out);
+
+void tu_dgc_free_mesh_template(struct tu_dgc_mesh_template_info *info);
+
+uint32_t tu_dgc_pipeline_initiator_base(struct tu_graphics_pipeline *gp,
+                                        bool *is_dynamic_pt);
+
+uint32_t tu_dgc_vs_params_dst_off(const struct tu_shader *vs);
+
+template <chip CHIP>
+uint32_t tu_dgc_cs_wge_cntl_val(const struct tu_device *dev,
+                                const struct ir3_shader_variant *v);
+
 #endif /* TU_CMD_BUFFER_H */

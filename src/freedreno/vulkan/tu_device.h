@@ -296,6 +296,9 @@ struct tu6_global
       uint8_t data[4096];
    } shader_abort;
 
+   alignas(16) uint32_t dgc_zero_vec4[4];
+   alignas(16) uint64_t dgc_bindless_addrs[2][8];
+
    struct bcolor_entry bcolor_builtin[TU_BORDER_COLOR_BUILTIN];
    struct bcolor_entry bcolor[];
 };
