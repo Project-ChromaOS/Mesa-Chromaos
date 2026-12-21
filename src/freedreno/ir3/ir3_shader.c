@@ -606,6 +606,8 @@ alloc_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
       v->fs.yuv_color            = info->fs.yuv_color;
       break;
 
+   case MESA_SHADER_TASK:
+   case MESA_SHADER_MESH:
    case MESA_SHADER_COMPUTE:
    case MESA_SHADER_KERNEL:
       v->cs.req_local_mem = shader->cs.req_local_mem;
@@ -844,6 +846,7 @@ ir3_setup_used_key(struct ir3_shader *shader)
     * gl_ClipDistance.
     */
    if (!mesa_shader_stage_is_compute(info->stage) &&
+       !mesa_shader_stage_is_mesh(info->stage) &&
        (info->stage != MESA_SHADER_FRAGMENT || !shader->compiler->has_clip_cull))
       key->ucp_enables = 0xff;
 
@@ -872,7 +875,8 @@ ir3_setup_used_key(struct ir3_shader *shader)
        * enabled:
        */
       key->force_dual_color_blend = shader->compiler->options.dual_color_blend_by_location;
-   } else if (mesa_shader_stage_is_compute(info->stage)) {
+   } else if (mesa_shader_stage_is_compute(info->stage) ||
+              mesa_shader_stage_is_mesh(info->stage)) {
       key->fastc_srgb = ~0;
       key->fsamples = ~0;
       memset(key->fsampler_swizzles, 0xff, sizeof(key->fsampler_swizzles));

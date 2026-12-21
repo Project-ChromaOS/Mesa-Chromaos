@@ -86,9 +86,12 @@ enum tu_cmd_dirty_bits
    TU_CMD_DIRTY_VS = BIT(18),
    TU_CMD_DIRTY_RAST = BIT(19),
 
+   TU_CMD_DIRTY_RT_DESC_SETS = BIT(21),
+
    /* all draw states were disabled and need to be re-enabled: */
    TU_CMD_DIRTY_DRAW_STATE = BIT(20)
 };
+#define TU_CMD_DIRTY_CS_ALL (TU_CMD_DIRTY_COMPUTE_DESC_SETS | TU_CMD_DIRTY_RT_DESC_SETS)
 
 /* There are only three cache domains we have to care about: the CCU, or
  * color cache unit, which is used for color and depth/stencil attachments
@@ -322,6 +325,7 @@ struct tu_render_pass_state
 {
    bool xfb_used;
    bool has_tess;
+   bool has_mesh;
    bool has_prim_generated_query_in_rp;
    bool has_vtx_stats_query_in_rp;
    bool has_zpass_done_sample_count_write_in_rp;
@@ -497,7 +501,7 @@ struct tu_cmd_state
 {
    uint32_t dirty;
 
-   struct tu_shader *shaders[MESA_SHADER_STAGES];
+   struct tu_shader *shaders[MESA_SHADER_MESH_STAGES];
 
    const struct tu_program_state *program;
 
@@ -549,6 +553,7 @@ struct tu_cmd_state
    struct tu_draw_state load_state;
    struct tu_draw_state compute_load_state;
    struct tu_draw_state prim_order_gmem;
+   struct tu_draw_state input_attachments_sysmem;
 
    struct tu_draw_state vs_params;
    struct tu_draw_state fs_params;
@@ -629,6 +634,7 @@ struct tu_cmd_state
    bool stencil_written_based_on_depth_test;
    bool pipeline_sysmem_single_prim_mode;
    bool pipeline_has_tess;
+   bool pipeline_has_mesh;
    bool pipeline_disable_gmem;
    bool raster_order_attachment_access;
    bool raster_order_attachment_access_valid;
@@ -691,6 +697,13 @@ struct tu_cmd_state
 
    unsigned tile_render_pass_count;
    bool renderpass_cb_disabled;
+
+   struct tu_ray_tracing_pipeline *rt_pipeline;
+   uint64_t rt_stack_size;
+   uint64_t rt_params_iova;
+   uint64_t rt_scratch_iova;
+   uint32_t rt_dispatch_stack_stride;
+   bool dispatching_rt;
 };
 
 struct tu_vis_stream_patchpoint {
@@ -925,8 +938,25 @@ static inline struct tu_descriptor_state *
 tu_get_descriptors_state(struct tu_cmd_buffer *cmd_buffer,
                          VkPipelineBindPoint bind_point)
 {
-   return &cmd_buffer->descriptors[bind_point];
+   unsigned idx = (bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR)
+                     ? TU_BIND_POINT_RAY_TRACING
+                     : static_cast<unsigned>(bind_point);
+   assert(idx < MAX_BIND_POINTS);
+   return &cmd_buffer->descriptors[idx];
 }
+
+struct tu_dispatch_info
+{
+   uint32_t blocks[3];
+   uint32_t offsets[3];
+   bool unaligned;
+   VkDeviceAddress indirect;
+};
+
+template <chip CHIP>
+void
+tu_dispatch(struct tu_cmd_buffer *cmd,
+            const struct tu_dispatch_info *info);
 
 template <chip CHIP>
 void tu6_emit_msaa(struct tu_cs *cs, VkSampleCountFlagBits samples,
@@ -1095,6 +1125,7 @@ tu_fdm_num_layers(const struct tu_cmd_buffer *cmd)
 struct tu_saved_compute_state {
    uint32_t push_constants[MAX_PUSH_CONSTANTS_SIZE / 4];
    struct tu_shader *compute_shader;
+   struct tu_draw_state compute_load_state;
 };
 
 static inline void
@@ -1103,6 +1134,7 @@ tu_save_compute_state(struct tu_cmd_buffer *cmd,
 {
    memcpy(state->push_constants, cmd->push_constants, sizeof(cmd->push_constants));
    state->compute_shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
+   state->compute_load_state = cmd->state.compute_load_state;
 }
 
 static inline void
@@ -1110,6 +1142,7 @@ tu_restore_compute_state(struct tu_cmd_buffer *cmd,
                          struct tu_saved_compute_state *state)
 {
    cmd->state.shaders[MESA_SHADER_COMPUTE] = state->compute_shader;
+   cmd->state.compute_load_state = state->compute_load_state;
    if (state->compute_shader) {
       tu_cs_emit_state_ib(&cmd->cs, state->compute_shader->state);
    }

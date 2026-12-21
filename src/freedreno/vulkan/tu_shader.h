@@ -60,7 +60,15 @@ struct tu_const_state
    struct ir3_driver_ubo dynamic_offsets_ubo;
    struct ir3_driver_ubo inline_uniforms_ubo;
    struct ir3_driver_ubo bindless_base_addrs_ubo;
+   struct ir3_driver_ubo rt_params_ubo;
    bool uses_descriptor_heaps;
+};
+
+struct tu_pvtmem_config {
+   uint64_t iova;
+   uint32_t per_fiber_size;
+   uint32_t per_sp_size;
+   bool per_wave;
 };
 
 struct tu_shader
@@ -82,6 +90,9 @@ struct tu_shader
    struct tu_draw_state safe_const_state;
    struct tu_draw_state binning_state;
    struct tu_draw_state safe_const_binning_state;
+   uint64_t binary_iova;
+   uint64_t safe_const_binary_iova;
+   struct tu_pvtmem_config pvtmem_config;
 
    struct tu_const_state const_state;
    uint32_t view_mask;
@@ -134,6 +145,46 @@ struct tu_shader
           */
          bool read_only_input_attachments;
       } fs;
+
+      struct {
+         uint32_t payload_size;
+         uint16_t local_size[3];
+      } task;
+
+      struct {
+         uint32_t prim_type;
+         uint32_t max_vertices_out;
+         uint32_t max_primitives_out;
+         uint32_t vertex_stride;
+         uint32_t pp_dwords;
+         uint32_t payload_size;
+         uint32_t vis_stride;
+         uint16_t local_size[3];
+         uint8_t pv_count;
+         struct {
+            uint8_t slot;
+            uint8_t compmask;
+            uint8_t byte_offset;
+            uint8_t components;
+         } pv[32];
+         uint8_t pp_count;
+         struct {
+            uint8_t slot;
+            uint8_t compmask;
+            uint8_t byte_offset;
+            uint8_t components;
+         } pp[32];
+         int8_t pos_attr;
+         int8_t psiz_attr;
+         int8_t layer_attr;
+         int8_t prim_id_attr;
+         int8_t viewport_attr;
+         uint8_t clip_dist_mask;
+         uint8_t cull_dist_mask;
+         bool writes_clip_dist;
+         bool writes_cull_primitive;
+         bool uses_task_payload;
+      } mesh;
    };
 };
 
@@ -167,6 +218,15 @@ struct tu_shader_key {
    } advanced_blend[MAX_RTS];
 
    enum ir3_wavesize_option api_wavesize, real_wavesize;
+
+   struct {
+      uint8_t pp_count;
+      struct {
+         uint8_t slot;
+         uint8_t offset;
+         uint8_t components;
+      } pp[32];
+   } mesh_pp;
 
    /* Shader version to force recompilation when TU_BUILD_ID_OVERRIDE is used. */
    uint8_t version;
@@ -204,8 +264,90 @@ tu_nir_lower_cooperative_matrix(nir_shader *nir,
                                 unsigned subgroup_size,
                                 bool has_bffmad_mixed_ir3);
 
+struct tu_rt_traversal_result {
+   nir_def *committed_type;   /* 0 = miss, 1 = triangle, 2 = aabb */
+   nir_def *t;                /* f32: committed t (or original tmax on miss) */
+   nir_def *barycentrics;     /* vec2 f32 */
+   nir_def *prim_id;          /* u32 */
+   nir_def *geom_id;          /* u32 */
+   nir_def *inst_id;          /* u32 */
+   nir_def *inst_custom_idx;  /* u32 */
+   nir_def *hit_kind;         /* u32 */
+   nir_def *inst_addr;        /* u64 */
+   nir_def *prim_addr;        /* u64 */
+   nir_def *sbt_offset;       /* u32 */
+   nir_def *hit_attribs[8];   /* u32[8] */
+};
+
+struct tu_rt_traversal_cbs {
+   void (*run_any_hit)(nir_builder *b,
+                       nir_def *geom_id,
+                       nir_def *prim_id,
+                       nir_def *hit_t,
+                       nir_def *hit_kind,
+                       nir_def *inst_id,
+                       nir_def *inst_custom_idx,
+                       nir_def *inst_addr,
+                       nir_def *prim_addr,
+                       nir_def *sbt_idx_offset,
+                       nir_def *obj_origin,
+                       nir_def *obj_dir,
+                       nir_def *bary_or_attribs[8],
+                       nir_def **accepted_out,
+                       nir_def **terminate_out,
+                       void *user_data);
+
+   void (*run_intersection)(nir_builder *b,
+                            nir_def *geom_id,
+                            nir_def *prim_id,
+                            nir_def *closest_t,
+                            nir_def *inst_id,
+                            nir_def *inst_custom_idx,
+                            nir_def *inst_addr,
+                            nir_def *prim_addr,
+                            nir_def *sbt_idx_offset,
+                            nir_def *obj_origin,
+                            nir_def *obj_dir,
+                            nir_def *is_opaque,
+                            nir_def **hit_t_out,
+                            nir_def **hit_kind_out,
+                            nir_def **accepted_out,
+                            nir_def **terminate_out,
+                            nir_def *attribs_out[8],
+                            void *user_data);
+};
+
+nir_def *
+tu_nir_build_vec3_mat_mult(nir_builder *b, nir_def *vec, nir_def *matrix[], bool translation);
+
+void
+tu_nir_build_hw_ray_traversal(nir_builder *b,
+                              nir_variable_mode temp_mode,
+                              nir_def *accel_struct,
+                              nir_def *ray_flags,
+                              nir_def *cull_mask,
+                              nir_def *world_origin,
+                              nir_def *tmin,
+                              nir_def *world_direction,
+                              nir_def *tmax,
+                              const struct tu_rt_traversal_cbs *cbs,
+                              void *cb_data,
+                              struct tu_rt_traversal_result *out);
+
 bool
 tu_nir_lower_ray_queries(nir_shader *nir);
+
+bool
+tu_nir_lower_mesh_shader(nir_shader *nir,
+                         struct tu_shader *shader,
+                         const struct tu_shader_key *key);
+
+template <chip CHIP>
+void
+tu6_emit_cs_config(struct tu_cs *cs,
+                   const struct ir3_shader_variant *v,
+                   const struct tu_pvtmem_config *pvtmem,
+                   uint64_t binary_iova);
 
 bool
 tu_nir_lower_demote_samples(nir_shader *nir);
@@ -254,6 +396,11 @@ tu6_emit_gs(struct tu_cs *cs, const struct ir3_shader_variant *hs);
 template <chip CHIP>
 void
 tu6_emit_fs(struct tu_cs *cs, const struct ir3_shader_variant *fs);
+
+template <chip CHIP>
+void
+tu6_emit_mesh_custom_primid_cntl(struct tu_cs *cs,
+                                 const struct ir3_shader_variant *fs);
 
 void
 tu_lower_nir(struct tu_device *dev,

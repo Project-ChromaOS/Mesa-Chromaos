@@ -807,6 +807,7 @@ struct ir3_shader_variant {
       bool rasterflat : 1; /* special handling for emit->rasterflat */
       bool half       : 1;
       bool flat       : 1;
+      bool per_primitive : 1;
       /* inputs[] array is sized for 32 FS input varyings plus sysvals.  Vulkan
        * says that the built-ins (face, coord, etc.) count against the input
        * components limit, so we shouldn't need to have space for them, but GL
@@ -992,7 +993,8 @@ struct ir3_shader_variant {
 static inline bool
 ir3_shader_compute(const struct ir3_shader_variant *v)
 {
-   return mesa_shader_stage_is_compute(v->type);
+   return mesa_shader_stage_is_compute(v->type) ||
+          mesa_shader_stage_is_mesh(v->type);
 }
 
 static inline const char *
@@ -1009,6 +1011,10 @@ ir3_shader_stage(struct ir3_shader_variant *v)
       return "GEOM";
    case MESA_SHADER_FRAGMENT:
       return "FRAG";
+   case MESA_SHADER_TASK:
+      return "TASK";
+   case MESA_SHADER_MESH:
+      return "MESH";
    case MESA_SHADER_COMPUTE:
    case MESA_SHADER_KERNEL:
       return "CL";

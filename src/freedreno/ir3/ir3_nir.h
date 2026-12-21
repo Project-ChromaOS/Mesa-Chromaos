@@ -188,6 +188,7 @@ is_intrinsic_load(nir_intrinsic_op op)
 {
    switch (op) {
    case nir_intrinsic_load_input:
+   case nir_intrinsic_load_per_primitive_input:
    case nir_intrinsic_load_scratch:
    case nir_intrinsic_load_ssbo:
    case nir_intrinsic_load_ubo:

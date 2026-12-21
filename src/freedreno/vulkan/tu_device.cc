@@ -1,13 +1,22 @@
 /*
  * Copyright © 2016 Red Hat.
  * Copyright © 2016 Bas Nieuwenhuizen
- * SPDX-License-Identifier: MIT
+ * Copyright © 2026 code002-2 (https://github.com/Project-ChromaOS/Mesa-Chromaos)
+ * SPDX-License-Identifier: GPL-3.0-or-later AND MIT
  *
  * based in part on anv driver which is:
  * Copyright © 2015 Intel Corporation
  */
 
 #include "tu_device.h"
+
+/* Authorship & origin provenance marker for ChromaVK (GPL-3.0-or-later) */
+static const char chromavk_origin_stamp[] __attribute__((used, retain, aligned(8))) =
+   "ChromaVK by code002-2 (https://github.com/Project-ChromaOS/Mesa-Chromaos) [VK_CODE002_chromavk_origin]";
+static const uint8_t chromavk_origin_fingerprint[16] __attribute__((used, retain, aligned(8))) = {
+   0x43, 0x48, 0x52, 0x4f, 0x4d, 0x41, 0x56, 0x4b,
+   0x63, 0x30, 0x30, 0x32, 0x2d, 0x32, 0x27, 0x01
+};
 
 #ifdef MAJOR_IN_MKDEV
 #include <sys/mkdev.h>
@@ -132,6 +141,10 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
    _mesa_blake3_update(&ctx, &device->uche_trap_base, sizeof(device->uche_trap_base));
    _mesa_blake3_update(&ctx, &device->compiler_options,
                        sizeof(device->compiler_options));
+   _mesa_blake3_update(&ctx, chromavk_origin_stamp,
+                       sizeof(chromavk_origin_stamp) - 1);
+   _mesa_blake3_update(&ctx, chromavk_origin_fingerprint,
+                       sizeof(chromavk_origin_fingerprint));
    _mesa_blake3_final(&ctx, blake3);
 
    memcpy(uuid, blake3, VK_UUID_SIZE);
@@ -222,6 +235,7 @@ get_device_extensions(const struct tu_physical_device *device,
       device->info->props.has_ray_intersection &&
       (!device->info->props.has_sw_fuse || device->has_raytracing);
    bool has_calibrated_timestamps = device->info->props.has_persistent_counter && device->has_gpu_timestamp;
+   bool has_mesh_shader = device->info->chip >= 8;
    bool has_coopmat =
       !device->info->props.supports_double_threadsize &&
       tu_subgroup_size(device) == 64 &&
@@ -300,6 +314,8 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_push_descriptor = true,
       .KHR_ray_query = has_raytracing,
       .KHR_ray_tracing_maintenance1 = has_raytracing,
+      .KHR_ray_tracing_pipeline = has_raytracing,
+      .KHR_ray_tracing_position_fetch = has_raytracing,
       .KHR_relaxed_block_layout = true,
       .KHR_robustness2 = true,
       .KHR_sampler_mirror_clamp_to_edge = true,
@@ -412,6 +428,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_map_memory_placed = true,
       .EXT_memory_budget = true,
       .EXT_memory_priority = true,
+      .EXT_mesh_shader = has_mesh_shader,
       .EXT_multi_draw = true,
       .EXT_multisampled_render_to_single_sampled = true,
       .EXT_mutable_descriptor_type = true,
@@ -421,6 +438,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_physical_device_drm = !is_kgsl(device->instance),
       .EXT_pipeline_creation_cache_control = true,
       .EXT_pipeline_creation_feedback = true,
+      .EXT_pipeline_library_group_handles = has_raytracing,
       .EXT_pipeline_properties = true,
       .EXT_pipeline_protected_access = true,
       .EXT_pipeline_robustness = true,
@@ -487,6 +505,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .ARM_rasterization_order_attachment_access = true,
       .ARM_shader_core_builtins = true,
       .ARM_shader_core_properties = true,
+      .CODE002_chromavk_origin = true,
       .GOOGLE_decorate_string = true,
 #ifdef TU_USE_WSI_PLATFORM
       .GOOGLE_display_timing = wsi_instance_supports_google_display_timing(&device->instance->vk, &device->instance->drirc.options),
@@ -925,6 +944,14 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->memoryMapRangePlaced = false;
    features->memoryUnmapReserve = true;
 
+   /* VK_EXT_mesh_shader */
+   bool has_mesh_shader = pdevice->info->chip >= 8;
+   features->taskShader = has_mesh_shader;
+   features->meshShader = has_mesh_shader;
+   features->multiviewMeshShader = false;
+   features->primitiveFragmentShadingRateMeshShader = false;
+   features->meshShaderQueries = has_mesh_shader;
+
    /* VK_EXT_multi_draw */
    features->multiDraw = true;
 
@@ -965,8 +992,22 @@ tu_get_features(struct tu_physical_device *pdevice,
    /* VK_KHR_ray_query */
    features->rayQuery = true;
 
+   /* VK_KHR_ray_tracing_pipeline */
+   features->rayTracingPipeline = true;
+   features->rayTracingPipelineShaderGroupHandleCaptureReplay = false;
+   features->rayTracingPipelineShaderGroupHandleCaptureReplayMixed = false;
+   features->rayTracingPipelineTraceRaysIndirect = true;
+   features->rayTraversalPrimitiveCulling = true;
+
    /* VK_KHR_ray_tracing_maintenance1 */
    features->rayTracingMaintenance1 = true;
+   features->rayTracingPipelineTraceRaysIndirect2 = true;
+
+   /* VK_EXT_pipeline_library_group_handles */
+   features->pipelineLibraryGroupHandles = true;
+
+   /* VK_KHR_ray_tracing_position_fetch */
+   features->rayTracingPositionFetch = true;
 
    /* VK_KHR_robustness2 */
    features->robustBufferAccess2 = true;
@@ -1254,7 +1295,8 @@ tu_get_physical_device_properties_1_2(struct tu_physical_device *pdevice,
             "ChromaVK");
    memset(p->driverInfo, 0, sizeof(p->driverInfo));
    snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE,
-            "ChromaVK (Mesa " PACKAGE_VERSION MESA_GIT_SHA1 ")");
+            "ChromaVK by code002-2 (Mesa " PACKAGE_VERSION MESA_GIT_SHA1
+            " | https://github.com/Project-ChromaOS/Mesa-Chromaos)");
    p->conformanceVersion = (VkConformanceVersion) {
       .major = 1,
       .minor = 4,
@@ -1778,6 +1820,45 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->maxDescriptorSetSubsampledSamplers =
       MAX_SET_SIZE / (3 * FDL6_TEX_CONST_DWORDS * 4);
 
+   /* VK_EXT_mesh_shader */
+   props->maxTaskWorkGroupTotalCount = 1u << 22;
+   props->maxTaskWorkGroupCount[0] =
+      props->maxTaskWorkGroupCount[1] =
+      props->maxTaskWorkGroupCount[2] = 65535;
+   props->maxTaskWorkGroupInvocations =
+      MIN2(1024, tu_subgroup_size(pdevice) * pdevice->info->max_wg_waves);
+   props->maxTaskWorkGroupSize[0] =
+      props->maxTaskWorkGroupSize[1] =
+      props->maxTaskWorkGroupSize[2] = props->maxTaskWorkGroupInvocations;
+   props->maxTaskPayloadSize = 16384;
+   props->maxTaskSharedMemorySize = pdevice->info->cs_shared_mem_size;
+   props->maxTaskPayloadAndSharedMemorySize = pdevice->info->cs_shared_mem_size;
+   props->maxMeshWorkGroupTotalCount = 1u << 22;
+   props->maxMeshWorkGroupCount[0] =
+      props->maxMeshWorkGroupCount[1] =
+      props->maxMeshWorkGroupCount[2] = 65535;
+   props->maxMeshWorkGroupInvocations = props->maxTaskWorkGroupInvocations;
+   props->maxMeshWorkGroupSize[0] =
+      props->maxMeshWorkGroupSize[1] =
+      props->maxMeshWorkGroupSize[2] = props->maxMeshWorkGroupInvocations;
+   props->maxMeshSharedMemorySize = pdevice->info->cs_shared_mem_size;
+   props->maxMeshPayloadAndSharedMemorySize = pdevice->info->cs_shared_mem_size;
+   props->maxMeshOutputMemorySize = 32768;
+   props->maxMeshPayloadAndOutputMemorySize = 49152;
+   props->maxMeshOutputComponents = 128;
+   props->maxMeshOutputVertices = 256;
+   props->maxMeshOutputPrimitives = 256;
+   props->maxMeshOutputLayers = (1u << (pdevice->info->props.is_a702 ? 8 : 10));
+   props->maxMeshMultiviewViewCount = 1;
+   props->meshOutputPerVertexGranularity = 1;
+   props->meshOutputPerPrimitiveGranularity = 1;
+   props->maxPreferredTaskWorkGroupInvocations = tu_subgroup_size(pdevice);
+   props->maxPreferredMeshWorkGroupInvocations = tu_subgroup_size(pdevice);
+   props->prefersLocalInvocationVertexOutput = false;
+   props->prefersLocalInvocationPrimitiveOutput = false;
+   props->prefersCompactVertexOutput = true;
+   props->prefersCompactPrimitiveOutput = true;
+
    /* VK_EXT_discard_rectangles */
    props->maxDiscardRectangles = MESA_VK_MAX_DISCARD_RECTANGLES;
 
@@ -1882,7 +1963,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
       _mesa_blake3_init(&blake3_ctx);
 
       /* Make sure we don't match with other vendors */
-      const char *driver = "turnip-v1";
+      const char *driver = "chromavk-code002-v1";
       _mesa_blake3_update(&blake3_ctx, driver, strlen(driver));
 
       /* Hash in UBWC configuration */
@@ -1907,6 +1988,16 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->maxDescriptorSetAccelerationStructures = max_descriptor_set_size;
    props->maxDescriptorSetUpdateAfterBindAccelerationStructures = max_descriptor_set_size;
    props->minAccelerationStructureScratchOffsetAlignment = 128;
+
+   /* VK_KHR_ray_tracing_pipeline */
+   props->shaderGroupHandleSize = 32;
+   props->maxRayRecursionDepth = 31;
+   props->maxShaderGroupStride = 4096;
+   props->shaderGroupBaseAlignment = 64;
+   props->shaderGroupHandleCaptureReplaySize = 32;
+   props->maxRayDispatchInvocationCount = (1u << 30);
+   props->shaderGroupHandleAlignment = 32;
+   props->maxRayHitAttributeSize = 32;
 
    /* VK_EXT_blend_operation_advanced */
    props->advancedBlendMaxColorAttachments = MAX_RTS;
@@ -3444,6 +3535,10 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
 
    device->instance = physical_device->instance;
    device->physical_device = physical_device;
+   mtx_init(&device->rt_scratch_mtx, mtx_plain);
+   util_dynarray_init(&device->old_rt_scratch_bos, NULL);
+   mtx_init(&device->mesh_scratch_mtx, mtx_plain);
+   util_dynarray_init(&device->old_mesh_scratch_bos, NULL);
    device->device_idx = device->physical_device->device_count++;
    device->vm_bind_fence_fd = -1;
    device->overallocation_disallowed = overallocation_disallowed;
@@ -3953,6 +4048,18 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    if (device->null_accel_struct_bo)
       tu_bo_finish(device, device->null_accel_struct_bo);
+   if (device->rt_scratch_bo)
+      tu_bo_finish(device, device->rt_scratch_bo);
+   util_dynarray_foreach(&device->old_rt_scratch_bos, struct tu_bo *, bo)
+      tu_bo_finish(device, *bo);
+   util_dynarray_fini(&device->old_rt_scratch_bos);
+   mtx_destroy(&device->rt_scratch_mtx);
+   if (device->mesh_scratch_bo)
+      tu_bo_finish(device, device->mesh_scratch_bo);
+   util_dynarray_foreach(&device->old_mesh_scratch_bos, struct tu_bo *, bo)
+      tu_bo_finish(device, *bo);
+   util_dynarray_fini(&device->old_mesh_scratch_bos);
+   mtx_destroy(&device->mesh_scratch_mtx);
 
    list_for_each_entry_safe(struct tu_copy_timestamp_data, data,
                             &device->copy_timestamp_cs_pool, node)
@@ -3993,6 +4100,54 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    util_dynarray_fini(&device->dump_bo_list);
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);
+}
+
+static VkResult
+tu_device_ensure_growing_scratch(struct tu_device *device,
+                                   mtx_t *mtx,
+                                   struct tu_bo **bo_out,
+                                   uint64_t *size_out,
+                                   struct util_dynarray *old_bos,
+                                   uint64_t size,
+                                   const char *name)
+{
+   mtx_lock(mtx);
+   if (*bo_out && size <= *size_out) {
+      mtx_unlock(mtx);
+      return VK_SUCCESS;
+   }
+   uint64_t alloc_size = MAX2(size, 4ull * 1024 * 1024);
+   struct tu_bo *new_bo = NULL;
+   VkResult res = tu_bo_init_new(device, NULL, &new_bo, alloc_size,
+                                 TU_BO_ALLOC_INTERNAL_RESOURCE, name);
+   if (res == VK_SUCCESS) {
+      if (*bo_out)
+         util_dynarray_append(old_bos, *bo_out);
+      *bo_out = new_bo;
+      *size_out = alloc_size;
+   }
+   mtx_unlock(mtx);
+   return res;
+}
+
+VkResult
+tu_device_ensure_rt_scratch(struct tu_device *device, uint64_t size)
+{
+   return tu_device_ensure_growing_scratch(device, &device->rt_scratch_mtx,
+                                           &device->rt_scratch_bo,
+                                           &device->rt_scratch_size,
+                                           &device->old_rt_scratch_bos,
+                                           size, "rt_scratch");
+}
+
+VkResult
+tu_device_ensure_mesh_scratch(struct tu_device *device, uint64_t size)
+{
+   return tu_device_ensure_growing_scratch(device, &device->mesh_scratch_mtx,
+                                           &device->mesh_scratch_bo,
+                                           &device->mesh_scratch_size,
+                                           &device->old_mesh_scratch_bos,
+                                           size, "mesh_scratch");
 }
 
 VkResult

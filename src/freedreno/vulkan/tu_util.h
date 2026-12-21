@@ -147,7 +147,7 @@ tu_framebuffer_get_tiling_config(struct tu_framebuffer *fb,
                                  int gmem_layout,
                                  uint32_t divisor);
 
-#define TU_STAGE_MASK ((1 << MESA_SHADER_STAGES) - 1)
+#define TU_STAGE_MASK ((1 << MESA_SHADER_MESH_STAGES) - 1)
 
 #define tu_foreach_stage(stage, stage_bits)                                  \
    for (mesa_shader_stage stage,                                               \
@@ -165,7 +165,8 @@ tu_msaa_samples(uint32_t samples)
 static inline uint32_t
 tu6_stage2opcode(mesa_shader_stage stage)
 {
-   if (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_COMPUTE)
+   if (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_COMPUTE ||
+       mesa_shader_stage_is_mesh(stage))
       return CP_LOAD_STATE6_FRAG;
    return CP_LOAD_STATE6_GEOM;
 }
@@ -173,13 +174,17 @@ tu6_stage2opcode(mesa_shader_stage stage)
 static inline enum a6xx_state_block
 tu6_stage2texsb(mesa_shader_stage stage)
 {
-   return (enum a6xx_state_block) (SB6_VS_TEX + stage);
+   mesa_shader_stage s =
+      mesa_shader_stage_is_mesh(stage) ? MESA_SHADER_COMPUTE : stage;
+   return (enum a6xx_state_block) (SB6_VS_TEX + s);
 }
 
 static inline enum a6xx_state_block
 tu6_stage2shadersb(mesa_shader_stage stage)
 {
-   return (enum a6xx_state_block) (SB6_VS_SHADER + stage);
+   mesa_shader_stage s =
+      mesa_shader_stage_is_mesh(stage) ? MESA_SHADER_COMPUTE : stage;
+   return (enum a6xx_state_block) (SB6_VS_SHADER + s);
 }
 
 static inline enum a3xx_rop_code

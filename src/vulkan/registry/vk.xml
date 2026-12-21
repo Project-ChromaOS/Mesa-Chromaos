@@ -88,6 +88,7 @@ branch of the member gitlab server.
         <tag name="RENKU" author="RenkuOS" contact="Kevin Adams @KevinAdams05, kevinadams05@gmail.com" />
         <tag name="COREAVI" author="Lynx Software Technologies, Inc." contact="Aidan Fabius @afabius" />
         <tag name="LYNX" author="Lynx Software Technologies, Inc." contact="Aidan Fabius @afabius" />
+        <tag name="CODE002" author="code002-2 (https://github.com/Project-ChromaOS/Mesa-Chromaos)" contact="code002-2 hiez832670@gmail.com" />
     </tags>
 
     <types comment="Vulkan type definitions">
@@ -32886,6 +32887,12 @@ endif::VK_KHR_internally_synchronized_queues[]
             <require>
                 <enum value="0" name="VK_ANDROID_EXTENSION_738_SPEC_VERSION" />
                 <enum value="&quot;VK_ANDROID_extension_738&quot;" name="VK_ANDROID_EXTENSION_738_EXTENSION_NAME" />
+            </require>
+        </extension>
+        <extension name="VK_CODE002_chromavk_origin" number="739" type="device" author="CODE002" contact="code002-2 hiez832670@gmail.com" supported="vulkan">
+            <require>
+                <enum value="1" name="VK_CODE002_CHROMAVK_ORIGIN_SPEC_VERSION" />
+                <enum value="&quot;VK_CODE002_chromavk_origin&quot;" name="VK_CODE002_CHROMAVK_ORIGIN_EXTENSION_NAME" />
             </require>
         </extension>
     </extensions>

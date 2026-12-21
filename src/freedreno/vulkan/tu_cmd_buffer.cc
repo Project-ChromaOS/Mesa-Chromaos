@@ -21,6 +21,7 @@
 #include "common/freedreno_lrz.h"
 #include "common/freedreno_vrs.h"
 #include "tu_autotune.h"
+#include "tu_pipeline.h"
 #include "tu_buffer.h"
 #include "tu_clear_blit.h"
 #include "tu_cs.h"
@@ -1430,7 +1431,9 @@ tu6_update_msaa_disable(struct tu_cmd_buffer *cmd)
       (topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST &&
        cmd->state.shaders[MESA_SHADER_TESS_EVAL] &&
        cmd->state.shaders[MESA_SHADER_TESS_EVAL]->variant &&
-       cmd->state.shaders[MESA_SHADER_TESS_EVAL]->variant->key.tessellation == IR3_TESS_ISOLINES);
+       cmd->state.shaders[MESA_SHADER_TESS_EVAL]->variant->key.tessellation == IR3_TESS_ISOLINES) ||
+      (cmd->state.shaders[MESA_SHADER_MESH] &&
+       cmd->state.shaders[MESA_SHADER_MESH]->mesh.prim_type == MESA_PRIM_LINES);
    bool msaa_disable = is_line &&
       cmd->vk.dynamic_graphics_state.rs.line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR;
 
@@ -1538,6 +1541,11 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
 
    if (cmd->state.rp.has_tess) {
       cmd->state.rp.force_render_mode_reason = "Uses tessellation shaders";
+      return true;
+   }
+
+   if (cmd->state.rp.has_mesh) {
+      cmd->state.rp.force_render_mode_reason = "Uses AQE mesh shaders";
       return true;
    }
 
@@ -3261,12 +3269,13 @@ static void
 tu_set_input_attachments(struct tu_cmd_buffer *cmd, const struct tu_subpass *subpass)
 {
    struct tu_cs *cs = &cmd->draw_cs;
+   struct tu_draw_state sysmem_ds = tu_emit_input_attachments<CHIP>(cmd, subpass, false);
 
+   cmd->state.input_attachments_sysmem = sysmem_ds;
    tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 6);
    tu_cs_emit_draw_state(cs, TU_DRAW_STATE_INPUT_ATTACHMENTS_GMEM,
                          tu_emit_input_attachments<CHIP>(cmd, subpass, true));
-   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_INPUT_ATTACHMENTS_SYSMEM,
-                         tu_emit_input_attachments<CHIP>(cmd, subpass, false));
+   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_INPUT_ATTACHMENTS_SYSMEM, sysmem_ds);
 }
 
 static void
@@ -3600,7 +3609,7 @@ tu6_sysmem_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    if (CHIP == A6XX) {
       tu_lrz_sysmem_begin<CHIP>(cmd, cs);
    } else {
-      if (tu7_emit_concurrent_binning_start(cmd, cs, false)) {
+      if (tu7_emit_concurrent_binning_start(cmd, cs, cmd->state.rp.has_mesh)) {
          tu7_emit_concurrent_binning_sysmem<CHIP>(cmd, cs);
       } else {
          tu_lrz_sysmem_begin<CHIP>(cmd, cs);
@@ -5121,7 +5130,8 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
    uint64_t heap_iova[MAX_SETS] = {};
    unsigned heap_bases = 0;
 
-   if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+   if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ||
+       bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
       struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
       uses_heaps = shader && shader->const_state.uses_descriptor_heaps;
       if (uses_heaps && shader->embedded_samplers_iova) {
@@ -5180,7 +5190,8 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
       }
       cs = &state_cs;
    } else {
-      assert(bind_point == VK_PIPELINE_BIND_POINT_COMPUTE);
+      assert(bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ||
+             bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
 
       sp_bindless_base_reg = __SP_CS_BINDLESS_BASE_DESCRIPTOR<CHIP>(0, {}).reg;
       hlsq_bindless_base_reg = REG_A6XX_HLSQ_CS_BINDLESS_BASE(0);
@@ -5213,7 +5224,7 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
    }
 
    tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
-      .cs_bindless = bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ? CHIP == A6XX ? 0x1f : 0xff : 0,
+      .cs_bindless = (bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS) ? CHIP == A6XX ? 0x1f : 0xff : 0,
       .gfx_bindless = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? CHIP == A6XX ? 0x1f : 0xff : 0,
    ));
 
@@ -5239,6 +5250,8 @@ tu_dirty_desc_sets(struct tu_cmd_buffer *cmd,
 {
    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
       cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   } else if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+      cmd->state.dirty |= TU_CMD_DIRTY_RT_DESC_SETS;
    } else {
       assert(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS);
       cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS;
@@ -5420,6 +5433,11 @@ tu_CmdBindDescriptorSets2KHR(
       tu_bind_descriptor_sets<CHIP>(cmd, pBindDescriptorSetsInfo,
                                     VK_PIPELINE_BIND_POINT_GRAPHICS);
    }
+
+   if (pBindDescriptorSetsInfo->stageFlags & TU_SHADER_STAGE_ALL_RT) {
+      tu_bind_descriptor_sets<CHIP>(cmd, pBindDescriptorSetsInfo,
+                                    VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
+   }
 }
 TU_GENX(tu_CmdBindDescriptorSets2KHR);
 
@@ -5486,6 +5504,11 @@ tu_CmdSetDescriptorBufferOffsets2EXT(
       tu_set_descriptor_buffer_offsets(cmd, pSetDescriptorBufferOffsetsInfo,
                                        VK_PIPELINE_BIND_POINT_GRAPHICS);
    }
+
+   if (pSetDescriptorBufferOffsetsInfo->stageFlags & TU_SHADER_STAGE_ALL_RT) {
+      tu_set_descriptor_buffer_offsets(cmd, pSetDescriptorBufferOffsetsInfo,
+                                       VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
+   }
 }
 
 static void
@@ -5531,6 +5554,13 @@ tu_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
       tu_bind_descriptor_buffer_embedded_samplers(
          cmd, pBindDescriptorBufferEmbeddedSamplersInfo,
          VK_PIPELINE_BIND_POINT_GRAPHICS);
+   }
+
+   if (pBindDescriptorBufferEmbeddedSamplersInfo->stageFlags &
+       TU_SHADER_STAGE_ALL_RT) {
+      tu_bind_descriptor_buffer_embedded_samplers(
+         cmd, pBindDescriptorBufferEmbeddedSamplersInfo,
+         VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
    }
 }
 
@@ -5615,6 +5645,11 @@ tu_CmdPushDescriptorSet2KHR(
    if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
       tu_push_descriptor_set<CHIP>(cmd, pPushDescriptorSetInfo,
                                    VK_PIPELINE_BIND_POINT_GRAPHICS);
+   }
+
+   if (pPushDescriptorSetInfo->stageFlags & TU_SHADER_STAGE_ALL_RT) {
+      tu_push_descriptor_set<CHIP>(cmd, pPushDescriptorSetInfo,
+                                   VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
    }
 }
 TU_GENX(tu_CmdPushDescriptorSet2KHR);
@@ -5957,7 +5992,8 @@ tu_CmdBindSamplerHeapEXT(VkCommandBuffer commandBuffer,
 
    tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS)->sampler_heap_iova = addr;
    tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_COMPUTE)->sampler_heap_iova = addr;
-   cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR)->sampler_heap_iova = addr;
+   cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_CS_ALL;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -5969,7 +6005,8 @@ tu_CmdBindResourceHeapEXT(VkCommandBuffer commandBuffer,
 
    tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS)->resource_heap_iova = addr;
    tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_COMPUTE)->resource_heap_iova = addr;
-   cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_COMPUTE_DESC_SETS |
+   tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR)->resource_heap_iova = addr;
+   cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_CS_ALL |
                        TU_CMD_DIRTY_SHADER_CONSTS;
 }
 
@@ -6163,6 +6200,9 @@ tu_pipeline_update_rp_state(struct tu_cmd_state *cmd_state)
    if (cmd_state->pipeline_has_tess) {
       cmd_state->rp.has_tess = true;
    }
+   if (cmd_state->pipeline_has_mesh) {
+      cmd_state->rp.has_mesh = true;
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -6172,6 +6212,13 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tu_pipeline, pipeline, _pipeline);
+
+   if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+      struct tu_ray_tracing_pipeline *rt = tu_pipeline_to_ray_tracing(pipeline);
+      cmd->state.rt_pipeline = rt;
+      cmd->state.dirty |= TU_CMD_DIRTY_RT_DESC_SETS;
+      return;
+   }
 
    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
       struct tu_shader *prev = cmd->state.shaders[MESA_SHADER_COMPUTE];
@@ -6197,6 +6244,8 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
    tu_bind_tes(cmd, pipeline->shaders[MESA_SHADER_TESS_EVAL]);
    tu_bind_gs(cmd, pipeline->shaders[MESA_SHADER_GEOMETRY]);
    tu_bind_fs(cmd, pipeline->shaders[MESA_SHADER_FRAGMENT]);
+   cmd->state.shaders[MESA_SHADER_TASK] = pipeline->shaders[MESA_SHADER_TASK];
+   cmd->state.shaders[MESA_SHADER_MESH] = pipeline->shaders[MESA_SHADER_MESH];
 
    /* We precompile static state and count it as dynamic, so we have to
     * manually clear bitset that tells which dynamic state is set, in order to
@@ -6217,6 +6266,15 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
    cmd->state.prim_order_gmem = pipeline->prim_order.state_gmem;
    cmd->state.pipeline_sysmem_single_prim_mode = pipeline->prim_order.sysmem_single_prim_mode;
    cmd->state.pipeline_has_tess = pipeline->active_stages & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
+   cmd->state.pipeline_has_mesh = (pipeline->shaders[MESA_SHADER_MESH] != NULL);
+   if (cmd->state.pipeline_has_mesh) {
+      cmd->state.dirty &= ~TU_CMD_DIRTY_VS_PARAMS;
+      cmd->state.vs_params = (struct tu_draw_state) {};
+      cmd->state.vertex_buffers = (struct tu_draw_state) {};
+      cmd->state.dynamic_state[TU_DYNAMIC_STATE_VERTEX_INPUT] = (struct tu_draw_state) {};
+      cmd->state.dynamic_state[TU_DYNAMIC_STATE_VB_STRIDE] = (struct tu_draw_state) {};
+      cmd->state.dynamic_state[TU_DYNAMIC_STATE_PATCH_CONTROL_POINTS] = (struct tu_draw_state) {};
+   }
    cmd->state.pipeline_disable_gmem = gfx_pipeline->feedback_loop_may_involve_textures;
 
    tu_pipeline_update_rp_state(&cmd->state);
@@ -6881,6 +6939,7 @@ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd, const struct tu_render_pas
    struct tu_render_pass_state *dst = &cmd->state.rp;
    dst->xfb_used |= src->xfb_used;
    dst->has_tess |= src->has_tess;
+   dst->has_mesh |= src->has_mesh;
    dst->has_prim_generated_query_in_rp |= src->has_prim_generated_query_in_rp;
    dst->has_vtx_stats_query_in_rp |= src->has_vtx_stats_query_in_rp;
    dst->has_zpass_done_sample_count_write_in_rp |= src->has_zpass_done_sample_count_write_in_rp;
@@ -8542,11 +8601,14 @@ tu6_const_size(struct tu_cmd_buffer *cmd,
                               load_shader_consts_via_preamble,
                               MESA_SHADER_COMPUTE);
    } else {
-      for (uint32_t type = MESA_SHADER_VERTEX; type <= MESA_SHADER_FRAGMENT; type++)
+      for (uint32_t type = MESA_SHADER_VERTEX; type <= MESA_SHADER_FRAGMENT; type++) {
+         if (!cmd->state.shaders[type])
+            continue;
          dwords += tu6_user_consts_size(&cmd->state.shaders[type]->const_state,
                                         ldgk,
                                         load_shader_consts_via_preamble,
                                         static_cast<mesa_shader_stage>(type));
+      }
    }
 
    return dwords;
@@ -8677,21 +8739,26 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
          &cs, &cmd->state.shaders[MESA_SHADER_COMPUTE]->const_state,
          cmd->state.shaders[MESA_SHADER_COMPUTE]->variant->const_state,
          MESA_SHADER_COMPUTE, cmd->push_constants);
+      VkPipelineBindPoint comp_bp = cmd->state.dispatching_rt
+         ? VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR
+         : VK_PIPELINE_BIND_POINT_COMPUTE;
       tu_emit_inline_ubo(
          &cs, &cmd->state.shaders[MESA_SHADER_COMPUTE]->const_state,
          cmd->state.shaders[MESA_SHADER_COMPUTE]->variant->const_state,
          cmd->state.shaders[MESA_SHADER_COMPUTE]->variant->constlen,
          MESA_SHADER_COMPUTE,
-         tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_COMPUTE));
+         tu_get_descriptors_state(cmd, comp_bp));
       tu_emit_bindless_base_addresses(
          &cs, &cmd->state.shaders[MESA_SHADER_COMPUTE]->const_state,
          cmd->state.shaders[MESA_SHADER_COMPUTE]->variant->const_state,
          MESA_SHADER_COMPUTE,
-         tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_COMPUTE));
+         tu_get_descriptors_state(cmd, comp_bp));
    } else {
       struct tu_descriptor_state *descriptors =
          tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
       for (uint32_t type = MESA_SHADER_VERTEX; type <= MESA_SHADER_FRAGMENT; type++) {
+         if (!cmd->state.shaders[type])
+            continue;
          const struct tu_program_descriptor_linkage *link =
             &cmd->state.program->link[type];
          tu6_emit_per_stage_push_consts(&cs, &link->tu_const_state,
@@ -9329,10 +9396,16 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
       const_cast<char *>(program->stage_blake3[MESA_SHADER_GEOMETRY]),
       const_cast<char *>(program->stage_blake3[MESA_SHADER_FRAGMENT]));
 
+   if (cmd->state.pipeline_has_mesh) {
+      cmd->state.dirty &= ~(TU_CMD_DIRTY_VS_PARAMS | TU_CMD_DIRTY_VERTEX_BUFFERS);
+      cmd->state.vs_params = (struct tu_draw_state) {};
+      cmd->state.vertex_buffers = (struct tu_draw_state) {};
+   }
+
    /* Emit state first, because it's needed for bandwidth calculations */
    uint32_t dynamic_draw_state_dirty = 0;
    if (!BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty) ||
-       (cmd->state.dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS)) {
+       (cmd->state.dirty & ~TU_CMD_DIRTY_CS_ALL)) {
       dynamic_draw_state_dirty = tu_emit_draw_state<CHIP>(cmd);
    }
 
@@ -9425,7 +9498,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
 
    /* Early exit if there is nothing to emit, saves CPU cycles */
    uint32_t dirty = cmd->state.dirty;
-   if (!dynamic_draw_state_dirty && !(dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS))
+   if (!dynamic_draw_state_dirty && !(dirty & ~TU_CMD_DIRTY_CS_ALL))
       return VK_SUCCESS;
 
    struct tu_tess_params *tess_params = &cmd->state.tess_params;
@@ -9638,7 +9711,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
     * bits to preserve instead. The only things not emitted here are
     * compute-related state.
     */
-   cmd->state.dirty &= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   cmd->state.dirty &= TU_CMD_DIRTY_CS_ALL;
    BITSET_ZERO(cmd->vk.dynamic_graphics_state.dirty);
    return VK_SUCCESS;
 }
@@ -9955,6 +10028,439 @@ tu6_emit_empty_vs_params(struct tu_cmd_buffer *cmd)
 
    cmd->state.last_vs_params.empty = true;
 }
+
+template <chip CHIP>
+static struct tu_reg_value
+tu_cs_wge_cntl(const struct tu_device *dev, const struct ir3_shader_variant *v, const uint32_t *num_groups);
+
+template <chip CHIP>
+static void
+tu_emit_mesh_stage_ib(struct tu_cmd_buffer *cmd,
+                      mesa_shader_stage stage,
+                      uint32_t draw_id,
+                      struct tu_draw_state *state_out)
+{
+   struct tu_shader *shader = cmd->state.shaders[stage];
+   const struct ir3_shader_variant *v = shader->variant;
+   const struct tu_program_state *prog = cmd->state.program;
+   struct tu_descriptor_state *desc =
+      tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+
+   const struct ir3_const_state *ir_cs = v->const_state;
+   struct tu_cs_memory dp_mem = {};
+   uint32_t dp_vec4s = 0;
+   bool emit_dp = false;
+   if (cmd->device->physical_device->info->props.load_shader_consts_via_preamble &&
+       ir_cs->driver_params_ubo.size > 0) {
+      unsigned num_consts = ir_cs->driver_params_ubo.size;
+      unsigned subgroup_size = v->info.subgroup_size;
+      unsigned subgroup_shift = util_logbase2(subgroup_size);
+      struct ir3_driver_params_cs dp = {
+         .work_dim = draw_id,
+         .subgroup_size = subgroup_size,
+         .subgroup_id_shift = subgroup_shift,
+      };
+      dp_vec4s = DIV_ROUND_UP(num_consts, 4);
+      if (tu_cs_alloc(&cmd->sub_cs, MAX2(dp_vec4s, 1u), 4, &dp_mem) == VK_SUCCESS) {
+         memset(dp_mem.map, 0, MAX2(dp_vec4s, 1u) * 16u);
+         memcpy(dp_mem.map, &dp, MIN2(num_consts * 4u, (uint32_t)sizeof(dp)));
+         emit_dp = true;
+      }
+   }
+
+   struct tu_cs ib;
+   VkResult res = tu_cs_begin_sub_stream(&cmd->sub_cs, 512, &ib);
+   if (res != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, res);
+      *state_out = (struct tu_draw_state) {};
+      return;
+   }
+
+   tu6_emit_cs_config<CHIP>(&ib, v, &shader->pvtmem_config, shader->binary_iova);
+
+   bool uses_heaps = shader->const_state.uses_descriptor_heaps;
+   uint64_t heap_iova[MAX_SETS] = {};
+   unsigned heap_bases = 0;
+   if (uses_heaps) {
+      if (shader->embedded_samplers_iova) {
+         heap_iova[TU_HEAP_EMBEDDED_BASE] =
+            shader->embedded_samplers_iova | BINDLESS_DESCRIPTOR_16B;
+         heap_bases = TU_HEAP_EMBEDDED_BASE + 1;
+      }
+      if (desc->resource_heap_iova) {
+         heap_iova[TU_HEAP_RESOURCE] =
+            (desc->resource_heap_iova & ~0x3full) | BINDLESS_DESCRIPTOR_64B;
+         heap_bases = MAX2(heap_bases, TU_HEAP_RESOURCE + 1);
+      }
+      if (desc->sampler_heap_iova) {
+         heap_iova[TU_HEAP_SAMPLER] =
+            (desc->sampler_heap_iova & ~0x3full) | BINDLESS_DESCRIPTOR_16B;
+         heap_bases = MAX2(heap_bases, TU_HEAP_SAMPLER + 1);
+      }
+   }
+   unsigned sets_bound = uses_heaps ? heap_bases : desc->max_sets_bound;
+   unsigned dyn_size = uses_heaps ? 0 : desc->max_dynamic_offset_size;
+   const uint64_t *bases_ptr = uses_heaps ? heap_iova : desc->set_iova;
+   uint32_t cs_bindless_reg =
+      __SP_CS_BINDLESS_BASE_DESCRIPTOR<CHIP>(0, {}).reg;
+   {
+      /* AQE TASK_IB / MESH_IB parser expects CP_CONTEXT_REG_BUNCH + LOAD_STATE6 packets, not pkt4. */
+      with_crb (&ib) {
+         for (unsigned i = 0; i < sets_bound; i++) {
+            uint64_t val = bases_ptr[i];
+            crb.add({ .reg = cs_bindless_reg + i * 2, .value = (uint32_t)val });
+            crb.add({ .reg = cs_bindless_reg + i * 2 + 1, .value = (uint32_t)(val >> 32) });
+         }
+         if (dyn_size) {
+            int reserved_set_idx = cmd->device->physical_device->reserved_set_idx;
+            assert(reserved_set_idx >= 0);
+            uint64_t val = desc->set_iova[reserved_set_idx];
+            crb.add({ .reg = cs_bindless_reg + reserved_set_idx * 2, .value = (uint32_t)val });
+            crb.add({ .reg = cs_bindless_reg + reserved_set_idx * 2 + 1, .value = (uint32_t)(val >> 32) });
+         }
+         crb.add(SP_UPDATE_CNTL(CHIP,
+            .cs_state = true,
+            .cs_uav = true,
+            .cs_shared_const = true,
+            .cs_bindless = CHIP == A6XX ? 0x1f : 0xff));
+      }
+   }
+
+   if (prog->shared_consts.type == IR3_PUSH_CONSTS_SHARED) {
+      tu6_emit_shared_consts(&ib, &prog->shared_consts, cmd->push_constants, true);
+   } else if (prog->shared_consts.type == IR3_PUSH_CONSTS_SHARED_PREAMBLE) {
+      if (prog->shared_consts.dwords > 0) {
+         with_crb (&ib) {
+            for (uint32_t i = 0; i < prog->shared_consts.dwords; i++) {
+               crb.add({
+                  .reg = SP_SHARED_CONSTANT_GFX_REG(CHIP, prog->shared_consts.lo_dwords + i).reg,
+                  .value = cmd->push_constants[prog->shared_consts.lo_dwords + i],
+               });
+            }
+         }
+      }
+   }
+
+   const struct tu_program_descriptor_linkage *link = &prog->link[stage];
+   tu6_emit_per_stage_push_consts(&ib, &link->tu_const_state,
+                                  &link->const_state, stage, cmd->push_constants);
+   tu_emit_inline_ubo(&ib, &link->tu_const_state, &link->const_state,
+                      link->constlen, stage, desc);
+   tu_emit_bindless_base_addresses(&ib, &link->tu_const_state,
+                                   &link->const_state, stage, desc);
+   tu6_emit_dynamic_offset(&ib, v, shader, prog);
+
+   if (emit_dp) {
+      tu_cs_emit_pkt7(&ib, CP_LOAD_STATE6_FRAG, 5);
+      tu_cs_emit(&ib, CP_LOAD_STATE6_0_DST_OFF(ir_cs->driver_params_ubo.idx) |
+                      CP_LOAD_STATE6_0_STATE_TYPE(ST6_UBO) |
+                      CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
+                      CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER) |
+                      CP_LOAD_STATE6_0_NUM_UNIT(1));
+      tu_cs_emit(&ib, CP_LOAD_STATE6_1_EXT_SRC_ADDR(0));
+      tu_cs_emit(&ib, CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(0));
+      tu_cs_emit_qw(&ib, dp_mem.iova | (static_cast<uint64_t>(A6XX_UBO_1_SIZE(dp_vec4s)) << 32));
+   }
+
+   with_crb (&ib) {
+      if (CHIP >= A7XX)
+         crb.add(tu_cs_wge_cntl<CHIP>(cmd->device, v, NULL));
+      crb.add(SP_CS_NDRANGE_0(CHIP,
+         .kerneldim = 3,
+         .localsizex = MAX2(v->local_size[0], 1u) - 1,
+         .localsizey = MAX2(v->local_size[1], 1u) - 1,
+         .localsizez = MAX2(v->local_size[2], 1u) - 1));
+   }
+
+   *state_out = tu_cs_end_draw_state(&cmd->sub_cs, &ib);
+}
+
+template <chip CHIP>
+static void
+tu_emit_mesh_aqe_dispatch(struct tu_cmd_buffer *cmd,
+                          struct tu_cs *cs,
+                          uint32_t draw_id,
+                          bool indirect,
+                          uint64_t indirect_iova,
+                          uint32_t groupCountX,
+                          uint32_t groupCountY,
+                          uint32_t groupCountZ)
+{
+   struct tu_shader *ts = cmd->state.shaders[MESA_SHADER_TASK];
+   struct tu_shader *ms = cmd->state.shaders[MESA_SHADER_MESH];
+   struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+   assert(ms && ms->variant);
+
+   bool has_siv = (ms->mesh.layer_attr >= 0 || ms->mesh.viewport_attr >= 0);
+   uint32_t idx_prim_bytes =
+      ms->mesh.prim_type == MESA_PRIM_TRIANGLES ? 8 :
+      (ms->mesh.prim_type == MESA_PRIM_LINES ? (has_siv ? 6 : 4) : 2);
+   uint32_t prim_count_mesh_stride = 4;
+   uint32_t index_mesh_stride = align(MAX2(ms->mesh.max_primitives_out, 1u) * idx_prim_bytes, 16);
+   uint32_t vbe_mesh_stride = ms->mesh.vertex_stride > 0
+      ? align(MAX2(ms->mesh.max_vertices_out, 1u) * ms->mesh.vertex_stride, 16) : 0;
+   uint32_t spv_mesh_stride = ms->mesh.pp_dwords > 0
+      ? align(MAX2(ms->mesh.max_primitives_out, 1u) * ms->mesh.pp_dwords * 4u, 16) : 0;
+   uint32_t vis_stride = MAX2(ms->mesh.vis_stride, 0u);
+
+   uint32_t payload_stride = ts ? ts->task.payload_size : ms->mesh.payload_size;
+   if (ts && ms->mesh.payload_size > payload_stride)
+      payload_stride = ms->mesh.payload_size;
+   payload_stride = MAX2(payload_stride, 16u);
+
+   uint32_t bytes_per_mesh = align(prim_count_mesh_stride, 16) + index_mesh_stride +
+      vbe_mesh_stride + spv_mesh_stride + align(vis_stride, 16);
+   uint32_t mpc = CLAMP((1024u * 1024u) / MAX2(bytes_per_mesh, 16u), 1u, 32u);
+   uint32_t tpc = ts ? CLAMP((256u * 1024u) / MAX2(payload_stride, 16u), 1u, 32u) : 1u;
+
+   uint32_t prim_count_sz = align(MAX2(prim_count_mesh_stride * mpc, 64u), 64);
+   uint32_t index_sz = align(MAX2(index_mesh_stride * mpc, 64u), 64);
+   uint32_t vbe_sz = align(MAX2(vbe_mesh_stride * mpc, 64u), 64);
+   uint32_t spv_sz = align(MAX2(spv_mesh_stride * mpc, 64u), 64);
+   uint32_t vis_sz = align(MAX2(vis_stride * mpc, 64u), 64);
+   uint32_t payload_sz = align(MAX2(payload_stride * tpc, 64u), 64);
+   uint32_t mcnt_sz = align(MAX2(24u * tpc, 64u), 64);
+
+   uint64_t total_sz = (uint64_t)prim_count_sz + index_sz + vbe_sz +
+                       spv_sz + vis_sz + payload_sz + mcnt_sz;
+   if (tu_device_ensure_mesh_scratch(cmd->device, total_sz) != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
+   uint64_t scratch_iova = cmd->device->mesh_scratch_bo->iova;
+   uint64_t prim_count_iova = scratch_iova;
+   uint64_t index_iova = prim_count_iova + prim_count_sz;
+   uint64_t vbe_iova = index_iova + index_sz;
+   uint64_t spv_iova = vbe_iova + vbe_sz;
+   uint64_t vis_iova = spv_iova + spv_sz;
+   uint64_t payload_iova = vis_iova + vis_sz;
+   uint64_t mcnt_iova = payload_iova + payload_sz;
+
+   struct tu_draw_state tib_entry = {}, mib_entry = {};
+   if (ts)
+      tu_emit_mesh_stage_ib<CHIP>(cmd, MESA_SHADER_TASK, draw_id, &tib_entry);
+   tu_emit_mesh_stage_ib<CHIP>(cmd, MESA_SHADER_MESH, draw_id, &mib_entry);
+
+   struct tu_cs_memory desc_mem;
+   if (tu_cs_alloc(&cmd->sub_cs, 26, 4, &desc_mem) != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
+   enum a8xx_mesh_prim_type mesh_pt =
+      ms->mesh.prim_type == MESA_PRIM_POINTS ? MESH_PT_POINTLIST :
+      (ms->mesh.prim_type == MESA_PRIM_LINES ? MESH_PT_LINELIST : MESH_PT_TRILIST);
+
+   uint32_t *d = reinterpret_cast<uint32_t *>(desc_mem.map);
+   memset(d, 0, 26 * 4);
+   d[REG_A8XX_MESH_SHADER_0] =
+      COND(ts != NULL, A8XX_MESH_SHADER_0_TASK_SHADER_EN) |
+      COND(ms->mesh.writes_cull_primitive, A8XX_MESH_SHADER_0_MESH_VIS_EN) |
+      COND(ms->mesh.pp_dwords > 0,
+           A8XX_MESH_SHADER_0_USE_PRIMITIVE_VARYINGS |
+           A8XX_MESH_SHADER_0_PS_PER_PRIMITIVE_VARYING) |
+      A8XX_MESH_SHADER_0_PRIM_TYPE(mesh_pt) |
+      A8XX_MESH_SHADER_0_SET_CS_BASE |
+      COND(fs != NULL, A8XX_MESH_SHADER_0_SET_PS_BASE);
+   if (ts) {
+      d[REG_A8XX_MESH_SHADER_TASK_IB_BASE] = (uint32_t)tib_entry.iova;
+      d[REG_A8XX_MESH_SHADER_TASK_IB_BASE + 1] = (uint32_t)(tib_entry.iova >> 32);
+      d[REG_A8XX_MESH_SHADER_3] = tib_entry.size;
+      d[REG_A8XX_MESH_SHADER_TASK_NDRANGE_0] =
+         A8XX_MESH_SHADER_TASK_NDRANGE_0_KERNELDIM(3) |
+         A8XX_MESH_SHADER_TASK_NDRANGE_0_LOCALSIZEX(MAX2(ts->variant->local_size[0], 1u) - 1) |
+         A8XX_MESH_SHADER_TASK_NDRANGE_0_LOCALSIZEY(MAX2(ts->variant->local_size[1], 1u) - 1) |
+         A8XX_MESH_SHADER_TASK_NDRANGE_0_LOCALSIZEZ(MAX2(ts->variant->local_size[2], 1u) - 1);
+      d[REG_A8XX_MESH_SHADER_TASK_CS_BASE] = (uint32_t)ts->binary_iova;
+      d[REG_A8XX_MESH_SHADER_TASK_CS_BASE + 1] = (uint32_t)(ts->binary_iova >> 32);
+   }
+   d[REG_A8XX_MESH_SHADER_MESH_IB_BASE] = (uint32_t)mib_entry.iova;
+   d[REG_A8XX_MESH_SHADER_MESH_IB_BASE + 1] = (uint32_t)(mib_entry.iova >> 32);
+   d[REG_A8XX_MESH_SHADER_6] = mib_entry.size;
+   d[REG_A8XX_MESH_SHADER_INDEX_MESH_STRIDE] = index_mesh_stride / 2;
+   d[REG_A8XX_MESH_SHADER_VARYING_MESH_STRIDE] = vbe_mesh_stride;
+   d[REG_A8XX_MESH_SHADER_PRIMITIVE_VARYING_MESH_STRIDE] = spv_mesh_stride;
+   d[REG_A8XX_MESH_SHADER_MESH_VIS_MESH_STRIDE] = vis_stride;
+   d[REG_A8XX_MESH_SHADER_VERTEX_OFFSET_VIEW_STRIDE] = ms->mesh.max_vertices_out;
+   d[REG_A8XX_MESH_SHADER_17] =
+      A8XX_MESH_SHADER_17_MESHSHADEREN |
+      COND(ms->mesh.viewport_attr >= 0, A8XX_MESH_SHADER_17_VIEW) |
+      COND(ms->mesh.layer_attr >= 0, A8XX_MESH_SHADER_17_LAYER);
+   d[REG_A8XX_MESH_SHADER_MESH_NDRANGE_0] =
+      A8XX_MESH_SHADER_MESH_NDRANGE_0_KERNELDIM(3) |
+      A8XX_MESH_SHADER_MESH_NDRANGE_0_LOCALSIZEX(MAX2(ms->variant->local_size[0], 1u) - 1) |
+      A8XX_MESH_SHADER_MESH_NDRANGE_0_LOCALSIZEY(MAX2(ms->variant->local_size[1], 1u) - 1) |
+      A8XX_MESH_SHADER_MESH_NDRANGE_0_LOCALSIZEZ(MAX2(ms->variant->local_size[2], 1u) - 1);
+   d[REG_A8XX_MESH_SHADER_MESH_CS_BASE] = (uint32_t)ms->binary_iova;
+   d[REG_A8XX_MESH_SHADER_MESH_CS_BASE + 1] = (uint32_t)(ms->binary_iova >> 32);
+   uint64_t fs_iova = fs ? fs->binary_iova : 0;
+   d[REG_A8XX_MESH_SHADER_SP_PS_BASE] = (uint32_t)fs_iova;
+   d[REG_A8XX_MESH_SHADER_SP_PS_BASE + 1] = (uint32_t)(fs_iova >> 32);
+
+   tu_cs_emit_wfi(cs);
+   tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+
+   if (indirect) {
+      tu_cs_emit_pkt7(cs, CP_SEND_ME_TO_AQE, 30);
+      tu_cs_emit(cs, CP_SEND_ME_TO_AQE_0_OPCODE(AQE_DISPATCH_MESH_INDIRECT));
+      tu_cs_emit_qw(cs, indirect_iova);
+      tu_cs_emit_qw(cs, desc_mem.iova);
+      tu_cs_emit(cs, 0);
+      tu_cs_emit(cs, 0);
+      tu_cs_emit(cs, tpc);
+      tu_cs_emit(cs, mpc);
+   } else {
+      tu_cs_emit_pkt7(cs, CP_SEND_ME_TO_AQE, 31);
+      tu_cs_emit(cs, CP_SEND_ME_TO_AQE_0_OPCODE(AQE_DISPATCH_MESH));
+      tu_cs_emit(cs, groupCountX);
+      tu_cs_emit(cs, groupCountY);
+      tu_cs_emit(cs, groupCountZ);
+      tu_cs_emit_qw(cs, desc_mem.iova);
+      tu_cs_emit(cs, 0);
+      tu_cs_emit(cs, 0);
+      tu_cs_emit(cs, tpc);
+      tu_cs_emit(cs, mpc);
+   }
+   tu_cs_emit_qw(cs, prim_count_iova); tu_cs_emit(cs, prim_count_sz);
+   tu_cs_emit_qw(cs, index_iova);      tu_cs_emit(cs, index_sz);
+   tu_cs_emit_qw(cs, vbe_iova);        tu_cs_emit(cs, vbe_sz);
+   tu_cs_emit_qw(cs, spv_iova);        tu_cs_emit(cs, spv_sz);
+   tu_cs_emit_qw(cs, vis_iova);        tu_cs_emit(cs, vis_sz);
+   tu_cs_emit_qw(cs, payload_iova);    tu_cs_emit(cs, payload_sz);
+   tu_cs_emit_qw(cs, mcnt_iova);       tu_cs_emit(cs, mcnt_sz);
+   tu_cs_emit_wfi(cs);
+}
+
+static void
+tu_apply_mesh_draw_states(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   /* CP_SEND_ME_TO_AQE does not flush deferred CP_SET_DRAW_STATE groups
+    * like CP_DRAW_* does, so execute all active state IBs inline and clear
+    * the SDS table so any later graphics draws re-emit dirty groups.
+    */
+   const struct tu_program_state *program = cmd->state.program;
+   if (program) {
+      tu_cs_emit_state_ib(cs, program->config_state);
+      tu_cs_emit_state_ib(cs, program->vs_state);
+      tu_cs_emit_state_ib(cs, program->hs_state);
+      tu_cs_emit_state_ib(cs, program->ds_state);
+      tu_cs_emit_state_ib(cs, program->gs_state);
+      tu_cs_emit_state_ib(cs, program->fs_state);
+      tu_cs_emit_state_ib(cs, program->vpc_state);
+   }
+   tu_cs_emit_state_ib(cs, cmd->state.prim_order_gmem);
+   tu_cs_emit_state_ib(cs, cmd->state.desc_sets);
+   tu_cs_emit_state_ib(cs, cmd->state.load_state);
+   tu_cs_emit_state_ib(cs, cmd->state.shader_const);
+   tu_cs_emit_state_ib(cs, cmd->state.fs_params);
+   tu_cs_emit_state_ib(cs, cmd->state.lrz_and_depth_plane_state);
+   tu_cs_emit_state_ib(cs, cmd->state.input_attachments_sysmem);
+   for (uint32_t i = 0; i < TU_DYNAMIC_STATE_COUNT; i++) {
+      if (i == TU_DYNAMIC_STATE_VERTEX_INPUT ||
+          i == TU_DYNAMIC_STATE_VB_STRIDE ||
+          i == TU_DYNAMIC_STATE_PATCH_CONTROL_POINTS)
+         continue;
+      tu_cs_emit_state_ib(cs, cmd->state.dynamic_state[i]);
+   }
+   tu_disable_draw_states(cmd, cs);
+}
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer,
+                       uint32_t groupCountX,
+                       uint32_t groupCountY,
+                       uint32_t groupCountZ)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   struct tu_cs *cs = &cmd->draw_cs;
+
+   if (groupCountX == 0 || groupCountY == 0 || groupCountZ == 0)
+      return;
+
+   tu6_draw_common<CHIP>(cmd, cs, false, 1);
+   tu_apply_mesh_draw_states(cmd, cs);
+   tu_emit_mesh_aqe_dispatch<CHIP>(cmd, cs, 0, false, 0,
+                                   groupCountX, groupCountY, groupCountZ);
+   trace_end_draw(&cmd->rp_trace, cs);
+}
+TU_GENX(tu_CmdDrawMeshTasksEXT);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer,
+                               VkBuffer _buffer,
+                               VkDeviceSize offset,
+                               uint32_t drawCount,
+                               uint32_t stride)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_buffer, buffer, _buffer);
+   struct tu_cs *cs = &cmd->draw_cs;
+
+   if (drawCount == 0)
+      return;
+
+   uint64_t base_iova = vk_buffer_address(&buffer->vk, offset);
+   tu6_draw_common<CHIP>(cmd, cs, false, 0);
+   tu_apply_mesh_draw_states(cmd, cs);
+   for (uint32_t i = 0; i < drawCount; i++) {
+      tu_emit_mesh_aqe_dispatch<CHIP>(cmd, cs, i, true,
+                                      base_iova + (uint64_t)i * stride,
+                                      0, 0, 0);
+   }
+   trace_end_draw(&cmd->rp_trace, cs);
+}
+TU_GENX(tu_CmdDrawMeshTasksIndirectEXT);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer,
+                                    VkBuffer _buffer,
+                                    VkDeviceSize offset,
+                                    VkBuffer _countBuffer,
+                                    VkDeviceSize countBufferOffset,
+                                    uint32_t maxDrawCount,
+                                    uint32_t stride)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_buffer, buffer, _buffer);
+   VK_FROM_HANDLE(tu_buffer, count_buf, _countBuffer);
+   struct tu_cs *cs = &cmd->draw_cs;
+
+   if (maxDrawCount == 0)
+      return;
+
+   struct tu_cs_memory one_mem;
+   if (tu_cs_alloc(&cmd->sub_cs, 1, 1, &one_mem) != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+   *reinterpret_cast<uint32_t *>(one_mem.map) = 1;
+
+   uint64_t base_iova = vk_buffer_address(&buffer->vk, offset);
+   uint64_t count_iova = vk_buffer_address(&count_buf->vk, countBufferOffset);
+   tu6_draw_common<CHIP>(cmd, cs, false, 0);
+   tu_apply_mesh_draw_states(cmd, cs);
+
+   for (uint32_t i = 0; i < maxDrawCount; i++) {
+      tu_cs_reserve(cs, 48);
+      tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
+      tu_cs_emit_qw(cs, one_mem.iova);
+      tu_cs_emit_qw(cs, count_iova);
+      tu_cs_emit(cs, 0x80000000u + i);
+      uint32_t *dwords_ptr = cs->cur;
+      tu_cs_emit(cs, 0);
+      uint32_t *body_start = cs->cur;
+      tu_emit_mesh_aqe_dispatch<CHIP>(cmd, cs, i, true,
+                                      base_iova + (uint64_t)i * stride,
+                                      0, 0, 0);
+      *dwords_ptr = static_cast<uint32_t>(cs->cur - body_start);
+   }
+   trace_end_draw(&cmd->rp_trace, cs);
+}
+TU_GENX(tu_CmdDrawMeshTasksIndirectCountEXT);
 
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
@@ -10731,28 +11237,7 @@ tu_install_sw_multiview_draw_entrypoints(
    FD_CALLX(info, tu_install_sw_multiview_draws)(dispatch_table);
 }
 
-struct tu_dispatch_info
-{
-   /**
-    * Determine the layout of the grid (in block units) to be used.
-    */
-   uint32_t blocks[3];
 
-   /**
-    * A starting offset for the grid. If unaligned is set, the offset
-    * must still be aligned.
-    */
-   uint32_t offsets[3];
-   /**
-    * Whether it's an unaligned compute dispatch.
-    */
-   bool unaligned;
-
-   /**
-    * Indirect compute parameters resource.
-    */
-   VkDeviceAddress indirect;
-};
 
 static inline struct ir3_driver_params_cs
 build_driver_params_cs(const struct ir3_shader_variant *variant,
@@ -11030,12 +11515,51 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
 
    tu_emit_compute_driver_params<CHIP>(cmd, cs, info);
 
-   if (cmd->state.dirty & TU_CMD_DIRTY_COMPUTE_DESC_SETS) {
-      tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
-      tu_cs_emit_state_ib(cs, cmd->state.compute_load_state);
+   if (cmd->state.dispatching_rt && shader->const_state.rt_params_ubo.idx >= 0) {
+      unsigned rt_units = DIV_ROUND_UP(shader->const_state.rt_params_ubo.size, 4);
+      struct tu_cs_memory rt_mem;
+      if (tu_cs_alloc(&cmd->sub_cs, MAX2(rt_units, 1u), 4, &rt_mem) == VK_SUCCESS) {
+         uint32_t *rmap = static_cast<uint32_t *>(rt_mem.map);
+         rmap[0] = cmd->state.rt_params_iova;
+         rmap[1] = cmd->state.rt_params_iova >> 32;
+         rmap[2] = cmd->state.rt_scratch_iova;
+         rmap[3] = cmd->state.rt_scratch_iova >> 32;
+         if (rt_units > 1) {
+            rmap[4] = cmd->state.rt_dispatch_stack_stride;
+            rmap[5] = 0;
+            rmap[6] = 0;
+            rmap[7] = 0;
+         }
+         tu_cs_emit_pkt7(cs, CP_LOAD_STATE6_FRAG, 5);
+         tu_cs_emit(cs,
+                    CP_LOAD_STATE6_0_DST_OFF(shader->const_state.rt_params_ubo.idx) |
+                    CP_LOAD_STATE6_0_STATE_TYPE(ST6_UBO) |
+                    CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
+                    CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER) |
+                    CP_LOAD_STATE6_0_NUM_UNIT(1));
+         tu_cs_emit(cs, CP_LOAD_STATE6_1_EXT_SRC_ADDR(0));
+         tu_cs_emit(cs, CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(0));
+         tu_cs_emit_qw(cs,
+                       rt_mem.iova |
+                       (static_cast<uint64_t>(A6XX_UBO_1_SIZE(rt_units)) << 32));
+      }
    }
 
-   cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   if (cmd->state.dispatching_rt) {
+      if (cmd->state.dirty & TU_CMD_DIRTY_RT_DESC_SETS) {
+         tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
+         tu_cs_emit_state_ib(cs, cmd->state.compute_load_state);
+      }
+      cmd->state.dirty &= ~TU_CMD_DIRTY_RT_DESC_SETS;
+      cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   } else {
+      if (cmd->state.dirty & TU_CMD_DIRTY_COMPUTE_DESC_SETS) {
+         tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+         tu_cs_emit_state_ib(cs, cmd->state.compute_load_state);
+      }
+      cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+      cmd->state.dirty |= TU_CMD_DIRTY_RT_DESC_SETS;
+   }
 
    tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
 
@@ -11250,6 +11774,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
 
    cmd->state.total_dispatches++;
 }
+TU_GENX(tu_dispatch);
 
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL

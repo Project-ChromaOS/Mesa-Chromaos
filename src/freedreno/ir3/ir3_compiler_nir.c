@@ -2950,6 +2950,7 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
       break;
    case nir_intrinsic_load_interpolated_input:
    case nir_intrinsic_load_input:
+   case nir_intrinsic_load_per_primitive_input:
       setup_input(ctx, intr);
       break;
    /* All SSBO intrinsics should have been lowered by 'lower_io_offsets'
@@ -5160,6 +5161,8 @@ setup_input(struct ir3_context *ctx, nir_intrinsic_instr *intr)
    so->inputs_count = MAX2(so->inputs_count, n + 1);
    compile_assert(ctx, so->inputs_count < ARRAY_SIZE(so->inputs));
    so->inputs[n].flat = !coord;
+   so->inputs[n].per_primitive |=
+      (intr->intrinsic == nir_intrinsic_load_per_primitive_input);
 
    if (ctx->so->type == MESA_SHADER_FRAGMENT) {
       compile_assert(ctx, slot != VARYING_SLOT_POS);
@@ -5277,7 +5280,40 @@ pack_inlocs(struct ir3_context *ctx)
 
    so->varying_in = 0;
 
+   /* Pack per-vertex inputs first, then VARYING_SLOT_PRIMITIVE_ID (so it is
+    * contiguous with PA when custom gl_PrimitiveID is written by MS, or stays
+    * right before PA when HW auto-generates PrimitiveID), then explicit
+    * per-primitive inputs sorted by slot.
+    */
+   unsigned order[ARRAY_SIZE(so->inputs)];
+   unsigned order_count = 0;
    for (unsigned i = 0; i < so->inputs_count; i++) {
+      if (!so->inputs[i].per_primitive &&
+          so->inputs[i].slot != VARYING_SLOT_PRIMITIVE_ID)
+         order[order_count++] = i;
+   }
+   for (unsigned i = 0; i < so->inputs_count; i++) {
+      if (!so->inputs[i].per_primitive &&
+          so->inputs[i].slot == VARYING_SLOT_PRIMITIVE_ID)
+         order[order_count++] = i;
+   }
+   unsigned pp_start_idx = order_count;
+   for (unsigned i = 0; i < so->inputs_count; i++) {
+      if (so->inputs[i].per_primitive)
+         order[order_count++] = i;
+   }
+   for (unsigned a = pp_start_idx; a < order_count; a++) {
+      for (unsigned b = a + 1; b < order_count; b++) {
+         if (so->inputs[order[b]].slot < so->inputs[order[a]].slot) {
+            unsigned tmp = order[a];
+            order[a] = order[b];
+            order[b] = tmp;
+         }
+      }
+   }
+
+   for (unsigned k = 0; k < order_count; k++) {
+      unsigned i = order[k];
       unsigned compmask = 0, maxcomp = 0;
 
       so->inputs[i].inloc = inloc;
@@ -5491,6 +5527,8 @@ uses_store_output(struct ir3_shader_variant *so)
    case MESA_SHADER_FRAGMENT:
       return true;
    case MESA_SHADER_TESS_CTRL:
+   case MESA_SHADER_TASK:
+   case MESA_SHADER_MESH:
    case MESA_SHADER_COMPUTE:
    case MESA_SHADER_KERNEL:
       return false;
@@ -6372,7 +6410,7 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
                               !so->writes_smask && !so->writes_stencilref;
    }
 
-   if (mesa_shader_stage_is_compute(so->type)) {
+   if (ir3_shader_compute(so)) {
       so->cs.local_invocation_id =
          ir3_find_sysval_regid(so, SYSTEM_VALUE_LOCAL_INVOCATION_ID);
       so->cs.work_group_id =

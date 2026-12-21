@@ -387,7 +387,7 @@ struct tu_device
    struct ir3_shader *global_shaders[GLOBAL_SH_COUNT];
    uint64_t global_shader_va[GLOBAL_SH_COUNT];
 
-   struct tu_shader *empty_tcs, *empty_tes, *empty_gs, *empty_fs, *empty_fs_fdm;
+   struct tu_shader *empty_tcs, *empty_tes, *empty_gs, *empty_fs, *empty_fs_fdm, *empty_mesh_vs;
 
    uint32_t vsc_draw_strm_pitch;
    uint32_t vsc_prim_strm_pitch;
@@ -518,7 +518,20 @@ struct tu_device
 
    /* Monotonically increasing counter assigned to each tu_image at creation. */
    uint64_t next_image_id;
+
+   mtx_t rt_scratch_mtx;
+   struct tu_bo *rt_scratch_bo;
+   uint64_t rt_scratch_size;
+   struct util_dynarray old_rt_scratch_bos;
+
+   mtx_t mesh_scratch_mtx;
+   struct tu_bo *mesh_scratch_bo;
+   uint64_t mesh_scratch_size;
+   struct util_dynarray old_mesh_scratch_bos;
 };
+
+VkResult tu_device_ensure_rt_scratch(struct tu_device *device, uint64_t size);
+VkResult tu_device_ensure_mesh_scratch(struct tu_device *device, uint64_t size);
 VK_DEFINE_HANDLE_CASTS(tu_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
 
 template <chip_range_support>

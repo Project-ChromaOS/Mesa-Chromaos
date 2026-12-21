@@ -2217,7 +2217,9 @@ is_sy_producer(struct ir3_instruction *instr)
 static inline bool
 is_compute_or_frag(mesa_shader_stage type)
 {
-   return mesa_shader_stage_is_compute(type) || (type == MESA_SHADER_FRAGMENT);
+   return mesa_shader_stage_is_compute(type) ||
+          mesa_shader_stage_is_mesh(type) ||
+          (type == MESA_SHADER_FRAGMENT);
 }
 
 static inline unsigned

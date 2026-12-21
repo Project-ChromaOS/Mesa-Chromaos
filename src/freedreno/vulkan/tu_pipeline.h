@@ -70,7 +70,7 @@ struct tu_nir_shaders
    /* This is optional, and is only filled out when a library pipeline is
     * compiled with RETAIN_LINK_TIME_OPTIMIZATION_INFO.
     */
-   nir_shader *nir[MESA_SHADER_STAGES];
+   nir_shader *nir[MESA_SHADER_MESH_STAGES];
 };
 
 extern const struct vk_pipeline_cache_object_ops tu_nir_shaders_ops;
@@ -108,9 +108,9 @@ struct tu_program_state
 
       struct tu_push_constant_range shared_consts;
 
-      struct tu_program_descriptor_linkage link[MESA_SHADER_STAGES];
+      struct tu_program_descriptor_linkage link[MESA_SHADER_MESH_STAGES];
 
-      char stage_blake3[MESA_SHADER_STAGES][BLAKE3_HEX_LEN];
+      char stage_blake3[MESA_SHADER_MESH_STAGES][BLAKE3_HEX_LEN];
 
       unsigned dynamic_descriptor_offsets[MAX_SETS];
 
@@ -179,6 +179,7 @@ enum tu_pipeline_type {
    TU_PIPELINE_GRAPHICS,
    TU_PIPELINE_GRAPHICS_LIB,
    TU_PIPELINE_COMPUTE,
+   TU_PIPELINE_RAY_TRACING,
 };
 
 struct tu_pipeline
@@ -222,7 +223,7 @@ struct tu_pipeline
    /* draw states for the pipeline */
    struct tu_draw_state load_state;
 
-   struct tu_shader *shaders[MESA_SHADER_STAGES];
+   struct tu_shader *shaders[MESA_SHADER_MESH_STAGES];
 
    struct tu_program_state program;
 
@@ -249,7 +250,7 @@ struct tu_graphics_lib_pipeline {
    struct {
       nir_shader *nir;
       struct tu_shader_key key;
-   } shaders[MESA_SHADER_FRAGMENT + 1];
+   } shaders[MESA_SHADER_MESH_STAGES];
 
    /* Used to stitch together an overall layout for the final pipeline. */
    struct tu_descriptor_set_layout *layouts[MAX_SETS];
@@ -291,21 +292,74 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(tu_pipeline, base, VkPipeline,
    }
 
 TU_DECL_PIPELINE_DOWNCAST(graphics, TU_PIPELINE_GRAPHICS)
+struct tu_rt_group_handle {
+   uint64_t recursive_id;
+   uint64_t any_hit_id;
+   uint64_t intersection_id;
+   uint64_t magic;
+};
+static_assert(sizeof(struct tu_rt_group_handle) == 32);
+
+struct tu_rt_stage_info {
+   uint64_t id;
+   mesa_shader_stage stage;
+   struct nir_shader *nir;
+   struct nir_shader **resume_nirs;
+   uint32_t num_resumes;
+   uint32_t stack_size;
+   uint8_t sha1_blake3[BLAKE3_KEY_LEN];
+};
+
+struct tu_rt_group_info {
+   VkRayTracingShaderGroupTypeKHR type;
+   struct tu_rt_group_handle handle;
+   uint32_t general_shader;
+   uint32_t closest_hit_shader;
+   uint32_t any_hit_shader;
+   uint32_t intersection_shader;
+   uint32_t recursive_stack_size;
+   uint32_t ahit_stack_size;
+   uint32_t isec_stack_size;
+};
+
+struct tu_ray_tracing_pipeline {
+   struct tu_pipeline base;
+   void *stages_mem_ctx;
+   struct tu_shader *shader;
+   uint32_t stage_count;
+   struct tu_rt_stage_info *stages;
+   uint32_t group_count;
+   struct tu_rt_group_info *groups;
+   uint32_t max_recursion_depth;
+   uint32_t default_stack_size;
+   bool is_library;
+};
+
 TU_DECL_PIPELINE_DOWNCAST(graphics_lib, TU_PIPELINE_GRAPHICS_LIB)
 TU_DECL_PIPELINE_DOWNCAST(compute, TU_PIPELINE_COMPUTE)
+TU_DECL_PIPELINE_DOWNCAST(ray_tracing, TU_PIPELINE_RAY_TRACING)
+
+VkResult
+tu_pipeline_allocate_cs(struct tu_device *dev,
+                        struct tu_pipeline *pipeline,
+                        struct tu_pipeline_layout *layout,
+                        struct tu_pipeline_builder *builder,
+                        const struct ir3_shader_variant *compute);
+
+void
+tu6_emit_load_state(struct tu_device *device,
+                    struct tu_pipeline *pipeline,
+                    struct tu_pipeline_layout *layout);
+
+void
+tu_ray_tracing_pipeline_destroy(struct tu_device *dev,
+                                struct tu_ray_tracing_pipeline *pipeline);
 
 VkOffset2D tu_fdm_per_bin_offset(VkExtent2D frag_area, VkRect2D bin,
                                  VkOffset2D common_bin_offset);
 
 template <chip CHIP>
 uint32_t tu_emit_draw_state(struct tu_cmd_buffer *cmd);
-
-struct tu_pvtmem_config {
-   uint64_t iova;
-   uint32_t per_fiber_size;
-   uint32_t per_sp_size;
-   bool per_wave;
-};
 
 struct tu_shader_stages {
    const struct ir3_shader_variant *vs, *hs, *ds, *gs, *fs, *cs;
@@ -328,6 +382,18 @@ tu6_emit_vpc(struct tu_cs *cs,
              const struct ir3_shader_variant *ds,
              const struct ir3_shader_variant *gs,
              const struct ir3_shader_variant *fs);
+
+template <chip CHIP>
+void
+tu6_emit_mesh_vpc(struct tu_cs *cs,
+                  const struct tu_shader *ms,
+                  const struct ir3_shader_variant *fs);
+
+void
+tu6_emit_dynamic_offset(struct tu_cs *cs,
+                        const struct ir3_shader_variant *xs,
+                        const struct tu_shader *shader,
+                        const struct tu_program_state *program);
 
 void
 tu_fill_render_pass_state(struct vk_render_pass_state *rp,

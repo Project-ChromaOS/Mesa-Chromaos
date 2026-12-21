@@ -37,7 +37,8 @@
  * Depending on how/if they shuffle around in the future, we might need
  * to shift to reading them individually, like gallium does.
  */
-#define STAT_COUNT ((__COUNTER_REG(A6XX, CSINVOCATIONS).reg - __COUNTER_REG(A6XX, IAVERTICES).reg) / 2 + 1)
+#define STAT_COUNT_MAX 14
+#define STAT_COUNT_CHIP(c) ((c) >= A7XX ? 14 : 11)
 
 struct alignas(8) query_slot {
    alignas(8) uint64_t available;
@@ -64,10 +65,10 @@ struct alignas(8) primitive_slot_value {
 
 struct alignas(8) pipeline_stat_query_slot {
    struct query_slot common;
-   uint64_t results[STAT_COUNT];
+   uint64_t results[STAT_COUNT_MAX];
 
-   uint64_t begin[STAT_COUNT];
-   uint64_t end[STAT_COUNT];
+   uint64_t begin[STAT_COUNT_MAX];
+   uint64_t end[STAT_COUNT_MAX];
 } PACKED;
 
 struct alignas(8) primitive_query_slot {
@@ -340,6 +341,7 @@ tu_CreateQueryPool(VkDevice _device,
       slot_size = sizeof(struct primitive_query_slot);
       break;
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
       slot_size = sizeof(struct primitives_generated_query_slot);
       break;
    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR: {
@@ -514,6 +516,7 @@ get_result_count(struct tu_query_pool *pool)
    case VK_QUERY_TYPE_OCCLUSION:
    case VK_QUERY_TYPE_TIMESTAMP:
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
@@ -567,6 +570,14 @@ statistics_index(uint32_t *statistics)
       return COUNTER_OFFSET(DSINVOCATIONS);
    case VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT:
       return COUNTER_OFFSET(CSINVOCATIONS);
+   case VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT:
+      if constexpr (CHIP >= A7XX)
+         return COUNTER_OFFSET(ASINVOCATIONS);
+      return 0;
+   case VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT:
+      if constexpr (CHIP >= A7XX)
+         return COUNTER_OFFSET(MSINVOCATIONS);
+      return 0;
    default:
       return 0;
    }
@@ -584,7 +595,9 @@ is_pipeline_query_with_vertex_stage(uint32_t pipeline_statistics)
            VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
            VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
            VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT |
-           VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT);
+           VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT |
+           VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT |
+           VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT);
 }
 
 static bool
@@ -598,7 +611,9 @@ static bool
 is_pipeline_query_with_compute_stage(uint32_t pipeline_statistics)
 {
    return pipeline_statistics &
-          VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
+          (VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT |
+           VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT |
+           VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT);
 }
 
 template <chip CHIP>
@@ -811,6 +826,7 @@ tu_GetQueryPoolResults(VkDevice _device,
    case VK_QUERY_TYPE_TIMESTAMP:
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
@@ -970,6 +986,7 @@ tu_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
    case VK_QUERY_TYPE_TIMESTAMP:
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
@@ -1007,6 +1024,7 @@ tu_CmdCopyQueryPoolResultsToMemoryKHR(VkCommandBuffer commandBuffer,
    case VK_QUERY_TYPE_TIMESTAMP:
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
@@ -1104,6 +1122,7 @@ tu_CmdResetQueryPool(VkCommandBuffer commandBuffer,
    case VK_QUERY_TYPE_OCCLUSION:
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
@@ -1271,7 +1290,7 @@ emit_begin_stat_query(struct tu_cmd_buffer *cmdbuf,
    emit_counter_barrier<CHIP>(cs);
 
    cs->reg_to_mem(begin_iova, COUNTER_REG(IAVERTICES), {
-      .cnt = STAT_COUNT * 2,
+      .cnt = STAT_COUNT_CHIP(CHIP) * 2,
       .is_64b = true,
    });
 }
@@ -1461,7 +1480,8 @@ template <chip CHIP>
 static void
 emit_begin_prim_generated_query(struct tu_cmd_buffer *cmdbuf,
                                 struct tu_query_pool *pool,
-                                uint32_t query)
+                                uint32_t query,
+                                bool is_mesh)
 {
    struct tu_cs *cs = cmdbuf->state.pass ? &cmdbuf->draw_cs : &cmdbuf->cs;
    uint64_t begin_iova = primitives_generated_query_iova(pool, query, begin);
@@ -1487,10 +1507,24 @@ emit_begin_prim_generated_query(struct tu_cmd_buffer *cmdbuf,
 
    emit_counter_barrier<CHIP>(cs);
 
-   cs->reg_to_mem(begin_iova, COUNTER_REG(CINVOCATIONS), {
-      .cnt = 2,
-      .is_64b = true,
-   });
+   if constexpr (CHIP >= A7XX) {
+      if (is_mesh) {
+         cs->reg_to_mem(begin_iova, COUNTER_REG(MSPRIMITIVES), {
+            .cnt = 2,
+            .is_64b = true,
+         });
+      } else {
+         cs->reg_to_mem(begin_iova, COUNTER_REG(CINVOCATIONS), {
+            .cnt = 2,
+            .is_64b = true,
+         });
+      }
+   } else {
+      cs->reg_to_mem(begin_iova, COUNTER_REG(CINVOCATIONS), {
+         .cnt = 2,
+         .is_64b = true,
+      });
+   }
 
    if (cmdbuf->state.pass) {
       tu_cond_exec_end(cs);
@@ -1521,7 +1555,10 @@ tu_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer,
       emit_begin_xfb_query<CHIP>(cmdbuf, pool, query, index);
       break;
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
-      emit_begin_prim_generated_query<CHIP>(cmdbuf, pool, query);
+      emit_begin_prim_generated_query<CHIP>(cmdbuf, pool, query, false);
+      break;
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
+      emit_begin_prim_generated_query<CHIP>(cmdbuf, pool, query, true);
       break;
    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:
       assert(pool->perf_query_type != TU_PERF_QUERY_TYPE_NONE);
@@ -1845,7 +1882,8 @@ emit_stop_primitive_ctrs(struct tu_cmd_buffer *cmdbuf,
    if (cmdbuf->state.prim_counters_running == 0) {
       bool need_cond_exec =
          is_secondary &&
-         query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT &&
+         (query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ||
+          query_type == VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT) &&
          is_pipeline_query_with_vertex_stage(cmdbuf->inherited_pipeline_statistics);
 
       if (!need_cond_exec) {
@@ -1919,11 +1957,11 @@ emit_end_stat_query(struct tu_cmd_buffer *cmdbuf,
    emit_counter_barrier<CHIP>(cs);
 
    cs->reg_to_mem(end_iova, COUNTER_REG(IAVERTICES), {
-      .cnt = STAT_COUNT * 2,
+      .cnt = STAT_COUNT_CHIP(CHIP) * 2,
       .is_64b = true,
    });
 
-   for (int i = 0; i < STAT_COUNT; i++) {
+   for (int i = 0; i < STAT_COUNT_CHIP(CHIP); i++) {
       result_iova = query_result_iova(pool, query, uint64_t, i);
       stat_start_iova = pipeline_stat_query_iova(pool, query, begin, i);
       stat_stop_iova = pipeline_stat_query_iova(pool, query, end, i);
@@ -2179,7 +2217,8 @@ template <chip CHIP>
 static void
 emit_end_prim_generated_query(struct tu_cmd_buffer *cmdbuf,
                               struct tu_query_pool *pool,
-                              uint32_t query)
+                              uint32_t query,
+                              bool is_mesh)
 {
    struct tu_cs *cs = cmdbuf->state.pass ? &cmdbuf->draw_cs : &cmdbuf->cs;
 
@@ -2200,10 +2239,24 @@ emit_end_prim_generated_query(struct tu_cmd_buffer *cmdbuf,
 
    emit_counter_barrier<CHIP>(cs);
 
-   cs->reg_to_mem(end_iova, COUNTER_REG(CINVOCATIONS), {
-      .cnt = 2,
-      .is_64b = true,
-   });
+   if constexpr (CHIP >= A7XX) {
+      if (is_mesh) {
+         cs->reg_to_mem(end_iova, COUNTER_REG(MSPRIMITIVES), {
+            .cnt = 2,
+            .is_64b = true,
+         });
+      } else {
+         cs->reg_to_mem(end_iova, COUNTER_REG(CINVOCATIONS), {
+            .cnt = 2,
+            .is_64b = true,
+         });
+      }
+   } else {
+      cs->reg_to_mem(end_iova, COUNTER_REG(CINVOCATIONS), {
+         .cnt = 2,
+         .is_64b = true,
+      });
+   }
 
    tu_cs_emit_pkt7(cs, CP_MEM_TO_MEM, 9);
    tu_cs_emit(cs, CP_MEM_TO_MEM_0_DOUBLE | CP_MEM_TO_MEM_0_NEG_C |
@@ -2218,7 +2271,9 @@ emit_end_prim_generated_query(struct tu_cmd_buffer *cmdbuf,
    /* Should be after waiting for mem writes to have up to date info
     * about which query is running.
     */
-   emit_stop_primitive_ctrs<CHIP>(cmdbuf, cs, VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT);
+   emit_stop_primitive_ctrs<CHIP>(cmdbuf, cs,
+      is_mesh ? VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT
+              : VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT);
 
    if (cmdbuf->state.pass) {
       tu_cond_exec_end(cs);
@@ -2291,7 +2346,10 @@ tu_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer,
       emit_end_xfb_query<CHIP>(cmdbuf, pool, query, index);
       break;
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
-      emit_end_prim_generated_query<CHIP>(cmdbuf, pool, query);
+      emit_end_prim_generated_query<CHIP>(cmdbuf, pool, query, false);
+      break;
+   case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
+      emit_end_prim_generated_query<CHIP>(cmdbuf, pool, query, true);
       break;
    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:
       assert(pool->perf_query_type != TU_PERF_QUERY_TYPE_NONE);

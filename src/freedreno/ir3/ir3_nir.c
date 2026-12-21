@@ -577,7 +577,8 @@ ir3_nir_lower_io_vars_to_temporaries(nir_shader *s)
        s->info.stage == MESA_SHADER_FRAGMENT)
       lower_modes |= nir_var_shader_in;
 
-   if (s->info.stage != MESA_SHADER_TESS_CTRL)
+   if (s->info.stage != MESA_SHADER_TESS_CTRL &&
+       s->info.stage != MESA_SHADER_MESH)
       lower_modes |= nir_var_shader_out;
 
    if (lower_modes) {
@@ -1232,6 +1233,7 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
       };
 
       if (!(mesa_shader_stage_is_compute(s->info.stage) ||
+            mesa_shader_stage_is_mesh(s->info.stage) ||
             compiler->info->props.has_getfiberid)) {
          options.subgroup_size = 1;
          options.lower_vote_trivial = true;
@@ -1242,7 +1244,8 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
       OPT(s, ir3_nir_lower_shuffle, shader);
    }
 
-   if (mesa_shader_stage_is_compute(s->info.stage)) {
+   if (mesa_shader_stage_is_compute(s->info.stage) ||
+       mesa_shader_stage_is_mesh(s->info.stage)) {
       bool progress = false;
       NIR_PASS(progress, s, ir3_nir_lower_subgroup_id_cs, shader);
 
@@ -1597,7 +1600,8 @@ ir3_nir_set_threadsize(struct ir3_shader_variant *v, const nir_shader *s)
    if (v->shader_options.real_wavesize != IR3_SINGLE_OR_DOUBLE)
       return;
 
-   if (mesa_shader_stage_is_compute(v->type)) {
+   if (mesa_shader_stage_is_compute(v->type) ||
+       mesa_shader_stage_is_mesh(v->type)) {
       struct ir3_compiler *compiler = v->compiler;
       const shader_info *info = &s->info;
       unsigned threads_per_wg = info->workgroup_size[0] *
@@ -1958,7 +1962,8 @@ ir3_get_driver_param_info(const nir_shader *shader,
       param_info->offset = IR3_DP_CS(local_group_size_x);
       break;
    case nir_intrinsic_load_subgroup_size:
-      if (mesa_shader_stage_is_compute(shader->info.stage)) {
+      if (mesa_shader_stage_is_compute(shader->info.stage) ||
+          mesa_shader_stage_is_mesh(shader->info.stage)) {
          param_info->offset = IR3_DP_CS(subgroup_size);
       } else if (shader->info.stage == MESA_SHADER_FRAGMENT) {
          param_info->offset = IR3_DP_FS(subgroup_size);
@@ -2147,6 +2152,12 @@ ir3_alloc_driver_params(struct ir3_const_allocations *const_alloc,
                         struct ir3_compiler *compiler,
                         mesa_shader_stage shader_stage)
 {
+   /* AQE overwrites c0..c7 for task and mesh shaders. */
+   if (mesa_shader_stage_is_mesh(shader_stage)) {
+      const_alloc->max_const_offset_vec4 =
+         MAX2(const_alloc->max_const_offset_vec4, 8);
+   }
+
    if (*num_driver_params == 0)
       return;
 
@@ -2158,6 +2169,7 @@ ir3_alloc_driver_params(struct ir3_const_allocations *const_alloc,
    *num_driver_params = align(*num_driver_params, 4);
    unsigned upload_unit = 1;
    if (mesa_shader_stage_is_compute(shader_stage) ||
+       mesa_shader_stage_is_mesh(shader_stage) ||
        (*num_driver_params >= IR3_DP_VS(vtxid_base))) {
       upload_unit = compiler->const_upload_unit;
    }
