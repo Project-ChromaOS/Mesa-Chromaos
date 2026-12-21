@@ -8,7 +8,9 @@
 - **Upstream Base**: Mesa `27.0.0-devel` (commit `2cb8e8d37358242a068e7449ced9058890141538`)
 - **Adreno 830 Vulkan Capabilities**:
   - Vulkan API `1.4.370` (`ChromaVK Adreno (TM) 830`)
-  - `256` device extensions with hardware / NIR / runtime implementations, including:
+  - `261` device extensions with hardware / NIR / runtime implementations, including:
+    - `VK_EXT_mesh_shader` (native Adreno 830 AQE Task/Mesh pipeline, `perprimitiveEXT`, custom/auto `gl_PrimitiveID`, `gl_Layer`/`gl_ViewportIndex`/`gl_CullPrimitiveEXT`, indirect draw, queries, and GPL)
+    - `VK_KHR_ray_tracing_pipeline`, `VK_KHR_ray_tracing_position_fetch`, `VK_KHR_ray_query`, `VK_EXT_pipeline_library_group_handles`
     - `VK_KHR_cooperative_matrix`, `VK_KHR_shader_bfloat16`, `VK_EXT_descriptor_heap`, `VK_EXT_shader_float8`
     - `VK_KHR_device_address_commands`, `VK_KHR_copy_memory_indirect`, `VK_KHR_maintenance10`
     - `VK_EXT_blend_operation_advanced`, `VK_EXT_shader_tile_image` (with A8XX CCU-to-GMEM draw-to-draw coherency)
@@ -35,6 +37,6 @@ For ChromaOS RPM packaging (`chromaos-mesa.spec` and `0001-chromavk-27.0.patch`)
 
 ## License
 
-`Mesa-Chromaos` and Project ChromaOS's ChromaVK contributions (such as `src/freedreno/vulkan/tu_nir_lower_cooperative_matrix.cc` and the combined repository distribution) are licensed under the **GNU General Public License v3.0 (GPLv3)** — see [`LICENSE`](LICENSE).
+`Mesa-Chromaos` and Project ChromaOS's ChromaVK contributions (such as `src/freedreno/vulkan/tu_nir_lower_cooperative_matrix.cc`, `src/freedreno/vulkan/tu_nir_lower_mesh.cc`, `src/freedreno/vulkan/tu_pipeline_rt.cc`, and the combined repository distribution) are licensed under the **GNU General Public License v3.0 (GPLv3)** — see [`LICENSE`](LICENSE).
 
 Upstream Mesa 3D files included in this repository retain their original copyrights and permissive licenses (MIT, BSD-3-Clause, Apache-2.0, SGI-B-2.0, and others; see [`licenses/`](licenses/) and individual file headers).
