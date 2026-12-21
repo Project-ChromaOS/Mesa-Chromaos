@@ -110,7 +110,7 @@ struct ir3_driver_params_fs {
    uint32_t frag_invocation_count;
    uint32_t alpha_to_coverage_enable;
    uint32_t advanced_blend_enables;
-   uint32_t __pad_07;
+   uint32_t bary_flags;
    uint32_t frag_size;
    uint32_t __pad_09;
    uint32_t frag_offset;
@@ -1423,7 +1423,12 @@ ir3_link_shaders(struct ir3_shader_linkage *l,
       if (fs->inputs[j].inloc >= fs->total_in)
          continue;
 
-      k = ir3_find_output(vs, (gl_varying_slot)fs->inputs[j].slot);
+      gl_varying_slot search_slot = (gl_varying_slot)fs->inputs[j].slot;
+      if (search_slot == VARYING_SLOT_CLIP_VERTEX ||
+          search_slot == VARYING_SLOT_EDGE)
+         search_slot = VARYING_SLOT_POS;
+
+      k = ir3_find_output(vs, search_slot);
 
       if (fs->inputs[j].slot == VARYING_SLOT_PRIMITIVE_ID) {
          l->primid_loc = fs->inputs[j].inloc;

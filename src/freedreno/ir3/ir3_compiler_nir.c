@@ -3209,6 +3209,9 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_advanced_blend_enables_ir3:
       dst[0] = create_driver_param(ctx, IR3_DP_FS(advanced_blend_enables));
       break;
+   case nir_intrinsic_load_bary_flags_ir3:
+      dst[0] = create_driver_param(ctx, IR3_DP_FS(bary_flags));
+      break;
    case nir_intrinsic_load_frag_size_ir3:
    case nir_intrinsic_load_frag_offset_ir3:
    case nir_intrinsic_load_gmem_frag_scale_ir3:
@@ -5144,7 +5147,8 @@ setup_input(struct ir3_context *ctx, nir_intrinsic_instr *intr)
 
    if (ctx->so->type == MESA_SHADER_FRAGMENT &&
        (BITFIELD64_BIT(slot) & VARYING_BITS_COLOR) &&
-       intr->intrinsic == nir_intrinsic_load_interpolated_input) {
+       intr->intrinsic == nir_intrinsic_load_interpolated_input &&
+       nir_src_is_intrinsic(intr->src[0])) {
       nir_intrinsic_instr *baryc = nir_def_as_intrinsic(intr->src[0].ssa);
       if (nir_intrinsic_interp_mode(baryc) == INTERP_MODE_NONE)
          so->inputs[n].rasterflat = true;

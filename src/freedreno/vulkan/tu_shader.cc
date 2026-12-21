@@ -1439,16 +1439,28 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
    }
    case nir_intrinsic_load_frag_invocation_count:
    case nir_intrinsic_load_alpha_to_coverage_enable_ir3:
-   case nir_intrinsic_load_advanced_blend_enables_ir3: {
+   case nir_intrinsic_load_advanced_blend_enables_ir3:
+   case nir_intrinsic_load_bary_flags_ir3: {
       if (!dev->compiler->info->props.load_shader_consts_via_preamble)
          return false;
 
-      unsigned offset =
-         instr->intrinsic == nir_intrinsic_load_frag_invocation_count ?
-         IR3_DP_FS(frag_invocation_count) :
-         (instr->intrinsic == nir_intrinsic_load_alpha_to_coverage_enable_ir3 ?
-          IR3_DP_FS(alpha_to_coverage_enable) :
-          IR3_DP_FS(advanced_blend_enables));
+      unsigned offset;
+      switch (instr->intrinsic) {
+      case nir_intrinsic_load_frag_invocation_count:
+         offset = IR3_DP_FS(frag_invocation_count);
+         break;
+      case nir_intrinsic_load_alpha_to_coverage_enable_ir3:
+         offset = IR3_DP_FS(alpha_to_coverage_enable);
+         break;
+      case nir_intrinsic_load_advanced_blend_enables_ir3:
+         offset = IR3_DP_FS(advanced_blend_enables);
+         break;
+      case nir_intrinsic_load_bary_flags_ir3:
+         offset = IR3_DP_FS(bary_flags);
+         break;
+      default:
+         UNREACHABLE("bad fs param intrinsic");
+      }
       nir_def *result =
          ir3_load_driver_ubo(b, 1, &shader->const_state.fdm_ubo,
                              offset - IR3_DP_FS_DYNAMIC);
@@ -4472,6 +4484,8 @@ tu_lower_nir(struct tu_device *dev,
    if (nir->info.stage != MESA_SHADER_MESH)
       ir3_nir_lower_io(nir);
 
+   NIR_PASS(_, nir, tu_nir_fixup_fs_per_vertex_inputs);
+
    if (key->emulate_alpha_to_coverage)
       lower_alpha_to_coverage(nir);
 }
@@ -5256,6 +5270,20 @@ tu_compile_shaders(struct tu_device *device,
    }
 
    tu_link_shaders(device, nir, MESA_SHADER_MESH_STAGES);
+
+   if (nir[MESA_SHADER_FRAGMENT]) {
+      nir_shader *last_geom = NULL;
+      if (nir[MESA_SHADER_MESH])
+         last_geom = nir[MESA_SHADER_MESH];
+      else if (nir[MESA_SHADER_GEOMETRY])
+         last_geom = nir[MESA_SHADER_GEOMETRY];
+      else if (nir[MESA_SHADER_TESS_EVAL])
+         last_geom = nir[MESA_SHADER_TESS_EVAL];
+      else if (nir[MESA_SHADER_VERTEX])
+         last_geom = nir[MESA_SHADER_VERTEX];
+
+      tu_nir_lower_barycentric(last_geom, nir[MESA_SHADER_FRAGMENT]);
+   }
 
    if (nir_out) {
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;

@@ -2029,6 +2029,9 @@ ir3_get_driver_param_info(const nir_shader *shader,
    case nir_intrinsic_load_advanced_blend_enables_ir3:
       param_info->offset = IR3_DP_FS(advanced_blend_enables);
       break;
+   case nir_intrinsic_load_bary_flags_ir3:
+      param_info->offset = IR3_DP_FS(bary_flags);
+      break;
    case nir_intrinsic_load_view_index:
       /* Report the driver-param offset for the software-multiview path
        * (devices without HW multiview), where the view index is supplied as

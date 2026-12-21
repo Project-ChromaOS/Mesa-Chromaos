@@ -9127,6 +9127,89 @@ fdm_apply_fs_params(struct tu_cmd_buffer *cmd,
    }
 }
 
+static uint32_t
+tu_calc_bary_flags(const struct tu_cmd_buffer *cmd)
+{
+   uint32_t mode = TU_BARY_MODE_TRI;
+   bool allow_strip_primid_swap = false;
+
+   VkPolygonMode poly_mode = cmd->vk.dynamic_graphics_state.rs.polygon_mode;
+
+   if (cmd->state.pipeline_has_mesh && cmd->state.shaders[MESA_SHADER_MESH]) {
+      uint32_t prim = cmd->state.shaders[MESA_SHADER_MESH]->mesh.prim_type;
+      if (prim == MESA_PRIM_POINTS) {
+         mode = TU_BARY_MODE_POINT;
+      } else if (prim == MESA_PRIM_LINES) {
+         mode = TU_BARY_MODE_LINE;
+      } else if (poly_mode == VK_POLYGON_MODE_POINT) {
+         mode = TU_BARY_MODE_POINT;
+      } else if (poly_mode == VK_POLYGON_MODE_LINE) {
+         mode = TU_BARY_MODE_LINE;
+      }
+   } else if (cmd->state.shaders[MESA_SHADER_GEOMETRY] &&
+              cmd->state.shaders[MESA_SHADER_GEOMETRY]->variant) {
+      uint32_t prim =
+         cmd->state.shaders[MESA_SHADER_GEOMETRY]->variant->gs.output_primitive;
+      if (prim == MESA_PRIM_POINTS) {
+         mode = TU_BARY_MODE_POINT;
+      } else if (prim == MESA_PRIM_LINES || prim == MESA_PRIM_LINE_STRIP ||
+                 prim == MESA_PRIM_LINE_LOOP) {
+         mode = TU_BARY_MODE_LINE;
+      } else if (poly_mode == VK_POLYGON_MODE_POINT) {
+         mode = TU_BARY_MODE_POINT;
+      } else if (poly_mode == VK_POLYGON_MODE_LINE) {
+         mode = TU_BARY_MODE_LINE;
+      }
+   } else if (cmd->state.shaders[MESA_SHADER_TESS_EVAL] &&
+              cmd->state.shaders[MESA_SHADER_TESS_EVAL]->variant) {
+      const struct tu_shader *tes = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
+      if (tes->tes.tess_output_lower_left == TESS_POINTS) {
+         mode = TU_BARY_MODE_POINT;
+      } else if (tes->tes.tess_output_lower_left == TESS_LINES) {
+         mode = TU_BARY_MODE_LINE;
+      } else if (poly_mode == VK_POLYGON_MODE_POINT) {
+         mode = TU_BARY_MODE_POINT;
+      } else if (poly_mode == VK_POLYGON_MODE_LINE) {
+         mode = TU_BARY_MODE_LINE;
+      }
+   } else {
+      VkPrimitiveTopology top = static_cast<VkPrimitiveTopology>(
+         cmd->vk.dynamic_graphics_state.ia.primitive_topology);
+      switch (top) {
+      case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+         mode = TU_BARY_MODE_POINT;
+         break;
+      case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+      case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+      case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+      case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
+         mode = TU_BARY_MODE_LINE;
+         break;
+      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY:
+         allow_strip_primid_swap = true;
+         FALLTHROUGH;
+      default:
+         if (poly_mode == VK_POLYGON_MODE_POINT)
+            mode = TU_BARY_MODE_POINT;
+         else if (poly_mode == VK_POLYGON_MODE_LINE)
+            mode = TU_BARY_MODE_LINE;
+         break;
+      }
+   }
+
+   bool provoking_last =
+      cmd->vk.dynamic_graphics_state.rs.provoking_vertex ==
+      VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+
+   uint32_t flags = mode;
+   if (provoking_last)
+      flags |= TU_BARY_FLAG_PROVOKING_LAST;
+   else if (allow_strip_primid_swap && mode == TU_BARY_MODE_TRI)
+      flags |= TU_BARY_FLAG_SWAP_ODD_PRIMID;
+   return flags;
+}
+
 static void
 tu_emit_fdm_params(struct tu_cmd_buffer *cmd,
                    struct tu_cs *cs, struct tu_shader *fs,
@@ -9134,6 +9217,7 @@ tu_emit_fdm_params(struct tu_cmd_buffer *cmd,
 {
    STATIC_ASSERT(IR3_DP_FS(frag_invocation_count) == IR3_DP_FS_DYNAMIC);
    STATIC_ASSERT(IR3_DP_FS(advanced_blend_enables) == IR3_DP_FS_DYNAMIC + 2);
+   STATIC_ASSERT(IR3_DP_FS(bary_flags) == IR3_DP_FS_DYNAMIC + 3);
    uint32_t adv_blend_enables = 0;
    for (uint32_t i = 0;
         i < MIN2(cmd->vk.dynamic_graphics_state.cb.attachment_count, MAX_RTS);
@@ -9148,7 +9232,7 @@ tu_emit_fdm_params(struct tu_cmd_buffer *cmd,
               cmd->vk.dynamic_graphics_state.ms.rasterization_samples : 1);
    tu_cs_emit(cs, cmd->vk.dynamic_graphics_state.ms.alpha_to_coverage_enable);
    tu_cs_emit(cs, adv_blend_enables);
-   tu_cs_emit(cs, 0);
+   tu_cs_emit(cs, tu_calc_bary_flags(cmd));
 
    STATIC_ASSERT(IR3_DP_FS(frag_size) == IR3_DP_FS_DYNAMIC + 4);
    STATIC_ASSERT(IR3_DP_FS(frag_offset) == IR3_DP_FS_DYNAMIC + 6);
@@ -9628,7 +9712,14 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
                    MESA_VK_DYNAMIC_DR_MODE) ||
        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
                    MESA_VK_DYNAMIC_DR_RECTANGLES) ||
-       (cmd->state.dirty & (TU_CMD_DIRTY_PROGRAM | TU_CMD_DIRTY_FDM))) {
+       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+                   MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) ||
+       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+                   MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX) ||
+       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+                   MESA_VK_DYNAMIC_RS_POLYGON_MODE) ||
+       (cmd->state.dirty & (TU_CMD_DIRTY_PROGRAM | TU_CMD_DIRTY_FDM |
+                            TU_CMD_DIRTY_TES | TU_CMD_DIRTY_DRAW_STATE))) {
       tu_emit_fs_params(cmd);
       dirty_fs_params = true;
    }

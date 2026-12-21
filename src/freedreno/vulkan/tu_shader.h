@@ -356,6 +356,19 @@ tu6_emit_cs_config(struct tu_cs *cs,
 bool
 tu_nir_lower_demote_samples(nir_shader *nir);
 
+#define TU_BARY_MODE_MASK             0x3u
+#define TU_BARY_MODE_TRI              0u
+#define TU_BARY_MODE_LINE             1u
+#define TU_BARY_MODE_POINT            2u
+#define TU_BARY_FLAG_PROVOKING_LAST   BITFIELD_BIT(2)
+#define TU_BARY_FLAG_SWAP_ODD_PRIMID  BITFIELD_BIT(3)
+
+bool
+tu_nir_fixup_fs_per_vertex_inputs(nir_shader *nir);
+
+bool
+tu_nir_lower_barycentric(nir_shader *last_geom, nir_shader *fs);
+
 nir_shader *
 tu_spirv_to_nir(struct tu_device *dev,
                 void *mem_ctx,
