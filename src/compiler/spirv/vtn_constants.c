@@ -17,7 +17,6 @@ vtn_null_constant(struct vtn_builder *b, struct vtn_type *type)
 
    switch (type->base_type) {
    case vtn_base_type_scalar:
-   case vtn_base_type_vector:
    case vtn_base_type_cooperative_matrix:
       c->is_null_constant = true;
       /* Nothing to do here.  It's already initialized to zero */
@@ -46,6 +45,13 @@ vtn_null_constant(struct vtn_builder *b, struct vtn_type *type)
       /* For those we have to return something but it doesn't matter what. */
       break;
 
+   case vtn_base_type_vector:
+      if (!glsl_type_is_array(type->type)) {
+         c->is_null_constant = true;
+         /* Nothing to do here.  It's already initialized to zero */
+         break;
+      }
+      FALLTHROUGH;
    case vtn_base_type_matrix:
    case vtn_base_type_array:
       vtn_assert(type->length > 0);
@@ -287,8 +293,13 @@ vtn_handle_spec_constant_op(struct vtn_builder *b, struct vtn_value *val,
 
             switch (type->base_type) {
             case vtn_base_type_vector:
-               elem = w[i];
-               type = type->array_element;
+               if (glsl_type_is_array(type->type)) {
+                  c = &(*c)->elements[w[i]];
+                  type = type->array_element;
+               } else {
+                  elem = w[i];
+                  type = type->array_element;
+               }
                break;
 
             case vtn_base_type_matrix:
@@ -334,12 +345,28 @@ vtn_handle_spec_constant_op(struct vtn_builder *b, struct vtn_value *val,
 
    case SpvOpSelect: {
       struct vtn_value *cond = vtn_value(b, w[4], vtn_value_type_constant);
-      vtn_fail_if(!glsl_type_is_boolean(cond->type->type),
+      vtn_fail_if(!glsl_type_is_boolean(glsl_without_array(cond->type->type)),
                   "Condition of OpSelect must be a Boolean");
 
       if (glsl_type_is_scalar(cond->type->type)) {
          const uint32_t obj = cond->constant->values[0].b ? w[5] : w[6];
          val->constant = vtn_value(b, obj, vtn_value_type_constant)->constant;
+      } else if (glsl_type_is_array(cond->type->type)) {
+         vtn_fail_if(glsl_get_length(cond->type->type) != val->type->length,
+                     "Vector Condition of OpSelect must have the same "
+                     "number of components as the Result Type");
+         nir_constant *c1 = vtn_value(b, w[5], vtn_value_type_constant)->constant;
+         nir_constant *c2 = vtn_value(b, w[6], vtn_value_type_constant)->constant;
+         unsigned elems = val->type->length;
+         val->constant->num_elements = elems;
+         val->constant->elements = ralloc_array(val->constant, nir_constant *, elems);
+         val->constant->is_null_constant = true;
+         for (unsigned i = 0; i < elems; i++) {
+            nir_constant *sel = cond->constant->elements[i]->values[0].b ?
+               c1->elements[i] : c2->elements[i];
+            val->constant->elements[i] = nir_constant_clone(sel, val->constant);
+            val->constant->is_null_constant &= val->constant->elements[i]->is_null_constant;
+         }
       } else {
          vtn_fail_if(glsl_get_vector_elements(cond->type->type) !=
                      glsl_get_vector_elements(val->type->type),
@@ -635,9 +662,15 @@ vtn_handle_constants(struct vtn_builder *b, SpvOp opcode,
 
       switch (val->type->base_type) {
       case vtn_base_type_vector: {
-         assert(glsl_type_is_vector(val->type->type));
-         for (unsigned i = 0; i < elem_count; i++)
-            val->constant->values[i] = elems[i]->values[0];
+         if (glsl_type_is_array(val->type->type)) {
+            ralloc_steal(val->constant, elems);
+            val->constant->num_elements = elem_count;
+            val->constant->elements = elems;
+         } else {
+            assert(glsl_type_is_vector_or_scalar(val->type->type));
+            for (unsigned i = 0; i < elem_count; i++)
+               val->constant->values[i] = elems[i]->values[0];
+         }
          break;
       }
 

@@ -808,6 +808,33 @@ build_scan_full(nir_builder *b, nir_intrinsic_op op, nir_op red_op,
    }
 }
 
+static nir_def *
+build_scan_shuffle(nir_builder *b, nir_def *data, nir_def *idx,
+                   const nir_lower_subgroups_options *options)
+{
+   if (options->lower_to_scalar && data->num_components > 1) {
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < data->num_components; i++)
+         comps[i] = build_scan_shuffle(b, nir_channel(b, data, i), idx, options);
+      return nir_vec(b, comps, data->num_components);
+   }
+
+   if (data->bit_size == 64 && options->lower_shuffle_to_32bit &&
+       !options->lower_shuffle) {
+      nir_def *lo = nir_shuffle(b, nir_unpack_64_2x32_split_x(b, data), idx);
+      nir_def *hi = nir_shuffle(b, nir_unpack_64_2x32_split_y(b, data), idx);
+      return nir_pack_64_2x32_split(b, lo, hi);
+   }
+
+   if (data->bit_size == 8 && !options->lower_shuffle) {
+      nir_def *ext = nir_u2u16(b, data);
+      nir_def *shuf = nir_shuffle(b, ext, idx);
+      return nir_u2u8(b, shuf);
+   }
+
+   return nir_shuffle(b, data, idx);
+}
+
 /* Fully generic implementation of scan/reduce that takes a mask */
 static nir_def *
 build_scan_reduce(nir_builder *b, nir_intrinsic_op op, nir_op red_op,
@@ -840,7 +867,7 @@ build_scan_reduce(nir_builder *b, nir_intrinsic_op op, nir_op red_op,
       nir_def *buddy = nir_ballot_find_msb(b, remaining);
 
       /* Accumulate with our buddy channel, if any */
-      nir_def *buddy_data = nir_shuffle(b, data, buddy);
+      nir_def *buddy_data = build_scan_shuffle(b, data, buddy, options);
       nir_def *accum = nir_build_alu2(b, red_op, data, buddy_data);
       data = nir_bcsel(b, has_buddy, accum, data);
 
@@ -848,7 +875,7 @@ build_scan_reduce(nir_builder *b, nir_intrinsic_op op, nir_op red_op,
        * the previous step.  The only things remaining are whatever channels
        * were remaining for our buddy.
        */
-      nir_def *buddy_remaining = nir_shuffle(b, remaining, buddy);
+      nir_def *buddy_remaining = build_scan_shuffle(b, remaining, buddy, options);
       remaining = nir_bcsel(b, has_buddy, buddy_remaining, nir_imm_int(b, 0));
 
       if (unknown_size) {
@@ -870,7 +897,7 @@ build_scan_reduce(nir_builder *b, nir_intrinsic_op op, nir_op red_op,
       nir_def *has_buddy = nir_bany_inequal(b, lower, nir_imm_int(b, 0));
       nir_def *buddy = nir_ballot_find_msb(b, lower);
 
-      nir_def *buddy_data = nir_shuffle(b, data, buddy);
+      nir_def *buddy_data = build_scan_shuffle(b, data, buddy, options);
       nir_def *identity = build_identity(b, data->bit_size, red_op);
       return nir_bcsel(b, has_buddy, buddy_data, identity);
    }
@@ -881,7 +908,7 @@ build_scan_reduce(nir_builder *b, nir_intrinsic_op op, nir_op red_op,
    case nir_intrinsic_reduce: {
       /* For reductions, we need to take the top value of the scan */
       nir_def *idx = nir_ballot_find_msb(b, mask);
-      return nir_shuffle(b, data, idx);
+      return build_scan_shuffle(b, data, idx, options);
    }
 
    default:
@@ -1105,6 +1132,139 @@ lower_read_invocation_to_cond(nir_builder *b, nir_intrinsic_instr *intrin)
                                        intrin->src[0].ssa,
                                        nir_ieq(b, intrin->src[1].ssa,
                                                nir_load_subgroup_invocation(b)));
+}
+
+static nir_def *
+lower_partition(nir_builder *b, nir_intrinsic_instr *intrin,
+                const nir_lower_subgroups_options *options)
+{
+   nir_def *val = intrin->src[0].ssa;
+   bool is_float =
+      nir_alu_type_get_base_type(nir_intrinsic_src_type(intrin)) == nir_type_float;
+
+   nir_def *chunks[NIR_MAX_VEC_COMPONENTS * 2];
+   unsigned num_chunks = 0;
+   nir_def *any_nan = nir_imm_false(b);
+
+   for (unsigned c = 0; c < val->num_components; c++) {
+      nir_def *elem = nir_channel(b, val, c);
+      if (is_float) {
+         any_nan = nir_ior(b, any_nan, nir_fneu(b, elem, elem));
+         /* Canonicalize -0.0 to +0.0 without altering NaN payloads or denorms. */
+         uint64_t neg_zero = 1ull << (elem->bit_size - 1);
+         elem = nir_bcsel(b, nir_ieq_imm(b, elem, neg_zero),
+                          nir_imm_intN_t(b, 0, elem->bit_size), elem);
+      }
+
+      if (elem->bit_size == 1) {
+         chunks[num_chunks++] = nir_b2i32(b, elem);
+      } else if (elem->bit_size < 32) {
+         chunks[num_chunks++] = nir_u2u32(b, elem);
+      } else if (elem->bit_size == 32) {
+         chunks[num_chunks++] = elem;
+      } else {
+         assert(elem->bit_size == 64);
+         chunks[num_chunks++] = nir_unpack_64_2x32_split_x(b, elem);
+         chunks[num_chunks++] = nir_unpack_64_2x32_split_y(b, elem);
+      }
+   }
+
+   const struct glsl_type *ballot_var_type = glsl_vector_type(
+      options->ballot_bit_size == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT,
+      options->ballot_components);
+   nir_variable *res_var =
+      nir_local_variable_create(b->impl, ballot_var_type, "partition_res");
+   nir_variable *done_var =
+      nir_local_variable_create(b->impl, glsl_bool_type(), "partition_done");
+   nir_def *zero_ballot =
+      nir_imm_zero(b, options->ballot_components, options->ballot_bit_size);
+   nir_store_var(b, res_var, zero_ballot,
+                 nir_component_mask(options->ballot_components));
+   nir_store_var(b, done_var, nir_imm_false(b), 1);
+
+   /* Keep all initially active lanes in lockstep so ballots cover all
+    * unmatched invocations and guarantee termination even when NaNs exist.
+    */
+   nir_loop *loop = nir_push_loop(b);
+   {
+      nir_def *done = nir_load_var(b, done_var);
+      nir_def *todo = nir_inot(b, done);
+      nir_def *todo_mask = nir_ballot(b, options->ballot_components,
+                                      options->ballot_bit_size, todo);
+      nir_def *any_todo = nir_bany_inequal(
+         b, todo_mask, nir_imm_intN_t(b, 0, options->ballot_bit_size));
+      nir_break_if(b, nir_inot(b, any_todo));
+
+      nir_def *leader = nir_ballot_find_lsb(b, todo_mask);
+      nir_def *eq = nir_imm_true(b);
+      for (unsigned i = 0; i < num_chunks; i++) {
+         nir_def *leader_chunk = nir_read_invocation(b, chunks[i], leader);
+         eq = nir_iand(b, eq, nir_ieq(b, chunks[i], leader_chunk));
+      }
+      if (is_float) {
+         nir_def *is_leader =
+            nir_ieq(b, nir_load_subgroup_invocation(b), leader);
+         eq = nir_bcsel(b, any_nan, is_leader, eq);
+      }
+
+      nir_def *in_part = nir_iand(b, eq, todo);
+      nir_def *part_ballot = nir_ballot(b, options->ballot_components,
+                                        options->ballot_bit_size, in_part);
+      nir_store_var(b, res_var,
+                    nir_bcsel(b, in_part, part_ballot, nir_load_var(b, res_var)),
+                    nir_component_mask(options->ballot_components));
+      nir_store_var(b, done_var, nir_ior(b, done, in_part), 1);
+   }
+   nir_pop_loop(b, loop);
+
+   return uint_to_ballot_type(b, nir_load_var(b, res_var),
+                              intrin->def.num_components,
+                              intrin->def.bit_size);
+}
+
+static nir_def *
+lower_partitioned_scan_reduce(nir_builder *b, nir_intrinsic_instr *intrin,
+                              const nir_lower_subgroups_options *options)
+{
+   nir_intrinsic_op op;
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_partitioned_reduce:
+      op = nir_intrinsic_reduce;
+      break;
+   case nir_intrinsic_partitioned_inclusive_scan:
+      op = nir_intrinsic_inclusive_scan;
+      break;
+   case nir_intrinsic_partitioned_exclusive_scan:
+      op = nir_intrinsic_exclusive_scan;
+      break;
+   default:
+      UNREACHABLE("Unsupported partitioned subgroup intrinsic");
+   }
+
+   nir_op red_op = nir_intrinsic_reduction_op(intrin);
+   unsigned max_bits = get_max_subgroup_size(options);
+   nir_def *ballot = ballot_type_to_uint(b, intrin->src[1].ssa, options);
+   nir_def *active_mask = nir_ballot(b, options->ballot_components,
+                                     options->ballot_bit_size,
+                                     nir_imm_true(b));
+   nir_def *mask = nir_iand(b, ballot, active_mask);
+
+   nir_def *val = intrin->src[0].ssa;
+   nir_def *results[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < val->num_components; c++) {
+      nir_def *elem = nir_channel(b, val, c);
+      if (elem->bit_size == 1) {
+         nir_def *v32 =
+            nir_bcsel(b, elem, nir_imm_int(b, ~0u), nir_imm_int(b, 0));
+         nir_def *res32 =
+            build_scan_reduce(b, op, red_op, v32, mask, max_bits, options);
+         results[c] = nir_ine_imm(b, res32, 0);
+      } else {
+         results[c] =
+            build_scan_reduce(b, op, red_op, elem, mask, max_bits, options);
+      }
+   }
+   return nir_vec(b, results, val->num_components);
 }
 
 static bool
@@ -1445,6 +1605,18 @@ lower_subgroups_instr(nir_builder *b, nir_instr *instr, void *_options)
          return lower_boolean_reduce(b, intrin, options);
       if (options->lower_reduce)
          return lower_scan_reduce(b, intrin, options);
+      break;
+
+   case nir_intrinsic_subgroup_partition:
+      if (options->lower_partitioned)
+         return lower_partition(b, intrin, options);
+      break;
+
+   case nir_intrinsic_partitioned_reduce:
+   case nir_intrinsic_partitioned_inclusive_scan:
+   case nir_intrinsic_partitioned_exclusive_scan:
+      if (options->lower_partitioned)
+         return lower_partitioned_scan_reduce(b, intrin, options);
       break;
 
    case nir_intrinsic_rotate:

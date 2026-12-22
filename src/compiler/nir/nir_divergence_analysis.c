@@ -1117,6 +1117,10 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_atomic_counter_comp_swap_deref:
    case nir_intrinsic_exclusive_scan:
    case nir_intrinsic_exclusive_scan_clusters_ir3:
+   case nir_intrinsic_subgroup_partition:
+   case nir_intrinsic_partitioned_reduce:
+   case nir_intrinsic_partitioned_inclusive_scan:
+   case nir_intrinsic_partitioned_exclusive_scan:
    case nir_intrinsic_ballot_bit_count_exclusive:
    case nir_intrinsic_ballot_bit_count_inclusive:
    case nir_intrinsic_write_invocation_amd:

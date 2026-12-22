@@ -465,6 +465,7 @@ vtn_handle_subgroup(struct vtn_builder *b, SpvOp opcode,
 
       nir_intrinsic_op op;
       unsigned cluster_size = 0;
+      uint32_t ballot_id = 0;
       switch ((SpvGroupOperation)w[4]) {
       case SpvGroupOperationReduce:
          op = nir_intrinsic_reduce;
@@ -480,13 +481,54 @@ vtn_handle_subgroup(struct vtn_builder *b, SpvOp opcode,
          assert(count == 7);
          cluster_size = vtn_constant_uint(b, w[6]);
          break;
+      case SpvGroupOperationPartitionedReduceEXT:
+         op = nir_intrinsic_partitioned_reduce;
+         assert(count == 7);
+         ballot_id = w[6];
+         break;
+      case SpvGroupOperationPartitionedInclusiveScanEXT:
+         op = nir_intrinsic_partitioned_inclusive_scan;
+         assert(count == 7);
+         ballot_id = w[6];
+         break;
+      case SpvGroupOperationPartitionedExclusiveScanEXT:
+         op = nir_intrinsic_partitioned_exclusive_scan;
+         assert(count == 7);
+         ballot_id = w[6];
+         break;
       default:
          UNREACHABLE("Invalid group operation");
       }
 
-      vtn_push_ssa_value(b, w[2],
-         vtn_build_subgroup_instr(b, op, vtn_ssa_value(b, w[5]), NULL, NULL,
-                                  reduction_op, cluster_size));
+      if (ballot_id) {
+         struct vtn_ssa_value *val = vtn_ssa_value(b, w[5]);
+         struct vtn_ssa_value *dst = vtn_create_ssa_value(b, val->type);
+         vtn_assert(glsl_type_is_vector_or_scalar(dst->type));
+         nir_intrinsic_instr *intrin =
+            nir_intrinsic_instr_create(b->nb.shader, op);
+         nir_def_init_for_type(&intrin->instr, &intrin->def, dst->type);
+         intrin->num_components = intrin->def.num_components;
+         intrin->src[0] = nir_src_for_ssa(val->def);
+         intrin->src[1] = nir_src_for_ssa(vtn_get_nir_ssa(b, ballot_id));
+         nir_intrinsic_set_reduction_op(intrin, reduction_op);
+         nir_builder_instr_insert(&b->nb, &intrin->instr);
+         dst->def = &intrin->def;
+         vtn_push_ssa_value(b, w[2], dst);
+      } else {
+         vtn_push_ssa_value(b, w[2],
+            vtn_build_subgroup_instr(b, op, vtn_ssa_value(b, w[5]), NULL, NULL,
+                                     reduction_op, cluster_size));
+      }
+      break;
+   }
+
+   case SpvOpGroupNonUniformPartitionEXT: {
+      struct vtn_ssa_value *val = vtn_ssa_value(b, w[3]);
+      vtn_assert(glsl_type_is_vector_or_scalar(val->type));
+      nir_alu_type src_type = nir_get_nir_type_for_glsl_type(val->type);
+      nir_def *dest = nir_subgroup_partition(&b->nb, val->def,
+                                             .src_type = src_type);
+      vtn_push_nir_ssa(b, w[2], dest);
       break;
    }
 

@@ -8,7 +8,8 @@
 - **Upstream Base**: Mesa `27.0.0-devel` (commit `2cb8e8d37358242a068e7449ced9058890141538`)
 - **Adreno 830 Vulkan Capabilities**:
   - Vulkan API `1.4.370` (`ChromaVK Adreno (TM) 830`)
-  - `266` device extensions with hardware / NIR / runtime implementations, including:
+  - `270` device extensions with hardware / NIR / runtime implementations, including:
+    - `VK_EXT_shader_long_vector` (`SPV_EXT_long_vector`, `maxVectorComponents = 1024`), `VK_EXT_shader_subgroup_partitioned`, `VK_NV_shader_subgroup_partitioned` (`VK_SUBGROUP_FEATURE_PARTITIONED_BIT_EXT`), `VK_NV_raw_access_chains` (`SPV_NV_raw_access_chains`)
     - `VK_EXT_device_generated_commands` (compute dispatch, graphics draw/drawCount/VB/IB/PC/IES, conditional rendering, and native A830 Mesh/Task DGC)
     - `VK_EXT_mesh_shader` (native Adreno 830 AQE Task/Mesh pipeline, `perprimitiveEXT`, custom/auto `gl_PrimitiveID`, `gl_Layer`/`gl_ViewportIndex`/`gl_CullPrimitiveEXT`, derivatives, FSR, multiview, indirect draw, queries, and GPL)
     - `VK_KHR_fragment_shader_barycentric`, `VK_KHR_opacity_micromap`, `VK_EXT_ray_tracing_invocation_reorder`, `VK_NV_ray_tracing_invocation_reorder`

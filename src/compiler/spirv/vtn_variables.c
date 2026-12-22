@@ -497,16 +497,20 @@ vtn_pointer_dereference(struct vtn_builder *b,
          nir_def *arr_index =
             vtn_access_link_as_ssa(b, deref_chain->link[idx], 1,
                                    tail->def.bit_size);
-         if (type->base_type == vtn_base_type_cooperative_matrix) {
+         if (type->base_type == vtn_base_type_vector && type->length == 1) {
+            type = type->array_element;
+         } else if (type->base_type == vtn_base_type_cooperative_matrix) {
             const struct glsl_type *element_type = glsl_get_cmat_element(type->type);
             tail = nir_build_deref_cast(&b->nb, &tail->def, tail->modes,
                                         glsl_array_type(element_type, 0, 0), 0);
             type = type->component_type;
+            tail = nir_build_deref_array(&b->nb, tail, arr_index);
+            tail->arr.in_bounds = in_bounds;
          } else {
             type = type->array_element;
+            tail = nir_build_deref_array(&b->nb, tail, arr_index);
+            tail->arr.in_bounds = in_bounds;
          }
-         tail = nir_build_deref_array(&b->nb, tail, arr_index);
-         tail->arr.in_bounds = in_bounds;
       }
 
       access |= type->access;
@@ -520,6 +524,25 @@ vtn_pointer_dereference(struct vtn_builder *b,
    ptr->access = access;
 
    return ptr;
+}
+
+static nir_def *
+vtn_raw_access_int_as_bits(struct vtn_builder *b, uint32_t value_id, unsigned bits)
+{
+   struct vtn_type *val_type = vtn_get_value_type(b, value_id);
+   nir_def *def = vtn_get_nir_ssa(b, value_id);
+   if (def->bit_size == bits)
+      return def;
+
+   switch (glsl_get_base_type(val_type->type)) {
+   case GLSL_TYPE_INT8:
+   case GLSL_TYPE_INT16:
+   case GLSL_TYPE_INT:
+   case GLSL_TYPE_INT64:
+      return nir_i2iN(&b->nb, def, bits);
+   default:
+      return nir_u2uN(&b->nb, def, bits);
+   }
 }
 
 nir_deref_instr *
@@ -2985,6 +3008,91 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
       struct vtn_pointer *ptr = vtn_pointer_dereference(b, base, chain);
       ptr->type = ptr_type;
       ptr->access |= access;
+      vtn_push_pointer(b, w[2], ptr);
+      break;
+   }
+
+   case SpvOpRawAccessChainNV: {
+      struct vtn_type *ptr_type = vtn_get_type(b, w[1]);
+      vtn_assert(ptr_type->base_type == vtn_base_type_pointer);
+
+      struct vtn_pointer *base = vtn_pointer(b, w[3]);
+      nir_deref_instr *base_deref = vtn_pointer_to_deref(b, base);
+      unsigned ptr_bits = base_deref->def.bit_size;
+
+      uint32_t raw_operands = count > 7 ? w[7] : 0;
+      nir_def *stride = vtn_raw_access_int_as_bits(b, w[4], 64);
+      nir_def *index = vtn_raw_access_int_as_bits(b, w[5], 64);
+      nir_def *offset = vtn_raw_access_int_as_bits(b, w[6], 64);
+
+      /* Preserve guaranteed power-of-two byte alignment from constant stride
+       * and offset so aligned raw access chains avoid falling back to 8-bit
+       * typed SSBO emulation. Keep unit_bytes <= 16 so the 0xfffffff0 overflow
+       * clamp stays an exact multiple of unit_bytes.
+       */
+      unsigned unit_bytes = 1;
+      if (nir_def_is_const(stride) && nir_def_is_const(offset)) {
+         uint64_t s_val = nir_src_as_uint(nir_src_for_ssa(stride));
+         uint64_t o_val = nir_src_as_uint(nir_src_for_ssa(offset));
+         unsigned s_low = (unsigned)(s_val & 0xf);
+         unsigned o_low = (unsigned)(o_val & 0xf);
+         unsigned s_align = s_low ? (1u << (ffs(s_low) - 1)) : 16u;
+         unsigned o_align = o_low ? (1u << (ffs(o_low) - 1)) : 16u;
+         unit_bytes = MIN2(s_align, o_align);
+      }
+
+      unsigned shift = ffs(unit_bytes) - 1;
+      const struct glsl_type *unit_type =
+         unit_bytes >= 4 ? glsl_vector_type(GLSL_TYPE_UINT, unit_bytes / 4) :
+         unit_bytes == 2 ? glsl_uint16_t_type() :
+                           glsl_uint8_t_type();
+
+      nir_def *unit_offset_total;
+      if (raw_operands && ptr_bits == 32) {
+         nir_def *unit_stride = nir_ushr_imm(&b->nb, stride, shift);
+         nir_def *unit_offset = nir_ushr_imm(&b->nb, offset, shift);
+         nir_def *total_units =
+            nir_iadd(&b->nb, nir_imul(&b->nb, index, unit_stride), unit_offset);
+         uint64_t clamp_units = 0xfffffff0ull >> shift;
+         nir_def *oob = nir_ugt_imm(&b->nb, total_units, clamp_units);
+         unit_offset_total = nir_bcsel(&b->nb, oob,
+                                       nir_imm_int(&b->nb, (uint32_t)clamp_units),
+                                       nir_u2u32(&b->nb, total_units));
+      } else {
+         nir_def *unit_stride = nir_ushr_imm(&b->nb, stride, shift);
+         nir_def *unit_offset = nir_ushr_imm(&b->nb, offset, shift);
+         nir_def *idx_sized = ptr_bits == 32 ? nir_u2u32(&b->nb, index) : index;
+         nir_def *str_sized = ptr_bits == 32 ? nir_u2u32(&b->nb, unit_stride) : unit_stride;
+         nir_def *off_sized = ptr_bits == 32 ? nir_u2u32(&b->nb, unit_offset) : unit_offset;
+         unit_offset_total =
+            nir_iadd(&b->nb, nir_imul(&b->nb, idx_sized, str_sized), off_sized);
+      }
+
+      enum gl_access_qualifier access = base->access & ACCESS_NON_UNIFORM;
+      if (base->mode == vtn_variable_mode_ssbo &&
+          b->options->workarounds.force_ssbo_non_uniform)
+         access |= ACCESS_NON_UNIFORM;
+
+      nir_deref_instr *unit_deref =
+         nir_build_deref_cast(&b->nb, &base_deref->def, base_deref->modes,
+                              unit_type, unit_bytes);
+      nir_deref_instr *byte_deref =
+         nir_build_deref_ptr_as_array(&b->nb, unit_deref, unit_offset_total);
+      byte_deref->arr.in_bounds = false;
+
+      const struct glsl_type *pointed_type =
+         ptr_type->pointed ? vtn_type_get_nir_type(b, ptr_type->pointed, base->mode)
+                           : NULL;
+      nir_deref_instr *res_deref =
+         nir_build_deref_cast(&b->nb, &byte_deref->def, base_deref->modes,
+                              pointed_type, ptr_type->stride);
+
+      struct vtn_pointer *ptr = vtn_zalloc(b, struct vtn_pointer);
+      ptr->type = ptr_type;
+      ptr->mode = base->mode;
+      ptr->var = base->var;
+      ptr->deref = res_deref;
+      ptr->access = access;
       vtn_push_pointer(b, w[2], ptr);
       break;
    }

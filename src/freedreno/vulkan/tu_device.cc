@@ -468,12 +468,14 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_shader_early_and_late_fragment_tests = true,
       .EXT_shader_float8 = true,
       .EXT_shader_image_atomic_int64 = device->info->props.has_64b_image_atomics,
+      .EXT_shader_long_vector = true,
       .EXT_shader_module_identifier = true,
       .EXT_shader_replicated_composites = true,
       .EXT_shader_split_barrier = true,
       .EXT_shader_stencil_export = true,
       .EXT_shader_subgroup_ballot =
          device->info->props.has_getfiberid && tu_subgroup_size(device) <= 64,
+      .EXT_shader_subgroup_partitioned = true,
       .EXT_shader_subgroup_vote = device->info->props.has_getfiberid,
       .EXT_shader_tile_image = true,
       .EXT_shader_uniform_buffer_unsized_array = true,
@@ -521,8 +523,10 @@ get_device_extensions(const struct tu_physical_device *device,
       .MESA_image_alignment_control = true,
       .NV_compute_shader_derivatives = true,
       .NV_copy_memory_indirect = true,
+      .NV_raw_access_chains = true,
       .NV_ray_tracing_invocation_reorder = has_raytracing,
       .NV_shader_sm_builtins = true,
+      .NV_shader_subgroup_partitioned = true,
       .QCOM_fragment_density_map_offset = true,
       .QCOM_image_processing = device->info->props.has_image_processing,
       .QCOM_multiview_per_view_render_areas = true,
@@ -1137,6 +1141,9 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->shaderSubgroupRotate = true;
    features->shaderSubgroupRotateClustered = true;
 
+   /* VK_EXT_shader_subgroup_partitioned */
+   features->shaderSubgroupPartitioned = true;
+
    /* VK_EXT_fragment_density_map_offset */
    features->fragmentDensityMapOffset = true;
 
@@ -1239,6 +1246,9 @@ tu_get_features(struct tu_physical_device *pdevice,
    /* VK_NV_copy_memory_indirect */
    features->indirectCopy = true;
 
+   /* VK_NV_raw_access_chains */
+   features->shaderRawAccessChains = true;
+
    /* VK_EXT_pipeline_protected_access */
    features->pipelineProtectedAccess = true;
 
@@ -1257,6 +1267,9 @@ tu_get_features(struct tu_physical_device *pdevice,
    /* VK_EXT_shader_float8 */
    features->shaderFloat8 = true;
    features->shaderFloat8CooperativeMatrix = false;
+
+   /* VK_EXT_shader_long_vector */
+   features->longVector = true;
 }
 
 static void
@@ -1279,7 +1292,8 @@ tu_get_physical_device_properties_1_1(struct tu_physical_device *pdevice,
                                     VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR |
                                     VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR |
                                     VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
-                                    VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+                                    VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+                                    VK_SUBGROUP_FEATURE_PARTITIONED_BIT_EXT;
    if (pdevice->info->props.has_getfiberid) {
       p->subgroupSupportedStages |= VK_SHADER_STAGE_ALL_GRAPHICS;
       p->subgroupSupportedOperations |= VK_SUBGROUP_FEATURE_QUAD_BIT;
@@ -2174,6 +2188,9 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->vgprAllocationGranularity = 4;
    props->shaderCoreFeatures = 0;
    props->activeComputeUnitCount = core_count;
+
+   /* VK_EXT_shader_long_vector */
+   props->maxVectorComponents = 1024;
 }
 
 static const struct vk_pipeline_cache_object_ops *const cache_import_ops[] = {

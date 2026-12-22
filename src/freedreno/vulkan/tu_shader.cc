@@ -5003,6 +5003,18 @@ tu_shader_create(struct tu_device *dev,
    /* This has to happen after finalizing, so that we know the final bitsize
     * after vectorizing.
     */
+   {
+      /* Lower unaligned SSBO access sizes before tu_nir_lower_ssbo_descriptor()
+       * so any resulting 8-bit SSBO loads/stores select the dedicated R8_UINT
+       * (+1) descriptor index.
+       */
+      nir_lower_mem_access_bit_sizes_options ssbo_mem_options = {
+         .callback = ir3_mem_access_size_align,
+         .modes = nir_var_mem_ssbo,
+      };
+      NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &ssbo_mem_options);
+   }
+
    NIR_PASS(_, nir, tu_nir_lower_ssbo_descriptor, dev);
 
    if (dev->physical_device->compiler_options.enable_ssbo_emulation) {

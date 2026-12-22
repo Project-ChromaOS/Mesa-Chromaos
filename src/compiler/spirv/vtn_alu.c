@@ -169,6 +169,10 @@ vtn_mediump_downconvert_value(struct vtn_builder *b, struct vtn_ssa_value *src)
 
       if (glsl_type_is_vector_or_scalar(src->type)) {
          srcmp->def = vtn_mediump_downconvert(b, base_type, src->def);
+      } else if (glsl_type_is_array(src->type)) {
+         unsigned len = glsl_get_length(src->type);
+         for (unsigned i = 0; i < len; i++)
+            srcmp->elems[i] = vtn_mediump_downconvert_value(b, src->elems[i]);
       } else {
          assert(glsl_get_base_type(src->type) == GLSL_TYPE_FLOAT);
          for (int i = 0; i < glsl_get_matrix_columns(src->type); i++)
@@ -602,6 +606,10 @@ vtn_mediump_upconvert_value(struct vtn_builder *b, struct vtn_ssa_value *value)
    struct vtn_ssa_value *value_full = vtn_create_ssa_value(b, value->type);
    if (glsl_type_is_vector_or_scalar(value->type)) {
       value_full->def = vtn_mediump_upconvert(b, base_type, value->def);
+   } else if (glsl_type_is_array(value->type)) {
+      unsigned len = glsl_get_length(value->type);
+      for (unsigned i = 0; i < len; i++)
+         value_full->elems[i] = vtn_mediump_upconvert_value(b, value->elems[i]);
    } else {
       for (int i = 0; i < glsl_get_matrix_columns(value->type); i++)
          value_full->elems[i]->def = vtn_mediump_upconvert(b, base_type, value->elems[i]->def);
@@ -763,72 +771,15 @@ vtn_handle_convert(struct vtn_builder *b, SpvOp opcode,
    return result;
 }
 
-void
-vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
-               const uint32_t *w, unsigned count)
+static void
+vtn_emit_alu_elem(struct vtn_builder *b, SpvOp opcode,
+                  struct vtn_value *dest_val,
+                  const struct glsl_type *dest_type,
+                  const struct glsl_type **src_types,
+                  nir_def **src,
+                  struct vtn_ssa_value *dest)
 {
-   struct vtn_value *dest_val = vtn_untyped_value(b, w[2]);
-   const struct glsl_type *dest_type = vtn_get_type(b, w[1])->type;
-
-   vtn_handle_fp_fast_math(b, dest_val, vtn_untyped_value(b, w[3]));
-
-   if (glsl_type_is_cmat(dest_type)) {
-      vtn_handle_cooperative_alu(b, dest_val, dest_type, opcode, w, count);
-      b->nb.fp_math_ctrl = nir_fp_fast_math;
-      return;
-   }
-
-   const unsigned num_inputs = count - 3;
-   struct vtn_ssa_value *vtn_src[4] = { NULL, };
-
-   vtn_collect_ssa_sources(b, &w[3], vtn_src, num_inputs);
-
-   const bool mediump_16bit = vtn_alu_op_mediump_16bit(b, opcode, dest_val);
-   if (mediump_16bit)
-      vtn_downconvert_ssa_sources(b, vtn_src, num_inputs);
-
-   if (glsl_type_is_matrix(vtn_src[0]->type) ||
-       (num_inputs >= 2 && glsl_type_is_matrix(vtn_src[1]->type))) {
-      struct vtn_ssa_value *dest = vtn_handle_matrix_alu(b, opcode, vtn_src[0], vtn_src[1]);
-
-      if (mediump_16bit)
-         dest = vtn_mediump_upconvert_value(b, dest);
-
-      vtn_push_ssa_value(b, w[2], dest);
-      b->nb.fp_math_ctrl = nir_fp_fast_math;
-      return;
-   }
-
-   struct vtn_ssa_value *dest = vtn_create_ssa_value(b, dest_type);
-   nir_def *src[4] = { NULL, };
-   for (unsigned i = 0; i < num_inputs; i++) {
-      vtn_assert(glsl_type_is_vector_or_scalar(vtn_src[i]->type));
-      src[i] = vtn_src[i]->def;
-   }
-
    switch (opcode) {
-   case SpvOpAny:
-      dest->def = nir_bany(&b->nb, src[0]);
-      break;
-
-   case SpvOpAll:
-      dest->def = nir_ball(&b->nb, src[0]);
-      break;
-
-   case SpvOpOuterProduct: {
-      for (unsigned i = 0; i < src[1]->num_components; i++) {
-         dest->elems[i]->def =
-            nir_fmul(&b->nb, src[0], nir_channel(&b->nb, src[1], i));
-      }
-      break;
-   }
-
-   case SpvOpDot:
-      dest->def = glsl_type_is_bfloat_16(dest_type) ?
-         nir_bfdot(&b->nb, src[0], src[1]) :
-         nir_fdot(&b->nb, src[0], src[1]);
-      break;
-
    case SpvOpIAddCarry:
       vtn_assert(glsl_type_is_struct_or_ifc(dest_type));
       dest->elems[0]->def = nir_iadd(&b->nb, src[0], src[1]);
@@ -933,13 +884,6 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
 
       b->nb.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
 
-      /* This could also be implemented as !(a < b || b < a).  If one or both
-       * of the source are numbers, later optimization passes can easily
-       * eliminate the isnan() checks.  This may trim the sequence down to a
-       * single (a == b) operation.  Otherwise, the optimizer can transform
-       * whatever is left to !(a < b || b < a).  Since some applications will
-       * open-code this sequence, these optimizations are needed anyway.
-       */
       dest->def =
          nir_ior(&b->nb,
                  nir_feq(&b->nb, src[0], src[1]),
@@ -970,7 +914,6 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
 
       b->nb.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
 
-      /* Use the property FUnordLessThan(a, b) ≡ !FOrdGreaterThanEqual(a, b). */
       switch (op) {
       case nir_op_fge: op = nir_op_flt; break;
       case nir_op_flt: op = nir_op_fge; break;
@@ -987,21 +930,10 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
 
    case SpvOpLessOrGreater:
    case SpvOpFOrdNotEqual: {
-      /* For all the SpvOpFOrd* comparisons apart from NotEqual, the value
-       * from the ALU will probably already be false if the operands are not
-       * ordered so we don’t need to handle it specially.
-       */
       const unsigned save_fp_math_ctrl = b->nb.fp_math_ctrl;
 
       b->nb.fp_math_ctrl |= nir_fp_preserve_nan | nir_fp_preserve_inf;
 
-      /* This could also be implemented as (a < b || b < a).  If one or both
-       * of the source are numbers, later optimization passes can easily
-       * eliminate the isnan() checks.  This may trim the sequence down to a
-       * single (a != b) operation.  Otherwise, the optimizer can transform
-       * whatever is left to (a < b || b < a).  Since some applications will
-       * open-code this sequence, these optimizations are needed anyway.
-       */
       dest->def =
          nir_iand(&b->nb,
                   nir_fneu(&b->nb, src[0], src[1]),
@@ -1023,7 +955,7 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
    case SpvOpSatConvertSToU:
    case SpvOpSatConvertUToS:
       dest->def = vtn_handle_convert(b, opcode, dest_val, dest_type,
-                                     vtn_src[0]->type, src[0]);
+                                     src_types[0], src[0]);
       break;
 
    case SpvOpBitFieldInsert:
@@ -1049,11 +981,6 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
             continue;
          if (src_bit_size != src[i]->bit_size) {
             assert(src_bit_size == 32);
-            /* Convert the Shift, Offset and Count  operands to 32 bits, which is the bitsize
-             * supported by the NIR instructions. See discussion here:
-             *
-             * https://lists.freedesktop.org/archives/mesa-dev/2018-April/193026.html
-             */
             src[i] = nir_u2u32(&b->nb, src[i]);
          }
       }
@@ -1073,9 +1000,6 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
       break;
 
    case SpvOpBitCount: {
-      /* bit_count always returns int32, but the SPIR-V opcode just says the return
-       * value needs to be big enough to store the number of bits.
-       */
       dest->def = nir_u2uN(&b->nb, nir_bit_count(&b->nb, src[0]), glsl_get_bit_size(dest_type));
       break;
    }
@@ -1089,50 +1013,50 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
       UNREACHABLE("Should have called vtn_handle_integer_dot instead.");
 
    case SpvOpFDot2MixAcc32VALVE: {
-      vtn_assert(glsl_get_base_type(vtn_src[2]->type) == GLSL_TYPE_FLOAT);
-      if (glsl_get_base_type(vtn_src[0]->type) == GLSL_TYPE_FLOAT16) {
-         vtn_assert(glsl_get_base_type(vtn_src[1]->type) == GLSL_TYPE_FLOAT16);
+      vtn_assert(glsl_get_base_type(src_types[2]) == GLSL_TYPE_FLOAT);
+      if (glsl_get_base_type(src_types[0]) == GLSL_TYPE_FLOAT16) {
+         vtn_assert(glsl_get_base_type(src_types[1]) == GLSL_TYPE_FLOAT16);
          dest->def = nir_f16dot2_fadd(&b->nb, src[0], src[1], src[2]);
       } else {
-         vtn_assert(glsl_get_base_type(vtn_src[0]->type) == GLSL_TYPE_BFLOAT16);
-         vtn_assert(glsl_get_base_type(vtn_src[1]->type) == GLSL_TYPE_BFLOAT16);
+         vtn_assert(glsl_get_base_type(src_types[0]) == GLSL_TYPE_BFLOAT16);
+         vtn_assert(glsl_get_base_type(src_types[1]) == GLSL_TYPE_BFLOAT16);
          dest->def = nir_bfdot2_fadd(&b->nb, src[0], src[1], src[2]);
       }
       break;
    }
 
    case SpvOpFDot2MixAcc16VALVE: {
-      if (glsl_get_base_type(vtn_src[0]->type) == GLSL_TYPE_FLOAT16) {
-         vtn_assert(glsl_get_base_type(vtn_src[1]->type) == GLSL_TYPE_FLOAT16);
-         vtn_assert(glsl_get_base_type(vtn_src[2]->type) == GLSL_TYPE_FLOAT16);
+      if (glsl_get_base_type(src_types[0]) == GLSL_TYPE_FLOAT16) {
+         vtn_assert(glsl_get_base_type(src_types[1]) == GLSL_TYPE_FLOAT16);
+         vtn_assert(glsl_get_base_type(src_types[2]) == GLSL_TYPE_FLOAT16);
          dest->def = nir_f16dot2_fadd(&b->nb, src[0], src[1], src[2]);
       } else {
-         vtn_assert(glsl_get_base_type(vtn_src[0]->type) == GLSL_TYPE_BFLOAT16);
-         vtn_assert(glsl_get_base_type(vtn_src[1]->type) == GLSL_TYPE_BFLOAT16);
-         vtn_assert(glsl_get_base_type(vtn_src[2]->type) == GLSL_TYPE_BFLOAT16);
+         vtn_assert(glsl_get_base_type(src_types[0]) == GLSL_TYPE_BFLOAT16);
+         vtn_assert(glsl_get_base_type(src_types[1]) == GLSL_TYPE_BFLOAT16);
+         vtn_assert(glsl_get_base_type(src_types[2]) == GLSL_TYPE_BFLOAT16);
          dest->def = nir_bfdot2_bfadd(&b->nb, src[0], src[1], src[2]);
       }
       break;
    }
 
    case SpvOpFDot4MixAcc32VALVE: {
-      vtn_assert(glsl_get_base_type(vtn_src[2]->type) == GLSL_TYPE_FLOAT);
+      vtn_assert(glsl_get_base_type(src_types[2]) == GLSL_TYPE_FLOAT);
       src[0] = nir_pack_32_4x8(&b->nb, src[0]);
       src[1] = nir_pack_32_4x8(&b->nb, src[1]);
 
-      if (glsl_get_base_type(vtn_src[0]->type) == GLSL_TYPE_FLOAT_E4M3FN) {
-         if (glsl_get_base_type(vtn_src[1]->type) == GLSL_TYPE_FLOAT_E4M3FN) {
+      if (glsl_get_base_type(src_types[0]) == GLSL_TYPE_FLOAT_E4M3FN) {
+         if (glsl_get_base_type(src_types[1]) == GLSL_TYPE_FLOAT_E4M3FN) {
             dest->def = nir_e4m3fn_dot4_fadd(&b->nb, src[0], src[1], src[2]);
          } else {
-            vtn_assert(glsl_get_base_type(vtn_src[1]->type) == GLSL_TYPE_FLOAT_E5M2);
+            vtn_assert(glsl_get_base_type(src_types[1]) == GLSL_TYPE_FLOAT_E5M2);
             dest->def = nir_e4m3fn_e5m2_dot4_fadd(&b->nb, src[0], src[1], src[2]);
          }
       } else {
-         vtn_assert(glsl_get_base_type(vtn_src[0]->type) == GLSL_TYPE_FLOAT_E5M2);
-         if (glsl_get_base_type(vtn_src[1]->type) == GLSL_TYPE_FLOAT_E4M3FN) {
+         vtn_assert(glsl_get_base_type(src_types[0]) == GLSL_TYPE_FLOAT_E5M2);
+         if (glsl_get_base_type(src_types[1]) == GLSL_TYPE_FLOAT_E4M3FN) {
             dest->def = nir_e4m3fn_e5m2_dot4_fadd(&b->nb, src[1], src[0], src[2]);
          } else {
-            vtn_assert(glsl_get_base_type(vtn_src[1]->type) == GLSL_TYPE_FLOAT_E5M2);
+            vtn_assert(glsl_get_base_type(src_types[1]) == GLSL_TYPE_FLOAT_E5M2);
             dest->def = nir_e5m2_dot4_fadd(&b->nb, src[0], src[1], src[2]);
          }
       }
@@ -1188,6 +1112,180 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
    }
    default:
       /* Do nothing. */
+      break;
+   }
+}
+
+static bool
+vtn_type_is_long_vec_struct(const struct glsl_type *type)
+{
+   return glsl_type_is_struct_or_ifc(type) && glsl_get_length(type) > 0 &&
+          glsl_type_is_array(glsl_get_struct_field(type, 0));
+}
+
+void
+vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
+               const uint32_t *w, unsigned count)
+{
+   struct vtn_value *dest_val = vtn_untyped_value(b, w[2]);
+   const struct glsl_type *dest_type = vtn_get_type(b, w[1])->type;
+
+   vtn_handle_fp_fast_math(b, dest_val, vtn_untyped_value(b, w[3]));
+
+   if (glsl_type_is_cmat(dest_type)) {
+      vtn_handle_cooperative_alu(b, dest_val, dest_type, opcode, w, count);
+      b->nb.fp_math_ctrl = nir_fp_fast_math;
+      return;
+   }
+
+   const unsigned num_inputs = count - 3;
+   struct vtn_ssa_value *vtn_src[4] = { NULL, };
+
+   vtn_collect_ssa_sources(b, &w[3], vtn_src, num_inputs);
+
+   const bool mediump_16bit = vtn_alu_op_mediump_16bit(b, opcode, dest_val);
+   if (mediump_16bit)
+      vtn_downconvert_ssa_sources(b, vtn_src, num_inputs);
+
+   if (glsl_type_is_matrix(vtn_src[0]->type) ||
+       (num_inputs >= 2 && glsl_type_is_matrix(vtn_src[1]->type))) {
+      struct vtn_ssa_value *dest = vtn_handle_matrix_alu(b, opcode, vtn_src[0], vtn_src[1]);
+
+      if (mediump_16bit)
+         dest = vtn_mediump_upconvert_value(b, dest);
+
+      vtn_push_ssa_value(b, w[2], dest);
+      b->nb.fp_math_ctrl = nir_fp_fast_math;
+      return;
+   }
+
+   struct vtn_ssa_value *dest = vtn_create_ssa_value(b, dest_type);
+   bool long_vec = glsl_type_is_array(dest_type) ||
+                   vtn_type_is_long_vec_struct(dest_type);
+   for (unsigned i = 0; i < num_inputs; i++)
+      long_vec |= glsl_type_is_array(vtn_src[i]->type);
+
+   if (long_vec) {
+      if (opcode == SpvOpAny) {
+         unsigned elems = glsl_get_length(vtn_src[0]->type);
+         nir_def *acc = vtn_src[0]->elems[0]->def;
+         for (unsigned i = 1; i < elems; i++)
+            acc = nir_ior(&b->nb, acc, vtn_src[0]->elems[i]->def);
+         dest->def = acc;
+      } else if (opcode == SpvOpAll) {
+         unsigned elems = glsl_get_length(vtn_src[0]->type);
+         nir_def *acc = vtn_src[0]->elems[0]->def;
+         for (unsigned i = 1; i < elems; i++)
+            acc = nir_iand(&b->nb, acc, vtn_src[0]->elems[i]->def);
+         dest->def = acc;
+      } else if (opcode == SpvOpDot) {
+         unsigned elems = glsl_get_length(vtn_src[0]->type);
+         nir_def *acc = nir_fmul(&b->nb, vtn_src[0]->elems[0]->def,
+                                 vtn_src[1]->elems[0]->def);
+         for (unsigned i = 1; i < elems; i++) {
+            acc = nir_fadd(&b->nb, acc,
+                           nir_fmul(&b->nb, vtn_src[0]->elems[i]->def,
+                                    vtn_src[1]->elems[i]->def));
+         }
+         dest->def = acc;
+      } else if (opcode == SpvOpVectorTimesScalar) {
+         unsigned elems = glsl_get_length(dest_type);
+         for (unsigned i = 0; i < elems; i++) {
+            dest->elems[i]->def = nir_fmul(&b->nb, vtn_src[0]->elems[i]->def,
+                                           vtn_src[1]->def);
+         }
+      } else if (vtn_type_is_long_vec_struct(dest_type)) {
+         unsigned elems = glsl_get_length(glsl_get_struct_field(dest_type, 0));
+         const struct glsl_type *src_elem_types[4] = { NULL, };
+         for (unsigned k = 0; k < num_inputs; k++)
+            src_elem_types[k] = glsl_get_array_element(vtn_src[k]->type);
+         const struct glsl_type *elem_field0 =
+            glsl_get_array_element(glsl_get_struct_field(dest_type, 0));
+         const struct glsl_type *elem_field1 =
+            glsl_get_array_element(glsl_get_struct_field(dest_type, 1));
+         struct glsl_struct_field fields[2] = {
+            { .type = elem_field0, .name = "elem0" },
+            { .type = elem_field1, .name = "elem1" },
+         };
+         const struct glsl_type *elem_struct_type =
+            glsl_struct_type(fields, 2, "long_alu_struct", false);
+         struct vtn_ssa_value elem0 = { .type = elem_field0 };
+         struct vtn_ssa_value elem1 = { .type = elem_field1 };
+         struct vtn_ssa_value *pair[2] = { &elem0, &elem1 };
+         struct vtn_ssa_value elem_dest = {
+            .type = elem_struct_type,
+            .elems = pair,
+         };
+         for (unsigned i = 0; i < elems; i++) {
+            nir_def *elem_src[4] = { NULL, };
+            for (unsigned k = 0; k < num_inputs; k++)
+               elem_src[k] = vtn_src[k]->elems[i]->def;
+            vtn_emit_alu_elem(b, opcode, dest_val, elem_struct_type,
+                              src_elem_types, elem_src, &elem_dest);
+            dest->elems[0]->elems[i]->def = elem0.def;
+            dest->elems[1]->elems[i]->def = elem1.def;
+         }
+      } else {
+         unsigned elems = glsl_get_length(dest_type);
+         const struct glsl_type *elem_dest_type = glsl_get_array_element(dest_type);
+         const struct glsl_type *src_elem_types[4] = { NULL, };
+         for (unsigned k = 0; k < num_inputs; k++) {
+            src_elem_types[k] = glsl_type_is_array(vtn_src[k]->type)
+               ? glsl_get_array_element(vtn_src[k]->type)
+               : vtn_src[k]->type;
+         }
+         for (unsigned i = 0; i < elems; i++) {
+            nir_def *elem_src[4] = { NULL, };
+            for (unsigned k = 0; k < num_inputs; k++) {
+               elem_src[k] = glsl_type_is_array(vtn_src[k]->type)
+                  ? vtn_src[k]->elems[i]->def
+                  : vtn_src[k]->def;
+            }
+            vtn_emit_alu_elem(b, opcode, dest_val, elem_dest_type,
+                              src_elem_types, elem_src, dest->elems[i]);
+         }
+      }
+
+      if (mediump_16bit)
+         dest = vtn_mediump_upconvert_value(b, dest);
+      vtn_push_ssa_value(b, w[2], dest);
+      b->nb.fp_math_ctrl = nir_fp_fast_math;
+      return;
+   }
+
+   nir_def *src[4] = { NULL, };
+   const struct glsl_type *src_types[4] = { NULL, };
+   for (unsigned i = 0; i < num_inputs; i++) {
+      vtn_assert(glsl_type_is_vector_or_scalar(vtn_src[i]->type));
+      src[i] = vtn_src[i]->def;
+      src_types[i] = vtn_src[i]->type;
+   }
+
+   switch (opcode) {
+   case SpvOpAny:
+      dest->def = nir_bany(&b->nb, src[0]);
+      break;
+
+   case SpvOpAll:
+      dest->def = nir_ball(&b->nb, src[0]);
+      break;
+
+   case SpvOpOuterProduct: {
+      for (unsigned i = 0; i < src[1]->num_components; i++) {
+         dest->elems[i]->def =
+            nir_fmul(&b->nb, src[0], nir_channel(&b->nb, src[1], i));
+      }
+      break;
+   }
+
+   case SpvOpDot:
+      dest->def = glsl_type_is_bfloat_16(dest_type) ?
+         nir_bfdot(&b->nb, src[0], src[1]) :
+         nir_fdot(&b->nb, src[0], src[1]);
+      break;
+
+   default:
+      vtn_emit_alu_elem(b, opcode, dest_val, dest_type, src_types, src, dest);
       break;
    }
 
@@ -1493,6 +1591,60 @@ vtn_handle_bitcast(struct vtn_builder *b, const uint32_t *w, unsigned count)
    struct vtn_type *type = vtn_get_type(b, w[1]);
    if (type->base_type == vtn_base_type_cooperative_matrix) {
       vtn_handle_cooperative_instruction(b, SpvOpBitcast, w, count);
+      return;
+   }
+
+   struct vtn_type *src_vtype = vtn_get_value_type(b, w[3]);
+   if (glsl_type_is_array(type->type) || glsl_type_is_array(src_vtype->type)) {
+      struct vtn_ssa_value *src_ssa = vtn_ssa_value(b, w[3]);
+      unsigned src_len = src_vtype->length;
+      unsigned src_bits = glsl_type_is_array(src_vtype->type)
+         ? glsl_get_bit_size(glsl_get_array_element(src_vtype->type))
+         : glsl_get_bit_size(src_vtype->type);
+      unsigned dst_len = type->length;
+      unsigned dst_bits = glsl_type_is_array(type->type)
+         ? glsl_get_bit_size(glsl_get_array_element(type->type))
+         : glsl_get_bit_size(type->type);
+
+      vtn_fail_if(src_len * src_bits != dst_len * dst_bits,
+                  "Source (%%%u) and destination (%%%u) of OpBitcast must have "
+                  "the same total number of bits", w[3], w[2]);
+
+      nir_def **src_elems = vtn_alloc_array(b, nir_def *, src_len);
+      if (glsl_type_is_vector_or_scalar(src_ssa->type)) {
+         for (unsigned i = 0; i < src_len; i++)
+            src_elems[i] = nir_channel(&b->nb, src_ssa->def, i);
+      } else {
+         for (unsigned i = 0; i < src_len; i++)
+            src_elems[i] = src_ssa->elems[i]->def;
+      }
+
+      nir_def **dst_elems = vtn_alloc_array(b, nir_def *, dst_len);
+      if (src_bits == dst_bits) {
+         memcpy(dst_elems, src_elems, dst_len * sizeof(nir_def *));
+      } else if (src_bits > dst_bits) {
+         unsigned k = src_bits / dst_bits;
+         for (unsigned i = 0; i < src_len; i++) {
+            nir_def *unpacked = nir_bitcast_vector(&b->nb, src_elems[i], dst_bits);
+            for (unsigned j = 0; j < k; j++)
+               dst_elems[i * k + j] = nir_channel(&b->nb, unpacked, j);
+         }
+      } else {
+         unsigned k = dst_bits / src_bits;
+         for (unsigned i = 0; i < dst_len; i++) {
+            nir_def *vec = nir_vec(&b->nb, &src_elems[i * k], k);
+            dst_elems[i] = nir_bitcast_vector(&b->nb, vec, dst_bits);
+         }
+      }
+
+      struct vtn_ssa_value *dest = vtn_create_ssa_value(b, type->type);
+      if (glsl_type_is_vector_or_scalar(dest->type)) {
+         dest->def = nir_vec(&b->nb, dst_elems, dst_len);
+      } else {
+         for (unsigned i = 0; i < dst_len; i++)
+            dest->elems[i]->def = dst_elems[i];
+      }
+      vtn_push_ssa_value(b, w[2], dest);
       return;
    }
 
