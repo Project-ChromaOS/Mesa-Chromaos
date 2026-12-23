@@ -286,10 +286,10 @@ load_tlas(nir_builder *b, nir_def *tlas,
       return nir_load_global_offset(
          b, components, 32, nir_pack_64_2x32(b, tlas),
          nir_iadd_imm(b, nir_imul_imm(b, index, AS_RECORD_SIZE), offset),
-         /* The required alignment of the
-          * user-specified base from the Vulkan spec.
-          */
-         .align_mul = 256, .align_offset = 0);
+         .access = static_cast<gl_access_qualifier>(
+                     ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | access),
+         .align_mul = AS_RECORD_SIZE,
+         .align_offset = offset);
    }
 }
 
@@ -581,8 +581,11 @@ lower_rq_load(nir_builder *b, struct hash_table *ht, nir_intrinsic_instr *intr)
          nir_iadd_imm(b, primitive_addr,
                       offsetof(struct tu_leaf_node, coords) +
                       column * 3 * sizeof(float)),
-         .access = ACCESS_NON_WRITEABLE,
-         .align_mul = 4);
+         .access = static_cast<gl_access_qualifier>(
+            ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+         .align_mul = sizeof(struct tu_leaf_node),
+         .align_offset = (offsetof(struct tu_leaf_node, coords) +
+                          column * 3 * sizeof(float)) % sizeof(struct tu_leaf_node));
    }
    case nir_ray_query_value_world_ray_origin:
       return rq_load(b, rq, world_origin);
@@ -623,6 +626,8 @@ fetch_parent_node(nir_builder *b, nir_def *bvh, nir_def *node)
 
    return nir_load_global(
       b, 1, 32, nir_isub(b, nir_pack_64_2x32(b, bvh), nir_u2u64(b, offset)),
+      .access = static_cast<gl_access_qualifier>(
+         ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
       .align_mul = 4);
 }
 
@@ -947,7 +952,9 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
             nir_def *geometry_id_ptr =
                nir_iadd_imm(b, leaf_addr, offsetof(struct tu_leaf_node, geometry_id));
             nir_def *geometry_id = nir_load_global(
-               b, 1, 32, geometry_id_ptr, .access = ACCESS_NON_WRITEABLE,
+               b, 1, 32, geometry_id_ptr,
+               .access = static_cast<gl_access_qualifier>(
+                  ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
                .align_mul = sizeof(struct tu_leaf_node),
                .align_offset = offsetof(struct tu_leaf_node, geometry_id));
             rqi_store(b, candidate, geometry_id, geometry_id, 1);
@@ -1092,7 +1099,11 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                   nir_def *omm_ptr =
                      nir_iadd_imm(b, leaf_addr, offsetof(struct tu_leaf_node, padding));
                   nir_def *omm_word = nir_load_global(
-                     b, 4, 32, omm_ptr, .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+                     b, 4, 32, omm_ptr,
+                     .access = static_cast<gl_access_qualifier>(
+                        ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                     .align_mul = sizeof(struct tu_leaf_node),
+                     .align_offset = offsetof(struct tu_leaf_node, padding));
                   nir_def *omm_va = nir_pack_64_2x32(b, nir_trim_vector(b, omm_word, 2));
                   nir_def *omm_idx = nir_channel(b, omm_word, 2);
                   nir_def *omm_flags = nir_channel(b, omm_word, 3);
@@ -1132,7 +1143,9 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                               nir_imul_imm(b, nir_u2u64(b, omm_idx),
                                            sizeof(struct tu_omm_desc)));
                            nir_def *desc = nir_load_global(
-                              b, 4, 32, desc_addr, .access = ACCESS_NON_WRITEABLE,
+                              b, 4, 32, desc_addr,
+                              .access = static_cast<gl_access_qualifier>(
+                                 ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
                               .align_mul = 8);
                            nir_def *data_off = nir_pack_64_2x32(
                               b, nir_trim_vector(b, desc, 2));
@@ -1158,7 +1171,9 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                                  b, nir_iadd(b, omm_va, data_off),
                                  nir_u2u64(b, word_off));
                               nir_def *word_val = nir_load_global(
-                                 b, 1, 32, word_addr, .access = ACCESS_NON_WRITEABLE,
+                                 b, 1, 32, word_addr,
+                                 .access = static_cast<gl_access_qualifier>(
+                                    ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
                                  .align_mul = 4);
                               nir_def *shift = nir_iand_imm(b, bit_off, 31u);
                               nir_def *mask = nir_bcsel(
@@ -1789,7 +1804,9 @@ ho_compute_obj_ray(nir_builder *b, nir_def *inst_addr, nir_def *is_hit,
             b, 4, 32,
             nir_iadd_imm(b, inst_addr,
                          offsetof(struct tu_instance_descriptor, wto_matrix.values) + r * 16),
-            .access = ACCESS_NON_WRITEABLE, .align_mul = 16);
+            .access = static_cast<gl_access_qualifier>(
+               ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+            .align_mul = 16);
       }
       oo = tu_nir_build_vec3_mat_mult(b, worig, wto_rows, true);
       od = tu_nir_build_vec3_mat_mult(b, wdir, wto_rows, false);
@@ -1892,7 +1909,9 @@ lower_ho_load(nir_builder *b, struct hash_table *ho_ht, nir_intrinsic_instr *int
          for (unsigned r = 0; r < 3; r++) {
             rows[r] = nir_load_global(
                b, 4, 32, nir_iadd_imm(b, inst_addr, mat_off + r * 16),
-               .access = ACCESS_NON_WRITEABLE, .align_mul = 16);
+               .access = static_cast<gl_access_qualifier>(
+                  ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+               .align_mul = 16);
          }
          res = nir_vec3(b, nir_channel(b, rows[0], col),
                         nir_channel(b, rows[1], col),
@@ -1912,7 +1931,11 @@ lower_ho_load(nir_builder *b, struct hash_table *ho_ht, nir_intrinsic_instr *int
             b, 3, 32,
             nir_iadd_imm(b, prim_addr,
                          offsetof(struct tu_leaf_node, coords) + col * 3 * sizeof(float)),
-            .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+            .access = static_cast<gl_access_qualifier>(
+               ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+            .align_mul = sizeof(struct tu_leaf_node),
+            .align_offset = (offsetof(struct tu_leaf_node, coords) +
+                             col * 3 * sizeof(float)) % sizeof(struct tu_leaf_node));
       }
       nir_pop_if(b, NULL);
       return nir_if_phi(b, res, zero3);
