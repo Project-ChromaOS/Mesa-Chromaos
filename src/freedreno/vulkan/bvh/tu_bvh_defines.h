@@ -87,7 +87,21 @@ struct tu_accel_struct_header {
 #define TU_INSTANCE_ALL_OPAQUE    (1u << 2)
 #define TU_INSTANCE_ALL_NONOPAQUE (1u << 3)
 #define TU_INSTANCE_ALL_AABB      (1u << 6)
+#define TU_INSTANCE_PACKED_ID     (1u << 7)
 #define TU_INSTANCE_HAS_OMM       (1u << 8)
+
+/* Compressed triangle leaf node bits in byte 63 (type_flags[31:24]):
+ *   bits [5:4]: triangle_count - 1 (0 -> 1 tri, 1 -> 2, 2 -> 3, 3 -> 4).
+ *   For N >= 2:
+ *     bytes  0..3:  base primitive ID (packed (geom_id<<24)|prim_id when PACKED_ID).
+ *     bytes  4..15: ordered uint32 base vertex v0 (x, y, z).
+ *     bytes 16..B:  prim_id deltas (1..3 B each, 0 B when d==1) + X/Y deltas up,
+ *                   Z deltas right-aligned to byte B (B=56/52/48 for N=2/3/4).
+ *     bytes W..:    2-bit prim_id width codes followed by 2-bit vertex delta
+ *                   width codes (0->0b, 1->16b, 2->20b, 3->24b), W=57/53/50.
+ *     bytes P..:    1-bit predictor-select flags, P=61/60/59.
+ *     rotations:    2 bits/tri at 62[7:4] (N=2), 59[7:4]+62[7:6] (N=3), 49[7:0] (N=4).
+ */
 
 #define TU_AS_MAGIC_OMM 0x4f4d4d31u
 
@@ -222,6 +236,20 @@ struct tu_omm_patch_args {
    uint32_t pad;
 };
 
+struct tu_tlas_refit_args {
+   VOID_REF output_bvh;
+   VOID_REF instances_addr;
+   uint32_t output_bvh_offset;
+   uint32_t instance_count;
+   uint32_t instance_stride;
+   uint32_t max_nodes;
+};
+
+struct tu_compress_leaves_args {
+   VOID_REF output_bvh;
+   REF(vk_ir_header) ir_header;
+};
+
 struct encode_args {
    VOID_REF intermediate_bvh;
    VOID_REF output_bvh;
@@ -229,6 +257,8 @@ struct encode_args {
    uint32_t output_bvh_offset;
    uint32_t leaf_node_count;
    uint32_t geometry_type;
+   uint32_t compress_leaves;
+   uint32_t pad;
 };
 
 struct header_args {

@@ -225,7 +225,9 @@ remove_dead_write_vars_local(nir_shader *shader, nir_block *block,
 
       case nir_intrinsic_trace_ray:
       case nir_intrinsic_rt_trace_ray:
-      case nir_intrinsic_ho_trace_ray: {
+      case nir_intrinsic_ho_trace_ray:
+      case nir_intrinsic_ho_trace_ray_call:
+      case nir_intrinsic_rt_ho_trace_ray: {
          /* Mark payload as it can be used by the callees */
          nir_deref_instr *src = nir_src_as_deref(intrin->src[10]);
          clear_unused_for_read(unused_writes, src);

@@ -36,6 +36,14 @@ static const uint32_t encode_spv[] = {
 #include "bvh/encode.spv.h"
 };
 
+static const uint32_t compress_leaves_spv[] = {
+#include "bvh/compress_leaves.spv.h"
+};
+
+static const uint32_t tlas_refit_spv[] = {
+#include "bvh/tlas_refit.spv.h"
+};
+
 static const uint32_t header_spv[] = {
 #include "bvh/header.spv.h"
 };
@@ -221,6 +229,7 @@ tu_encode(VkCommandBuffer commandBuffer,
 
    bool has_compaction = false;
    bool has_omm = false;
+   bool has_compress = false;
    for (uint32_t i = 0; i < build_count; i++) {
       const struct vk_acceleration_structure_build_state *state = &states[i];
 
@@ -249,6 +258,32 @@ tu_encode(VkCommandBuffer commandBuffer,
       struct bvh_layout bvh_layout;
       get_bvh_layout(geometry_type, state->leaf_node_count, &bvh_layout);
 
+      static int compress_env = -1;
+      if (compress_env < 0)
+         compress_env = debug_get_bool_option("TU_NO_COMPRESS_LEAVES", false) ? 0 : 1;
+
+      bool state_has_omm = false;
+      if (geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+         for (uint32_t g = 0; g < state->build_info->geometryCount; g++) {
+            const VkAccelerationStructureGeometryKHR *geom =
+               state->build_info->pGeometries ? &state->build_info->pGeometries[g]
+                                              : state->build_info->ppGeometries[g];
+            if (vk_find_struct_const(geom->geometry.triangles.pNext,
+                                     ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_KHR)) {
+               state_has_omm = true;
+               break;
+            }
+         }
+      }
+
+      bool compress_leaves =
+         compress_env != 0 &&
+         geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
+         !state_has_omm &&
+         !(state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR) &&
+         state->build_info->geometryCount <= 256 &&
+         state->leaf_node_count < (1u << 24);
+
       const struct encode_args args = {
          .intermediate_bvh = intermediate_bvh_addr,
          .output_bvh = vk_acceleration_structure_get_va(dst) + bvh_layout.bvh_offset,
@@ -256,14 +291,18 @@ tu_encode(VkCommandBuffer commandBuffer,
          .output_bvh_offset = bvh_layout.bvh_offset,
          .leaf_node_count = state->leaf_node_count,
          .geometry_type = geometry_type,
+         .compress_leaves = compress_leaves ? 1u : 0u,
+         .pad = 0u,
       };
+      if (compress_leaves)
+         has_compress = true;
       vk_common_CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), &args);
 
       tu_dispatch_unaligned_indirect(commandBuffer,
                                      intermediate_header_addr + offsetof(struct vk_ir_header, ir_internal_node_count));
    }
 
-   if (has_compaction || has_omm) {
+   if (has_compaction || has_omm || has_compress) {
       static const VkMemoryBarrier mb = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
          .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
@@ -272,6 +311,67 @@ tu_encode(VkCommandBuffer commandBuffer,
 
       vk_common_CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+   }
+
+   if (has_compress) {
+      result = get_pipeline_spv(device, "compress_leaves", compress_leaves_spv,
+                                sizeof(compress_leaves_spv), sizeof(tu_compress_leaves_args),
+                                &pipeline, &layout);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmdbuf->vk, result);
+         return;
+      }
+
+      tu_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+
+      static int compress_env2 = -1;
+      if (compress_env2 < 0)
+         compress_env2 = debug_get_bool_option("TU_NO_COMPRESS_LEAVES", false) ? 0 : 1;
+
+      for (uint32_t i = 0; i < build_count; i++) {
+         const struct vk_acceleration_structure_build_state *state = &states[i];
+         VkGeometryTypeKHR geometry_type = vk_get_as_geometry_type(state->build_info);
+         if (!compress_env2 || geometry_type != VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+            continue;
+         if ((state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR) ||
+             state->build_info->geometryCount > 256 ||
+             state->leaf_node_count >= (1u << 24))
+            continue;
+         bool state_has_omm = false;
+         for (uint32_t g = 0; g < state->build_info->geometryCount; g++) {
+            const VkAccelerationStructureGeometryKHR *geom =
+               state->build_info->pGeometries ? &state->build_info->pGeometries[g]
+                                              : state->build_info->ppGeometries[g];
+            if (vk_find_struct_const(geom->geometry.triangles.pNext,
+                                     ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_KHR)) {
+               state_has_omm = true;
+               break;
+            }
+         }
+         if (state_has_omm)
+            continue;
+
+         VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
+         struct bvh_layout bvh_layout;
+         get_bvh_layout(geometry_type, state->leaf_node_count, &bvh_layout);
+
+         const struct tu_compress_leaves_args cargs = {
+            .output_bvh = vk_acceleration_structure_get_va(dst) + bvh_layout.bvh_offset,
+            .ir_header = state->build_info->scratchData.deviceAddress + state->scratch.header_offset,
+         };
+         vk_common_CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cargs), &cargs);
+
+         uint32_t max_nodes = (MAX2(state->leaf_node_count, 2) - 1) + state->leaf_node_count;
+         vk_common_CmdDispatch(commandBuffer, DIV_ROUND_UP(max_nodes, 64), 1, 1);
+      }
+
+      static const VkMemoryBarrier cmb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+      };
+      vk_common_CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &cmb, 0, NULL, 0, NULL);
    }
 
    if (has_omm) {
@@ -624,6 +724,48 @@ tu_CmdBuildAccelerationStructuresKHR(VkCommandBuffer commandBuffer, uint32_t inf
          omm_count++;
    }
 
+   /* Fast 1-workgroup in-place TLAS AABB refit on MODE_UPDATE (keeps PLOC topology!). */
+   static int refit_env = -1;
+   if (refit_env < 0)
+      refit_env = debug_get_bool_option("TU_NO_TLAS_REFIT", false) ? 0 : 1;
+   if (refit_env != 0 && omm_count == 0 && infoCount == 1 &&
+       pInfos[0].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
+       pInfos[0].mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR &&
+       pInfos[0].srcAccelerationStructure == pInfos[0].dstAccelerationStructure &&
+       pInfos[0].geometryCount == 1 &&
+       ppBuildRangeInfos[0][0].primitiveCount > 0 &&
+       ppBuildRangeInfos[0][0].primitiveCount <= 512) {
+      const VkAccelerationStructureGeometryKHR *g =
+         pInfos[0].pGeometries ? &pInfos[0].pGeometries[0] : pInfos[0].ppGeometries[0];
+      if (g->geometryType == VK_GEOMETRY_TYPE_INSTANCES_KHR && !g->geometry.instances.arrayOfPointers) {
+         VkPipeline rpipe = VK_NULL_HANDLE;
+         VkPipelineLayout rlayout = VK_NULL_HANDLE;
+         VkResult rres = get_pipeline_spv(device, "tlas_refit", tlas_refit_spv,
+                                          sizeof(tlas_refit_spv), sizeof(tu_tlas_refit_args),
+                                          &rpipe, &rlayout);
+         if (rres == VK_SUCCESS) {
+            VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfos[0].dstAccelerationStructure);
+            uint32_t count = ppBuildRangeInfos[0][0].primitiveCount;
+            struct bvh_layout layout;
+            get_bvh_layout(VK_GEOMETRY_TYPE_INSTANCES_KHR, count, &layout);
+            uint32_t max_nodes = (MAX2(count, 2u) - 1u) + count;
+            tu_tlas_refit_args rargs = {
+               .output_bvh = vk_acceleration_structure_get_va(dst) + layout.bvh_offset,
+               .instances_addr = g->geometry.instances.data.deviceAddress + ppBuildRangeInfos[0][0].primitiveOffset,
+               .output_bvh_offset = (uint32_t)layout.bvh_offset,
+               .instance_count = count,
+               .instance_stride = (uint32_t)sizeof(VkAccelerationStructureInstanceKHR),
+               .max_nodes = max_nodes,
+            };
+            tu_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, rpipe);
+            vk_common_CmdPushConstants(commandBuffer, rlayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rargs), &rargs);
+            vk_common_CmdDispatch(commandBuffer, 1, 1, 1);
+            tu_restore_compute_state(cmd, &state);
+            return;
+         }
+      }
+   }
+
    if (omm_count > 0) {
       for (uint32_t i = 0; i < infoCount; i++) {
          if (pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
@@ -910,6 +1052,12 @@ struct tu_node {
 static void
 dump_leaf(struct tu_leaf_node *node)
 {
+   unsigned ntris = ((node->type_flags >> 28) & 3u) + 1u;
+   if (ntris > 1u) {
+      fprintf(stderr, "\tcompressed %u-tri leaf base_id=0x%x flags=0x%x\n",
+              ntris, node->id, node->type_flags);
+      return;
+   }
    fprintf(stderr, "\tID: %d\n", node->id);
    fprintf(stderr, "\tgeometry ID: %d\n", node->geometry_id);
    bool aabb = node->type_flags & TU_NODE_TYPE_AABB;

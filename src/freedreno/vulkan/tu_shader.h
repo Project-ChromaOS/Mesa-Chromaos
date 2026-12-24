@@ -336,10 +336,11 @@ tu_nir_build_hw_ray_traversal(nir_builder *b,
                               nir_def *tmax,
                               const struct tu_rt_traversal_cbs *cbs,
                               void *cb_data,
+                              bool allow_omm,
                               struct tu_rt_traversal_result *out);
 
 bool
-tu_nir_lower_ray_queries(nir_shader *nir);
+tu_nir_lower_ray_queries(nir_shader *nir, bool allow_omm);
 
 bool
 tu_nir_lower_mesh_shader(nir_shader *nir,

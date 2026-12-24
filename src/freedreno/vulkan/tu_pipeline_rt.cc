@@ -102,11 +102,20 @@ struct tu_rt_mono_state {
    nir_variable *isec_best_attribs[8];
    nir_variable *isec_cand_attribs[8];
 
-   /* Active call-site SBT context for run_any_hit / run_intersection */
-   nir_def *cur_sbt_offset;
-   nir_def *cur_sbt_stride;
-   uint32_t cur_caller_preserve;
+   /* Shared single-instance hardware BVH traversal state (trav_pc) */
+   nir_variable *trav_accel;
+   nir_variable *trav_sbt_off;
+   nir_variable *trav_sbt_stride;
+   nir_variable *trav_miss_idx;
+   nir_variable *trav_ret_pc;
+   nir_variable *trav_preserve;
+   nir_variable *trav_payload_off;
+   nir_variable *trav_caller_sp;
+   nir_variable *trav_is_ho;
+   nir_variable *ho_trace_res[3];
+   uint32_t trav_pc;
    uint32_t cur_isec_scratch;
+   bool allow_omm;
 
    struct tu_rt_mono_stage_pcs *stage_pcs;
    uint32_t next_pc;
@@ -237,8 +246,10 @@ tu_find_next_mono_call_intrinsic(nir_function_impl *impl)
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          switch (intr->intrinsic) {
          case nir_intrinsic_rt_trace_ray:
+         case nir_intrinsic_rt_ho_trace_ray:
          case nir_intrinsic_rt_execute_callable:
          case nir_intrinsic_ho_trace_ray:
+         case nir_intrinsic_ho_load_trace_result:
          case nir_intrinsic_ho_load_trace_attribs:
          case nir_intrinsic_ho_shader_record_handle:
          case nir_intrinsic_ho_prepare_exec:
@@ -288,7 +299,8 @@ tu_lower_trace_ray_accel_struct(nir_shader *nir)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          if (intr->intrinsic != nir_intrinsic_trace_ray &&
-             intr->intrinsic != nir_intrinsic_ho_trace_ray)
+             intr->intrinsic != nir_intrinsic_ho_trace_ray &&
+             intr->intrinsic != nir_intrinsic_ho_trace_ray_call)
             continue;
 
          nir_def *tlas = intr->src[0].ssa;
@@ -546,7 +558,14 @@ tu_preprocess_rt_stage(struct tu_device *dev,
       tu_hoist_rt_sysvals_to_top(nir);
 
    NIR_PASS(_, nir, nir_opt_deref);
+   NIR_PASS(_, nir, nir_lower_var_copies);
+   NIR_PASS(_, nir, nir_opt_copy_prop_vars);
+   NIR_PASS(_, nir, nir_opt_dead_write_vars);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(_, nir, nir_remove_dead_variables,
+            nir_var_function_temp | nir_var_shader_temp, NULL);
    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
             nir_var_function_temp | nir_var_shader_call_data_out |
                nir_var_shader_call_data_in,
@@ -558,6 +577,8 @@ tu_preprocess_rt_stage(struct tu_device *dev,
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(_, nir, nir_remove_dead_variables,
+            nir_var_function_temp | nir_var_shader_temp, NULL);
 
    if (tu_rt_stage_is_recursive(stage)) {
       nir_lower_shader_calls_options call_opts = {};
@@ -1072,15 +1093,14 @@ tu_rt_cb_any_hit(nir_builder *b,
       &hit_base, &hit_size, &hit_stride);
 
    nir_def *hit_idx = nir_iadd(
-      b, nir_iadd(b, st->cur_sbt_offset, nir_imul(b, st->cur_sbt_stride, geom_id)),
+      b, nir_iadd(b, nir_load_var(b, st->trav_sbt_off),
+                  nir_imul(b, nir_load_var(b, st->trav_sbt_stride), geom_id)),
       sbt_idx_offset);
    nir_def *ahit_id = NULL, *rec_ptr = NULL;
    tu_lookup_sbt_entry(b, hit_base, hit_size, hit_stride, hit_idx,
                        NULL, &ahit_id, NULL, &rec_ptr);
 
-   nir_store_var(b, st->ahit_sp,
-                 nir_iadd_imm(b, nir_load_var(b, st->sp), st->cur_caller_preserve),
-                 0x1);
+   nir_store_var(b, st->ahit_sp, nir_load_var(b, st->trav_caller_sp), 0x1);
 
    tu_emit_any_hit_dispatch(st, b, ahit_id, rec_ptr, geom_id, prim_id, hit_t,
                             hit_kind, inst_id, inst_custom_idx, inst_addr,
@@ -1126,7 +1146,8 @@ tu_rt_cb_intersection(nir_builder *b,
       &hit_base, &hit_size, &hit_stride);
 
    nir_def *hit_idx = nir_iadd(
-      b, nir_iadd(b, st->cur_sbt_offset, nir_imul(b, st->cur_sbt_stride, geom_id)),
+      b, nir_iadd(b, nir_load_var(b, st->trav_sbt_off),
+                  nir_imul(b, nir_load_var(b, st->trav_sbt_stride), geom_id)),
       sbt_idx_offset);
    nir_def *ahit_id = NULL, *isec_id = NULL, *rec_ptr = NULL;
    tu_lookup_sbt_entry(b, hit_base, hit_size, hit_stride, hit_idx,
@@ -1143,8 +1164,7 @@ tu_rt_cb_intersection(nir_builder *b,
 
    nir_push_if(b, nir_ine_imm(b, isec_id, 0));
    {
-      nir_def *isec_sp_val =
-         nir_iadd_imm(b, nir_load_var(b, st->sp), st->cur_caller_preserve);
+      nir_def *isec_sp_val = nir_load_var(b, st->trav_caller_sp);
       nir_store_var(b, st->isec_sp, isec_sp_val, 0x1);
       nir_store_var(b, st->shader_record_ptr, rec_ptr, 0x1);
       nir_store_var(b, st->geom_id, geom_id, 0x1);
@@ -1320,17 +1340,16 @@ tu_emit_resolve_pc(nir_builder *b, struct tu_rt_mono_state *st,
 }
 
 static void
-tu_push_rt_call_frame_pc(nir_builder *b, struct tu_rt_mono_state *st,
-                         uint32_t ret_pc, uint32_t caller_preserve,
-                         nir_def *local_payload_off,
-                         nir_def *callee_rec_ptr, nir_def *callee_pc)
+tu_push_rt_call_frame_pc_dyn(nir_builder *b, struct tu_rt_mono_state *st,
+                             nir_def *ret_pc, nir_def *caller_preserve,
+                             nir_def *local_payload_off,
+                             nir_def *callee_rec_ptr, nir_def *callee_pc)
 {
    nir_def *cur_sp = nir_load_var(b, st->sp);
    nir_def *cur_poff = nir_load_var(b, st->payload_offset);
-   nir_def *frame_sp = nir_iadd_imm(b, cur_sp, caller_preserve);
+   nir_def *frame_sp = nir_iadd(b, cur_sp, caller_preserve);
 
-   nir_def *hdr = nir_vec4(b, nir_imm_int(b, ret_pc), cur_sp, cur_poff,
-                           nir_imm_int(b, 0));
+   nir_def *hdr = nir_vec4(b, ret_pc, cur_sp, cur_poff, nir_imm_int(b, 0));
    nir_store_global_offset(b, hdr, nir_load_var(b, st->fiber_stack_base),
                            frame_sp, .write_mask = 0xf, .align_mul = 16);
 
@@ -1341,6 +1360,17 @@ tu_push_rt_call_frame_pc(nir_builder *b, struct tu_rt_mono_state *st,
                  nir_iadd_imm(b, frame_sp, TU_RT_FRAME_HEADER_SIZE), 0x1);
    nir_store_var(b, st->pc, callee_pc, 0x1);
    nir_store_var(b, st->did_call, nir_imm_true(b), 0x1);
+}
+
+static void
+tu_push_rt_call_frame_pc(nir_builder *b, struct tu_rt_mono_state *st,
+                         uint32_t ret_pc, uint32_t caller_preserve,
+                         nir_def *local_payload_off,
+                         nir_def *callee_rec_ptr, nir_def *callee_pc)
+{
+   tu_push_rt_call_frame_pc_dyn(b, st, nir_imm_int(b, ret_pc),
+                                nir_imm_int(b, caller_preserve),
+                                local_payload_off, callee_rec_ptr, callee_pc);
 }
 
 static void
@@ -1452,6 +1482,22 @@ tu_lower_monolithic_calls(struct tu_rt_mono_state *st, uint32_t stage_idx,
          continue;
       }
 
+      if (intr->intrinsic == nir_intrinsic_ho_load_trace_result) {
+         nir_def *v0 = nir_load_var(&rb, st->ho_trace_res[0]);
+         nir_def *v1 = nir_load_var(&rb, st->ho_trace_res[1]);
+         nir_def *v2 = nir_load_var(&rb, st->ho_trace_res[2]);
+         nir_def *z = nir_imm_int(&rb, 0);
+         nir_def *r[16] = {
+            nir_channel(&rb, v0, 0), nir_channel(&rb, v0, 1), nir_channel(&rb, v0, 2), nir_channel(&rb, v0, 3),
+            nir_channel(&rb, v1, 0), nir_channel(&rb, v1, 1), nir_channel(&rb, v1, 2), nir_channel(&rb, v1, 3),
+            nir_channel(&rb, v2, 0), nir_channel(&rb, v2, 1), nir_channel(&rb, v2, 2), z,
+            z, z, z, z,
+         };
+         nir_def_rewrite_uses(&intr->def, nir_vec(&rb, r, 16));
+         nir_instr_remove(&intr->instr);
+         continue;
+      }
+
       if (intr->intrinsic == nir_intrinsic_ho_trace_ray) {
          nir_def *accel = intr->src[0].ssa;
          nir_def *rflags = intr->src[1].ssa;
@@ -1470,6 +1516,10 @@ tu_lower_monolithic_calls(struct tu_rt_mono_state *st, uint32_t stage_idx,
          if (st->create_flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR)
             rflags = nir_ior_imm(&rb, rflags, SpvRayFlagsSkipAABBsKHRMask);
 
+         nir_store_var(&rb, st->trav_sbt_off, sbt_off, 0x1);
+         nir_store_var(&rb, st->trav_sbt_stride, sbt_stride, 0x1);
+         nir_store_var(&rb, st->trav_caller_sp,
+                       nir_iadd_imm(&rb, nir_load_var(&rb, st->sp), part_preserve), 0x1);
          nir_store_var(&rb, st->ray_flags, rflags, 0x1);
          nir_store_var(&rb, st->cull_mask, cmask, 0x1);
          nir_store_var(&rb, st->world_origin, worig, 0x7);
@@ -1478,50 +1528,34 @@ tu_lower_monolithic_calls(struct tu_rt_mono_state *st, uint32_t stage_idx,
          nir_store_var(&rb, st->ahit_payload_offset,
                        nir_iadd(&rb, nir_load_var(&rb, st->sp), payload_off), 0x1);
 
-         uint32_t max_isec_scratch = 0;
-         for (uint32_t k = 0; k < st->pipeline->stage_count; k++) {
-            if (st->pipeline->stages[k].stage == MESA_SHADER_INTERSECTION)
-               max_isec_scratch = MAX2(max_isec_scratch, st->pipeline->stages[k].stack_size);
-         }
-
-         st->cur_sbt_offset = sbt_off;
-         st->cur_sbt_stride = sbt_stride;
-         st->cur_caller_preserve = part_preserve;
-         st->cur_isec_scratch = max_isec_scratch;
-
          struct tu_rt_traversal_cbs cbs = {};
          cbs.run_any_hit = tu_rt_cb_any_hit;
          cbs.run_intersection = tu_rt_cb_intersection;
-
          struct tu_rt_traversal_result trav = {};
          tu_nir_build_hw_ray_traversal(
             &rb, nir_var_function_temp, accel, rflags, cmask, worig, tmin_v,
-            wdir, tmax_v, &cbs, st, &trav);
+            wdir, tmax_v, &cbs, st, st->allow_omm, &trav);
 
          nir_def *has_hit = nir_ine_imm(&rb, trav.committed_type, 0);
          nir_def *z1 = nir_imm_int(&rb, 0);
          nir_def *z64 = nir_imm_int64(&rb, 0);
-
          for (unsigned k = 0; k < 8; k++)
             nir_store_var(&rb, st->hit_attribs[k], nir_bcsel(&rb, has_hit, trav.hit_attribs[k], z1), 0x1);
-
          nir_def *state_val = nir_bcsel(&rb, has_hit, nir_imm_int(&rb, 1), nir_imm_int(&rb, 2));
          nir_def *hk = nir_bcsel(&rb, has_hit, trav.hit_kind, z1);
          nir_def *meta = nir_ior(&rb, state_val, nir_ishl_imm(&rb, nir_iand_imm(&rb, hk, 0xffu), 8));
          nir_def *hit_sbt = nir_iadd(&rb, nir_iadd(&rb, sbt_off, nir_imul(&rb, sbt_stride, trav.geom_id)),
                                      trav.sbt_offset);
          nir_def *sbt_idx = nir_bcsel(&rb, has_hit, hit_sbt, miss_idx);
-         nir_def *t_out = nir_bcsel(&rb, has_hit, trav.t, tmax_v);
-         nir_def *pid = nir_bcsel(&rb, has_hit, trav.prim_id, z1);
-         nir_def *gid = nir_bcsel(&rb, has_hit, trav.geom_id, z1);
-         nir_def *iid = nir_bcsel(&rb, has_hit, trav.inst_id, z1);
-         nir_def *icid = nir_bcsel(&rb, has_hit, trav.inst_custom_idx, z1);
          nir_def *ia = nir_unpack_64_2x32(&rb, nir_bcsel(&rb, has_hit, trav.inst_addr, z64));
          nir_def *pa = nir_unpack_64_2x32(&rb, nir_bcsel(&rb, has_hit, trav.prim_addr, z64));
          nir_def *tlas_u = nir_unpack_64_2x32(&rb, accel);
-
          nir_def *comps[16] = {
-            meta, sbt_idx, t_out, pid, gid, iid, icid,
+            meta, sbt_idx, nir_bcsel(&rb, has_hit, trav.t, tmax_v),
+            nir_bcsel(&rb, has_hit, trav.prim_id, z1),
+            nir_bcsel(&rb, has_hit, trav.geom_id, z1),
+            nir_bcsel(&rb, has_hit, trav.inst_id, z1),
+            nir_bcsel(&rb, has_hit, trav.inst_custom_idx, z1),
             nir_channel(&rb, ia, 0), nir_channel(&rb, ia, 1),
             nir_channel(&rb, pa, 0), nir_channel(&rb, pa, 1),
             nir_channel(&rb, tlas_u, 0), nir_channel(&rb, tlas_u, 1),
@@ -1637,7 +1671,8 @@ tu_lower_monolithic_calls(struct tu_rt_mono_state *st, uint32_t stage_idx,
          continue;
       }
 
-      /* rt_trace_ray */
+      /* rt_trace_ray / rt_ho_trace_ray -> jump to single shared trav_pc */
+      bool is_ho_trace = (intr->intrinsic == nir_intrinsic_rt_ho_trace_ray);
       nir_def *accel = intr->src[0].ssa;
       nir_def *rflags = intr->src[1].ssa;
       nir_def *cmask = intr->src[2].ssa;
@@ -1655,119 +1690,26 @@ tu_lower_monolithic_calls(struct tu_rt_mono_state *st, uint32_t stage_idx,
       if (st->create_flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR)
          rflags = nir_ior_imm(&rb, rflags, SpvRayFlagsSkipAABBsKHRMask);
 
+      nir_store_var(&rb, st->trav_accel, accel, 0x1);
       nir_store_var(&rb, st->ray_flags, rflags, 0x1);
       nir_store_var(&rb, st->cull_mask, cmask, 0x1);
       nir_store_var(&rb, st->world_origin, worig, 0x7);
       nir_store_var(&rb, st->tmin, tmin_v, 0x1);
       nir_store_var(&rb, st->world_direction, wdir, 0x7);
+      nir_store_var(&rb, st->tmax, tmax_v, 0x1);
+      nir_store_var(&rb, st->trav_sbt_off, sbt_off, 0x1);
+      nir_store_var(&rb, st->trav_sbt_stride, sbt_stride, 0x1);
+      nir_store_var(&rb, st->trav_miss_idx, miss_idx, 0x1);
+      nir_store_var(&rb, st->trav_ret_pc, nir_imm_int(&rb, ret_pc), 0x1);
+      nir_store_var(&rb, st->trav_preserve, nir_imm_int(&rb, preserve), 0x1);
+      nir_store_var(&rb, st->trav_payload_off, payload_off, 0x1);
+      nir_store_var(&rb, st->trav_caller_sp,
+                    nir_iadd_imm(&rb, nir_load_var(&rb, st->sp), preserve), 0x1);
+      nir_store_var(&rb, st->trav_is_ho, nir_imm_bool(&rb, is_ho_trace), 0x1);
       nir_store_var(&rb, st->ahit_payload_offset,
                     nir_iadd(&rb, nir_load_var(&rb, st->sp), payload_off), 0x1);
-
-      uint32_t max_isec_scratch = 0;
-      for (uint32_t k = 0; k < st->pipeline->stage_count; k++) {
-         if (st->pipeline->stages[k].stage == MESA_SHADER_INTERSECTION)
-            max_isec_scratch = MAX2(max_isec_scratch, st->pipeline->stages[k].stack_size);
-      }
-
-      st->cur_sbt_offset = sbt_off;
-      st->cur_sbt_stride = sbt_stride;
-      st->cur_caller_preserve = preserve;
-      st->cur_isec_scratch = max_isec_scratch;
-
-      struct tu_rt_traversal_cbs cbs = {};
-      cbs.run_any_hit = tu_rt_cb_any_hit;
-      cbs.run_intersection = tu_rt_cb_intersection;
-
-      struct tu_rt_traversal_result trav = {};
-      tu_nir_build_hw_ray_traversal(
-         &rb, nir_var_function_temp, accel, rflags, cmask, worig, tmin_v,
-         wdir, tmax_v, &cbs, st, &trav);
-
-      nir_def *cmd2 = nir_load_var(&rb, st->cmd2_iova);
-      nir_def *has_hit = nir_ine_imm(&rb, trav.committed_type, 0);
-      nir_def *skip_chit =
-         nir_test_mask(&rb, rflags, SpvRayFlagsSkipClosestHitShaderKHRMask);
-      nir_variable *callee_pc =
-         nir_local_variable_create(impl, glsl_uint_type(), "trace_pc");
-      nir_variable *callee_rec =
-         nir_local_variable_create(impl, glsl_uint64_t_type(), "trace_rec");
-      nir_store_var(&rb, callee_pc, nir_imm_int(&rb, 0), 0x1);
-      nir_store_var(&rb, callee_rec, nir_imm_int64(&rb, 0), 0x1);
-
-      nir_push_if(&rb, has_hit);
-      {
-         nir_push_if(&rb, nir_inot(&rb, skip_chit));
-         {
-            nir_def *hit_base = NULL, *hit_size = NULL, *hit_stride = NULL;
-            tu_load_sbt_table_info(
-               &rb, cmd2, offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableAddress),
-               &hit_base, &hit_size, &hit_stride);
-
-            nir_def *hit_idx = nir_iadd(
-               &rb, nir_iadd(&rb, sbt_off, nir_imul(&rb, sbt_stride, trav.geom_id)),
-               trav.sbt_offset);
-            nir_def *chit_id = NULL, *rec_ptr = NULL;
-            tu_lookup_sbt_entry(&rb, hit_base, hit_size, hit_stride, hit_idx,
-                                &chit_id, NULL, NULL, &rec_ptr);
-            nir_store_var(&rb, callee_rec, rec_ptr, 0x1);
-            tu_emit_resolve_pc(&rb, st, MESA_SHADER_CLOSEST_HIT, chit_id, callee_pc);
-
-            nir_store_var(&rb, st->tmax, trav.t, 0x1);
-            nir_store_var(&rb, st->prim_id, trav.prim_id, 0x1);
-            nir_store_var(&rb, st->geom_id, trav.geom_id, 0x1);
-            nir_store_var(&rb, st->inst_id, trav.inst_id, 0x1);
-            nir_store_var(&rb, st->inst_custom_idx, trav.inst_custom_idx, 0x1);
-            nir_store_var(&rb, st->hit_kind, trav.hit_kind, 0x1);
-            nir_store_var(&rb, st->inst_addr, trav.inst_addr, 0x1);
-            nir_store_var(&rb, st->prim_addr, trav.prim_addr, 0x1);
-            for (unsigned k = 0; k < 8; k++)
-               nir_store_var(&rb, st->hit_attribs[k], trav.hit_attribs[k], 0x1);
-
-            nir_def *wto_rows[3];
-            for (unsigned r = 0; r < 3; r++) {
-               wto_rows[r] = nir_load_global(
-                  &rb, 4, 32,
-                  nir_iadd_imm(&rb, trav.inst_addr,
-                               offsetof(struct tu_instance_descriptor, wto_matrix.values) + r * 16),
-                  .access = static_cast<gl_access_qualifier>(
-                     ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
-                  .align_mul = 16);
-            }
-            nir_store_var(&rb, st->obj_origin,
-                          tu_nir_build_vec3_mat_mult(&rb, worig, wto_rows, true), 0x7);
-            nir_store_var(&rb, st->obj_direction,
-                          tu_nir_build_vec3_mat_mult(&rb, wdir, wto_rows, false), 0x7);
-         }
-         nir_pop_if(&rb, NULL);
-      }
-      nir_push_else(&rb, NULL);
-      {
-         nir_def *miss_base = NULL, *miss_size = NULL, *miss_stride = NULL;
-         tu_load_sbt_table_info(
-            &rb, cmd2, offsetof(VkTraceRaysIndirectCommand2KHR, missShaderBindingTableAddress),
-            &miss_base, &miss_size, &miss_stride);
-
-         nir_def *miss_id = NULL, *rec_ptr = NULL;
-         tu_lookup_sbt_entry(&rb, miss_base, miss_size, miss_stride, miss_idx,
-                             &miss_id, NULL, NULL, &rec_ptr);
-         nir_store_var(&rb, callee_rec, rec_ptr, 0x1);
-         tu_emit_resolve_pc(&rb, st, MESA_SHADER_MISS, miss_id, callee_pc);
-         nir_store_var(&rb, st->tmax, tmax_v, 0x1);
-      }
-      nir_pop_if(&rb, NULL);
-
-      nir_def *cpc = nir_load_var(&rb, callee_pc);
-      nir_push_if(&rb, nir_ine_imm(&rb, cpc, 0));
-      {
-         tu_push_rt_call_frame_pc(&rb, st, ret_pc, preserve, payload_off,
-                                  nir_load_var(&rb, callee_rec), cpc);
-      }
-      nir_push_else(&rb, NULL);
-      {
-         nir_store_var(&rb, st->pc, nir_imm_int(&rb, ret_pc), 0x1);
-         nir_store_var(&rb, st->did_call, nir_imm_true(&rb), 0x1);
-      }
-      nir_pop_if(&rb, NULL);
+      nir_store_var(&rb, st->pc, nir_imm_int(&rb, st->trav_pc), 0x1);
+      nir_store_var(&rb, st->did_call, nir_imm_true(&rb), 0x1);
 
       nir_instr_remove(&intr->instr);
    }
@@ -1867,8 +1809,26 @@ tu_compile_monolithic_rt_shader(struct tu_device *dev,
    st.isec_terminate = nir_variable_create(cs, nir_var_shader_temp, glsl_bool_type(), "st_iterm");
    st.isec_best_t = nir_variable_create(cs, nir_var_shader_temp, glsl_float_type(), "st_ibt");
    st.isec_best_kind = nir_variable_create(cs, nir_var_shader_temp, glsl_uint_type(), "st_ibk");
+   st.trav_accel = nir_variable_create(cs, nir_var_shader_temp, glsl_uint64_t_type(), "st_tacc");
+   st.trav_sbt_off = nir_variable_create(cs, nir_var_shader_temp, glsl_uint_type(), "st_tso");
+   st.trav_sbt_stride = nir_variable_create(cs, nir_var_shader_temp, glsl_uint_type(), "st_tss");
+   st.trav_miss_idx = nir_variable_create(cs, nir_var_shader_temp, glsl_uint_type(), "st_tmi");
+   st.trav_ret_pc = nir_variable_create(cs, nir_var_shader_temp, glsl_uint_type(), "st_trpc");
+   st.trav_preserve = nir_variable_create(cs, nir_var_shader_temp, glsl_uint_type(), "st_tpres");
+   st.trav_payload_off = nir_variable_create(cs, nir_var_shader_temp, glsl_uint_type(), "st_tpoff");
+   st.trav_caller_sp = nir_variable_create(cs, nir_var_shader_temp, glsl_uint_type(), "st_tcsp");
+   st.trav_is_ho = nir_variable_create(cs, nir_var_shader_temp, glsl_bool_type(), "st_tho");
+   for (unsigned v = 0; v < 3; v++)
+      st.ho_trace_res[v] = nir_variable_create(cs, nir_var_shader_temp, glsl_vector_type(GLSL_TYPE_UINT, 4), "st_hores");
+   st.allow_omm = dev->vk.enabled_extensions.KHR_opacity_micromap;
+   st.cur_isec_scratch = 0;
+   for (uint32_t k = 0; k < pipeline->stage_count; k++) {
+      if (pipeline->stages[k].stage == MESA_SHADER_INTERSECTION)
+         st.cur_isec_scratch = MAX2(st.cur_isec_scratch, pipeline->stages[k].stack_size);
+   }
 
    st.next_pc = 1;
+   st.trav_pc = st.next_pc++;
    for (uint32_t i = 0; i < pipeline->stage_count; i++) {
       struct tu_rt_stage_info *s = &pipeline->stages[i];
       if (!tu_rt_stage_is_recursive(s->stage))
@@ -2002,6 +1962,152 @@ tu_compile_monolithic_rt_shader(struct tu_device *dev,
                branch_depth++;
             }
          }
+         nir_if *trav_if = nir_push_if(&b, nir_ieq_imm(&b, cur_pc, st.trav_pc));
+         {
+            nir_def *accel = nir_load_var(&b, st.trav_accel);
+            nir_def *rflags = nir_load_var(&b, st.ray_flags);
+            nir_def *cmask = nir_load_var(&b, st.cull_mask);
+            nir_def *worig = nir_load_var(&b, st.world_origin);
+            nir_def *tmin_v = nir_load_var(&b, st.tmin);
+            nir_def *wdir = nir_load_var(&b, st.world_direction);
+            nir_def *tmax_v = nir_load_var(&b, st.tmax);
+            nir_def *sbt_off = nir_load_var(&b, st.trav_sbt_off);
+            nir_def *sbt_stride = nir_load_var(&b, st.trav_sbt_stride);
+            nir_def *miss_idx = nir_load_var(&b, st.trav_miss_idx);
+            nir_def *ret_pc_d = nir_load_var(&b, st.trav_ret_pc);
+            nir_def *preserve_d = nir_load_var(&b, st.trav_preserve);
+            nir_def *payload_off = nir_load_var(&b, st.trav_payload_off);
+
+            struct tu_rt_traversal_cbs cbs = {};
+            cbs.run_any_hit = tu_rt_cb_any_hit;
+            cbs.run_intersection = tu_rt_cb_intersection;
+
+            struct tu_rt_traversal_result trav = {};
+            tu_nir_build_hw_ray_traversal(
+               &b, nir_var_function_temp, accel, rflags, cmask, worig, tmin_v,
+               wdir, tmax_v, &cbs, &st, st.allow_omm, &trav);
+
+            nir_def *has_hit = nir_ine_imm(&b, trav.committed_type, 0);
+            nir_def *z1 = nir_imm_int(&b, 0);
+            nir_def *z64 = nir_imm_int64(&b, 0);
+
+            nir_push_if(&b, nir_load_var(&b, st.trav_is_ho));
+            {
+               for (unsigned k = 0; k < 8; k++)
+                  nir_store_var(&b, st.hit_attribs[k], nir_bcsel(&b, has_hit, trav.hit_attribs[k], z1), 0x1);
+               nir_def *state_val = nir_bcsel(&b, has_hit, nir_imm_int(&b, 1), nir_imm_int(&b, 2));
+               nir_def *hk = nir_bcsel(&b, has_hit, trav.hit_kind, z1);
+               nir_def *meta = nir_ior(&b, state_val, nir_ishl_imm(&b, nir_iand_imm(&b, hk, 0xffu), 8));
+               nir_def *hit_sbt = nir_iadd(&b, nir_iadd(&b, sbt_off, nir_imul(&b, sbt_stride, trav.geom_id)),
+                                           trav.sbt_offset);
+               nir_def *sbt_idx = nir_bcsel(&b, has_hit, hit_sbt, miss_idx);
+               nir_def *ia = nir_unpack_64_2x32(&b, nir_bcsel(&b, has_hit, trav.inst_addr, z64));
+               nir_def *pa = nir_unpack_64_2x32(&b, nir_bcsel(&b, has_hit, trav.prim_addr, z64));
+               nir_store_var(&b, st.ho_trace_res[0],
+                             nir_vec4(&b, meta, sbt_idx, nir_bcsel(&b, has_hit, trav.t, tmax_v),
+                                      nir_bcsel(&b, has_hit, trav.prim_id, z1)), 0xf);
+               nir_store_var(&b, st.ho_trace_res[1],
+                             nir_vec4(&b, nir_bcsel(&b, has_hit, trav.geom_id, z1),
+                                      nir_bcsel(&b, has_hit, trav.inst_id, z1),
+                                      nir_bcsel(&b, has_hit, trav.inst_custom_idx, z1),
+                                      nir_channel(&b, ia, 0)), 0xf);
+               nir_store_var(&b, st.ho_trace_res[2],
+                             nir_vec4(&b, nir_channel(&b, ia, 1),
+                                      nir_channel(&b, pa, 0),
+                                      nir_channel(&b, pa, 1),
+                                      z1), 0x7);
+               nir_store_var(&b, st.pc, ret_pc_d, 0x1);
+               nir_store_var(&b, st.did_call, nir_imm_true(&b), 0x1);
+            }
+            nir_push_else(&b, NULL);
+            {
+               nir_def *cmd2 = nir_load_var(&b, st.cmd2_iova);
+               nir_def *skip_chit =
+                  nir_test_mask(&b, rflags, SpvRayFlagsSkipClosestHitShaderKHRMask);
+               nir_variable *callee_pc =
+                  nir_local_variable_create(nir_shader_get_entrypoint(cs), glsl_uint_type(), "trace_pc");
+               nir_variable *callee_rec =
+                  nir_local_variable_create(nir_shader_get_entrypoint(cs), glsl_uint64_t_type(), "trace_rec");
+               nir_store_var(&b, callee_pc, z1, 0x1);
+               nir_store_var(&b, callee_rec, z64, 0x1);
+
+               nir_push_if(&b, has_hit);
+               {
+                  nir_push_if(&b, nir_inot(&b, skip_chit));
+                  {
+                     nir_def *hit_base = NULL, *hit_size = NULL, *hit_stride = NULL;
+                     tu_load_sbt_table_info(
+                        &b, cmd2, offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableAddress),
+                        &hit_base, &hit_size, &hit_stride);
+                     nir_def *hit_idx = nir_iadd(
+                        &b, nir_iadd(&b, sbt_off, nir_imul(&b, sbt_stride, trav.geom_id)),
+                        trav.sbt_offset);
+                     nir_def *chit_id = NULL, *rec_ptr = NULL;
+                     tu_lookup_sbt_entry(&b, hit_base, hit_size, hit_stride, hit_idx,
+                                         &chit_id, NULL, NULL, &rec_ptr);
+                     nir_store_var(&b, callee_rec, rec_ptr, 0x1);
+                     tu_emit_resolve_pc(&b, &st, MESA_SHADER_CLOSEST_HIT, chit_id, callee_pc);
+
+                     nir_store_var(&b, st.tmax, trav.t, 0x1);
+                     nir_store_var(&b, st.prim_id, trav.prim_id, 0x1);
+                     nir_store_var(&b, st.geom_id, trav.geom_id, 0x1);
+                     nir_store_var(&b, st.inst_id, trav.inst_id, 0x1);
+                     nir_store_var(&b, st.inst_custom_idx, trav.inst_custom_idx, 0x1);
+                     nir_store_var(&b, st.hit_kind, trav.hit_kind, 0x1);
+                     nir_store_var(&b, st.inst_addr, trav.inst_addr, 0x1);
+                     nir_store_var(&b, st.prim_addr, trav.prim_addr, 0x1);
+                     for (unsigned k = 0; k < 8; k++)
+                        nir_store_var(&b, st.hit_attribs[k], trav.hit_attribs[k], 0x1);
+
+                     nir_def *wto_rows[3];
+                     for (unsigned r = 0; r < 3; r++) {
+                        wto_rows[r] = nir_load_global(
+                           &b, 4, 32,
+                           nir_iadd_imm(&b, trav.inst_addr,
+                                        offsetof(struct tu_instance_descriptor, wto_matrix.values) + r * 16),
+                           .access = static_cast<gl_access_qualifier>(
+                              ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                           .align_mul = 16);
+                     }
+                     nir_store_var(&b, st.obj_origin,
+                                   tu_nir_build_vec3_mat_mult(&b, worig, wto_rows, true), 0x7);
+                     nir_store_var(&b, st.obj_direction,
+                                   tu_nir_build_vec3_mat_mult(&b, wdir, wto_rows, false), 0x7);
+                  }
+                  nir_pop_if(&b, NULL);
+               }
+               nir_push_else(&b, NULL);
+               {
+                  nir_def *miss_base = NULL, *miss_size = NULL, *miss_stride = NULL;
+                  tu_load_sbt_table_info(
+                     &b, cmd2, offsetof(VkTraceRaysIndirectCommand2KHR, missShaderBindingTableAddress),
+                     &miss_base, &miss_size, &miss_stride);
+                  nir_def *miss_id = NULL, *rec_ptr = NULL;
+                  tu_lookup_sbt_entry(&b, miss_base, miss_size, miss_stride, miss_idx,
+                                      &miss_id, NULL, NULL, &rec_ptr);
+                  nir_store_var(&b, callee_rec, rec_ptr, 0x1);
+                  tu_emit_resolve_pc(&b, &st, MESA_SHADER_MISS, miss_id, callee_pc);
+                  nir_store_var(&b, st.tmax, tmax_v, 0x1);
+               }
+               nir_pop_if(&b, NULL);
+
+               nir_def *cpc = nir_load_var(&b, callee_pc);
+               nir_push_if(&b, nir_ine_imm(&b, cpc, 0));
+               {
+                  tu_push_rt_call_frame_pc_dyn(&b, &st, ret_pc_d, preserve_d, payload_off,
+                                               nir_load_var(&b, callee_rec), cpc);
+               }
+               nir_push_else(&b, NULL);
+               {
+                  nir_store_var(&b, st.pc, ret_pc_d, 0x1);
+                  nir_store_var(&b, st.did_call, nir_imm_true(&b), 0x1);
+               }
+               nir_pop_if(&b, NULL);
+            }
+            nir_pop_if(&b, NULL);
+         }
+         nir_push_else(&b, trav_if);
+         branch_depth++;
          nir_store_var(&b, st.pc, nir_imm_int(&b, 0), 0x1);
          while (branch_depth--)
             nir_pop_if(&b, NULL);

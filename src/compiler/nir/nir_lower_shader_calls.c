@@ -70,7 +70,8 @@ instr_is_shader_call(nir_instr *instr)
    return intrin->intrinsic == nir_intrinsic_trace_ray ||
           intrin->intrinsic == nir_intrinsic_report_ray_intersection ||
           intrin->intrinsic == nir_intrinsic_execute_callable ||
-          intrin->intrinsic == nir_intrinsic_ho_execute_shader;
+          intrin->intrinsic == nir_intrinsic_ho_execute_shader ||
+          intrin->intrinsic == nir_intrinsic_ho_trace_ray_call;
 }
 
 static bool
@@ -650,6 +651,17 @@ spill_ssa_defs_and_lower_shader_calls(nir_shader *shader, uint32_t num_calls,
 
          case nir_intrinsic_ho_execute_shader: {
             nir_rt_ho_execute_shader(b, call->src[0].ssa, call->src[1].ssa, .call_idx = call_idx, .stack_size = offset);
+            break;
+         }
+
+         case nir_intrinsic_ho_trace_ray_call: {
+            nir_rt_ho_trace_ray(b, call->src[0].ssa, call->src[1].ssa,
+                                call->src[2].ssa, call->src[3].ssa,
+                                call->src[4].ssa, call->src[5].ssa,
+                                call->src[6].ssa, call->src[7].ssa,
+                                call->src[8].ssa, call->src[9].ssa,
+                                call->src[10].ssa,
+                                .call_idx = call_idx, .stack_size = offset);
             break;
          }
 
@@ -1681,6 +1693,7 @@ nir_opt_sort_and_pack_stack(nir_shader *shader,
             }
 
             case nir_intrinsic_rt_trace_ray:
+            case nir_intrinsic_rt_ho_trace_ray:
             case nir_intrinsic_rt_execute_callable:
             case nir_intrinsic_rt_ho_execute_shader:
             case nir_intrinsic_rt_resume:

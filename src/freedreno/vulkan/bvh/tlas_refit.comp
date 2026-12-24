@@ -1,0 +1,263 @@
+/*
+ * Copyright © 2026 ChromaOS / ChromaVK
+ * SPDX-License-Identifier: MIT
+ */
+
+#version 460
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_GOOGLE_include_directive : require
+
+#define VK_USED_BUILD_FLAGS 0
+#include "vk_bvh_helpers.h"
+#include "tu_bvh_defines.h"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform CONSTS {
+   tu_tlas_refit_args args;
+};
+
+/* Up to 512 instances -> at most 511 internal + 512 leaf = 1023 nodes.
+ * We only store live nodes encountered in BFS from root (index 0).
+ */
+shared uint32_t s_queue[1024];
+shared uint32_t s_level_start[12];
+shared uint32_t s_level_count[12];
+shared float s_minx[1024];
+shared float s_miny[1024];
+shared float s_minz[1024];
+shared float s_maxx[1024];
+shared float s_maxy[1024];
+shared float s_maxz[1024];
+shared uint32_t s_next_tail;
+shared uint32_t s_num_levels;
+
+u16vec3 to_bfloat_round_down(vec3 coord)
+{
+   u32vec3 icoord = floatBitsToUint(coord);
+   return u16vec3(mix(icoord >> 16, (icoord + 0xffffu) >> 16, notEqual(icoord & u32vec3(0x80000000u), u32vec3(0u))));
+}
+
+vec3 subtract_round_up_approx(vec3 a, vec3 b)
+{
+   vec3 f = a - b;
+   u32vec3 i = floatBitsToUint(f);
+   i++;
+   i = mix(i, floatBitsToUint(f), isinf(f));
+   i = mix(i, floatBitsToUint(f), equal(f, vec3(0.0)));
+   return uintBitsToFloat(i);
+}
+
+vec3 subtract_round_down_approx(vec3 a, vec3 b)
+{
+   vec3 f = a - b;
+   u32vec3 i = floatBitsToUint(f);
+   i--;
+   i = mix(i, floatBitsToUint(f), isinf(f));
+   i = mix(i, floatBitsToUint(f), equal(f, vec3(0.0)));
+   return uintBitsToFloat(i);
+}
+
+u32vec3 extract_mantissa(vec3 f)
+{
+   return mix((floatBitsToUint(f) & 0x7fffffu) | 0x800000u, u32vec3(0u), equal(f, vec3(0.0)));
+}
+
+vk_aabb calc_inst_bounds(vk_aabb blas_aabb, mat3x4 otw)
+{
+   vec3 c = (blas_aabb.min + blas_aabb.max) * 0.5;
+   vec3 e = (blas_aabb.max - blas_aabb.min) * 0.5;
+   vec3 nc = vec4(c, 1.0) * otw;
+   mat3 mabs = mat3(abs(otw[0].xyz), abs(otw[1].xyz), abs(otw[2].xyz));
+   vec3 ne = e * mabs;
+   vk_aabb out_b;
+   out_b.min = nc - ne;
+   out_b.max = nc + ne;
+   return out_b;
+}
+
+void main()
+{
+   uint32_t tid = gl_LocalInvocationID.x;
+   if (tid == 0u) {
+      s_queue[0] = 0u;
+      s_level_start[0] = 0u;
+      s_level_count[0] = 1u;
+      s_next_tail = 1u;
+      s_num_levels = 1u;
+   }
+   barrier();
+
+   uint64_t dst_instances = args.output_bvh - args.output_bvh_offset + SIZEOF(tu_accel_struct_header);
+   uint32_t max_nodes = args.max_nodes;
+
+   /* Pass 1: Parallel BFS over live TLAS tree from root node 0.
+    * Update moved leaf instance descriptors and cache leaf world AABBs in shared memory.
+    */
+   for (uint32_t lvl = 0u; lvl < 11u; lvl++) {
+      uint32_t lstart = s_level_start[lvl];
+      uint32_t lcnt = s_level_count[lvl];
+      if (lcnt == 0u)
+         break;
+      uint32_t lend = lstart + lcnt;
+      barrier();
+
+      for (uint32_t k = tid; k < lcnt; k += 256u) {
+         uint32_t nidx = s_queue[lstart + k];
+         if (nidx >= max_nodes)
+            continue;
+         REF(tu_leaf_node) lnode = REF(tu_leaf_node)(args.output_bvh + uint64_t(nidx) * 64ul);
+         uint32_t tf = DEREF(lnode).type_flags;
+         if ((tf & TU_NODE_TYPE_LEAF) != 0u) {
+            uint32_t id = DEREF(lnode).id;
+            if (id < args.instance_count) {
+               AccelerationStructureInstance inst =
+                  DEREF(REF(AccelerationStructureInstance)(args.instances_addr + uint64_t(id) * uint64_t(args.instance_stride)));
+               REF(tu_instance_descriptor) dst_inst =
+                  REF(tu_instance_descriptor)(dst_instances + uint64_t(id) * SIZEOF(tu_instance_descriptor));
+               mat3x4 new_otw = mat3x4(mat4(inst.transform));
+               REF(tu_accel_struct_header) blas_hdr = REF(tu_accel_struct_header)(inst.accelerationStructureReference);
+               vk_aabb blas_aabb = DEREF(blas_hdr).aabb;
+
+               mat3x4 old_otw = DEREF(dst_inst).otw_matrix;
+               bool moved = (old_otw[0] != new_otw[0]) || (old_otw[1] != new_otw[1]) || (old_otw[2] != new_otw[2]);
+               uint64_t old_bvh = DEREF(dst_inst).bvh_ptr;
+               uint64_t new_bvh = DEREF(blas_hdr).bvh_ptr;
+
+               if (moved || old_bvh != new_bvh) {
+                  mat4 tm = mat4(new_otw);
+                  mat4 itm = transpose(inverse(transpose(tm)));
+                  DEREF(dst_inst).wto_matrix = mat3x4(itm);
+                  DEREF(dst_inst).otw_matrix = new_otw;
+                  DEREF(dst_inst).bvh_ptr = new_bvh;
+                  DEREF(dst_inst).bvh_offset = uint32_t(new_bvh - inst.accelerationStructureReference);
+                  DEREF(dst_inst).custom_instance_index = inst.custom_instance_and_mask & 0xffffffu;
+                  DEREF(dst_inst).sbt_offset_and_flags = inst.sbt_offset_and_flags;
+                  uint32_t inst_flags = DEREF(blas_hdr).instance_flags;
+                  DEREF(dst_inst).reserved[0] = (inst_flags & TU_INSTANCE_PACKED_ID) != 0u ? 1u : 0u;
+
+                  vk_aabb nb = calc_inst_bounds(blas_aabb, new_otw);
+                  DEREF(lnode).coords[0][0] = nb.min.x;
+                  DEREF(lnode).coords[0][1] = nb.min.y;
+                  DEREF(lnode).coords[0][2] = nb.min.z;
+                  DEREF(lnode).coords[1][0] = nb.max.x;
+                  DEREF(lnode).coords[1][1] = nb.max.y;
+                  DEREF(lnode).coords[1][2] = nb.max.z;
+                  s_minx[nidx] = nb.min.x; s_miny[nidx] = nb.min.y; s_minz[nidx] = nb.min.z;
+                  s_maxx[nidx] = nb.max.x; s_maxy[nidx] = nb.max.y; s_maxz[nidx] = nb.max.z;
+               } else {
+                  s_minx[nidx] = DEREF(lnode).coords[0][0];
+                  s_miny[nidx] = DEREF(lnode).coords[0][1];
+                  s_minz[nidx] = DEREF(lnode).coords[0][2];
+                  s_maxx[nidx] = DEREF(lnode).coords[1][0];
+                  s_maxy[nidx] = DEREF(lnode).coords[1][1];
+                  s_maxz[nidx] = DEREF(lnode).coords[1][2];
+               }
+            }
+         } else {
+            REF(tu_internal_node) inode = REF(tu_internal_node)(args.output_bvh + uint64_t(nidx) * 64ul);
+            uint32_t cc = uint32_t(DEREF(inode).child_count);
+            uint32_t cid = DEREF(inode).id;
+            if (cc > 0u && cc <= 8u && cid + cc <= max_nodes) {
+               uint32_t base = atomicAdd(s_next_tail, cc);
+               if (base + cc <= 1024u) {
+                  for (uint32_t c = 0u; c < cc; c++)
+                     s_queue[base + c] = cid + c;
+               }
+            }
+         }
+      }
+      barrier();
+      if (tid == 0u) {
+         uint32_t next_cnt = min(s_next_tail, 1024u) - lend;
+         s_level_start[lvl + 1u] = lend;
+         s_level_count[lvl + 1u] = next_cnt;
+         if (next_cnt > 0u)
+            s_num_levels = lvl + 2u;
+      }
+      barrier();
+      if (s_level_count[lvl + 1u] == 0u)
+         break;
+   }
+
+   /* Pass 2: Bottom-up parallel AABB refit + exact conservative quantization */
+   uint32_t levels = s_num_levels;
+   for (int32_t lvl = int32_t(levels) - 1; lvl >= 0; lvl--) {
+      uint32_t lstart = s_level_start[lvl];
+      uint32_t lcnt = s_level_count[lvl];
+      for (uint32_t k = tid; k < lcnt; k += 256u) {
+         uint32_t nidx = s_queue[lstart + k];
+         if (nidx >= max_nodes)
+            continue;
+         REF(tu_leaf_node) lnode = REF(tu_leaf_node)(args.output_bvh + uint64_t(nidx) * 64ul);
+         if ((DEREF(lnode).type_flags & TU_NODE_TYPE_LEAF) != 0u)
+            continue;
+
+         REF(tu_internal_node) inode = REF(tu_internal_node)(args.output_bvh + uint64_t(nidx) * 64ul);
+         uint32_t cc = uint32_t(DEREF(inode).child_count);
+         uint32_t cid = DEREF(inode).id;
+         if (cc == 0u || cc > 8u || cid + cc > max_nodes)
+            continue;
+
+         vec3 bmin = vec3(1e30);
+         vec3 bmax = vec3(-1e30);
+         for (uint32_t c = 0u; c < cc; c++) {
+            uint32_t ch = cid + c;
+            bmin = min(bmin, vec3(s_minx[ch], s_miny[ch], s_minz[ch]));
+            bmax = max(bmax, vec3(s_maxx[ch], s_maxy[ch], s_maxz[ch]));
+         }
+         s_minx[nidx] = bmin.x; s_miny[nidx] = bmin.y; s_minz[nidx] = bmin.z;
+         s_maxx[nidx] = bmax.x; s_maxy[nidx] = bmax.y; s_maxz[nidx] = bmax.z;
+
+         u16vec3 base_bfloat = to_bfloat_round_down(bmin);
+         vec3 base_float = uintBitsToFloat(u32vec3(base_bfloat) << 16);
+         DEREF(inode).bases[0] = base_bfloat.x;
+         DEREF(inode).bases[1] = base_bfloat.y;
+         DEREF(inode).bases[2] = base_bfloat.z;
+
+         vec3 cmax_all = subtract_round_up_approx(bmax, base_float);
+         u16vec3 exponents = u16vec3((floatBitsToUint(cmax_all) + 0xffffu) >> 23);
+         u8vec3 exp_u8 = u8vec3(exponents);
+         DEREF(inode).exponents[0] = exp_u8.x;
+         DEREF(inode).exponents[1] = exp_u8.y;
+         DEREF(inode).exponents[2] = exp_u8.z;
+
+         for (uint32_t c = 0u; c < cc; c++) {
+            uint32_t ch = cid + c;
+            vec3 cmin = subtract_round_down_approx(vec3(s_minx[ch], s_miny[ch], s_minz[ch]), base_float);
+            vec3 cmax = subtract_round_up_approx(vec3(s_maxx[ch], s_maxy[ch], s_maxz[ch]), base_float);
+
+            u16vec3 min_exp = u16vec3(floatBitsToUint(cmin) >> 23);
+            u16vec3 max_exp = u16vec3(floatBitsToUint(cmax) >> 23);
+            u16vec3 min_sh = u16vec3(16) + exponents - min_exp;
+            u16vec3 max_sh = u16vec3(16) + exponents - max_exp;
+
+            u8vec3 min_m = mix(u8vec3(extract_mantissa(cmin) >> min_sh), u8vec3(0),
+                               greaterThanEqual(min_sh, u16vec3(32)));
+            u8vec3 max_m = mix(u8vec3((extract_mantissa(cmax) + ((u32vec3(1u) << u32vec3(max_sh)) - 1u)) >> max_sh),
+                               u8vec3(notEqual(extract_mantissa(cmax), u32vec3(0u))),
+                               greaterThanEqual(max_sh, u16vec3(32)));
+
+            DEREF(inode).mantissas[c][0][0] = min_m.x;
+            DEREF(inode).mantissas[c][0][1] = min_m.y;
+            DEREF(inode).mantissas[c][0][2] = min_m.z;
+            DEREF(inode).mantissas[c][1][0] = max_m.x;
+            DEREF(inode).mantissas[c][1][1] = max_m.y;
+            DEREF(inode).mantissas[c][1][2] = max_m.z;
+         }
+      }
+      barrier();
+   }
+
+   if (tid == 0u) {
+      REF(tu_accel_struct_header) hdr = REF(tu_accel_struct_header)(args.output_bvh - args.output_bvh_offset);
+      DEREF(hdr).aabb.min = vec3(s_minx[0], s_miny[0], s_minz[0]);
+      DEREF(hdr).aabb.max = vec3(s_maxx[0], s_maxy[0], s_maxz[0]);
+   }
+}

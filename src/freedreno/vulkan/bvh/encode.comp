@@ -108,7 +108,7 @@ encode_leaf_node(uint32_t type, uint64_t src_node, uint64_t dst_node, uint64_t d
          atomicAnd(DEREF(dst_header).instance_flags, ~TU_INSTANCE_ALL_OPAQUE);
       }
       geometry_id = geometry_id_and_flags & 0xffffff;
-      id = src.triangle_id;
+      id = (args.compress_leaves != 0u) ? ((geometry_id << 24u) | (src.triangle_id & 0x00ffffffu)) : src.triangle_id;
       break;
    }
    case vk_ir_node_aabb: {
@@ -168,6 +168,7 @@ encode_leaf_node(uint32_t type, uint64_t src_node, uint64_t dst_node, uint64_t d
       type_flags |= TU_NODE_TYPE_TLAS;
 
       uint32_t instance_flags = DEREF(blas_header).instance_flags;
+      DEREF(dst_instance).reserved[0] = (instance_flags & TU_INSTANCE_PACKED_ID) != 0u ? 1u : 0u;
 
       /* Apply VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR and
        * VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR to correct the
@@ -183,7 +184,7 @@ encode_leaf_node(uint32_t type, uint64_t src_node, uint64_t dst_node, uint64_t d
          instance_flags |= (sbt_offset_and_flags >> 24) & (VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR |
                                                            VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR);
       }
-      uint32_t cull_mask_and_flags = ((custom_instance_and_mask >> 16) & 0xff00) | (instance_flags & 0xffu);
+      uint32_t cull_mask_and_flags = ((custom_instance_and_mask >> 16) & 0xff00) | (instance_flags & 0x7fu);
 
       coords[2][0] = uintBitsToFloat(cull_mask_and_flags);
       break;
@@ -353,6 +354,7 @@ main()
    if (is_root_node) {
       DEREF(header).instance_flags =
          (args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR ? TU_INSTANCE_ALL_AABB : 0) |
+         (args.compress_leaves != 0u ? TU_INSTANCE_PACKED_ID : 0u) |
          /* These will be removed when processing leaf nodes */
          TU_INSTANCE_ALL_NONOPAQUE | TU_INSTANCE_ALL_OPAQUE;
       DEREF(args.header).dst_node_offset = 1;

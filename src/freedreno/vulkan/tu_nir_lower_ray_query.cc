@@ -52,6 +52,7 @@ enum rq_var_index {
    rq_index_bvh_base,
    rq_index_flags,
    rq_index_has_omm,
+   rq_index_packed_id,
    rq_index_tmin,
    rq_index_world_origin,
    rq_index_world_direction,
@@ -72,9 +73,10 @@ enum rq_var_index {
 #define TU_INTERSECTION_TYPE_NO_INTERSECTION (1u << 0)
 
 #define MAX_STACK_DEPTH 8
+#define MAX_STACK_DEPTH_RT 4
 
 static const glsl_type *
-get_rq_type(void)
+get_rq_type(unsigned stack_depth)
 {
    const glsl_type *intersection_type = get_rq_intersection_type();
 
@@ -86,6 +88,7 @@ get_rq_type(void)
       FIELD(glsl_uvec2_type(), bvh_base)
       FIELD(glsl_uint_type(), flags)
       FIELD(glsl_bool_type(), has_omm)
+      FIELD(glsl_bool_type(), packed_id)
       FIELD(glsl_float_type(), tmin)
       FIELD(glsl_vec_type(3), world_origin)
       FIELD(glsl_vec_type(3), world_direction)
@@ -99,7 +102,7 @@ get_rq_type(void)
       FIELD(glsl_uint_type(), previous_node)
       FIELD(glsl_uint_type(), instance_top_node)
       FIELD(glsl_uint_type(), instance_bottom_node)
-      FIELD(glsl_array_type(glsl_uvec2_type(), MAX_STACK_DEPTH, 0), stack)
+      FIELD(glsl_array_type(glsl_uvec2_type(), stack_depth, 0), stack)
 #undef FIELD
    };
 
@@ -120,7 +123,7 @@ lower_ray_query(nir_shader *shader, nir_function_impl *impl,
    struct rq_var *var = rzalloc(ht, struct rq_var);
    const glsl_type *type = ray_query->type;
 
-   const glsl_type *rq_type = glsl_type_wrap_in_arrays(get_rq_type(), type);
+   const glsl_type *rq_type = glsl_type_wrap_in_arrays(get_rq_type(MAX_STACK_DEPTH), type);
 
    if (impl)
       var->rq = nir_local_variable_create(impl, rq_type, "ray_query");
@@ -350,6 +353,7 @@ rq_init_vars(nir_builder *b, nir_deref_instr *rq,
       tlas_flags = nir_if_phi(b, tlas_flags, zero1);
    }
    rq_store(b, rq, has_omm, nir_test_mask(b, tlas_flags, TU_INSTANCE_HAS_OMM), 0x1);
+   rq_store(b, rq, packed_id, nir_imm_false(b), 0x1);
 
    nir_deref_instr *closest = rq_deref(b, rq, closest);
    nir_deref_instr *candidate = rq_deref(b, rq, candidate);
@@ -689,8 +693,10 @@ static nir_def *
 build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                     nir_def *tlas, nir_def *uav_index,
                     gl_access_qualifier access,
-                    const struct tu_hw_rt_ops *rt)
+                    const struct tu_hw_rt_ops *rt,
+                    bool allow_omm)
 {
+   const unsigned stack_depth = rt ? MAX_STACK_DEPTH_RT : MAX_STACK_DEPTH;
    nir_deref_instr *candidate = rq_deref(b, rq, candidate);
    nir_deref_instr *closest = rq_deref(b, rq, closest);
 
@@ -755,7 +761,7 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
             nir_def *stack_ptr = nir_iadd_imm(b, rq_load(b, rq, stack_ptr), -1);
 
             nir_def *stack_idx =
-               nir_umod_imm(b, stack_ptr, MAX_STACK_DEPTH);
+               nir_umod_imm(b, stack_ptr, stack_depth);
             nir_deref_instr *stack_deref =
                nir_build_deref_array(b, rq_deref(b, rq, stack), stack_idx);
             nir_def *stack_entry = nir_load_deref(b, stack_deref);
@@ -812,23 +818,26 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
       nir_def *tmax = rqi_load(b, closest, t);
 
       nir_def *raw_flags = rq_load(b, rq, flags);
-      nir_def *hw_flags = nir_iand_imm(
+      nir_def *hw_flags = allow_omm ? nir_iand_imm(
          b, raw_flags,
          ~((SpvRayFlagsForceOpacityMicromap2StateKHRMask << 4) |
            ((VK_GEOMETRY_INSTANCE_FORCE_OPACITY_MICROMAP_2_STATE_BIT_KHR |
-             VK_GEOMETRY_INSTANCE_DISABLE_OPACITY_MICROMAPS_BIT_KHR) << 24)));
-      nir_def *in_blas_with_omm = nir_iand(
-         b, rq_load(b, rq, has_omm),
-         nir_ine(b, nir_pack_64_2x32(b, bvh_base),
-                 nir_pack_64_2x32(b, rq_load(b, rq, root_bvh_base))));
-      nir_def *omm_masked_flags = nir_iand_imm(
-         b, hw_flags,
-         ~(((SpvRayFlagsOpaqueKHRMask |
-             SpvRayFlagsTerminateOnFirstHitKHRMask |
-             SpvRayFlagsCullOpaqueKHRMask |
-             SpvRayFlagsCullNoOpaqueKHRMask) << 4) |
-           (VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR << 24)));
-      hw_flags = nir_bcsel(b, in_blas_with_omm, omm_masked_flags, hw_flags);
+             VK_GEOMETRY_INSTANCE_DISABLE_OPACITY_MICROMAPS_BIT_KHR) << 24)))
+         : raw_flags;
+      if (allow_omm) {
+         nir_def *in_blas_with_omm = nir_iand(
+            b, rq_load(b, rq, has_omm),
+            nir_ine(b, nir_pack_64_2x32(b, bvh_base),
+                    nir_pack_64_2x32(b, rq_load(b, rq, root_bvh_base))));
+         nir_def *omm_masked_flags = nir_iand_imm(
+            b, hw_flags,
+            ~(((SpvRayFlagsOpaqueKHRMask |
+                SpvRayFlagsTerminateOnFirstHitKHRMask |
+                SpvRayFlagsCullOpaqueKHRMask |
+                SpvRayFlagsCullNoOpaqueKHRMask) << 4) |
+              (VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR << 24)));
+         hw_flags = nir_bcsel(b, in_blas_with_omm, omm_masked_flags, hw_flags);
+      }
 
       nir_def *intrinsic_result =
          nir_ray_intersection_ir3(b, 32, bvh_base, bvh_node,
@@ -892,12 +901,15 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                                                     wto_matrix.values,
                                                     i * 16, 4);
 
-            nir_def *sbt_offset_and_flags =
+            nir_def *inst_hdr =
                load_instance(b, tlas, uav_index, access, intersection_id,
-                             sbt_offset_and_flags, 1);
-            nir_def *blas_bvh =
-               load_instance(b, tlas, uav_index, access, intersection_id,
-                             bvh_ptr, 2);
+                             bvh_ptr, 4);
+            nir_def *blas_bvh = nir_trim_vector(b, inst_hdr, 2);
+            nir_def *sbt_offset_and_flags = nir_channel(b, inst_hdr, 3);
+            nir_def *inst_packed_id =
+               load_instance_offset(b, tlas, uav_index, access, intersection_id,
+                                    reserved, 0, 1);
+            rq_store(b, rq, packed_id, nir_ine_imm(b, inst_packed_id, 0), 0x1);
 
             nir_def *instance_flags = nir_iand_imm(b, sbt_offset_and_flags,
                                                    0xff000000);
@@ -935,28 +947,36 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                                    TU_INTERSECTION_TYPE_NONOPAQUE |
                                    TU_INTERSECTION_BACK_FACE), 1);
 
-            rqi_store(b, candidate, primitive_id, intersection_id, 1);
-
-            /* TODO: Implement optimization to try to combine these into 1
-             * 32-bit ID, for compressed nodes.
-             *
-             * load_global_offset doesn't have the required range so we have
-             * to do the offset math ourselves.
-             */
             nir_def *leaf_addr =
                nir_iadd(b, nir_pack_64_2x32(b, bvh_base),
                         nir_imul_imm(b, nir_u2u64(b, bvh_node),
                                      sizeof(tu_leaf_node)));
             rqi_store(b, candidate, primitive_addr,
                       nir_unpack_64_2x32(b, leaf_addr), 0x3);
-            nir_def *geometry_id_ptr =
-               nir_iadd_imm(b, leaf_addr, offsetof(struct tu_leaf_node, geometry_id));
-            nir_def *geometry_id = nir_load_global(
-               b, 1, 32, geometry_id_ptr,
-               .access = static_cast<gl_access_qualifier>(
-                  ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
-               .align_mul = sizeof(struct tu_leaf_node),
-               .align_offset = offsetof(struct tu_leaf_node, geometry_id));
+
+            nir_def *packed_prim_id;
+            nir_def *packed_geom_id;
+            nir_def *unpacked_geom_id;
+            nir_push_if(b, rq_load(b, rq, packed_id));
+            {
+               packed_prim_id = nir_iand_imm(b, intersection_id, 0x00ffffffu);
+               packed_geom_id = nir_ushr_imm(b, intersection_id, 24);
+            }
+            nir_push_else(b, NULL);
+            {
+               nir_def *geometry_id_ptr =
+                  nir_iadd_imm(b, leaf_addr, offsetof(struct tu_leaf_node, geometry_id));
+               unpacked_geom_id = nir_load_global(
+                  b, 1, 32, geometry_id_ptr,
+                  .access = static_cast<gl_access_qualifier>(
+                     ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                  .align_mul = sizeof(struct tu_leaf_node),
+                  .align_offset = offsetof(struct tu_leaf_node, geometry_id));
+            }
+            nir_pop_if(b, NULL);
+            nir_def *prim_id = nir_if_phi(b, packed_prim_id, intersection_id);
+            nir_def *geometry_id = nir_if_phi(b, packed_geom_id, unpacked_geom_id);
+            rqi_store(b, candidate, primitive_id, prim_id, 1);
             rqi_store(b, candidate, geometry_id, geometry_id, 1);
 
             nir_push_if(b, nir_test_mask(b, intersection_flags,
@@ -966,7 +986,7 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                nir_def *aabb_is_opaque =
                   nir_inot(b, nir_test_mask(b, intersection_flags,
                                             TU_INTERSECTION_TYPE_NONOPAQUE));
-               nir_push_if(b, rq_load(b, rq, has_omm));
+               nir_push_if(b, allow_omm ? rq_load(b, rq, has_omm) : nir_imm_false(b));
                {
                   nir_def *inst_fo = nir_test_mask(b, cur_flags,
                                                    VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR << 24);
@@ -1017,7 +1037,7 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                   nir_def *accepted = NULL, *terminate = NULL;
                   nir_def *attribs[8] = {};
                   rt->cbs->run_intersection(
-                     b, geometry_id, intersection_id,
+                     b, geometry_id, prim_id,
                      rqi_load(b, closest, t),
                      inst_id, inst_custom_idx, inst_addr, leaf_addr,
                      cand_sbt_off,
@@ -1071,7 +1091,7 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                                            TU_INTERSECTION_TYPE_NONOPAQUE),
                              0x1);
 
-               nir_push_if(b, rq_load(b, rq, has_omm));
+               nir_push_if(b, allow_omm ? rq_load(b, rq, has_omm) : nir_imm_false(b));
                {
                   nir_def *cur_flags = rq_load(b, rq, flags);
                   nir_def *inst_fo = nir_test_mask(b, cur_flags,
@@ -1266,7 +1286,7 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                            load_instance(b, tlas, uav_index, access, inst_id,
                                          custom_instance_index, 1);
                         rt->cbs->run_any_hit(
-                           b, geometry_id, intersection_id, hit_t, tri_hit_kind,
+                           b, geometry_id, prim_id, hit_t, tri_hit_kind,
                            inst_id, inst_custom_idx, inst_addr, leaf_addr,
                            cand_sbt_off,
                            rqi_load(b, candidate, origin),
@@ -1346,7 +1366,7 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                {
                   nir_def *stack_ptr = rq_load(b, rq, stack_ptr);
                   nir_def *stack_idx = nir_umod_imm(b, stack_ptr,
-                                                    MAX_STACK_DEPTH);
+                                                    stack_depth);
                   nir_def *stack_entry =
                      nir_vec2(b, intersection_id, children);
                   nir_store_deref(b,
@@ -1358,7 +1378,7 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
 
                   nir_def *new_watermark =
                      nir_iadd_imm(b, rq_load(b, rq, stack_ptr),
-                                  -MAX_STACK_DEPTH);
+                                  -(int)stack_depth);
                   new_watermark = nir_imax(b, rq_load(b, rq,
                                                       stack_low_watermark),
                                            new_watermark);
@@ -1425,7 +1445,8 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
 }
 
 static nir_def *
-lower_rq_proceed(nir_builder *b, struct hash_table *ht, nir_intrinsic_instr *intr)
+lower_rq_proceed(nir_builder *b, struct hash_table *ht, nir_intrinsic_instr *intr,
+                 bool allow_omm)
 {
    struct rq_var *var;
    nir_deref_instr *rq = get_rq_deref(b, ht, intr->src[0].ssa, &var);
@@ -1435,7 +1456,7 @@ lower_rq_proceed(nir_builder *b, struct hash_table *ht, nir_intrinsic_instr *int
 
    nir_push_if(b, nir_load_deref(b, rq_deref(b, rq, incomplete)));
    {
-      nir_def *incomplete = build_ray_traversal(b, rq, tlas, uav_index, access, NULL);
+      nir_def *incomplete = build_ray_traversal(b, rq, tlas, uav_index, access, NULL, allow_omm);
       nir_store_deref(b, rq_deref(b, rq, incomplete), incomplete, 0x1);
    }
    nir_pop_if(b, NULL);
@@ -1455,12 +1476,13 @@ tu_nir_build_hw_ray_traversal(nir_builder *b,
                               nir_def *tmax,
                               const struct tu_rt_traversal_cbs *cbs,
                               void *cb_data,
+                              bool allow_omm,
                               struct tu_rt_traversal_result *out)
 {
    nir_variable *rq_var =
       temp_mode == nir_var_function_temp
-         ? nir_local_variable_create(b->impl, get_rq_type(), "rt_rq")
-         : nir_variable_create(b->shader, temp_mode, get_rq_type(), "rt_rq");
+         ? nir_local_variable_create(b->impl, get_rq_type(MAX_STACK_DEPTH_RT), "rt_rq")
+         : nir_variable_create(b->shader, temp_mode, get_rq_type(MAX_STACK_DEPTH_RT), "rt_rq");
    nir_deref_instr *rq = nir_build_deref_var(b, rq_var);
 
    struct tu_hw_rt_ops rt = {};
@@ -1484,7 +1506,7 @@ tu_nir_build_hw_ray_traversal(nir_builder *b,
 
    nir_push_if(b, nir_ine_imm(b, accel_struct, 0));
    {
-      build_ray_traversal(b, rq, tlas_base, NULL, (gl_access_qualifier)0, &rt);
+      build_ray_traversal(b, rq, tlas_base, NULL, (gl_access_qualifier)0, &rt, allow_omm);
    }
    nir_pop_if(b, NULL);
 
@@ -2159,8 +2181,9 @@ lower_ho_instr(nir_builder *b, struct hash_table *query_ht,
       nir_def *cur_time = intr->src[11].ssa;
       nir_def *payload_def = intr->src[12].ssa;
 
-      nir_def *res = nir_ho_trace_ray(b, accel, rflags, cmask, sbt_off, sbt_stride,
-                                      miss_idx, worig, tmin_v, wdir, tmax_v, payload_def);
+      nir_ho_trace_ray_call(b, accel, rflags, cmask, sbt_off, sbt_stride,
+                            miss_idx, worig, tmin_v, wdir, tmax_v, payload_def);
+      nir_def *res = nir_ho_load_trace_result(b);
       nir_def *attribs = nir_ho_load_trace_attribs(b, res);
 
       nir_def *meta = nir_channel(b, res, 0);
@@ -2247,7 +2270,7 @@ lower_ho_instr(nir_builder *b, struct hash_table *query_ht,
 }
 
 bool
-tu_nir_lower_ray_queries(nir_shader *shader)
+tu_nir_lower_ray_queries(nir_shader *shader, bool allow_omm)
 {
    bool has_ho = false;
    nir_foreach_variable_in_list (var, &shader->variables) {
@@ -2332,7 +2355,7 @@ tu_nir_lower_ray_queries(nir_shader *shader)
                   new_dest = lower_rq_load(&builder, query_ht, intrinsic);
                   break;
                case nir_intrinsic_rq_proceed:
-                  new_dest = lower_rq_proceed(&builder, query_ht, intrinsic);
+                  new_dest = lower_rq_proceed(&builder, query_ht, intrinsic, allow_omm);
                   break;
                case nir_intrinsic_rq_terminate:
                   lower_rq_terminate(&builder, query_ht, intrinsic);

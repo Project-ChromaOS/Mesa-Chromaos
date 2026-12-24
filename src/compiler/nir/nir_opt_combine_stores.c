@@ -375,6 +375,8 @@ combine_stores_block(struct combine_stores_state *state, nir_block *block)
       case nir_intrinsic_ho_trace_ray_op:
       case nir_intrinsic_ho_execute_shader_op:
       case nir_intrinsic_ho_trace_ray:
+      case nir_intrinsic_ho_trace_ray_call:
+      case nir_intrinsic_rt_ho_trace_ray:
       case nir_intrinsic_ho_execute_shader:
       case nir_intrinsic_rt_ho_execute_shader: {
          nir_deref_instr *payload =

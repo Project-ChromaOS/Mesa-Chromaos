@@ -816,6 +816,10 @@ intrinsic("ho_execute_shader_op", src_comp=[-1, -1])
 # Turnip SER lowering intrinsics (consumed by tu_pipeline_rt)
 intrinsic("ho_trace_ray", src_comp=[-1, 1, 1, 1, 1, 1, 3, 1, 3, 1, -1],
           dest_comp=16, bit_sizes=[32])
+intrinsic("ho_trace_ray_call", src_comp=[-1, 1, 1, 1, 1, 1, 3, 1, 3, 1, -1])
+intrinsic("rt_ho_trace_ray", src_comp=[-1, 1, 1, 1, 1, 1, 3, 1, 3, 1, -1],
+          indices=[CALL_IDX, STACK_SIZE])
+intrinsic("ho_load_trace_result", dest_comp=16, bit_sizes=[32])
 intrinsic("ho_load_trace_attribs", src_comp=[16], dest_comp=8, bit_sizes=[32],
           flags=[CAN_ELIMINATE])
 intrinsic("ho_shader_record_handle", src_comp=[1, 1], dest_comp=2, bit_sizes=[32],

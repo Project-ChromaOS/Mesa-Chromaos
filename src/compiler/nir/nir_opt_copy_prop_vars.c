@@ -208,6 +208,8 @@ gather_vars_written(struct copy_prop_var_state *state,
          case nir_intrinsic_ho_trace_ray_op:
          case nir_intrinsic_ho_execute_shader_op:
          case nir_intrinsic_ho_trace_ray:
+         case nir_intrinsic_ho_trace_ray_call:
+         case nir_intrinsic_rt_ho_trace_ray:
          case nir_intrinsic_ho_execute_shader:
          case nir_intrinsic_rt_ho_execute_shader: {
             nir_deref_instr *payload =
@@ -1450,6 +1452,8 @@ copy_prop_vars_block(struct copy_prop_var_state *state,
       case nir_intrinsic_ho_trace_ray_op:
       case nir_intrinsic_ho_execute_shader_op:
       case nir_intrinsic_ho_trace_ray:
+      case nir_intrinsic_ho_trace_ray_call:
+      case nir_intrinsic_rt_ho_trace_ray:
       case nir_intrinsic_ho_execute_shader:
       case nir_intrinsic_rt_ho_execute_shader: {
          if (debug)

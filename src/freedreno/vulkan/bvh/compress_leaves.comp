@@ -1,0 +1,481 @@
+/*
+ * Copyright © 2026 ChromaOS Project
+ *
+ * Clean-room post-encode pass that merges compatible 1-triangle BLAS leaf
+ * children inside each tu_internal_node into hardware 2/3/4-triangle
+ * compressed leaf nodes (64 bytes each, lossless ordered-u32 vertex deltas).
+ *
+ * Designed for low register pressure (single emit site, no polling loops,
+ * race-free per internal node).
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "tu_bvh_defines.h"
+#define VK_USED_BUILD_FLAGS (0)
+#include "vk_bvh_helpers.h"
+
+layout(push_constant) uniform CONSTS {
+   tu_compress_leaves_args args;
+};
+
+uint32_t float_to_ordered_u32(float f)
+{
+   uint32_t b = floatBitsToUint(f);
+   return ((b & 0x80000000u) != 0u) ? (~b) : (b | 0x80000000u);
+}
+
+uint32_t vertex_delta_code(uint32_t d)
+{
+   if (d == 0u)
+      return 0u;
+   int msb = (int(d) < 0) ? findMSB(~d) : findMSB(d);
+   int bits = msb + 2;
+   if (bits <= 16)
+      return 1u;
+   if (bits <= 20)
+      return 2u;
+   if (bits <= 24)
+      return 3u;
+   return 4u;
+}
+
+uint32_t code_to_bits(uint32_t code)
+{
+   if (code == 0u) return 0u;
+   if (code == 1u) return 16u;
+   if (code == 2u) return 20u;
+   return 24u;
+}
+
+uint32_t prim_delta_code(uint32_t d)
+{
+   if (d == 1u)
+      return 0u;
+   int msb = (int(d) < 0) ? findMSB(~d) : findMSB(d);
+   int bits = msb + 2;
+   if (bits <= 8)
+      return 1u;
+   if (bits <= 16)
+      return 2u;
+   if (bits <= 24)
+      return 3u;
+   return 4u;
+}
+
+void bs_put(inout uint32_t words[16], uint32_t bit_pos, uint32_t val, uint32_t nbits)
+{
+   if (nbits == 0u)
+      return;
+   uint32_t mask = (nbits >= 32u) ? 0xffffffffu : ((1u << nbits) - 1u);
+   uint32_t v = val & mask;
+   uint32_t wi = bit_pos >> 5u;
+   uint32_t bi = bit_pos & 31u;
+   words[wi] |= (v << bi);
+   if (bi + nbits > 32u)
+      words[wi + 1u] |= (v >> (32u - bi));
+}
+
+void get_ref_pair(uint32_t t, uint32_t k, out uint32_t r0, out uint32_t r1, out bool has_r1)
+{
+   uint32_t idx = t * 3u;
+   if (t == 0u) {
+      r0 = 0u;
+      r1 = 1u;
+      has_r1 = (k == 2u);
+      return;
+   }
+   if (k == 0u) {
+      r0 = idx - 2u;
+      r1 = (t == 1u) ? 0u : (idx - 4u);
+      has_r1 = true;
+   } else if (k == 1u) {
+      r0 = idx - 1u;
+      r1 = idx - 3u;
+      has_r1 = true;
+   } else {
+      r0 = idx;
+      r1 = idx - 2u;
+      has_r1 = true;
+   }
+}
+
+void rotate_tri_u32(uvec3 src[3], uint32_t r, out uvec3 dst[3])
+{
+   if (r == 0u) {
+      dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
+   } else if (r == 1u) {
+      dst[0] = src[1]; dst[1] = src[2]; dst[2] = src[0];
+   } else if (r == 2u) {
+      dst[0] = src[2]; dst[1] = src[0]; dst[2] = src[1];
+   } else {
+      dst[0] = src[0]; dst[1] = src[2]; dst[2] = src[1];
+   }
+}
+
+bool vec3_eq(uvec3 a, uvec3 b)
+{
+   return a.x == b.x && a.y == b.y && a.z == b.z;
+}
+
+uint32_t count_shared_verts(uvec3 a[3], uvec3 b[3])
+{
+   uint32_t sc = 0u;
+   for (uint32_t i = 0u; i < 3u; ++i)
+      for (uint32_t j = 0u; j < 3u; ++j)
+         if (vec3_eq(a[i], b[j])) { sc++; break; }
+   return sc;
+}
+
+bool pack_group_to_node(uint32_t base_child, uint32_t slots[4], uint32_t n,
+                        bool write_out, uint64_t dst_addr)
+{
+   uvec3 tris[4][3];
+   uint32_t pids[4];
+   uint32_t geom_id = 0u;
+   bool nonopaque = false;
+
+   for (uint32_t i = 0u; i < n; ++i) {
+      uint64_t addr = args.output_bvh + uint64_t(base_child + slots[i]) * AS_NODE_SIZE;
+      tu_leaf_node lf = DEREF(REF(tu_leaf_node)(addr));
+      uint32_t gid = lf.geometry_id;
+      bool nop = (lf.type_flags & TU_NODE_TYPE_NONOPAQUE) != 0u;
+      if (i == 0u) {
+         geom_id = gid;
+         nonopaque = nop;
+      } else if (gid != geom_id || nop != nonopaque) {
+         return false;
+      }
+      pids[i] = lf.id & 0x00ffffffu;
+      for (uint32_t v = 0u; v < 3u; ++v) {
+         tris[i][v] = uvec3(float_to_ordered_u32(lf.coords[v][0]),
+                            float_to_ordered_u32(lf.coords[v][1]),
+                            float_to_ordered_u32(lf.coords[v][2]));
+      }
+   }
+
+   /* Order triangles by ascending primitive ID for compact prim_id deltas. */
+   for (uint32_t i = 1u; i < n; ++i) {
+      uint32_t kp = pids[i];
+      uvec3 kv0 = tris[i][0], kv1 = tris[i][1], kv2 = tris[i][2];
+      uint32_t j = i;
+      while (j > 0u && pids[j - 1u] > kp) {
+         pids[j] = pids[j - 1u];
+         tris[j][0] = tris[j - 1u][0];
+         tris[j][1] = tris[j - 1u][1];
+         tris[j][2] = tris[j - 1u][2];
+         j--;
+      }
+      pids[j] = kp;
+      tris[j][0] = kv0;
+      tris[j][1] = kv1;
+      tris[j][2] = kv2;
+   }
+
+   uint32_t budget = ((n == 2u) ? 41u : ((n == 3u) ? 37u : 33u)) * 8u;
+   uint32_t p_codes = 0u;
+   uint32_t prim_bytes = 0u;
+   for (uint32_t i = 1u; i < n; ++i) {
+      uint32_t c = prim_delta_code(pids[i] - pids[0]);
+      if (c > 3u)
+         return false;
+      p_codes |= (c << (2u * (i - 1u)));
+      prim_bytes += c;
+   }
+   uint32_t prim_bits = prim_bytes * 8u;
+   if (prim_bits > budget)
+      return false;
+
+   /* Greedy vertex rotation matching shared vertices into HW predictor slots. */
+   uint32_t rots[4] = {0u, 0u, 0u, 0u};
+   uvec3 rverts[12];
+   int best_s0 = -1;
+   uint32_t best_r0 = 0u;
+   for (uint32_t r0 = 0u; r0 < 4u; ++r0) {
+      uvec3 rt[3];
+      rotate_tri_u32(tris[0], r0, rt);
+      int sc = 0;
+      for (uint32_t k = 0u; k < 3u; ++k) {
+         if (vec3_eq(rt[0], tris[1][k])) sc += 3;
+         if (vec3_eq(rt[2], tris[1][k])) sc += 3;
+         if (vec3_eq(rt[1], tris[1][k])) sc += 1;
+      }
+      if (sc > best_s0) { best_s0 = sc; best_r0 = r0; }
+   }
+   rots[0] = best_r0;
+   {
+      uvec3 rt0[3];
+      rotate_tri_u32(tris[0], best_r0, rt0);
+      rverts[0] = rt0[0]; rverts[1] = rt0[1]; rverts[2] = rt0[2];
+   }
+   for (uint32_t t = 1u; t < n; ++t) {
+      int best_s = -1;
+      uint32_t best_r = 0u;
+      for (uint32_t r = 0u; r < 4u; ++r) {
+         uvec3 rt[3];
+         rotate_tri_u32(tris[t], r, rt);
+         uint32_t p0, p1;
+         bool hp;
+         int sc = 0;
+         get_ref_pair(t, 0u, p0, p1, hp);
+         if (vec3_eq(rt[0], rverts[p0]) || (hp && vec3_eq(rt[0], rverts[p1]))) sc += 4;
+         get_ref_pair(t, 1u, p0, p1, hp);
+         if (vec3_eq(rt[1], rverts[p0]) || (hp && vec3_eq(rt[1], rverts[p1]))) sc += 4;
+         get_ref_pair(t, 2u, p0, p1, hp);
+         if (vec3_eq(rt[2], rverts[p0]) || (hp && vec3_eq(rt[2], rverts[p1]))) sc += 4;
+         if (sc > best_s) { best_s = sc; best_r = r; }
+      }
+      rots[t] = best_r;
+      uvec3 rtt[3];
+      rotate_tri_u32(tris[t], best_r, rtt);
+      rverts[t * 3u + 0u] = rtt[0];
+      rverts[t * 3u + 1u] = rtt[1];
+      rverts[t * 3u + 2u] = rtt[2];
+   }
+
+   /* Measure total XY and Z bits first (early out on first >24b delta or budget). */
+   uint32_t total_xy = 0u;
+   uint32_t total_z = 0u;
+   for (uint32_t a = 0u; a < 3u; ++a) {
+      for (uint32_t t = 0u; t < n; ++t) {
+         for (uint32_t k = 0u; k < 3u; ++k) {
+            if (t == 0u && k == 0u)
+               continue;
+            uint32_t cur = rverts[t * 3u + k][a];
+            uint32_t r0, r1;
+            bool has_r1;
+            get_ref_pair(t, k, r0, r1, has_r1);
+            uint32_t best_c = vertex_delta_code(cur - rverts[r0][a]);
+            if (has_r1) {
+               uint32_t c1 = vertex_delta_code(cur - rverts[r1][a]);
+               if (c1 < best_c) best_c = c1;
+            }
+            if (best_c > 3u)
+               return false;
+            uint32_t nb = code_to_bits(best_c);
+            if (a < 2u) total_xy += nb; else total_z += nb;
+            if (prim_bits + total_xy + total_z > budget)
+               return false;
+         }
+      }
+   }
+
+   if (!write_out)
+      return true;
+
+   uint32_t words[16];
+   for (uint32_t i = 0u; i < 16u; ++i) words[i] = 0u;
+   words[0] = (geom_id << 24u) | (pids[0] & 0x00ffffffu);
+   words[1] = rverts[0].x;
+   words[2] = rverts[0].y;
+   words[3] = rverts[0].z;
+
+   uint32_t w_base = ((n == 2u) ? 57u : ((n == 3u) ? 53u : 50u)) * 8u;
+   uint32_t p_base = ((n == 2u) ? 61u : ((n == 3u) ? 60u : 59u)) * 8u;
+   bs_put(words, w_base, p_codes, 2u * (n - 1u));
+
+   uint32_t p_bit = 128u;
+   for (uint32_t i = 1u; i < n; ++i) {
+      uint32_t c = (p_codes >> (2u * (i - 1u))) & 3u;
+      if (c != 0u) {
+         bs_put(words, p_bit, pids[i] - pids[0], c * 8u);
+         p_bit += c * 8u;
+      }
+   }
+
+   uint32_t w_bit = 2u * (n - 1u);
+   uint32_t pred_bit = 0u;
+   uint32_t xy_cur = 128u + prim_bits;
+   uint32_t z_cur = 128u + budget - total_z;
+
+   for (uint32_t a = 0u; a < 3u; ++a) {
+      for (uint32_t t = 0u; t < n; ++t) {
+         for (uint32_t k = 0u; k < 3u; ++k) {
+            if (t == 0u && k == 0u)
+               continue;
+            uint32_t cur = rverts[t * 3u + k][a];
+            uint32_t r0, r1;
+            bool has_r1;
+            get_ref_pair(t, k, r0, r1, has_r1);
+            uint32_t d0 = cur - rverts[r0][a];
+            uint32_t best_c = vertex_delta_code(d0);
+            uint32_t best_d = d0;
+            uint32_t best_pred = 0u;
+            if (has_r1) {
+               uint32_t d1 = cur - rverts[r1][a];
+               uint32_t c1 = vertex_delta_code(d1);
+               if (c1 < best_c) { best_c = c1; best_d = d1; best_pred = 1u; }
+            }
+            uint32_t nb = code_to_bits(best_c);
+            bs_put(words, w_base + w_bit, best_c, 2u);
+            w_bit += 2u;
+            if (has_r1) {
+               bs_put(words, p_base + pred_bit, best_pred, 1u);
+               pred_bit += 1u;
+            }
+            if (a < 2u) { bs_put(words, xy_cur, best_d, nb); xy_cur += nb; }
+            else        { bs_put(words, z_cur, best_d, nb);  z_cur += nb;  }
+         }
+      }
+   }
+
+   if (n == 2u) {
+      bs_put(words, 62u * 8u + 4u, rots[0] | (rots[1] << 2u), 4u);
+   } else if (n == 3u) {
+      bs_put(words, 59u * 8u + 4u, rots[0] | (rots[1] << 2u), 4u);
+      bs_put(words, 62u * 8u + 6u, rots[2], 2u);
+   } else {
+      bs_put(words, 49u * 8u, rots[0] | (rots[1] << 2u) | (rots[2] << 4u) | (rots[3] << 6u), 8u);
+   }
+
+   words[15] |= TU_NODE_TYPE_LEAF | ((n - 1u) << 28u) |
+                (nonopaque ? TU_NODE_TYPE_NONOPAQUE : 0u);
+
+   REF(uint32_t) dst = REF(uint32_t)(dst_addr);
+   for (uint32_t i = 0u; i < 16u; ++i)
+      DEREF(INDEX(uint32_t, dst, i)) = words[i];
+
+   return true;
+}
+
+void main()
+{
+   uint32_t idx = gl_GlobalInvocationID.x;
+   if (idx >= DEREF(args.ir_header).dst_node_offset)
+      return;
+
+   uint64_t node_addr = args.output_bvh + uint64_t(idx) * AS_NODE_SIZE;
+   uint32_t word15 = DEREF(INDEX(uint32_t, REF(uint32_t)(node_addr), 15u));
+   if ((word15 & (TU_NODE_TYPE_LEAF | TU_NODE_TYPE_TLAS)) != 0u)
+      return;
+
+   REF(tu_internal_node) node = REF(tu_internal_node)(node_addr);
+   uint32_t child_count = uint32_t(DEREF(node).child_count);
+   if (child_count < 2u || child_count > 8u)
+      return;
+
+   uint32_t base_child = DEREF(node).id;
+   uint32_t leaf_mask = 0u;
+   uint32_t leaf_cnt = 0u;
+   uint32_t leaf_key[8];
+
+   for (uint32_t i = 0u; i < child_count; ++i) {
+      uint64_t caddr = args.output_bvh + uint64_t(base_child + i) * AS_NODE_SIZE;
+      uint32_t cw15 = DEREF(INDEX(uint32_t, REF(uint32_t)(caddr), 15u));
+      if ((cw15 & (TU_NODE_TYPE_LEAF | TU_NODE_TYPE_AABB | TU_NODE_TYPE_TLAS | (3u << 28u))) == TU_NODE_TYPE_LEAF) {
+         uint32_t gid = DEREF(REF(tu_leaf_node)(caddr)).geometry_id;
+         leaf_key[i] = (gid & 0xffffffu) |
+                       ((cw15 & TU_NODE_TYPE_NONOPAQUE) != 0u ? 0x80000000u : 0u);
+         leaf_mask |= (1u << i);
+         leaf_cnt++;
+      } else {
+         leaf_key[i] = 0u;
+      }
+   }
+
+   if (leaf_cnt < 2u)
+      return;
+
+   /* Single unified emit site (keeps instruction count & register pressure low). */
+   uint32_t used_mask = 0u;
+   for (uint32_t i = 0u; i < child_count; ++i) {
+      if (((leaf_mask & ~used_mask) & (1u << i)) == 0u)
+         continue;
+
+      uint32_t group[4];
+      group[0] = i;
+      uint32_t gcnt = 1u;
+
+      /* Load lead triangle once to prefer edge-sharing neighbors first. */
+      uvec3 lead_v[3];
+      {
+         uint64_t la = args.output_bvh + uint64_t(base_child + i) * AS_NODE_SIZE;
+         tu_leaf_node lf = DEREF(REF(tu_leaf_node)(la));
+         for (uint32_t v = 0u; v < 3u; ++v)
+            lead_v[v] = uvec3(float_to_ordered_u32(lf.coords[v][0]),
+                              float_to_ordered_u32(lf.coords[v][1]),
+                              float_to_ordered_u32(lf.coords[v][2]));
+      }
+
+      /* First sweep: prioritize triangles sharing >= 2 vertices (quad partners),
+       * then >= 1 vertex, then any remaining compatible leaf. */
+      for (uint32_t pass = 0u; pass < 2u && gcnt < 4u; ++pass) {
+         uint32_t min_sh = (pass == 0u) ? 2u : 1u;
+         for (uint32_t j = 0u; j < child_count && gcnt < 4u; ++j) {
+            if (j == i || ((leaf_mask & ~used_mask) & (1u << j)) == 0u)
+               continue;
+            if (leaf_key[j] != leaf_key[i])
+               continue;
+            bool already = false;
+            for (uint32_t k = 1u; k < gcnt; ++k)
+               if (group[k] == j) already = true;
+            if (already)
+               continue;
+
+            uvec3 cv[3];
+            uint64_t ca = args.output_bvh + uint64_t(base_child + j) * AS_NODE_SIZE;
+            tu_leaf_node cf = DEREF(REF(tu_leaf_node)(ca));
+            for (uint32_t v = 0u; v < 3u; ++v)
+               cv[v] = uvec3(float_to_ordered_u32(cf.coords[v][0]),
+                             float_to_ordered_u32(cf.coords[v][1]),
+                             float_to_ordered_u32(cf.coords[v][2]));
+            if (count_shared_verts(lead_v, cv) < min_sh)
+               continue;
+
+            group[gcnt] = j;
+            if (pack_group_to_node(base_child, group, gcnt + 1u, false, uint64_t(0))) {
+               gcnt++;
+               /* Update lead_v to newest member so chains grow along strips. */
+               lead_v[0] = cv[0]; lead_v[1] = cv[1]; lead_v[2] = cv[2];
+            }
+         }
+      }
+
+      if (gcnt >= 2u) {
+         bool replace_self = (gcnt == child_count);
+         uint64_t dst_addr = replace_self
+            ? node_addr
+            : (args.output_bvh + uint64_t(base_child + group[0]) * AS_NODE_SIZE);
+         if (pack_group_to_node(base_child, group, gcnt, true, dst_addr)) {
+            if (replace_self)
+               return;
+
+            uint8_t mn0 = DEREF(node).mantissas[group[0]][0][0];
+            uint8_t mn1 = DEREF(node).mantissas[group[0]][0][1];
+            uint8_t mn2 = DEREF(node).mantissas[group[0]][0][2];
+            uint8_t mx0 = DEREF(node).mantissas[group[0]][1][0];
+            uint8_t mx1 = DEREF(node).mantissas[group[0]][1][1];
+            uint8_t mx2 = DEREF(node).mantissas[group[0]][1][2];
+
+            for (uint32_t k = 1u; k < gcnt; ++k) {
+               uint32_t s = group[k];
+               mn0 = min(mn0, DEREF(node).mantissas[s][0][0]);
+               mn1 = min(mn1, DEREF(node).mantissas[s][0][1]);
+               mn2 = min(mn2, DEREF(node).mantissas[s][0][2]);
+               mx0 = max(mx0, DEREF(node).mantissas[s][1][0]);
+               mx1 = max(mx1, DEREF(node).mantissas[s][1][1]);
+               mx2 = max(mx2, DEREF(node).mantissas[s][1][2]);
+               DEREF(node).mantissas[s][0][0] = uint8_t(0xff);
+               DEREF(node).mantissas[s][0][1] = uint8_t(0xff);
+               DEREF(node).mantissas[s][0][2] = uint8_t(0xff);
+               DEREF(node).mantissas[s][1][0] = uint8_t(0);
+               DEREF(node).mantissas[s][1][1] = uint8_t(0);
+               DEREF(node).mantissas[s][1][2] = uint8_t(0);
+               used_mask |= (1u << s);
+            }
+
+            DEREF(node).mantissas[group[0]][0][0] = mn0;
+            DEREF(node).mantissas[group[0]][0][1] = mn1;
+            DEREF(node).mantissas[group[0]][0][2] = mn2;
+            DEREF(node).mantissas[group[0]][1][0] = mx0;
+            DEREF(node).mantissas[group[0]][1][1] = mx1;
+            DEREF(node).mantissas[group[0]][1][2] = mx2;
+            used_mask |= (1u << group[0]);
+         }
+      }
+   }
+}

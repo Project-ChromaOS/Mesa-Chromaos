@@ -26,6 +26,16 @@ bvh_shaders = [
     [],
   ],
   [
+    'compress_leaves.comp',
+    'compress_leaves',
+    [],
+  ],
+  [
+    'tlas_refit.comp',
+    'tlas_refit',
+    [],
+  ],
+  [
     'header.comp',
     'header',
     [],
