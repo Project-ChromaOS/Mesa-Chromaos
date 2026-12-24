@@ -27,6 +27,7 @@
 #include "tu_drirc.h"
 #include "tu_pass.h"
 #include "tu_perfetto.h"
+#include "tu_prism.h"
 #include "tu_queue.h"
 #include "tu_suballoc.h"
 #include "tu_util.h"
@@ -531,6 +532,8 @@ struct tu_device
    struct tu_bo *mesh_scratch_bo;
    uint64_t mesh_scratch_size;
    struct util_dynarray old_mesh_scratch_bos;
+
+   struct tu_prism_state prism;
 };
 
 VkResult tu_device_ensure_rt_scratch(struct tu_device *device, uint64_t size);

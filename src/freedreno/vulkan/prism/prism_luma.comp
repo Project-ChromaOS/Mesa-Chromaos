@@ -1,0 +1,28 @@
+/*
+ * Copyright (C) 2026 Project ChromaOS Contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "prism_defines.h"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_srcColor;
+layout(set = 0, binding = 1, r16f) writeonly uniform image2D u_dstLuma;
+
+layout(push_constant) uniform PC {
+    prism_luma_args pc;
+};
+
+void main()
+{
+    uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x >= pc.dst_w || px.y >= pc.dst_h)
+        return;
+
+    vec2 uv = (vec2(px) + 0.5) * vec2(pc.inv_dst_w, pc.inv_dst_h);
+    vec3 c = textureLod(u_srcColor, uv, 0.0).rgb;
+    float luma = dot(c, vec3(0.299, 0.587, 0.114));
+    imageStore(u_dstLuma, ivec2(px), vec4(luma, 0.0, 0.0, 1.0));
+}

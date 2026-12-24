@@ -32895,6 +32895,12 @@ endif::VK_KHR_internally_synchronized_queues[]
                 <enum value="&quot;VK_CODE002_chromavk_origin&quot;" name="VK_CODE002_CHROMAVK_ORIGIN_EXTENSION_NAME" />
             </require>
         </extension>
+        <extension name="VK_CHROMA_prism" number="740" type="device" author="CHROMA" contact="code002-2 hiez832670@gmail.com" supported="vulkan">
+            <require>
+                <enum value="1" name="VK_CHROMA_PRISM_SPEC_VERSION" />
+                <enum value="&quot;VK_CHROMA_prism&quot;" name="VK_CHROMA_PRISM_EXTENSION_NAME" />
+            </require>
+        </extension>
     </extensions>
     <formats>
         <format name="VK_FORMAT_R4G4_UNORM_PACK8" class="8-bit" blockSize="1" texelsPerBlock="1" packed="8">

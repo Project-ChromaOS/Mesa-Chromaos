@@ -57,6 +57,7 @@ static const uint8_t chromavk_origin_fingerprint[16] __attribute__((used, retain
 #include "tu_dynamic_rendering.h"
 #include "tu_image.h"
 #include "tu_pass.h"
+#include "tu_prism.h"
 #include "tu_query_pool.h"
 #include "tu_subsampled_image.h"
 #include "tu_queue.h"
@@ -512,6 +513,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .ARM_rasterization_order_attachment_access = true,
       .ARM_shader_core_builtins = true,
       .ARM_shader_core_properties = true,
+      .CHROMA_prism = true,
       .CODE002_chromavk_origin = true,
       .GOOGLE_decorate_string = true,
 #ifdef TU_USE_WSI_PLATFORM
@@ -3620,6 +3622,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    util_dynarray_init(&device->old_rt_scratch_bos, NULL);
    mtx_init(&device->mesh_scratch_mtx, mtx_plain);
    util_dynarray_init(&device->old_mesh_scratch_bos, NULL);
+   tu_prism_device_init(device);
    device->device_idx = device->physical_device->device_count++;
    device->vm_bind_fence_fd = -1;
    device->overallocation_disallowed = overallocation_disallowed;
@@ -4113,6 +4116,8 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       free(device->dbg_renderpass_stomp_cs);
    }
 
+   tu_prism_device_finish(device);
+
    delete device->autotune;
 
    fd_perfcntr_state_free(device->perfcntrs);
@@ -4297,10 +4302,24 @@ tu_EnumerateInstanceExtensionProperties(const char *pLayerName,
       &tu_instance_extensions_supported, pPropertyCount, pProperties);
 }
 
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+tu_prism_GetDeviceProcAddr(VkDevice _device, const char *pName)
+{
+   PFN_vkVoidFunction prism_fn = tu_prism_get_device_proc_addr(pName);
+   if (prism_fn)
+      return prism_fn;
+   return vk_common_GetDeviceProcAddr(_device, pName);
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 tu_GetInstanceProcAddr(VkInstance _instance, const char *pName)
 {
    VK_FROM_HANDLE(tu_instance, instance, _instance);
+   if (pName && !strcmp(pName, "vkGetDeviceProcAddr"))
+      return (PFN_vkVoidFunction)tu_prism_GetDeviceProcAddr;
+   PFN_vkVoidFunction prism_fn = tu_prism_get_device_proc_addr(pName);
+   if (prism_fn)
+      return prism_fn;
    return vk_instance_get_proc_addr(instance != NULL ? &instance->vk : NULL,
                                     &tu_instance_entrypoints,
                                     pName);

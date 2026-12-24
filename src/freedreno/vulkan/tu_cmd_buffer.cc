@@ -8023,6 +8023,10 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    uint32_t a = cmd->dynamic_subpasses[0].depth_stencil_attachment.attachment;
    if (pRenderingInfo->pDepthAttachment || pRenderingInfo->pStencilAttachment) {
+      if (pRenderingInfo->pDepthAttachment && pRenderingInfo->pDepthAttachment->imageView) {
+         tu_prism_note_depth_pass(cmd, pRenderingInfo->pDepthAttachment->imageView,
+                                  pRenderingInfo->renderArea.extent);
+      }
       const struct VkRenderingAttachmentInfo *common_info =
          (pRenderingInfo->pDepthAttachment &&
           pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE) ?

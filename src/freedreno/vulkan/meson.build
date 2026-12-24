@@ -59,6 +59,7 @@ libtu_files = files(
   'tu_pass.cc',
   'tu_pipeline.cc',
   'tu_pipeline_rt.cc',
+  'tu_prism.cc',
   'tu_sampler.cc',
   'tu_query_pool.cc',
   'tu_queue.cc',
@@ -97,6 +98,7 @@ libtu_files += custom_target(
 )
 
 subdir('bvh')
+subdir('prism')
 
 libtu_includes = [
     inc_include,
@@ -206,7 +208,7 @@ endif
 
 libvulkan_freedreno = shared_library(
   'vulkan_chromavk',
-  [libtu_files, tu_drirc, tu_entrypoints, tu_tracepoints, freedreno_xml_header_files, sha1_h, u_format_pack_h, bvh_spv],
+  [libtu_files, tu_drirc, tu_entrypoints, tu_tracepoints, freedreno_xml_header_files, sha1_h, u_format_pack_h, bvh_spv, prism_spv],
   include_directories : libtu_includes,
   link_with : [
     libfreedreno_ir3,

@@ -1,0 +1,75 @@
+/*
+ * Copyright (C) 2026 Project ChromaOS Contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * Cross-block 3x3 bilateral confidence-weighted optical flow smoother.
+ * Eliminates isolated 8x8 block outliers & octagon wobble across both
+ * GPU fallback flow and Hexagon V79 HVX NPU coarse flow, while keeping
+ * sharp foreground/background motion boundaries intact.
+ */
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "prism_defines.h"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_rawFlow;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D u_smoothFlow;
+
+layout(push_constant) uniform PC {
+    prism_flow_args pc;
+};
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.flow_w) || px.y >= int(pc.flow_h))
+        return;
+
+    vec2 invFlow = vec2(pc.inv_flow_w, pc.inv_flow_h);
+    vec2 centerUv = (vec2(px) + 0.5) * invFlow;
+    vec4 c = textureLod(u_rawFlow, centerUv, 0.0);
+
+    if (pc.reset != 0u) {
+        imageStore(u_smoothFlow, px, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec2 lumaScale = vec2(float(pc.luma_w), float(pc.luma_h));
+    vec2 cPx = c.xy * lumaScale;
+
+    vec2 sumMv = c.xy * (2.0 * max(c.z, 0.05));
+    float sumW = 2.0 * max(c.z, 0.05);
+    float sumConf = c.z * 2.0;
+    float sumStatic = c.w * 2.0;
+    float wBase = 2.0;
+
+    /* 3x3 bilateral filter + outlier suppression */
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0)
+                continue;
+            ivec2 q = clamp(px + ivec2(dx, dy), ivec2(0), ivec2(int(pc.flow_w) - 1, int(pc.flow_h) - 1));
+            vec4 s = textureLod(u_rawFlow, (vec2(q) + 0.5) * invFlow, 0.0);
+            vec2 sPx = s.xy * lumaScale;
+            float spatialW = (dx == 0 || dy == 0) ? 1.0 : 0.7;
+            /* Preserve crisp edges (>3.5 px MV jump), fuse small block noise */
+            float mvDist2 = dot(sPx - cPx, sPx - cPx);
+            float rangeW = exp(-mvDist2 * 0.14);
+            float confW = max(s.z, 0.05);
+            float w = spatialW * rangeW * confW;
+            sumMv += s.xy * w;
+            sumW += w;
+            sumConf += s.z * spatialW;
+            sumStatic += s.w * spatialW;
+            wBase += spatialW;
+        }
+    }
+
+    /* When center block has low confidence, blend toward majority neighbor flow */
+    vec2 smoothMv = sumMv / max(sumW, 1e-4);
+    float avgConf = sumConf / wBase;
+    float avgStatic = sumStatic / wBase;
+
+    imageStore(u_smoothFlow, px, vec4(smoothMv, clamp(avgConf, 0.0, 1.0), avgStatic > 0.55 ? 1.0 : 0.0));
+}

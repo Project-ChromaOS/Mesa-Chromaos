@@ -1,0 +1,106 @@
+/*
+ * Copyright (C) 2026 Project ChromaOS Contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * GPU fallback optical flow (8x8 block SAD coarse-to-fine + confidence + cut score).
+ * Outputs MV in UV delta pointing from CURRENT frame -> PREVIOUS frame.
+ */
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "prism_defines.h"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_currLuma;
+layout(set = 0, binding = 1) uniform sampler2D u_prevLuma;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D u_flowOut;
+
+layout(push_constant) uniform PC {
+    prism_flow_args pc;
+};
+
+float patchSad(vec2 cuv, vec2 puv, vec2 stepUv)
+{
+    float s = 0.0;
+    /* 4x4 sparse tap pattern over 8x8 luma region (fast on Adreno 830!) */
+    for (int y = -1; y <= 2; ++y) {
+        float oy = (float(y) - 0.5) * 2.0 * stepUv.y;
+        for (int x = -1; x <= 2; ++x) {
+            float ox = (float(x) - 0.5) * 2.0 * stepUv.x;
+            float a = textureLod(u_currLuma, cuv + vec2(ox, oy), 0.0).r;
+            float b = textureLod(u_prevLuma, puv + vec2(ox, oy), 0.0).r;
+            s += abs(a - b);
+        }
+    }
+    return s;
+}
+
+void main()
+{
+    uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x >= pc.flow_w || px.y >= pc.flow_h)
+        return;
+
+    if (pc.reset != 0u) {
+        imageStore(u_flowOut, ivec2(px), vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) * vec2(pc.inv_flow_w, pc.inv_flow_h);
+    vec2 lpx = vec2(pc.inv_luma_w, pc.inv_luma_h);
+
+    float zeroSad = patchSad(uv, uv, lpx);
+    float bestSad = zeroSad;
+    vec2 bestOff = vec2(0.0);
+
+    /* Coarse stride-2 diamond/grid search */
+    int sr = int(clamp(pc.search_r, 2u, 10u));
+    for (int dy = -sr; dy <= sr; dy += 2) {
+        for (int dx = -sr; dx <= sr; dx += 2) {
+            if (dx == 0 && dy == 0) continue;
+            vec2 off = vec2(float(dx), float(dy)) * lpx;
+            vec2 puv = clamp(uv + off, vec2(0.0), vec2(1.0));
+            float sad = patchSad(uv, puv, lpx);
+            /* Slight bias toward zero MV to prevent static HUD/sky drift */
+            sad += 0.002 * length(vec2(dx, dy));
+            if (sad < bestSad) {
+                bestSad = sad;
+                bestOff = off;
+            }
+        }
+    }
+
+    /* Fine stride-1 refinement around coarse winner */
+    vec2 baseOff = bestOff;
+    vec2 bestPx = bestOff / lpx;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            vec2 off = baseOff + vec2(float(dx), float(dy)) * lpx;
+            vec2 puv = clamp(uv + off, vec2(0.0), vec2(1.0));
+            float sad = patchSad(uv, puv, lpx);
+            sad += 0.002 * length(off / lpx);
+            if (sad < bestSad) {
+                bestSad = sad;
+                bestOff = off;
+                bestPx = off / lpx;
+            }
+        }
+    }
+
+    /* Parabolic sub-pixel refinement (critical for 1-2 px/frame pans at 360p/480p!) */
+    float sL = patchSad(uv, clamp(uv + (bestPx + vec2(-1.0, 0.0)) * lpx, vec2(0.0), vec2(1.0)), lpx);
+    float sR = patchSad(uv, clamp(uv + (bestPx + vec2( 1.0, 0.0)) * lpx, vec2(0.0), vec2(1.0)), lpx);
+    float sU = patchSad(uv, clamp(uv + (bestPx + vec2( 0.0,-1.0)) * lpx, vec2(0.0), vec2(1.0)), lpx);
+    float sD = patchSad(uv, clamp(uv + (bestPx + vec2( 0.0, 1.0)) * lpx, vec2(0.0), vec2(1.0)), lpx);
+    float denomX = sL - 2.0 * bestSad + sR;
+    float denomY = sU - 2.0 * bestSad + sD;
+    float subX = (denomX > 1e-4) ? clamp(0.5 * (sL - sR) / denomX, -0.5, 0.5) : 0.0;
+    float subY = (denomY > 1e-4) ? clamp(0.5 * (sU - sD) / denomY, -0.5, 0.5) : 0.0;
+    bestOff = (bestPx + vec2(subX, subY)) * lpx;
+
+    float avgErr = bestSad * (1.0 / 16.0);
+    float conf = clamp(1.0 - avgErr * 4.0, 0.0, 1.0);
+    float staticHint = (length(bestPx) < 0.25 && zeroSad * (1.0 / 16.0) < 0.025) ? 1.0 : 0.0;
+    imageStore(u_flowOut, ivec2(px), vec4(bestOff.x, bestOff.y, conf, staticHint));
+}

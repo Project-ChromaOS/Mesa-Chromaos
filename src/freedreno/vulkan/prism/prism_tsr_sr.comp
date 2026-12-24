@@ -1,0 +1,304 @@
+/*
+ * Copyright (C) 2026 Project ChromaOS Contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * PRISM Temporal Super-Resolution (NS2-style 2.0x / 2.25x / 2.5x arbitrary ratio).
+ * Single fused pass:
+ *   - 5-tap optimized Catmull-Rom bicubic base sample (unjittered in Track B)
+ *   - Motion-compensated high-res history reprojection (900p/1080p/1440p grid)
+ *   - YCoCg 3x3 variance clipping (anti-ghosting on cuts/disocclusions)
+ *   - Adaptive sub-pixel accumulation + local contrast adaptive sharpening (RCAS)
+ */
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "prism_defines.h"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_srcColor;
+layout(set = 0, binding = 1) uniform sampler2D u_prevHistory;
+layout(set = 0, binding = 2) uniform sampler2D u_flowOrMv;
+layout(set = 0, binding = 3) uniform sampler2D u_depth;
+layout(set = 0, binding = 4) writeonly uniform image2D u_dstColor;
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D u_currHistory;
+layout(set = 0, binding = 6) uniform sampler2D u_npuEnh;
+layout(set = 0, binding = 7) uniform sampler2DArray u_nnRes;
+
+layout(push_constant) uniform PC {
+    prism_tsr_args pc;
+};
+
+vec3 rgbToYCoCg(vec3 c)
+{
+    float co = c.r - c.b;
+    float t  = c.b + 0.5 * co;
+    float cg = c.g - t;
+    float y  = t + 0.5 * cg;
+    return vec3(y, co, cg);
+}
+
+vec3 yCoCgToRgb(vec3 ycc)
+{
+    float t = ycc.x - 0.5 * ycc.z;
+    float g = ycc.z + t;
+    float b = t - 0.5 * ycc.y;
+    float r = b + ycc.y;
+    return max(vec3(r, g, b), vec3(0.0));
+}
+
+/* 5-tap Catmull-Rom bicubic using hardware bilinear taps (crisp, zero extra passes) */
+vec3 sampleCatmullRom5(sampler2D tex, vec2 uv, vec2 texSize, vec2 invSize)
+{
+    vec2 samplePos = uv * texSize;
+    vec2 tc1 = floor(samplePos - 0.5) + 0.5;
+    vec2 f = samplePos - tc1;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0 = f2 - 0.5 * (f3 + f);
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w3 = 0.5 * (f3 - f2);
+    vec2 w2 = 1.0 - w0 - w1 - w3;
+
+    vec2 w12 = w1 + w2;
+    vec2 tc12 = (tc1 + w2 / w12) * invSize;
+    vec2 tc0  = (tc1 - 1.0) * invSize;
+    vec2 tc3  = (tc1 + 2.0) * invSize;
+
+    vec3 c = vec3(0.0);
+    c += textureLod(tex, vec2(tc12.x, tc0.y),  0.0).rgb * (w12.x * w0.y);
+    c += textureLod(tex, vec2(tc0.x,  tc12.y), 0.0).rgb * (w0.x  * w12.y);
+    c += textureLod(tex, vec2(tc12.x, tc12.y), 0.0).rgb * (w12.x * w12.y);
+    c += textureLod(tex, vec2(tc3.x,  tc12.y), 0.0).rgb * (w3.x  * w12.y);
+    c += textureLod(tex, vec2(tc12.x, tc3.y),  0.0).rgb * (w12.x * w3.y);
+
+    float wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return max(c / max(wsum, 1e-4), vec3(0.0));
+}
+
+void main()
+{
+    uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x >= pc.dst_w || px.y >= pc.dst_h)
+        return;
+
+    vec2 dstUv = (vec2(px) + 0.5) * vec2(pc.inv_dst_w, pc.inv_dst_h);
+    vec2 srcSize = vec2(float(pc.src_w), float(pc.src_h));
+    vec2 invSrc = vec2(pc.inv_src_w, pc.inv_src_h);
+
+    /* Cancel Track B Halton(2,3) sub-pixel jitter (src pixel x sampled at x + 0.5 + jitter) */
+    vec2 jitterUv = vec2(pc.jitter_x, pc.jitter_y) * invSrc;
+    vec2 srcSampleUv = clamp(dstUv - jitterUv, vec2(0.0), vec2(1.0));
+
+    /* Crisp current frame base sample + optional PRISM neural residual with
+     * fast 5-tap cross depth+RGB bilateral filter (1 layer fetch for PRSN v4,
+     * 5.4x fewer texture fetches than 9-tap 3-layer while keeping crisp edges). */
+    vec3 baseCurr = sampleCatmullRom5(u_srcColor, srcSampleUv, srcSize, invSrc);
+    vec3 curr = baseCurr;
+    vec3 nnShiftYcc = vec3(0.0);
+    if ((pc.flags & PRISM_FLAG_NN_SR) != 0u) {
+        bool singleL = (pc.flags & PRISM_FLAG_NN_GI_SINGLE) != 0u;
+        vec3 guideC = textureLod(u_srcColor, srcSampleUv, 0.0).rgb;
+        float useDep = ((pc.flags & PRISM_FLAG_USE_DEPTH) != 0u) ? 1.0 : 0.0;
+        float guideD = (useDep > 0.5) ? textureLod(u_depth, dstUv, 0.0).r : 0.0;
+        vec3 dSum = vec3(0.0);
+        float wSum = 0.0;
+        const ivec2 bOffs[5] = ivec2[5](
+            ivec2( 0,  0),
+            ivec2(-2,  0), ivec2( 2,  0), ivec2( 0, -2), ivec2( 0,  2)
+        );
+        const float bSp[5] = float[5](1.0, 0.78, 0.78, 0.78, 0.78);
+        for (int bi = 0; bi < 5; ++bi) {
+            vec2 nbUv = clamp(srcSampleUv + vec2(bOffs[bi]) * invSrc, vec2(0.0), vec2(1.0));
+            vec3 gNb = (bi == 0) ? guideC : textureLod(u_srcColor, nbUv, 0.0).rgb;
+            vec3 dg = gNb - guideC;
+            float wr = exp(-dot(dg, dg) * 195.0);
+            float wd = 1.0;
+            if (bi != 0 && useDep > 0.5) {
+                float dNb = textureLod(u_depth, nbUv, 0.0).r;
+                float dd = abs(dNb - guideD) / max(max(abs(guideD), abs(dNb)), 0.05);
+                wd = exp(-dd * 28.0);
+            }
+            float w = bSp[bi] * wr * wd;
+            vec3 dSample;
+            if (singleL) {
+                dSample = textureLod(u_nnRes, vec3(nbUv, 0.0), 0.0).rgb;
+            } else {
+                vec4 s0 = textureLod(u_nnRes, vec3(nbUv, 0.0), 0.0);
+                vec4 s1 = textureLod(u_nnRes, vec3(nbUv, 1.0), 0.0);
+                vec4 s2 = textureLod(u_nnRes, vec3(nbUv, 2.0), 0.0);
+                dSample = 0.25 * (s0.rgb + vec3(s0.a, s1.r, s1.g) + vec3(s1.b, s1.a, s2.r) + s2.gba);
+            }
+            dSum += dSample * w;
+            wSum += w;
+        }
+        vec3 nnDelta = dSum / max(wSum, 1e-4);
+        curr = clamp(baseCurr + nnDelta, vec3(0.0), vec3(1.0));
+        nnShiftYcc = rgbToYCoCg(curr) - rgbToYCoCg(baseCurr);
+    }
+
+    /* 3x3 neighborhood stats in YCoCg for variance clipping & local sharpening */
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    vec3 nMin = vec3(1e9);
+    vec3 nMax = vec3(-1e9);
+    vec3 nbSum = vec3(0.0);
+
+    vec3 cC = textureLod(u_srcColor, srcSampleUv, 0.0).rgb;
+    vec3 yC = rgbToYCoCg(cC);
+    m1 += yC; m2 += yC * yC; nMin = min(nMin, yC); nMax = max(nMax, yC);
+
+    const ivec2 offs[8] = ivec2[8](
+        ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1),
+        ivec2(-1,-1), ivec2(1,-1), ivec2(-1, 1), ivec2(1, 1)
+    );
+    for (int i = 0; i < 8; ++i) {
+        vec3 s = textureLod(u_srcColor, srcSampleUv + vec2(offs[i]) * invSrc, 0.0).rgb;
+        if (i < 4) nbSum += s;
+        vec3 ys = rgbToYCoCg(s);
+        m1 += ys;
+        m2 += ys * ys;
+        nMin = min(nMin, ys);
+        nMax = max(nMax, ys);
+    }
+
+    vec3 mu = m1 * (1.0 / 9.0);
+    vec3 sigma = sqrt(max(m2 * (1.0 / 9.0) - mu * mu, vec3(0.0)));
+    float clipGamma = ((pc.flags & PRISM_FLAG_USE_MV) != 0u) ? 1.65 : 1.05;
+    vec3 boxMin = max(nMin, mu - clipGamma * sigma) + nnShiftYcc;
+    vec3 boxMax = min(nMax, mu + clipGamma * sigma) + nnShiftYcc;
+
+    /* Sample motion vector (UV delta: current -> previous) */
+    vec2 mv = vec2(0.0);
+    float conf = 1.0;
+    if ((pc.flags & PRISM_FLAG_USE_MV) != 0u) {
+        vec2 rawMv = textureLod(u_flowOrMv, dstUv, 0.0).rg;
+        if ((pc.flags & PRISM_FLAG_MV_FLIP_Y) != 0u)
+            rawMv.y = -rawMv.y;
+        mv = rawMv * vec2(pc.mv_scale_x, pc.mv_scale_y);
+        if ((pc.flags & PRISM_FLAG_MV_IN_PIXELS) != 0u)
+            mv *= invSrc;
+    } else {
+        vec4 fl = textureLod(u_flowOrMv, dstUv, 0.0);
+        mv = fl.xy;
+        conf = fl.z;
+    }
+
+    /* Optional Track B depth awareness check to avoid streaking foreground over background */
+    float depthKeep = 1.0;
+    if ((pc.flags & PRISM_FLAG_USE_DEPTH) != 0u) {
+        float dC = textureLod(u_depth, dstUv, 0.0).r;
+        float dP = textureLod(u_depth, clamp(dstUv + mv, vec2(0.0), vec2(1.0)), 0.0).r;
+        float relDiff = abs(dC - dP) / max(max(dC, dP), 1e-4);
+        depthKeep = clamp(1.0 - relDiff * 8.0, 0.0, 1.0);
+    }
+
+    vec2 prevUv = dstUv + mv;
+    bool valid = ((pc.flags & PRISM_FLAG_RESET_HISTORY) == 0u) &&
+                 all(greaterThanEqual(prevUv, vec2(0.0))) &&
+                 all(lessThanEqual(prevUv, vec2(1.0)));
+
+    vec3 outCol = curr;
+    if (valid) {
+        float mvMag = length(mv * srcSize);
+        /* Avoid recursive Catmull-Rom ringing on static sub-pixel edges (also saves 4 taps!) */
+        vec3 hist = (mvMag > 0.08)
+                  ? sampleCatmullRom5(u_prevHistory, prevUv,
+                                      vec2(float(pc.dst_w), float(pc.dst_h)),
+                                      vec2(pc.inv_dst_w, pc.inv_dst_h))
+                  : textureLod(u_prevHistory, prevUv, 0.0).rgb;
+        vec3 hYcc = clamp(rgbToYCoCg(hist), boxMin, boxMax);
+        vec3 clampedHist = yCoCgToRgb(hYcc);
+
+        /* Distance from exact unjittered source texel center to destination pixel */
+        vec2 srcPhase = fract(srcSampleUv * srcSize - 0.5);
+        srcPhase = min(srcPhase, 1.0 - srcPhase);
+        float dist2 = dot(srcPhase, srcPhase);
+        float phaseW = exp(-dist2 * 10.0);
+
+        /* Tighter sub-pixel splat weighting for 16-phase Halton supersampling */
+        float baseAlpha = ((pc.flags & PRISM_FLAG_USE_MV) != 0u)
+                        ? mix(0.04, 0.26, phaseW)
+                        : mix(0.14, 0.30, phaseW);
+        float alpha = clamp(baseAlpha + mvMag * 0.015, 0.04, 1.0);
+        alpha = mix(1.0, alpha, conf * depthKeep);
+
+        outCol = mix(clampedHist, curr, alpha);
+    }
+
+    /* Save unsharpened temporal accumulation to history (prevents runaway ringing!) */
+    imageStore(u_currHistory, ivec2(px), vec4(outCol, 1.0));
+
+    vec3 sharpCol = outCol;
+    vec3 blur = nbSum * 0.25;
+    if ((pc.flags & PRISM_FLAG_NN_ENH) != 0u && pc.enh_strength > 0.001) {
+        /* PRISM-NPU-EnhNet v2 (24,116 INT8 params trained vs clean PathTrace GI+HR):
+         * Exact match to apply_enh_diff() in train_prism_models.py:
+         * r=tone_gain(0.78..1.22), g=shp_w(0..1.35), b=dns_w(0..0.50), a=clr_w(0..0.55) */
+        vec4 ep = textureLod(u_npuEnh, dstUv, 0.0);
+        float toneGain = mix(1.0, 0.78 + ep.r * 0.44, pc.enh_strength);
+        float shpW     = ep.g * 1.35 * pc.enh_strength;
+        float dnsW     = ep.b * 0.50 * pc.enh_strength;
+        float clrW     = ep.a * 0.55 * pc.enh_strength;
+
+        float edgeDelta = length(outCol - blur);
+        float safeDns = clamp(dnsW * exp(-edgeDelta * 14.0), 0.0, 0.50);
+        vec3 cleanCol = mix(outCol, blur, safeDns);
+        vec3 enhCol = cleanCol + (cleanCol - blur) * shpW;
+
+        float lum = dot(enhCol, vec3(0.299, 0.587, 0.114));
+        vec3 lyS = textureLod(u_srcColor, srcSampleUv + vec2(-3.0, -3.0) * invSrc, 0.0).rgb
+                 + textureLod(u_srcColor, srcSampleUv + vec2( 3.0, -3.0) * invSrc, 0.0).rgb
+                 + textureLod(u_srcColor, srcSampleUv + vec2(-3.0,  3.0) * invSrc, 0.0).rgb
+                 + textureLod(u_srcColor, srcSampleUv + vec2( 3.0,  3.0) * invSrc, 0.0).rgb;
+        float localY = dot(lyS * 0.25, vec3(0.299, 0.587, 0.114));
+        float clarity = 1.0 + (lum - localY) * clrW / (lum + 0.08);
+        sharpCol = clamp(enhCol * clamp(toneGain * clarity, 0.75, 1.35), vec3(0.0), vec3(64.0));
+    } else if ((pc.flags & PRISM_FLAG_ENHANCE) != 0u && pc.enh_strength > 0.001) {
+        /* Hexagon V79 HVX 128B NPU-guided Image Enhancement:
+         * r=localY, g=sharpen_gain, b=denoise_weight, a=clarity_vibrance */
+        vec4 enh = textureLod(u_npuEnh, dstUv, 0.0);
+        float localY  = enh.r;
+        float shpGain = enh.g;
+        float dnsW    = enh.b;
+        float clrGain = enh.a;
+
+        /* 1. Noise-aware flat-region bilateral micro-denoise (leaves edges untouched) */
+        float edgeDelta = length(outCol - blur);
+        float safeDns = clamp(dnsW * exp(-edgeDelta * 14.0) * 0.50 * pc.enh_strength, 0.0, 0.50);
+        vec3 cleanCol = mix(outCol, blur, safeDns);
+
+        /* 2. Edge-adaptive micro-detail sharpening (NPU-gated) */
+        float shpAmt = (pc.sharpness * 0.35 + shpGain * 1.15) * pc.enh_strength;
+        vec3 enhCol = cleanCol + (cleanCol - blur) * shpAmt;
+
+        /* 3. Local tone micro-contrast (shadow lift + highlight protection + clarity) */
+        float lum = dot(enhCol, vec3(0.299, 0.587, 0.114));
+        float shadowMask = pow(clamp(1.0 - localY * 1.50, 0.0, 1.0), 1.6);
+        float hiMask = clamp((localY - 0.72) * 3.0, 0.0, 1.0);
+        float toneScale = 1.0 + (shadowMask * 0.18 - hiMask * 0.07) * pc.enh_strength;
+        float clarityScale = 1.0 + (lum - localY) * (0.42 * clrGain * pc.enh_strength) / max(lum, 0.08);
+        enhCol *= clamp(toneScale * clarityScale, 0.80, 1.32);
+
+        /* 4. Gentle vibrance (lifts muted midtones without blowing out emissive hues) */
+        float mx = max(enhCol.r, max(enhCol.g, enhCol.b));
+        float mn = min(enhCol.r, min(enhCol.g, enhCol.b));
+        float sat = mx - mn;
+        float vibAmt = (1.0 - clamp(sat * 1.4, 0.0, 1.0)) * clrGain * 0.24 * pc.enh_strength;
+        vec3 gray = vec3(dot(enhCol, vec3(0.299, 0.587, 0.114)));
+        enhCol = max(mix(gray, enhCol, 1.0 + vibAmt), vec3(0.0));
+
+        vec3 ey = clamp(rgbToYCoCg(enhCol), nMin - vec3(0.04), nMax + vec3(0.04));
+        sharpCol = clamp(yCoCgToRgb(ey), vec3(0.0), vec3(64.0));
+    } else if (pc.sharpness > 0.001) {
+        /* Standard gentle anti-ringing sharpening when NPU Enhance is OFF */
+        vec3 high = outCol - blur;
+        float lumaRange = max(boxMax.x - boxMin.x, 0.02);
+        float damp = clamp(1.0 - lumaRange * 1.1, 0.15, 1.0);
+        sharpCol = clamp(outCol + high * (pc.sharpness * 0.35 * damp), vec3(0.0), vec3(64.0));
+        vec3 sy = clamp(rgbToYCoCg(sharpCol), nMin + nnShiftYcc, nMax + nnShiftYcc);
+        sharpCol = yCoCgToRgb(sy);
+    }
+
+    imageStore(u_dstColor, ivec2(px), vec4(sharpCol, 1.0));
+}
