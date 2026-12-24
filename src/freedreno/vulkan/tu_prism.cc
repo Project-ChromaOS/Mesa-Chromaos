@@ -617,11 +617,25 @@ static bool
 prism_load_sr_unet_v2(struct tu_device *device, struct tu_prism_session *s)
 {
    const char *path = getenv("PRISM_SR_MODEL");
-   if (!path || !*path)
-      path = "/var/tmp/prismd/prism_sr_unet_v2_fp16.bin";
-   FILE *fp = fopen(path, "rb");
+   FILE *fp = NULL;
+   if (path && *path) {
+      fp = fopen(path, "rb");
+   } else {
+      static const char *const kDefaultModels[] = {
+         "/usr/share/chromaos/prism/prism_dlss5_multi_400k_fp16.bin",
+         "/var/tmp/prismd/prism_dlss5_multi_400k_fp16.bin",
+         "/var/tmp/prismd/prism_sr_unet_v2_fp16.bin",
+      };
+      for (size_t i = 0; i < sizeof(kDefaultModels) / sizeof(kDefaultModels[0]); i++) {
+         fp = fopen(kDefaultModels[i], "rb");
+         if (fp) {
+            path = kDefaultModels[i];
+            break;
+         }
+      }
+   }
    if (!fp) {
-      fprintf(stderr, "[ChromaVK PRISM] SR-UNet model not found: %s\n", path);
+      fprintf(stderr, "[ChromaVK PRISM] SR-UNet model not found: %s\n", path ? path : "(default)");
       return false;
    }
    uint8_t hdr[16];
