@@ -129,6 +129,7 @@ struct tu_shader
          bool reads_input_attachments;
          bool uses_fbfetch_output;
          bool fbfetch_coherent;
+         bool uses_interlock;
 
          struct {
             uint32_t status;

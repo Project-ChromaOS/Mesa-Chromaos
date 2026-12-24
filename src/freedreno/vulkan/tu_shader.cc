@@ -16,6 +16,7 @@ extern "C" {
 #include "util/blob.h"
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
+#include "util/u_dynarray.h"
 #include "vk_nir.h"
 #include "vk_nir_convert_ycbcr.h"
 #include "vk_pipeline.h"
@@ -493,6 +494,303 @@ tu_nir_lower_ffma(nir_shader *nir)
 }
 
 static bool
+tu_nir_lower_interlock(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_begin_invocation_interlock ||
+                intr->intrinsic == nir_intrinsic_end_invocation_interlock) {
+               nir_instr_remove(instr);
+               progress = true;
+            }
+         }
+      }
+      if (progress)
+         nir_progress(true, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+static bool
+tu_nir_lower_fully_covered(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return false;
+
+   bool found = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_fully_covered) {
+            found = true;
+            break;
+         }
+      }
+      if (found)
+         break;
+   }
+   if (!found)
+      return false;
+
+   /* Evaluate linear pixel-center barycentrics and their screen-space
+    * derivatives at the top of the entry block so ddx/ddy remain in uniform
+    * control flow even when FullyCoveredEXT is read inside a branch.
+    * Since min(u, v, w) over the pixel square is symmetric in all 3 vertices,
+    * no provoking-vertex permutation or vertex-stage varying injection is
+    * required.
+    */
+   nir_builder top = nir_builder_at(nir_before_impl(impl));
+   nir_def *ij = nir_load_barycentric_pixel(
+      &top, 32, .interp_mode = INTERP_MODE_NOPERSPECTIVE);
+   nir_def *v = nir_channel(&top, ij, 0);
+   nir_def *w = nir_channel(&top, ij, 1);
+   nir_def *u = nir_fsub(&top, nir_imm_float(&top, 1.0f), nir_fadd(&top, v, w));
+
+   nir_def *ux = nir_ddx_fine(&top, u);
+   nir_def *uy = nir_ddy_fine(&top, u);
+   nir_def *vx = nir_ddx_fine(&top, v);
+   nir_def *vy = nir_ddy_fine(&top, v);
+   nir_def *wx = nir_fneg(&top, nir_fadd(&top, ux, vx));
+   nir_def *wy = nir_fneg(&top, nir_fadd(&top, uy, vy));
+
+   nir_def *half = nir_imm_float(&top, 0.5f);
+   nir_def *zero = nir_imm_float(&top, 0.0f);
+   nir_def *u_min =
+      nir_fsub(&top, u, nir_fmul(&top, half, nir_fadd(&top, nir_fabs(&top, ux), nir_fabs(&top, uy))));
+   nir_def *v_min =
+      nir_fsub(&top, v, nir_fmul(&top, half, nir_fadd(&top, nir_fabs(&top, vx), nir_fabs(&top, vy))));
+   nir_def *w_min =
+      nir_fsub(&top, w, nir_fmul(&top, half, nir_fadd(&top, nir_fabs(&top, wx), nir_fabs(&top, wy))));
+   nir_def *area =
+      nir_fabs(&top, nir_fsub(&top, nir_fmul(&top, ux, vy), nir_fmul(&top, uy, vx)));
+
+   nir_def *fully_covered =
+      nir_iand(&top,
+               nir_iand(&top, nir_fge(&top, u_min, zero), nir_fge(&top, v_min, zero)),
+               nir_iand(&top, nir_fge(&top, w_min, zero), nir_flt(&top, zero, area)));
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_fully_covered) {
+            nir_def *res = intr->def.bit_size == 1
+                              ? fully_covered
+                              : nir_b2iN(&top, fully_covered, intr->def.bit_size);
+            nir_def_replace(&intr->def, res);
+         }
+      }
+   }
+
+   nir_progress(true, impl, nir_metadata_control_flow);
+   return true;
+}
+
+static bool
+tu_nir_lower_shared_atomic64(nir_shader *nir)
+{
+   bool has_atomic64 = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if ((intr->intrinsic == nir_intrinsic_shared_atomic ||
+                 intr->intrinsic == nir_intrinsic_shared_atomic_swap) &&
+                intr->def.bit_size == 64) {
+               has_atomic64 = true;
+               break;
+            }
+         }
+         if (has_atomic64)
+            break;
+      }
+      if (has_atomic64)
+         break;
+   }
+   if (!has_atomic64)
+      return false;
+
+   /* Reserve a striped 32-bit lock table at the end of shared memory. */
+   const uint32_t max_shared = 32768u;
+   uint32_t lock_base = align(nir->info.shared_size, 4u);
+   uint32_t num_locks = 16u;
+   while (num_locks > 1u && lock_base + num_locks * 4u > max_shared)
+      num_locks >>= 1;
+   if (lock_base + num_locks * 4u > max_shared)
+      return false;
+
+   nir->info.shared_size = lock_base + num_locks * 4u;
+
+   nir_function_impl *entry = nir_shader_get_entrypoint(nir);
+   nir_builder init_b = nir_builder_at(nir_before_impl(entry));
+   nir_push_if(&init_b,
+               nir_ieq_imm(&init_b, nir_load_local_invocation_index(&init_b), 0));
+   for (uint32_t i = 0; i < num_locks; i++) {
+      nir_store_shared(&init_b, nir_imm_int(&init_b, 0),
+                       nir_imm_int(&init_b, lock_base + i * 4u),
+                       .write_mask = 0x1, .align_mul = 4);
+   }
+   nir_pop_if(&init_b, NULL);
+   nir_barrier(&init_b, SCOPE_WORKGROUP, SCOPE_WORKGROUP,
+               NIR_MEMORY_ACQ_REL, nir_var_mem_shared);
+   nir_progress(true, entry, nir_metadata_none);
+
+   nir_foreach_function_impl(impl, nir) {
+      struct util_dynarray targets;
+      util_dynarray_init(&targets, NULL);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if ((intr->intrinsic == nir_intrinsic_shared_atomic ||
+                 intr->intrinsic == nir_intrinsic_shared_atomic_swap) &&
+                intr->def.bit_size == 64) {
+               util_dynarray_append(&targets, intr);
+            }
+         }
+      }
+      if (util_dynarray_num_elements(&targets, nir_intrinsic_instr *) == 0) {
+         util_dynarray_fini(&targets);
+         continue;
+      }
+
+      util_dynarray_foreach(&targets, nir_intrinsic_instr *, it) {
+         nir_intrinsic_instr *intr = *it;
+         nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
+         nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+         uint32_t base = nir_intrinsic_base(intr);
+         nir_def *off = base ? nir_iadd_imm(&b, intr->src[0].ssa, base)
+                             : intr->src[0].ssa;
+         nir_def *off_hi = nir_iadd_imm(&b, off, 4u);
+         nir_def *val1 = intr->src[1].ssa;
+         nir_def *val2 = (intr->intrinsic == nir_intrinsic_shared_atomic_swap)
+                            ? intr->src[2].ssa
+                            : NULL;
+
+         nir_def *lock_idx =
+            nir_iand_imm(&b, nir_ushr_imm(&b, off, 3), num_locks - 1u);
+         nir_def *lock_off =
+            nir_iadd_imm(&b, nir_ishl_imm(&b, lock_idx, 2), lock_base);
+
+         /* Deadlock-free SIMT spinlock: no execution barrier inside loop,
+          * and every payload read/write goes through the 32-bit LDS atomic
+          * unit with explicit workgroup memory barriers.
+          */
+         nir_variable *done_var =
+            nir_local_variable_create(impl, glsl_bool_type(), "atom64_done");
+         nir_variable *res_var =
+            nir_local_variable_create(impl, glsl_uint64_t_type(), "atom64_res");
+         nir_store_var(&b, done_var, nir_imm_false(&b), 0x1);
+         nir_store_var(&b, res_var, nir_imm_int64(&b, 0), 0x1);
+
+         nir_loop *loop = nir_push_loop(&b);
+         {
+            nir_push_if(&b, nir_load_var(&b, done_var));
+            {
+               nir_jump(&b, nir_jump_break);
+            }
+            nir_pop_if(&b, NULL);
+
+            nir_def *prev_lock = nir_shared_atomic_swap(
+               &b, 32, lock_off, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+               .base = 0, .atomic_op = nir_atomic_op_cmpxchg);
+            nir_push_if(&b, nir_ieq_imm(&b, prev_lock, 0));
+            {
+               nir_scoped_memory_barrier(&b, SCOPE_WORKGROUP,
+                                         NIR_MEMORY_ACQUIRE,
+                                         nir_var_mem_shared);
+               nir_def *lo = nir_shared_atomic(
+                  &b, 32, off, nir_imm_int(&b, 0),
+                  .base = 0, .atomic_op = nir_atomic_op_ior);
+               nir_def *hi = nir_shared_atomic(
+                  &b, 32, off_hi, nir_imm_int(&b, 0),
+                  .base = 0, .atomic_op = nir_atomic_op_ior);
+               nir_def *cur = nir_pack_64_2x32_split(&b, lo, hi);
+               nir_def *next = cur;
+
+               switch (op) {
+               case nir_atomic_op_iadd:
+                  next = nir_iadd(&b, cur, val1);
+                  break;
+               case nir_atomic_op_imin:
+                  next = nir_imin(&b, cur, val1);
+                  break;
+               case nir_atomic_op_umin:
+                  next = nir_umin(&b, cur, val1);
+                  break;
+               case nir_atomic_op_imax:
+                  next = nir_imax(&b, cur, val1);
+                  break;
+               case nir_atomic_op_umax:
+                  next = nir_umax(&b, cur, val1);
+                  break;
+               case nir_atomic_op_iand:
+                  next = nir_iand(&b, cur, val1);
+                  break;
+               case nir_atomic_op_ior:
+                  next = nir_ior(&b, cur, val1);
+                  break;
+               case nir_atomic_op_ixor:
+                  next = nir_ixor(&b, cur, val1);
+                  break;
+               case nir_atomic_op_xchg:
+                  next = val1;
+                  break;
+               case nir_atomic_op_cmpxchg:
+                  next = nir_bcsel(&b, nir_ieq(&b, cur, val1), val2, cur);
+                  break;
+               default:
+                  UNREACHABLE("unsupported 64-bit shared atomic op");
+               }
+
+               nir_shared_atomic(&b, 32, off,
+                                 nir_unpack_64_2x32_split_x(&b, next),
+                                 .base = 0, .atomic_op = nir_atomic_op_xchg);
+               nir_shared_atomic(&b, 32, off_hi,
+                                 nir_unpack_64_2x32_split_y(&b, next),
+                                 .base = 0, .atomic_op = nir_atomic_op_xchg);
+               nir_scoped_memory_barrier(&b, SCOPE_WORKGROUP,
+                                         NIR_MEMORY_RELEASE,
+                                         nir_var_mem_shared);
+               nir_shared_atomic(&b, 32, lock_off, nir_imm_int(&b, 0),
+                                 .base = 0, .atomic_op = nir_atomic_op_xchg);
+
+               nir_store_var(&b, res_var, cur, 0x1);
+               nir_store_var(&b, done_var, nir_imm_true(&b), 0x1);
+            }
+            nir_pop_if(&b, NULL);
+         }
+         nir_pop_loop(&b, loop);
+
+         nir_def_replace(&intr->def, nir_load_var(&b, res_var));
+      }
+
+      util_dynarray_fini(&targets);
+      nir_progress(true, impl, nir_metadata_none);
+   }
+
+   nir_lower_vars_to_ssa(nir);
+   return true;
+}
+
+static bool
 tu_nir_lower_cube_amd_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
    if (alu->op != nir_op_cube_amd)
@@ -812,6 +1110,8 @@ tu_spirv_to_nir(struct tu_device *dev,
       NIR_PASS(_, nir, nir_inline_sysval, nir_intrinsic_load_warp_max_id_arm, warps_per_core - 1);
    }
    NIR_PASS(_, nir, nir_lower_is_helper_invocation);
+   NIR_PASS(_, nir, tu_nir_lower_interlock);
+   NIR_PASS(_, nir, tu_nir_lower_fully_covered);
 
    if (key->lower_view_index_to_device_index)
       NIR_PASS(_, nir, nir_lower_view_index_to_device_index);
@@ -4418,6 +4718,7 @@ tu_lower_nir(struct tu_device *dev,
                nir_var_mem_shared, shared_type_info);
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
                nir_address_format_32bit_offset);
+      NIR_PASS(_, nir, tu_nir_lower_shared_atomic64);
 
       if (mesa_shader_stage_is_mesh(nir->info.stage)) {
          NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
@@ -5043,6 +5344,13 @@ tu_shader_create(struct tu_device *dev,
       .nir_options = nir_options,
    };
 
+   bool fs_uses_interlock =
+      nir->info.stage == MESA_SHADER_FRAGMENT &&
+      (nir->info.fs.pixel_interlock_ordered ||
+       nir->info.fs.pixel_interlock_unordered ||
+       nir->info.fs.sample_interlock_ordered ||
+       nir->info.fs.sample_interlock_unordered);
+
    struct ir3_shader *ir3_shader =
       ir3_shader_from_nir(dev->compiler, nir, &options);
 
@@ -5104,11 +5412,12 @@ tu_shader_create(struct tu_device *dev,
       shader->fs.has_fdm = key->fragment_density_map;
       shader->fs.uses_fbfetch_output = fs->fs.uses_fbfetch_output;
       shader->fs.fbfetch_coherent = fs->fs.fbfetch_coherent;
+      shader->fs.uses_interlock = fs_uses_interlock;
       if (fs->fs.uses_fbfetch_output || fs->fs.fbfetch_coherent)
          shader->fs.reads_input_attachments = true;
       if (fs->has_kill || fs->writes_smask)
          shader->fs.lrz.status |= TU_LRZ_FORCE_DISABLE_WRITE;
-      if (fs->no_earlyz)
+      if (fs->no_earlyz || fs_uses_interlock)
          shader->fs.lrz.status = TU_LRZ_FORCE_DISABLE_LRZ;
       /* FDM isn't compatible with LRZ, because the LRZ image uses the original
        * resolution and we would need to use the low resolution.

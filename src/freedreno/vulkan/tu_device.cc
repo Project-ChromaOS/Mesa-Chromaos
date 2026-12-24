@@ -406,6 +406,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_fragment_density_map = true,
       .EXT_fragment_density_map2 = true,
       .EXT_fragment_density_map_offset = true,
+      .EXT_fragment_shader_interlock = device->info->chip >= 7,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -598,6 +599,7 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->sparseResidencyBuffer = pdevice->has_sparse_prr;
    features->sparseResidencyImage2D = pdevice->has_sparse_prr &&
       pdevice->info->props.ubwc_all_formats_compatible;
+   features->sparseResidencyImage3D = features->sparseResidencyImage2D;
    features->sparseResidency2Samples = features->sparseResidencyImage2D;
    features->sparseResidency4Samples = features->sparseResidencyImage2D;
    features->sparseResidency8Samples = features->sparseResidencyImage2D;
@@ -634,7 +636,7 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->storagePushConstant8                = true;
    features->shaderBufferInt64Atomics =
       pdevice->info->props.has_64b_ssbo_atomics;
-   features->shaderSharedInt64Atomics            = false;
+   features->shaderSharedInt64Atomics            = true;
    features->shaderFloat16                       = true;
    features->shaderInt8                          = true;
 
@@ -713,6 +715,11 @@ tu_get_features(struct tu_physical_device *pdevice,
 
    /* VK_KHR_fragment_shader_barycentric */
    features->fragmentShaderBarycentric = pdevice->info->chip >= 8;
+
+   /* VK_EXT_fragment_shader_interlock */
+   features->fragmentShaderSampleInterlock = pdevice->info->chip >= 7;
+   features->fragmentShaderPixelInterlock = pdevice->info->chip >= 7;
+   features->fragmentShaderShadingRateInterlock = false;
 
    /* VK_KHR_fragment_shading_rate */
    features->pipelineFragmentShadingRate = pdevice->info->props.has_attachment_shading_rate;
@@ -1634,7 +1641,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->apiVersion =
       ((pdevice->info->chip >= 7) ? TU_API_VERSION :
          VK_MAKE_VERSION(1, 3, VK_HEADER_VERSION));
-   props->driverVersion = vk_get_driver_version();
+   props->driverVersion = VK_MAKE_VERSION(27, 0, 1);
    props->vendorID = pdevice->instance->drirc.debug.force_vk_vendor != 0 ?
                      pdevice->instance->drirc.debug.force_vk_vendor : 0x5143;
    props->deviceID = pdevice->dev_id.chip_id;
@@ -2064,7 +2071,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->conservativePointAndLineRasterization = false;
    props->degenerateTrianglesRasterized = true;
    props->degenerateLinesRasterized = false;
-   props->fullyCoveredFragmentShaderInputVariable = false;
+   props->fullyCoveredFragmentShaderInputVariable = true;
    props->conservativeRasterizationPostDepthCoverage = false;
 
    /* VK_EXT_device_generated_commands */

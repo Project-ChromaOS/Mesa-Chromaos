@@ -4520,7 +4520,8 @@ tu6_emit_prim_mode_sysmem(struct tu_cs *cs,
       (raster_order_attachment_access || feedback_loops ||
        fs->fs.dynamic_input_attachments_used ||
        fs->fs.uses_fbfetch_output ||
-       fs->fs.fbfetch_coherent) ?
+       fs->fs.fbfetch_coherent ||
+       fs->fs.uses_interlock) ?
       FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH;
 
    if (sysmem_prim_mode == FLUSH_PER_OVERLAP_AND_OVERWRITE)
@@ -5179,7 +5180,8 @@ tu_pipeline_builder_parse_rasterization_order(
    bool uses_fbfetch =
       pipeline->shaders[MESA_SHADER_FRAGMENT] &&
       (pipeline->shaders[MESA_SHADER_FRAGMENT]->variant->fs.uses_fbfetch_output ||
-       pipeline->shaders[MESA_SHADER_FRAGMENT]->variant->fs.fbfetch_coherent);
+       pipeline->shaders[MESA_SHADER_FRAGMENT]->variant->fs.fbfetch_coherent ||
+       pipeline->shaders[MESA_SHADER_FRAGMENT]->fs.uses_interlock);
 
    bool raster_order_attachment_access =
       pipeline->output.raster_order_attachment_access ||

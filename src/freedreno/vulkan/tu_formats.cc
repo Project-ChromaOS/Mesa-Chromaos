@@ -642,9 +642,17 @@ tu_get_image_format_properties(
 
       /* We can't support sparse when we force linear tiling, so disable
        * sparse with formats or usages which could cause us to fall back to
-       * linear. We also currently don't support sparse for 3D images.
+       * linear. For 3D images, restrict to non-compressed power-of-two color
+       * formats whose 4 KiB macrotiles pack cleanly into 64 KiB blocks.
        */
-      if (info->type != VK_IMAGE_TYPE_2D ||
+      uint32_t bpp = vk_format_get_blocksizebits(info->format) / 8;
+      bool sparse_3d_ok =
+         info->type == VK_IMAGE_TYPE_3D &&
+         !vk_format_is_depth_or_stencil(info->format) &&
+         !vk_format_is_compressed(info->format) &&
+         util_is_power_of_two_nonzero(bpp) &&
+         bpp <= 16;
+      if ((info->type != VK_IMAGE_TYPE_2D && !sparse_3d_ok) ||
           info->tiling != VK_IMAGE_TILING_OPTIMAL ||
           !tiling_possible(info->format) ||
           (usage & VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT))

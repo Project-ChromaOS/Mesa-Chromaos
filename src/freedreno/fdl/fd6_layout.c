@@ -101,7 +101,7 @@ fdl6_layout_image(struct fdl_layout *layout, const struct fd_dev_info *info,
 {
    uint32_t offset = 0, heightalign;
    uint32_t ubwc_blockwidth, ubwc_blockheight;
-   uint32_t sparse_blockwidth, sparse_blockheight;
+   uint32_t sparse_blockwidth = 0, sparse_blockheight = 0, sparse_blockdepth = 1;
 
    memset(layout, 0, sizeof(*layout));
 
@@ -133,9 +133,16 @@ fdl6_layout_image(struct fdl_layout *layout, const struct fd_dev_info *info,
    } else {
       fdl6_get_ubwc_blockwidth(layout, &ubwc_blockwidth, &ubwc_blockheight);
 
-      fdl_get_sparse_block_size(params->format, params->nr_samples,
-                                &sparse_blockwidth, &sparse_blockheight);
-      assert(sparse_blocksize == sparse_blockwidth * sparse_blockheight * layout->cpp);
+      if (params->is_3d) {
+         fdl_get_sparse_3d_block_size(params->format, &sparse_blockwidth,
+                                      &sparse_blockheight, &sparse_blockdepth);
+         assert(sparse_blocksize ==
+                sparse_blockwidth * sparse_blockheight * sparse_blockdepth * layout->cpp);
+      } else {
+         fdl_get_sparse_block_size(params->format, params->nr_samples,
+                                   &sparse_blockwidth, &sparse_blockheight);
+         assert(sparse_blocksize == sparse_blockwidth * sparse_blockheight * layout->cpp);
+      }
 
       /* For simplicity support UBWC only for 3D images without mipmaps,
        * most d3d11 games don't use mipmaps for 3D images.
@@ -264,7 +271,8 @@ fdl6_layout_image(struct fdl_layout *layout, const struct fd_dev_info *info,
 
       /* Follow the Vulkan requirements for when the miptail begins. */
       if (params->sparse &&
-          (nblocksx < sparse_blockwidth || nblocksy < sparse_blockheight) &&
+          (nblocksx < sparse_blockwidth || nblocksy < sparse_blockheight ||
+           (params->is_3d && depth < sparse_blockdepth)) &&
           !in_sparse_miptail) {
          in_sparse_miptail = true;
          layout->mip_tail_first_lod = level;
@@ -375,6 +383,20 @@ fdl6_layout_image(struct fdl_layout *layout, const struct fd_dev_info *info,
       }
 
       layout->size = layout->layer_size * params->array_size;
+   } else if (params->is_3d && !explicit_layout && params->sparse) {
+      if (!in_sparse_miptail) {
+         layout->mip_tail_first_lod = layout->mip_levels;
+         assert(layout->size % 4096 == 0);
+      }
+
+      uint32_t mip_tail_size = fdl_sparse_miptail_size(layout);
+      if (mip_tail_size == 0) {
+         mip_tail_size = layout->slices[params->mip_levels - 1].size0 *
+                         u_minify(params->depth0, params->mip_levels - 1);
+      }
+
+      assert(mip_tail_size % 4096 == 0);
+      layout->size += align(mip_tail_size, sparse_blocksize) - mip_tail_size;
    }
 
    /* Place the UBWC slices before the uncompressed slices, because the

@@ -770,6 +770,10 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
       tile_mode = TILE6_LINEAR;
    }
 
+   /* Sparse residency relies on tiled 4 KiB macrotiles on all mip levels. */
+   if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)
+      force_disable_linear_fallback = true;
+
    /* We cannot support sparse residency with linear images, it should've been
     * rejected.
     */
@@ -1283,19 +1287,23 @@ tu_get_image_memory_requirements(struct tu_device *dev, struct tu_image *image,
 
 
 static VkSparseImageFormatProperties
-tu_fill_sparse_image_fmt_props(VkImageAspectFlags aspects,
+tu_fill_sparse_image_fmt_props(VkImageType type,
+                               VkImageAspectFlags aspects,
                                const enum pipe_format format,
                                VkSampleCountFlags samples)
 {
-   uint32_t width, height;
-   fdl_get_sparse_block_size(format, samples, &width, &height);
+   uint32_t width, height, depth = 1;
+   if (type == VK_IMAGE_TYPE_3D)
+      fdl_get_sparse_3d_block_size(format, &width, &height, &depth);
+   else
+      fdl_get_sparse_block_size(format, samples, &width, &height);
 
    VkSparseImageFormatProperties sparse_format_props = {
       .aspectMask = aspects,
       .imageGranularity = {
          .width = width * util_format_get_blockwidth(format),
          .height = height * util_format_get_blockheight(format),
-         .depth = 1,
+         .depth = depth,
       },
       .flags = 0,
    };
@@ -1350,8 +1358,9 @@ tu_GetPhysicalDeviceSparseImageFormatProperties2(
       return;
    }
 
-   /* We should already reject non-2D images */
-   assert(pFormatInfo->type == VK_IMAGE_TYPE_2D);
+   /* We should already reject 1D images */
+   assert(pFormatInfo->type == VK_IMAGE_TYPE_2D ||
+          pFormatInfo->type == VK_IMAGE_TYPE_3D);
 
    VK_OUTARRAY_MAKE_TYPED(VkSparseImageFormatProperties2, out,
                           pProperties, pPropertyCount);
@@ -1367,13 +1376,13 @@ tu_GetPhysicalDeviceSparseImageFormatProperties2(
             tu6_plane_format(pFormatInfo->format, tu6_plane_index(pFormatInfo->format, aspect));
          vk_outarray_append_typed(VkSparseImageFormatProperties2, &out, props) {
             props->properties =
-               tu_fill_sparse_image_fmt_props(aspect, aspect_format,
+               tu_fill_sparse_image_fmt_props(pFormatInfo->type, aspect, aspect_format,
                                               pFormatInfo->samples);
          }
       }
    } else {
       vk_outarray_append_typed(VkSparseImageFormatProperties2, &out, props) {
-         props->properties = tu_fill_sparse_image_fmt_props(aspects, pipe_format,
+         props->properties = tu_fill_sparse_image_fmt_props(pFormatInfo->type, aspects, pipe_format,
                                                             pFormatInfo->samples);
       }
    }
@@ -1381,10 +1390,11 @@ tu_GetPhysicalDeviceSparseImageFormatProperties2(
 
 static VkSparseImageMemoryRequirements
 tu_fill_sparse_image_memory_reqs(const struct fdl_layout *layout,
+                                 VkImageType type,
                                  VkImageAspectFlags aspects)
 {
    VkSparseImageFormatProperties sparse_format_props =
-      tu_fill_sparse_image_fmt_props(aspects,
+      tu_fill_sparse_image_fmt_props(type, aspects,
                                      layout->format,
                                      layout->nr_samples);
 
@@ -1393,7 +1403,7 @@ tu_fill_sparse_image_memory_reqs(const struct fdl_layout *layout,
       .imageMipTailFirstLod = layout->mip_tail_first_lod,
       .imageMipTailSize = fdl_sparse_miptail_size(layout),
       .imageMipTailOffset = fdl_sparse_miptail_offset(layout),
-      .imageMipTailStride = layout->layer_size,
+      .imageMipTailStride = layout->layer_first ? layout->layer_size : 0,
    };
 
    return sparse_memory_reqs;
@@ -1425,13 +1435,14 @@ tu_get_image_sparse_memory_requirements(
             &image->layout[tu6_plane_index(image->vk.format, aspect)];
          vk_outarray_append_typed(VkSparseImageMemoryRequirements2, &out, reqs) {
             reqs->memoryRequirements =
-               tu_fill_sparse_image_memory_reqs(layout, aspect);
+               tu_fill_sparse_image_memory_reqs(layout, image->vk.image_type, aspect);
          };
       }
    } else {
       vk_outarray_append_typed(VkSparseImageMemoryRequirements2, &out, reqs) {
          reqs->memoryRequirements =
             tu_fill_sparse_image_memory_reqs(&image->layout[0],
+                                             image->vk.image_type,
                                              image->vk.aspects);
       };
    }
@@ -1755,11 +1766,16 @@ tu_bind_sparse_image(struct tu_device *device, void *submit,
                                      bind->subresource.aspectMask)];
    struct tu_bo *bo = mem ? mem->bo : NULL;
    uint64_t bo_offset = mem ? bind->memoryOffset : 0;
-   uint32_t sparse_width, sparse_height;
+   uint32_t sparse_width, sparse_height, sparse_depth = 1;
    uint32_t macrotile_width, macrotile_height;
-   fdl_get_sparse_block_size(layout->format,
-                             layout->nr_samples,
-                             &sparse_width, &sparse_height);
+   bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
+   if (is_3d)
+      fdl_get_sparse_3d_block_size(layout->format,
+                                   &sparse_width, &sparse_height, &sparse_depth);
+   else
+      fdl_get_sparse_block_size(layout->format,
+                                layout->nr_samples,
+                                &sparse_width, &sparse_height);
    fdl6_get_ubwc_macrotile_size(layout,
                                 &macrotile_width, &macrotile_height);
    assert(sparse_width % macrotile_width == 0);
@@ -1773,11 +1789,17 @@ tu_bind_sparse_image(struct tu_device *device, void *submit,
    uint32_t y_start = bind->offset.y / blockheight;
    uint32_t y_end = DIV_ROUND_UP(bind->offset.y + bind->extent.height,
                                  blockheight);
+   uint32_t z_start = is_3d ? bind->offset.z : 0;
+   uint32_t z_end = is_3d ? (bind->offset.z + bind->extent.depth) : 1;
    uint32_t cpp = layout->cpp;
    uint32_t pitch = fdl_pitch(layout, bind->subresource.mipLevel);
-   uint64_t image_offset = fdl_surface_offset(layout,
-                                              bind->subresource.mipLevel,
-                                              bind->subresource.arrayLayer);
+   uint64_t image_offset = is_3d
+      ? layout->slices[bind->subresource.mipLevel].offset
+      : fdl_surface_offset(layout, bind->subresource.mipLevel,
+                           bind->subresource.arrayLayer);
+   uint64_t slice_stride = is_3d
+      ? layout->slices[bind->subresource.mipLevel].size0
+      : 0;
    uint32_t bank_mask = fdl6_get_bank_mask(layout,
                                            bind->subresource.mipLevel,
                                            &device->physical_device->ubwc_config);
@@ -1792,40 +1814,47 @@ tu_bind_sparse_image(struct tu_device *device, void *submit,
    uint64_t prev_bo_offset = 0;
    uint64_t bind_range = 0;
 
-   for (unsigned sy = y_start; sy < y_end; sy += sparse_height) {
-      for (unsigned sx = x_start; sx < x_end; sx += sparse_width,
-           bo_offset += 65536) {
-         uint64_t row_bo_offset = bo_offset;
-         for (unsigned ty = sy; ty < MIN2(sy + sparse_height, y_end);
-              ty += macrotile_height,
-              row_bo_offset += sparse_width * macrotile_height * cpp) {
-            uint64_t row_image_offset = image_offset + pitch * ty;
-            uint32_t x_swizzle = (ty & bank_mask) << bank_shift;
-            uint64_t column_bo_offset = row_bo_offset;
-            for (unsigned tx = sx; tx < MIN2(sx + sparse_width, x_end);
-                 tx += macrotile_width, column_bo_offset += 4096) {
-               uint64_t image_offset =
-                  ((tx * macrotile_height * cpp) ^ x_swizzle) + row_image_offset;
+   for (unsigned sz = z_start; sz < z_end; sz += sparse_depth) {
+      for (unsigned sy = y_start; sy < y_end; sy += sparse_height) {
+         for (unsigned sx = x_start; sx < x_end; sx += sparse_width,
+              bo_offset += 65536) {
+            uint64_t slice_bo_offset = bo_offset;
+            for (unsigned tz = sz; tz < MIN2(sz + sparse_depth, z_end); tz++) {
+               uint64_t slice_image_offset = image_offset + tz * slice_stride;
+               uint64_t row_bo_offset = slice_bo_offset;
+               for (unsigned ty = sy; ty < MIN2(sy + sparse_height, y_end);
+                    ty += macrotile_height,
+                    row_bo_offset += sparse_width * macrotile_height * cpp) {
+                  uint64_t row_image_offset = slice_image_offset + pitch * ty;
+                  uint32_t x_swizzle = (ty & bank_mask) << bank_shift;
+                  uint64_t column_bo_offset = row_bo_offset;
+                  for (unsigned tx = sx; tx < MIN2(sx + sparse_width, x_end);
+                       tx += macrotile_width, column_bo_offset += 4096) {
+                     uint64_t dst_offset =
+                        ((tx * macrotile_height * cpp) ^ x_swizzle) + row_image_offset;
 
-               /* Try to combine consecutive binds. In most cases, depending
-                * on the x_swizzle, we should be able to map the whole row of
-                * the sparse tile at once.
-                */
-               if (!bind_range) {
-                  prev_image_offset = image_offset;
-                  prev_bo_offset = bo ? column_bo_offset : 0;
-                  bind_range = 4096;
-               } else if (prev_image_offset + bind_range == image_offset &&
-                          (!bo || prev_bo_offset + bind_range == column_bo_offset)) {
-                  bind_range += 4096;
-               } else {
-                  tu_submit_add_bind(device, submit, &image->vma,
-                                     prev_image_offset, bo, prev_bo_offset,
-                                     bind_range);
-                  prev_image_offset = image_offset;
-                  prev_bo_offset = bo ? column_bo_offset : 0;
-                  bind_range = 4096;
+                     /* Try to combine consecutive binds. In most cases, depending
+                      * on the x_swizzle, we should be able to map the whole row of
+                      * the sparse tile at once.
+                      */
+                     if (!bind_range) {
+                        prev_image_offset = dst_offset;
+                        prev_bo_offset = bo ? column_bo_offset : 0;
+                        bind_range = 4096;
+                     } else if (prev_image_offset + bind_range == dst_offset &&
+                                (!bo || prev_bo_offset + bind_range == column_bo_offset)) {
+                        bind_range += 4096;
+                     } else {
+                        tu_submit_add_bind(device, submit, &image->vma,
+                                           prev_image_offset, bo, prev_bo_offset,
+                                           bind_range);
+                        prev_image_offset = dst_offset;
+                        prev_bo_offset = bo ? column_bo_offset : 0;
+                        bind_range = 4096;
+                     }
+                  }
                }
+               slice_bo_offset += (sparse_width * sparse_height * cpp);
             }
          }
       }

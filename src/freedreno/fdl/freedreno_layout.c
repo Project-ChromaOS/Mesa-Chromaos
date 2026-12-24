@@ -179,3 +179,51 @@ fdl_get_sparse_block_size(enum pipe_format format, uint32_t nr_samples,
    }
 }
 
+void
+fdl_get_sparse_3d_block_size(enum pipe_format format,
+                             uint32_t *blockwidth, uint32_t *blockheight,
+                             uint32_t *blockdepth)
+{
+   /* Match Adreno TILE6_3 4 KiB macrotile footprint stacked 16 slices deep
+    * (65,536 bytes per sparse block). For 64-bit (cpp=8) and 128-bit (cpp=16)
+    * formats this matches the Vulkan standard 3D block shapes (32x16x16 and
+    * 16x16x16); smaller cpps require wider 4 KiB macrotiles.
+    */
+   uint32_t cpp = util_format_get_blocksize(format);
+   bool r8g8 = (format == PIPE_FORMAT_R8G8_UNORM ||
+                format == PIPE_FORMAT_R8G8_SNORM ||
+                format == PIPE_FORMAT_R8G8_UINT ||
+                format == PIPE_FORMAT_R8G8_SINT ||
+                format == PIPE_FORMAT_R8G8_SRGB);
+   switch (cpp) {
+   case 1:
+      *blockwidth = 128;
+      *blockheight = 32;
+      break;
+   case 2:
+      if (r8g8) {
+         *blockwidth = 64;
+         *blockheight = 32;
+      } else {
+         *blockwidth = 128;
+         *blockheight = 16;
+      }
+      break;
+   case 4:
+      *blockwidth = 64;
+      *blockheight = 16;
+      break;
+   case 8:
+      *blockwidth = 32;
+      *blockheight = 16;
+      break;
+   case 16:
+      *blockwidth = 16;
+      *blockheight = 16;
+      break;
+   default:
+      UNREACHABLE("invalid 3D sparse block size");
+   }
+   *blockdepth = 16;
+}
+
