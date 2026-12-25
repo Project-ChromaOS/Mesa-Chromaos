@@ -57,11 +57,20 @@ wsi_GetSwapchainImagesKHR(VkDevice device,
 static const uint32_t prism_luma_spv[] = {
 #include "prism/prism_luma.spv.h"
 };
+static const uint32_t prism_luma_ds_spv[] = {
+#include "prism/prism_luma_ds.spv.h"
+};
 static const uint32_t prism_flow_spv[] = {
 #include "prism/prism_flow.spv.h"
 };
 static const uint32_t prism_flow_smooth_spv[] = {
 #include "prism/prism_flow_smooth.spv.h"
+};
+static const uint32_t prism_scd_spv[] = {
+#include "prism/prism_scd.spv.h"
+};
+static const uint32_t prism_fg_dilate_spv[] = {
+#include "prism/prism_fg_dilate.spv.h"
 };
 static const uint32_t prism_nn_in_spv[] = {
 #include "prism/prism_nn_in.spv.h"
@@ -74,6 +83,12 @@ static const uint32_t prism_tsr_sr_spv[] = {
 };
 static const uint32_t prism_fg_warp_spv[] = {
 #include "prism/prism_fg_warp.spv.h"
+};
+static const uint32_t prism_fg_inpaint_pyr_spv[] = {
+#include "prism/prism_fg_inpaint_pyr.spv.h"
+};
+static const uint32_t prism_fg_inpaint_spv[] = {
+#include "prism/prism_fg_inpaint.spv.h"
 };
 
 #define PRISM_IPC_MAGIC 0x5052534Du /* "PRSM" */
@@ -125,11 +140,21 @@ struct tu_prism_session {
    uint32_t max_src_w, max_src_h;
    uint32_t max_dst_w, max_dst_h;
    uint32_t flow_w, flow_h;
+   uint32_t half_w, half_h;
+   uint32_t flow_cw, flow_ch;
    VkFormat dst_format;
 
    struct tu_prism_img luma[2];
+   struct tu_prism_img luma_half[2];
+   struct tu_prism_img depth_hist[2];
+   struct tu_prism_img flow_coarse;
    struct tu_prism_img flow_raw;
    struct tu_prism_img flow_smooth;
+   struct tu_prism_img flow_dilated;
+   struct tu_prism_img scd_img;
+   struct tu_prism_img fg_work;
+   struct tu_prism_img fg_inpaint[4];
+   struct tu_prism_buf fg_ind_buf;
    struct tu_prism_img npu_enh_img;
    struct tu_prism_img hi_hist[2];
    VkSampler linear_sampler;
@@ -137,6 +162,10 @@ struct tu_prism_session {
    VkDescriptorSetLayout dsl_luma;
    VkPipelineLayout pl_luma;
    VkPipeline pipe_luma;
+
+   VkDescriptorSetLayout dsl_luma_ds;
+   VkPipelineLayout pl_luma_ds;
+   VkPipeline pipe_luma_ds;
 
    VkDescriptorSetLayout dsl_flow;
    VkPipelineLayout pl_flow;
@@ -146,6 +175,14 @@ struct tu_prism_session {
    VkPipelineLayout pl_flow_smooth;
    VkPipeline pipe_flow_smooth;
 
+   VkDescriptorSetLayout dsl_scd;
+   VkPipelineLayout pl_scd;
+   VkPipeline pipe_scd;
+
+   VkDescriptorSetLayout dsl_fg_dilate;
+   VkPipelineLayout pl_fg_dilate;
+   VkPipeline pipe_fg_dilate;
+
    VkDescriptorSetLayout dsl_tsr;
    VkPipelineLayout pl_tsr;
    VkPipeline pipe_tsr;
@@ -153,6 +190,18 @@ struct tu_prism_session {
    VkDescriptorSetLayout dsl_fg;
    VkPipelineLayout pl_fg;
    VkPipeline pipe_fg;
+
+   VkDescriptorSetLayout dsl_fg_pyr;
+   VkPipelineLayout pl_fg_pyr;
+   VkPipeline pipe_fg_pyr;
+
+   VkDescriptorSetLayout dsl_fg_inpaint;
+   VkPipelineLayout pl_fg_inpaint;
+   VkPipeline pipe_fg_inpaint;
+
+   bool fg_depth_valid[2];
+   bool luma_half_valid[2];
+   bool scd_valid;
 
    VkDescriptorSetLayout dsl_nn_in;
    VkPipelineLayout pl_nn_in;
@@ -490,6 +539,48 @@ prism_create_host_buf(struct tu_device *device, VkDeviceSize size,
    res = device->vk.dispatch_table.BindBufferMemory(dev, out->buffer, out->memory, 0);
    if (res == VK_SUCCESS)
       res = device->vk.dispatch_table.MapMemory(dev, out->memory, 0, size, 0, &out->mapped);
+   if (res != VK_SUCCESS) {
+      tu_FreeMemory(dev, out->memory, NULL);
+      tu_DestroyBuffer(dev, out->buffer, NULL);
+      memset(out, 0, sizeof(*out));
+      return res;
+   }
+   out->size = size;
+   return VK_SUCCESS;
+}
+
+static VkResult
+prism_create_device_buf(struct tu_device *device, VkDeviceSize size,
+                        VkBufferUsageFlags usage, struct tu_prism_buf *out)
+{
+   memset(out, 0, sizeof(*out));
+   VkDevice dev = tu_device_to_handle(device);
+   VkBufferCreateInfo bci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = size,
+      .usage = usage,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+   VkResult res = tu_CreateBuffer(dev, &bci, NULL, &out->buffer);
+   if (res != VK_SUCCESS)
+      return res;
+
+   VkMemoryRequirements mr;
+   device->vk.dispatch_table.GetBufferMemoryRequirements(dev, out->buffer, &mr);
+   VkMemoryAllocateInfo mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = find_mem_type(device, mr.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+   };
+   res = tu_AllocateMemory(dev, &mai, NULL, &out->memory);
+   if (res != VK_SUCCESS) {
+      tu_DestroyBuffer(dev, out->buffer, NULL);
+      memset(out, 0, sizeof(*out));
+      return res;
+   }
+   res = device->vk.dispatch_table.BindBufferMemory(dev, out->buffer, out->memory, 0);
    if (res != VK_SUCCESS) {
       tu_FreeMemory(dev, out->memory, NULL);
       tu_DestroyBuffer(dev, out->buffer, NULL);
@@ -1055,8 +1146,19 @@ prism_session_destroy_locked(struct tu_device *device, struct tu_prism_session *
 
    prism_destroy_img(device, &s->luma[0]);
    prism_destroy_img(device, &s->luma[1]);
+   prism_destroy_img(device, &s->luma_half[0]);
+   prism_destroy_img(device, &s->luma_half[1]);
+   prism_destroy_img(device, &s->depth_hist[0]);
+   prism_destroy_img(device, &s->depth_hist[1]);
+   prism_destroy_img(device, &s->flow_coarse);
    prism_destroy_img(device, &s->flow_raw);
    prism_destroy_img(device, &s->flow_smooth);
+   prism_destroy_img(device, &s->flow_dilated);
+   prism_destroy_img(device, &s->scd_img);
+   prism_destroy_img(device, &s->fg_work);
+   for (int i = 0; i < 4; i++)
+      prism_destroy_img(device, &s->fg_inpaint[i]);
+   prism_destroy_buf(device, &s->fg_ind_buf);
    prism_destroy_img(device, &s->npu_enh_img);
    prism_destroy_img(device, &s->hi_hist[0]);
    prism_destroy_img(device, &s->hi_hist[1]);
@@ -1254,6 +1356,12 @@ tu_CreatePrismSessionCHROMA(VkDevice _device,
    s->max_dst_h = dh;
    s->flow_w = (sw + 7u) / 8u;
    s->flow_h = (sh + 7u) / 8u;
+   s->half_w = (sw + 1u) / 2u;
+   s->half_h = (sh + 1u) / 2u;
+   if (s->half_w < 8u) s->half_w = 8u;
+   if (s->half_h < 8u) s->half_h = 8u;
+   s->flow_cw = (s->half_w + 7u) / 8u;
+   s->flow_ch = (s->half_h + 7u) / 8u;
    s->nn_pw = (sw + 15u) & ~15u;
    s->nn_ph = (sh + 15u) & ~15u;
    {
@@ -1279,15 +1387,54 @@ tu_CreatePrismSessionCHROMA(VkDevice _device,
    if (res == VK_SUCCESS)
       res = prism_create_img(device, sw, sh, VK_FORMAT_R16_SFLOAT, usages, &s->luma[1]);
    if (res == VK_SUCCESS)
+      res = prism_create_img(device, s->half_w, s->half_h, VK_FORMAT_R16_SFLOAT, usages, &s->luma_half[0]);
+   if (res == VK_SUCCESS)
+      res = prism_create_img(device, s->half_w, s->half_h, VK_FORMAT_R16_SFLOAT, usages, &s->luma_half[1]);
+   if (res == VK_SUCCESS)
+      res = prism_create_img(device, s->half_w, s->half_h, VK_FORMAT_R16_SFLOAT, usages, &s->depth_hist[0]);
+   if (res == VK_SUCCESS)
+      res = prism_create_img(device, s->half_w, s->half_h, VK_FORMAT_R16_SFLOAT, usages, &s->depth_hist[1]);
+   if (res == VK_SUCCESS)
+      res = prism_create_img(device, s->flow_cw, s->flow_ch, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->flow_coarse);
+   if (res == VK_SUCCESS)
       res = prism_create_img(device, s->flow_w, s->flow_h, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->flow_raw);
    if (res == VK_SUCCESS)
       res = prism_create_img(device, s->flow_w, s->flow_h, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->flow_smooth);
    if (res == VK_SUCCESS)
+      res = prism_create_img(device, s->flow_w, s->flow_h, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->flow_dilated);
+   if (res == VK_SUCCESS)
+      res = prism_create_img(device, 1u, 1u, VK_FORMAT_R16_SFLOAT, usages, &s->scd_img);
+   VkFormat dst_fmt = s->dst_format;
+   bool dst_is_hdr = (dst_fmt == VK_FORMAT_R16G16B16A16_SFLOAT ||
+                      dst_fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+                      dst_fmt == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
+                      dst_fmt == VK_FORMAT_R32G32B32A32_SFLOAT);
+   VkFormat hist_fmt = dst_is_hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+   VkFormat work_fmt = dst_is_hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+   if (res == VK_SUCCESS)
+      res = prism_create_img(device, dw, dh, work_fmt, usages, &s->fg_work);
+   for (int i = 0; i < 4 && res == VK_SUCCESS; i++) {
+      uint32_t pw = (dw + (1u << (i + 3)) - 1u) >> (i + 3);
+      uint32_t ph = (dh + (1u << (i + 3)) - 1u) >> (i + 3);
+      if (pw < 1u) pw = 1u;
+      if (ph < 1u) ph = 1u;
+      res = prism_create_img(device, pw, ph, work_fmt, usages, &s->fg_inpaint[i]);
+   }
+   if (res == VK_SUCCESS) {
+      uint32_t max_tiles = ((dw + 7u) / 8u) * ((dh + 7u) / 8u);
+      VkDeviceSize ind_bytes = (VkDeviceSize)(max_tiles + 1u) * 16u;
+      res = prism_create_device_buf(device, ind_bytes,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                    &s->fg_ind_buf);
+   }
+   if (res == VK_SUCCESS)
       res = prism_create_img(device, s->flow_w, s->flow_h, VK_FORMAT_R8G8B8A8_UNORM, usages, &s->npu_enh_img);
    if (res == VK_SUCCESS)
-      res = prism_create_img(device, dw, dh, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->hi_hist[0]);
+      res = prism_create_img(device, dw, dh, hist_fmt, usages, &s->hi_hist[0]);
    if (res == VK_SUCCESS)
-      res = prism_create_img(device, dw, dh, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->hi_hist[1]);
+      res = prism_create_img(device, dw, dh, hist_fmt, usages, &s->hi_hist[1]);
    if (res == VK_SUCCESS)
       res = prism_create_img_array(device, s->nn_pw, s->nn_ph, 3u, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->nn_res);
    if (res != VK_SUCCESS) {
@@ -1323,11 +1470,23 @@ tu_CreatePrismSessionCHROMA(VkDevice _device,
    const VkDescriptorSetLayoutBinding b_flow[] = {
       ds_bind(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
       ds_bind(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
-      ds_bind(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+      ds_bind(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
    };
    const VkDescriptorSetLayoutBinding b_fsmooth[] = {
       ds_bind(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
       ds_bind(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+   };
+   const VkDescriptorSetLayoutBinding b_scd[] = {
+      ds_bind(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+   };
+   const VkDescriptorSetLayoutBinding b_fg_dil[] = {
+      ds_bind(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
    };
    const VkDescriptorSetLayoutBinding b_tsr[] = {
       ds_bind(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
@@ -1353,7 +1512,30 @@ tu_CreatePrismSessionCHROMA(VkDevice _device,
       ds_bind(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
       ds_bind(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
       ds_bind(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+      ds_bind(8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+      ds_bind(9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+      ds_bind(10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+   };
+   const VkDescriptorSetLayoutBinding b_fg_pyr[] = {
+      ds_bind(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+      ds_bind(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
       ds_bind(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+      ds_bind(4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+   };
+   const VkDescriptorSetLayoutBinding b_fg_inp[] = {
+      ds_bind(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+      ds_bind(6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
    };
 
    res = prism_build_compute_pipe(device, "prism_luma_v1", b_luma, 2,
@@ -1361,15 +1543,30 @@ tu_CreatePrismSessionCHROMA(VkDevice _device,
                                   sizeof(struct prism_luma_args),
                                   &s->dsl_luma, &s->pl_luma, &s->pipe_luma);
    if (res == VK_SUCCESS)
-      res = prism_build_compute_pipe(device, "prism_flow_v1", b_flow, 3,
+      res = prism_build_compute_pipe(device, "prism_luma_ds_v1", b_luma, 2,
+                                     prism_luma_ds_spv, sizeof(prism_luma_ds_spv),
+                                     sizeof(struct prism_luma_args),
+                                     &s->dsl_luma_ds, &s->pl_luma_ds, &s->pipe_luma_ds);
+   if (res == VK_SUCCESS)
+      res = prism_build_compute_pipe(device, "prism_flow_v2", b_flow, 5,
                                      prism_flow_spv, sizeof(prism_flow_spv),
                                      sizeof(struct prism_flow_args),
                                      &s->dsl_flow, &s->pl_flow, &s->pipe_flow);
    if (res == VK_SUCCESS)
-      res = prism_build_compute_pipe(device, "prism_flow_smooth_v1", b_fsmooth, 2,
+      res = prism_build_compute_pipe(device, "prism_flow_smooth_v2", b_fsmooth, 2,
                                      prism_flow_smooth_spv, sizeof(prism_flow_smooth_spv),
                                      sizeof(struct prism_flow_args),
                                      &s->dsl_flow_smooth, &s->pl_flow_smooth, &s->pipe_flow_smooth);
+   if (res == VK_SUCCESS)
+      res = prism_build_compute_pipe(device, "prism_scd_v1", b_scd, 3,
+                                     prism_scd_spv, sizeof(prism_scd_spv),
+                                     sizeof(struct prism_flow_args),
+                                     &s->dsl_scd, &s->pl_scd, &s->pipe_scd);
+   if (res == VK_SUCCESS)
+      res = prism_build_compute_pipe(device, "prism_fg_dilate_v1", b_fg_dil, 3,
+                                     prism_fg_dilate_spv, sizeof(prism_fg_dilate_spv),
+                                     sizeof(struct prism_fg_args),
+                                     &s->dsl_fg_dilate, &s->pl_fg_dilate, &s->pipe_fg_dilate);
    if (res == VK_SUCCESS)
       res = prism_build_compute_pipe(device, "prism_tsr_v6", b_tsr, 8,
                                      prism_tsr_sr_spv, sizeof(prism_tsr_sr_spv),
@@ -1386,10 +1583,20 @@ tu_CreatePrismSessionCHROMA(VkDevice _device,
                                      sizeof(struct prism_conv_args),
                                      &s->dsl_conv, &s->pl_conv, &s->pipe_conv);
    if (res == VK_SUCCESS)
-      res = prism_build_compute_pipe(device, "prism_fg_v1", b_fg, 4,
+      res = prism_build_compute_pipe(device, "prism_fg_v3", b_fg, 11,
                                      prism_fg_warp_spv, sizeof(prism_fg_warp_spv),
                                      sizeof(struct prism_fg_args),
                                      &s->dsl_fg, &s->pl_fg, &s->pipe_fg);
+   if (res == VK_SUCCESS)
+      res = prism_build_compute_pipe(device, "prism_fg_pyr_v2", b_fg_pyr, 5,
+                                     prism_fg_inpaint_pyr_spv, sizeof(prism_fg_inpaint_pyr_spv),
+                                     sizeof(struct prism_fg_args),
+                                     &s->dsl_fg_pyr, &s->pl_fg_pyr, &s->pipe_fg_pyr);
+   if (res == VK_SUCCESS)
+      res = prism_build_compute_pipe(device, "prism_fg_inpaint_v2", b_fg_inp, 7,
+                                     prism_fg_inpaint_spv, sizeof(prism_fg_inpaint_spv),
+                                     sizeof(struct prism_fg_args),
+                                     &s->dsl_fg_inpaint, &s->pl_fg_inpaint, &s->pipe_fg_inpaint);
    if (res != VK_SUCCESS) {
       prism_session_destroy_locked(device, s);
       return res;
@@ -1680,34 +1887,266 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
    tu_save_compute_state(cmd, &saved);
 
    if (is_fg) {
-      VkDescriptorImageInfo di_prev = { s->linear_sampler, s->hi_hist[prv].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-      VkDescriptorImageInfo di_curr = { s->linear_sampler, s->hi_hist[cur].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-      VkImageView mv_view = ((pInfo->flags & PRISM_FLAG_USE_MV) && pInfo->motionVectorView)
-                          ? pInfo->motionVectorView : s->flow_smooth.view;
-      VkDescriptorImageInfo di_flow = { s->linear_sampler, mv_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-      VkDescriptorImageInfo di_dst  = { VK_NULL_HANDLE, pInfo->dstColorView, VK_IMAGE_LAYOUT_GENERAL };
+      bool use_mv_fg = ((pInfo->flags & PRISM_FLAG_USE_MV) != 0) && pInfo->motionVectorView != VK_NULL_HANDLE;
+      VkImageView mv_view = use_mv_fg ? pInfo->motionVectorView : s->flow_smooth.view;
+      bool fg_has_dep = s->fg_depth_valid[cur] && s->fg_depth_valid[prv];
+      VkImageView cur_dep_view = fg_has_dep ? s->depth_hist[cur].view : s->hi_hist[cur].view;
+      VkImageView prv_dep_view = fg_has_dep ? s->depth_hist[prv].view : s->hi_hist[cur].view;
 
-      VkWriteDescriptorSet writes[4] = {
-         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_prev },
-         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_curr },
-         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_flow },
-         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_dst },
-      };
+      if (!s->scd_valid) {
+         prism_img_barrier(device, commandBuffer, s->scd_img.image,
+                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           0, VK_ACCESS_2_SHADER_READ_BIT,
+                           VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+         s->scd_valid = true;
+      }
 
+      uint32_t fg_flags = pInfo->flags;
+      if (!use_mv_fg)
+         fg_flags &= ~PRISM_FLAG_USE_MV;
       struct prism_fg_args pc = {
          .dst_w = dw,
          .dst_h = dh,
          .inv_dst_w = 1.0f / (float)dw,
          .inv_dst_h = 1.0f / (float)dh,
          .alpha = pInfo->interpAlpha > 0.0f ? pInfo->interpAlpha : 0.5f,
-         .mv_scale_x = ((pInfo->flags & PRISM_FLAG_USE_MV) && pInfo->mvScaleX != 0.0f) ? pInfo->mvScaleX : 1.0f,
-         .mv_scale_y = ((pInfo->flags & PRISM_FLAG_USE_MV) && pInfo->mvScaleY != 0.0f) ? pInfo->mvScaleY : 1.0f,
-         .flags = pInfo->flags,
+         .mv_scale_x = (use_mv_fg && pInfo->mvScaleX != 0.0f) ? pInfo->mvScaleX : 1.0f,
+         .mv_scale_y = (use_mv_fg && pInfo->mvScaleY != 0.0f) ? pInfo->mvScaleY : 1.0f,
+         .flags = fg_flags,
+         .src_w = sw,
+         .src_h = sh,
+         .inv_src_w = 1.0f / (float)sw,
+         .inv_src_h = 1.0f / (float)sh,
+         .has_depth = fg_has_dep ? 1u : 0u,
+         .flow_w = fw,
+         .flow_h = fh,
+         .pad0 = 0u,
+      };
+
+      /* Step 1: Reset indirect header IN PARALLEL with fg_dilate, then single merged barrier! */
+      const uint32_t ind_init[4] = { 0u, 1u, 1u, 0u };
+      VkBufferMemoryBarrier2 bb_rst = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .buffer = s->fg_ind_buf.buffer,
+         .offset = 0,
+         .size = sizeof(ind_init),
+      };
+      VkImageMemoryBarrier2 ib_dil = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+         .srcAccessMask = 0,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = s->flow_dilated.image,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+      };
+      VkDependencyInfo dep_rst = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bb_rst,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &ib_dil,
+      };
+      device->vk.dispatch_table.CmdPipelineBarrier2(commandBuffer, &dep_rst);
+      device->vk.dispatch_table.CmdUpdateBuffer(commandBuffer, s->fg_ind_buf.buffer, 0, sizeof(ind_init), ind_init);
+      VkDescriptorImageInfo d_mvd_in  = { s->linear_sampler, mv_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo d_mvd_dep = { s->linear_sampler, cur_dep_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo d_mvd_out = { VK_NULL_HANDLE, s->flow_dilated.view, VK_IMAGE_LAYOUT_GENERAL };
+      VkWriteDescriptorSet w_dil[3] = {
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_mvd_in },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_mvd_dep },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &d_mvd_out },
+      };
+      device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_fg_dilate);
+      device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_fg_dilate, 0, 3, w_dil);
+      device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_fg_dilate, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+      device->vk.dispatch_table.CmdDispatch(commandBuffer, (fw + 7u) / 8u, (fh + 7u) / 8u, 1);
+
+      /* Single merged barrier: flow_dilated + fg_ind_buf + fg_work + pyr0 */
+      VkImageMemoryBarrier2 ib_pre[3] = {
+         { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+           .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT, .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+           .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+           .image = s->flow_dilated.image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } },
+         { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, .srcAccessMask = 0,
+           .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+           .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+           .image = s->fg_work.image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } },
+         { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, .srcAccessMask = 0,
+           .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+           .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+           .image = s->fg_inpaint[0].image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } },
+      };
+      VkBufferMemoryBarrier2 bb_init = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .buffer = s->fg_ind_buf.buffer,
+         .offset = 0,
+         .size = sizeof(ind_init),
+      };
+      VkDependencyInfo dep_init = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bb_init,
+         .imageMemoryBarrierCount = 3,
+         .pImageMemoryBarriers = ib_pre,
+      };
+      device->vk.dispatch_table.CmdPipelineBarrier2(commandBuffer, &dep_init);
+
+      /* Step 2: Dual-candidate warp -> direct clean writes to dstColorView, hole tiles -> fg_work + ind_buf, pyr0 in smem */
+      VkDescriptorImageInfo di_prev = { s->linear_sampler, s->hi_hist[prv].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo di_curr = { s->linear_sampler, s->hi_hist[cur].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo di_mvc  = { s->linear_sampler, mv_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo di_mvd  = { s->linear_sampler, s->flow_dilated.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo di_cdep = { s->linear_sampler, cur_dep_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo di_pdep = { s->linear_sampler, prv_dep_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo di_scd  = { s->linear_sampler, s->scd_img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo di_work = { VK_NULL_HANDLE, s->fg_work.view, VK_IMAGE_LAYOUT_GENERAL };
+      VkDescriptorImageInfo di_dst  = { VK_NULL_HANDLE, pInfo->dstColorView, VK_IMAGE_LAYOUT_GENERAL };
+      VkDescriptorImageInfo di_p0w  = { VK_NULL_HANDLE, s->fg_inpaint[0].view, VK_IMAGE_LAYOUT_GENERAL };
+      VkDescriptorBufferInfo db_ind = { s->fg_ind_buf.buffer, 0, s->fg_ind_buf.size };
+      VkWriteDescriptorSet writes[11] = {
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_prev },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_curr },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_mvc },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_mvd },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_cdep },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_pdep },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_scd },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_work },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_dst },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 9, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_p0w },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db_ind },
       };
       device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_fg);
-      device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_fg, 0, 4, writes);
+      device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_fg, 0, 11, writes);
       device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_fg, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
       device->vk.dispatch_table.CmdDispatch(commandBuffer, (dw + 7u) / 8u, (dh + 7u) / 8u, 1);
+
+      /* Single combined barrier for fg_work + pyr0 + pyr1..3 + indirect buffer */
+      VkImageMemoryBarrier2 ib_post[5] = {
+         { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+           .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT, .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+           .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+           .image = s->fg_work.image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } },
+         { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+           .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT, .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+           .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+           .image = s->fg_inpaint[0].image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } },
+         { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, .srcAccessMask = 0,
+           .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+           .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+           .image = s->fg_inpaint[1].image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } },
+         { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, .srcAccessMask = 0,
+           .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+           .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+           .image = s->fg_inpaint[2].image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } },
+         { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, .srcAccessMask = 0,
+           .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+           .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+           .image = s->fg_inpaint[3].image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } },
+      };
+      VkBufferMemoryBarrier2 bb_ind = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .buffer = s->fg_ind_buf.buffer,
+         .offset = 0,
+         .size = s->fg_ind_buf.size,
+      };
+      VkDependencyInfo dep_post = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bb_ind,
+         .imageMemoryBarrierCount = 5,
+         .pImageMemoryBarriers = ib_post,
+      };
+      device->vk.dispatch_table.CmdPipelineBarrier2(commandBuffer, &dep_post);
+
+      /* Step 3: Single fused dispatch pyr0 -> pyr1/2/3 (early-exits when indX == 0) */
+      uint32_t p0w = (dw + 7u) / 8u, p0h = (dh + 7u) / 8u;
+      struct prism_fg_args ppc = pc;
+      ppc.dst_w = p0w;
+      ppc.dst_h = p0h;
+      ppc.inv_dst_w = 1.0f / (float)p0w;
+      ppc.inv_dst_h = 1.0f / (float)p0h;
+      VkDescriptorImageInfo d_pr0 = { s->linear_sampler, s->fg_inpaint[0].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo d_pr1 = { VK_NULL_HANDLE, s->fg_inpaint[1].view, VK_IMAGE_LAYOUT_GENERAL };
+      VkDescriptorImageInfo d_pr2 = { VK_NULL_HANDLE, s->fg_inpaint[2].view, VK_IMAGE_LAYOUT_GENERAL };
+      VkDescriptorImageInfo d_pr3 = { VK_NULL_HANDLE, s->fg_inpaint[3].view, VK_IMAGE_LAYOUT_GENERAL };
+      VkWriteDescriptorSet w_pyr[5] = {
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_pr0 },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &d_pr1 },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &d_pr2 },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &d_pr3 },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db_ind },
+      };
+      device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_fg_pyr);
+      device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_fg_pyr, 0, 5, w_pyr);
+      device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_fg_pyr, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ppc), &ppc);
+      device->vk.dispatch_table.CmdDispatch(commandBuffer, (p0w + 7u) / 8u, (p0h + 7u) / 8u, 1);
+
+      /* Transition pyr1..3 + ensure dstOut write visibility before indirect patch */
+      VkImageMemoryBarrier2 ib_inp[3] = {
+         { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+           .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT, .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+           .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+           .image = s->fg_inpaint[1].image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } },
+         { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+           .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT, .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+           .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+           .image = s->fg_inpaint[2].image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } },
+         { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+           .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT, .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+           .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+           .image = s->fg_inpaint[3].image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } },
+      };
+      VkDependencyInfo dep_inp = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 3,
+         .pImageMemoryBarriers = ib_inp,
+      };
+      device->vk.dispatch_table.CmdPipelineBarrier2(commandBuffer, &dep_inp);
+
+      /* Step 4: Indirect hole-tile-only FSR 3.0 inpainting composite */
+      VkDescriptorImageInfo d_iw = { s->linear_sampler, s->fg_work.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo d_p0 = { s->linear_sampler, s->fg_inpaint[0].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo d_p1 = { s->linear_sampler, s->fg_inpaint[1].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo d_p2 = { s->linear_sampler, s->fg_inpaint[2].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo d_p3 = { s->linear_sampler, s->fg_inpaint[3].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo d_dst = { VK_NULL_HANDLE, pInfo->dstColorView, VK_IMAGE_LAYOUT_GENERAL };
+      VkWriteDescriptorSet w_inp[7] = {
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_iw },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_p0 },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_p1 },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_p2 },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_p3 },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &d_dst },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db_ind },
+      };
+      device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_fg_inpaint);
+      device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_fg_inpaint, 0, 7, w_inp);
+      device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_fg_inpaint, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+      device->vk.dispatch_table.CmdDispatchIndirect(commandBuffer, s->fg_ind_buf.buffer, 0);
 
       s->frames_gen++;
       tu_restore_compute_state(cmd, &saved);
@@ -1718,6 +2157,42 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
    cur = (s->ping + 1u) & 1u;
    prv = cur ^ 1u;
    s->ping = cur;
+
+   /* Snapshot linear depth at half-res for Track B FSR 3.0 disocclusion checks */
+   if (((pInfo->flags & PRISM_FLAG_USE_DEPTH) != 0) && pInfo->depthView != VK_NULL_HANDLE) {
+      uint32_t dhw = (sw + 1u) / 2u;
+      uint32_t dhh = (sh + 1u) / 2u;
+      if (dhw > s->half_w) dhw = s->half_w;
+      if (dhh > s->half_h) dhh = s->half_h;
+      prism_img_barrier(device, commandBuffer, s->depth_hist[cur].image,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                        0, VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      VkDescriptorImageInfo d_ds_in  = { s->linear_sampler, pInfo->depthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo d_ds_out = { VK_NULL_HANDLE, s->depth_hist[cur].view, VK_IMAGE_LAYOUT_GENERAL };
+      VkWriteDescriptorSet w_dep[2] = {
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_ds_in },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &d_ds_out },
+      };
+      struct prism_luma_args dpc = {
+         .dst_w = dhw, .dst_h = dhh,
+         .inv_dst_w = 1.0f / (float)dhw,
+         .inv_dst_h = 1.0f / (float)dhh,
+      };
+      device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_luma_ds);
+      device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_luma_ds, 0, 2, w_dep);
+      device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_luma_ds, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dpc), &dpc);
+      device->vk.dispatch_table.CmdDispatch(commandBuffer, (dhw + 7u) / 8u, (dhh + 7u) / 8u, 1);
+      prism_img_barrier(device, commandBuffer, s->depth_hist[cur].image,
+                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      s->fg_depth_valid[cur] = true;
+   } else {
+      s->fg_depth_valid[cur] = false;
+   }
+   if (do_reset)
+      s->fg_depth_valid[prv] = false;
 
    bool use_mv = ((pInfo->flags & PRISM_FLAG_USE_MV) != 0) && pInfo->motionVectorView != VK_NULL_HANDLE;
    const char *enh_env = getenv("PRISM_ENH");
@@ -1869,30 +2344,139 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
          .inv_luma_h = 1.0f / (float)sh,
          .search_r = 8,
          .reset = do_reset ? 1u : 0u,
+         .level = 1u,
+         .pad0 = 0u,
       };
 
+      /* Ensure previous-frame luma & temporal flow images are valid before reading */
+      if (do_reset) {
+         prism_img_barrier(device, commandBuffer, s->luma[prv].image,
+                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           0, VK_ACCESS_2_SHADER_READ_BIT,
+                           VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+         prism_img_barrier(device, commandBuffer, s->luma_half[prv].image,
+                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           0, VK_ACCESS_2_SHADER_READ_BIT,
+                           VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+         prism_img_barrier(device, commandBuffer, s->flow_smooth.image,
+                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           0, VK_ACCESS_2_SHADER_READ_BIT,
+                           VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      }
+
+      /* 1-workgroup FSR 3.0 Gaussian-smoothed luma histogram scene-change detector */
+      prism_img_barrier(device, commandBuffer, s->scd_img.image,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                        0, VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      VkDescriptorImageInfo d_slc = { s->linear_sampler, s->luma[cur].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo d_slp = { s->linear_sampler, s->luma[prv].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo d_sco = { VK_NULL_HANDLE, s->scd_img.view, VK_IMAGE_LAYOUT_GENERAL };
+      VkWriteDescriptorSet w_scd[3] = {
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_slc },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_slp },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &d_sco },
+      };
+      device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_scd);
+      device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_scd, 0, 3, w_scd);
+      device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_scd, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
+      device->vk.dispatch_table.CmdDispatch(commandBuffer, 1, 1, 1);
+      prism_img_barrier(device, commandBuffer, s->scd_img.image,
+                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      s->scd_valid = true;
+
       if (!ran_npu_flow) {
-         if (do_reset) {
-            prism_img_barrier(device, commandBuffer, s->luma[prv].image,
-                              VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                              0, VK_ACCESS_2_SHADER_READ_BIT,
-                              VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-         }
+         bool reset_coarse = do_reset || !s->luma_half_valid[prv];
+         uint32_t hw = (sw + 1u) / 2u, hh = (sh + 1u) / 2u;
+         if (hw > s->half_w) hw = s->half_w;
+         if (hh > s->half_h) hh = s->half_h;
+         uint32_t fcw = (hw + 7u) / 8u, fch = (hh + 7u) / 8u;
+         if (fcw > s->flow_cw) fcw = s->flow_cw;
+         if (fch > s->flow_ch) fch = s->flow_ch;
+
+         /* Downsample luma -> luma_half[cur] for 2-level coarse-to-fine flow */
+         prism_img_barrier(device, commandBuffer, s->luma_half[cur].image,
+                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                           0, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+         VkDescriptorImageInfo d_hsrc = { s->linear_sampler, s->luma[cur].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo d_hdst = { VK_NULL_HANDLE, s->luma_half[cur].view, VK_IMAGE_LAYOUT_GENERAL };
+         VkWriteDescriptorSet w_lds[2] = {
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_hsrc },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &d_hdst },
+         };
+         struct prism_luma_args hpc = {
+            .dst_w = hw, .dst_h = hh,
+            .inv_dst_w = 1.0f / (float)hw,
+            .inv_dst_h = 1.0f / (float)hh,
+         };
+         device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_luma_ds);
+         device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_luma_ds, 0, 2, w_lds);
+         device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_luma_ds, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hpc), &hpc);
+         device->vk.dispatch_table.CmdDispatch(commandBuffer, (hw + 7u) / 8u, (hh + 7u) / 8u, 1);
+         prism_img_barrier(device, commandBuffer, s->luma_half[cur].image,
+                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+         s->luma_half_valid[cur] = true;
+
+         /* Coarse level=0 flow at half-res (covers +-16..+-20 full-res px) */
+         prism_img_barrier(device, commandBuffer, s->flow_coarse.image,
+                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                           0, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+         struct prism_flow_args cpc = {
+            .flow_w = fcw, .flow_h = fch,
+            .luma_w = hw, .luma_h = hh,
+            .inv_flow_w = 1.0f / (float)fcw,
+            .inv_flow_h = 1.0f / (float)fch,
+            .inv_luma_w = 1.0f / (float)hw,
+            .inv_luma_h = 1.0f / (float)hh,
+            .search_r = 8,
+            .reset = reset_coarse ? 1u : 0u,
+            .level = 0u,
+            .pad0 = 0u,
+         };
+         VkDescriptorImageInfo d_hlc  = { s->linear_sampler, s->luma_half[cur].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo d_hlp  = { s->linear_sampler, s->luma_half[prv].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo d_pfsm = { s->linear_sampler, s->flow_smooth.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo d_fco  = { VK_NULL_HANDLE, s->flow_coarse.view, VK_IMAGE_LAYOUT_GENERAL };
+         VkWriteDescriptorSet w_fl0[5] = {
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_hlc },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_hlp },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_pfsm },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_pfsm },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &d_fco },
+         };
+         device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_flow);
+         device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_flow, 0, 5, w_fl0);
+         device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_flow, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cpc), &cpc);
+         device->vk.dispatch_table.CmdDispatch(commandBuffer, (fcw + 7u) / 8u, (fch + 7u) / 8u, 1);
+         prism_img_barrier(device, commandBuffer, s->flow_coarse.image,
+                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+
+         /* Fine level=1 flow seeded by coarse pyramid + previous smoothed flow */
          prism_img_barrier(device, commandBuffer, s->flow_raw.image,
                            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                            0, VK_ACCESS_2_SHADER_WRITE_BIT,
                            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
-         VkDescriptorImageInfo d_lc = { s->linear_sampler, s->luma[cur].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-         VkDescriptorImageInfo d_lp = { s->linear_sampler, s->luma[prv].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-         VkDescriptorImageInfo d_fl = { VK_NULL_HANDLE, s->flow_raw.view, VK_IMAGE_LAYOUT_GENERAL };
-         VkWriteDescriptorSet w_fl[3] = {
+         VkDescriptorImageInfo d_lc   = { s->linear_sampler, s->luma[cur].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo d_lp   = { s->linear_sampler, s->luma[prv].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo d_seed = { s->linear_sampler, s->flow_coarse.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo d_fl   = { VK_NULL_HANDLE, s->flow_raw.view, VK_IMAGE_LAYOUT_GENERAL };
+         VkWriteDescriptorSet w_fl[5] = {
             { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_lc },
             { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_lp },
-            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &d_fl },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_seed },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_pfsm },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &d_fl },
          };
-         device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_flow);
-         device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_flow, 0, 3, w_fl);
+         device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_flow, 0, 5, w_fl);
          device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_flow, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc), &fpc);
          device->vk.dispatch_table.CmdDispatch(commandBuffer, (fw + 7u) / 8u, (fh + 7u) / 8u, 1);
 

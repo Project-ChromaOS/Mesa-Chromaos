@@ -2,13 +2,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 prism_shaders = [
-  ['prism_luma.comp',        'prism_luma'],
-  ['prism_flow.comp',        'prism_flow'],
-  ['prism_flow_smooth.comp', 'prism_flow_smooth'],
-  ['prism_nn_in.comp',       'prism_nn_in'],
-  ['prism_conv.comp',        'prism_conv'],
-  ['prism_tsr_sr.comp',      'prism_tsr_sr'],
-  ['prism_fg_warp.comp',     'prism_fg_warp'],
+  ['prism_luma.comp',           'prism_luma'],
+  ['prism_luma_ds.comp',        'prism_luma_ds'],
+  ['prism_flow.comp',           'prism_flow'],
+  ['prism_flow_smooth.comp',    'prism_flow_smooth'],
+  ['prism_scd.comp',            'prism_scd'],
+  ['prism_fg_dilate.comp',      'prism_fg_dilate'],
+  ['prism_nn_in.comp',          'prism_nn_in'],
+  ['prism_conv.comp',           'prism_conv'],
+  ['prism_tsr_sr.comp',         'prism_tsr_sr'],
+  ['prism_fg_warp.comp',        'prism_fg_warp'],
+  ['prism_fg_inpaint_pyr.comp', 'prism_fg_inpaint_pyr'],
+  ['prism_fg_inpaint.comp',     'prism_fg_inpaint'],
 ]
 
 tu_prism_include_dir = dir_source_root + '/src/freedreno/vulkan/prism'

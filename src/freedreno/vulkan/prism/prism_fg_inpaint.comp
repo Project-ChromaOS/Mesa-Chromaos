@@ -1,0 +1,72 @@
+/*
+ * Copyright (C) 2026 Project ChromaOS Contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * Indirect FSR 3.0 multi-level mip-weighted disocclusion inpainting composite.
+ * Dispatched via vkCmdDispatchIndirect ONLY over dirty 8x8 tiles containing holes,
+ * skipping clean pixels via the 64-bit per-tile bitmask (zero clean-pixel traffic!).
+ */
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "prism_defines.h"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_fgWork;
+layout(set = 0, binding = 1) uniform sampler2D u_pyr0;
+layout(set = 0, binding = 2) uniform sampler2D u_pyr1;
+layout(set = 0, binding = 3) uniform sampler2D u_pyr2;
+layout(set = 0, binding = 4) uniform sampler2D u_pyr3;
+layout(set = 0, binding = 5) writeonly uniform image2D u_dstOut;
+layout(set = 0, binding = 6, std430) readonly buffer IndBuf {
+    uint indX;
+    uint indY;
+    uint indZ;
+    uint indPad;
+    uvec4 tiles[];
+};
+
+layout(push_constant) uniform PC {
+    prism_fg_args pc;
+};
+
+void accumMip(vec4 s, int lvl, inout vec3 colSum, inout float wSum)
+{
+    if (s.a > 1e-4) {
+        float t = 1.0 - float(lvl) * 0.25;
+        float w = (t * t * t) * s.a;
+        colSum += s.rgb * w;
+        wSum += w;
+    }
+}
+
+void main()
+{
+    uint tid = gl_LocalInvocationIndex;
+    uvec4 tile = tiles[gl_WorkGroupID.x];
+    uint mask = (tid < 32u) ? tile.y : tile.z;
+    uint bit = (tid < 32u) ? tid : (tid - 32u);
+    if (((mask >> bit) & 1u) == 0u)
+        return;
+
+    ivec2 wg = ivec2(tile.x & 0xffffu, tile.x >> 16u) * 8;
+    ivec2 px = wg + ivec2(gl_LocalInvocationID.xy);
+    if (px.x >= int(pc.dst_w) || px.y >= int(pc.dst_h))
+        return;
+
+    vec4 raw = texelFetch(u_fgWork, px, 0);
+    float inpaintW = clamp(raw.a, 0.0, 1.0);
+    vec2 uv = (vec2(px) + 0.5) * vec2(pc.inv_dst_w, pc.inv_dst_h);
+
+    vec3 colSum = vec3(0.0);
+    float wSum = 0.0;
+    accumMip(textureLod(u_pyr0, uv, 0.0), 0, colSum, wSum);
+    accumMip(textureLod(u_pyr1, uv, 0.0), 1, colSum, wSum);
+    accumMip(textureLod(u_pyr2, uv, 0.0), 2, colSum, wSum);
+    accumMip(textureLod(u_pyr3, uv, 0.0), 3, colSum, wSum);
+
+    vec3 outCol = raw.rgb;
+    if (wSum > 1e-4)
+        outCol = mix(raw.rgb, colSum / wSum, inpaintW * 0.72);
+    imageStore(u_dstOut, px, vec4(outCol, 1.0));
+}

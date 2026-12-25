@@ -43,6 +43,8 @@ struct prism_flow_args {
    float inv_luma_h;
    prism_u32 search_r;
    prism_u32 reset;
+   prism_u32 level;   /* 0 = coarse half-res, 1 = fine full-res seeded by coarse + prev */
+   prism_u32 pad0;
 };
 
 struct prism_tsr_args {
@@ -73,6 +75,14 @@ struct prism_fg_args {
    float mv_scale_x;
    float mv_scale_y;
    prism_u32 flags;
+   prism_u32 src_w;
+   prism_u32 src_h;
+   float inv_src_w;
+   float inv_src_h;
+   prism_u32 has_depth;
+   prism_u32 flow_w;
+   prism_u32 flow_h;
+   prism_u32 pad0;
 };
 
 struct prism_conv_args {

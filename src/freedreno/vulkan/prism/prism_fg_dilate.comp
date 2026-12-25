@@ -1,0 +1,142 @@
+/*
+ * Copyright (C) 2026 Project ChromaOS Contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * FSR 3.0-inspired velocity-priority & nearest-depth motion vector dilation
+ * (Wave64 texelFetch + subgroupShuffle cross — 3.3x fewer DRAM fetches and
+ * ZERO bilinear 2x2 cacheline/UBWC spanning vs 5-tap linear textureLod!).
+ *
+ * Writes flow_dilated (flow_w x flow_h, RGBA16F):
+ *   xy = dilated UV motion vector (curr -> prev), flips Y / scales pixels properly
+ *   z  = MV spread (divergence in pixels across cross; signals object edge / disocclusion)
+ *   w  = confidence (Track A: flow conf; Track B: 1.0)
+ */
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#include "prism_defines.h"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_mvOrFlow;
+layout(set = 0, binding = 1) uniform sampler2D u_depth;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D u_dilatedOut;
+
+layout(push_constant) uniform PC {
+    prism_fg_args pc;
+};
+
+vec2 decodeMv(vec2 raw)
+{
+    if ((pc.flags & PRISM_FLAG_MV_FLIP_Y) != 0u)
+        raw.y = -raw.y;
+    vec2 mv = raw * vec2(pc.mv_scale_x, pc.mv_scale_y);
+    if ((pc.flags & PRISM_FLAG_MV_IN_PIXELS) != 0u)
+        mv *= vec2(pc.inv_src_w, pc.inv_src_h);
+    return mv;
+}
+
+ivec2 flowToCoord(ivec2 fpx, vec2 invF, ivec2 sz)
+{
+    ivec2 cf = clamp(fpx, ivec2(0), ivec2(int(pc.flow_w) - 1, int(pc.flow_h) - 1));
+    return clamp(ivec2((vec2(cf) + 0.5) * invF * vec2(sz)), ivec2(0), sz - 1);
+}
+
+void main()
+{
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    bool inImg = (px.x < int(pc.flow_w) && px.y < int(pc.flow_h));
+
+    vec2 invF = vec2(1.0 / float(pc.flow_w), 1.0 / float(pc.flow_h));
+    bool useMv = (pc.flags & PRISM_FLAG_USE_MV) != 0u;
+    bool hasDep = (pc.has_depth != 0u);
+    vec2 srcPxScale = vec2(float(pc.src_w), float(pc.src_h));
+    ivec2 mSz = textureSize(u_mvOrFlow, 0);
+    ivec2 dSz = hasDep ? textureSize(u_depth, 0) : ivec2(1);
+
+    /* 1 exact texelFetch per lane (no 2x2 bilinear spanning!) */
+    vec4 cRaw = texelFetch(u_mvOrFlow, flowToCoord(px, invF, mSz), 0);
+    vec2 cMv = decodeMv(cRaw.xy);
+    float cConf = useMv ? 1.0 : cRaw.z;
+    float cStatic = useMv ? 0.0 : cRaw.w;
+    float cDep = hasDep ? texelFetch(u_depth, flowToCoord(px, invF, dSz), 0).r : 0.0;
+
+    /* Share 4 cross neighbors inside the 8x8 Wave64 workgroup (compile-time shfl offsets!) */
+    vec2 mvL = subgroupShuffleUp(cMv, 1u);
+    vec2 mvR = subgroupShuffleDown(cMv, 1u);
+    vec2 mvU = subgroupShuffleUp(cMv, 8u);
+    vec2 mvD = subgroupShuffleDown(cMv, 8u);
+
+    float depL = hasDep ? subgroupShuffleUp(cDep, 1u) : 0.0;
+    float depR = hasDep ? subgroupShuffleDown(cDep, 1u) : 0.0;
+    float depU = hasDep ? subgroupShuffleUp(cDep, 8u) : 0.0;
+    float depD = hasDep ? subgroupShuffleDown(cDep, 8u) : 0.0;
+
+    float cScore = 0.0;
+    float scL = 0.0, scR = 0.0, scU = 0.0, scD = 0.0;
+    if (!hasDep) {
+        cScore = (cStatic > 0.65) ? 0.0 : (length(cMv * srcPxScale) * clamp(cConf, 0.1, 1.0));
+        scL = subgroupShuffleUp(cScore, 1u);
+        scR = subgroupShuffleDown(cScore, 1u);
+        scU = subgroupShuffleUp(cScore, 8u);
+        scD = subgroupShuffleDown(cScore, 8u);
+    }
+
+    if (!inImg)
+        return;
+
+    /* Only 1-px workgroup halo fetches from DRAM (avg 0.5 extra taps/lane!) */
+    if (lx == 0u) {
+        ivec2 q = px + ivec2(-1, 0);
+        vec4 r = texelFetch(u_mvOrFlow, flowToCoord(q, invF, mSz), 0);
+        mvL = decodeMv(r.xy);
+        if (hasDep) depL = texelFetch(u_depth, flowToCoord(q, invF, dSz), 0).r;
+        else { float qS = useMv ? 0.0 : r.w; float qC = useMv ? 1.0 : r.z; scL = (qS > 0.65) ? 0.0 : (length(mvL * srcPxScale) * clamp(qC, 0.1, 1.0)); }
+    }
+    if (lx == 7u || px.x + 1 >= int(pc.flow_w)) {
+        ivec2 q = px + ivec2(1, 0);
+        vec4 r = texelFetch(u_mvOrFlow, flowToCoord(q, invF, mSz), 0);
+        mvR = decodeMv(r.xy);
+        if (hasDep) depR = texelFetch(u_depth, flowToCoord(q, invF, dSz), 0).r;
+        else { float qS = useMv ? 0.0 : r.w; float qC = useMv ? 1.0 : r.z; scR = (qS > 0.65) ? 0.0 : (length(mvR * srcPxScale) * clamp(qC, 0.1, 1.0)); }
+    }
+    if (ly == 0u) {
+        ivec2 q = px + ivec2(0, -1);
+        vec4 r = texelFetch(u_mvOrFlow, flowToCoord(q, invF, mSz), 0);
+        mvU = decodeMv(r.xy);
+        if (hasDep) depU = texelFetch(u_depth, flowToCoord(q, invF, dSz), 0).r;
+        else { float qS = useMv ? 0.0 : r.w; float qC = useMv ? 1.0 : r.z; scU = (qS > 0.65) ? 0.0 : (length(mvU * srcPxScale) * clamp(qC, 0.1, 1.0)); }
+    }
+    if (ly == 7u || px.y + 1 >= int(pc.flow_h)) {
+        ivec2 q = px + ivec2(0, 1);
+        vec4 r = texelFetch(u_mvOrFlow, flowToCoord(q, invF, mSz), 0);
+        mvD = decodeMv(r.xy);
+        if (hasDep) depD = texelFetch(u_depth, flowToCoord(q, invF, dSz), 0).r;
+        else { float qS = useMv ? 0.0 : r.w; float qC = useMv ? 1.0 : r.z; scD = (qS > 0.65) ? 0.0 : (length(mvD * srcPxScale) * clamp(qC, 0.1, 1.0)); }
+    }
+
+    float maxSpread = max(
+        max(length((mvL - cMv) * srcPxScale), length((mvR - cMv) * srcPxScale)),
+        max(length((mvU - cMv) * srcPxScale), length((mvD - cMv) * srcPxScale))
+    );
+
+    vec2 bestMv = cMv;
+    if (hasDep) {
+        float minD = (cDep > 0.0) ? cDep : 1e9;
+        if (depL > 0.0 && depL < minD) { minD = depL; bestMv = mvL; }
+        if (depR > 0.0 && depR < minD) { minD = depR; bestMv = mvR; }
+        if (depU > 0.0 && depU < minD) { minD = depU; bestMv = mvU; }
+        if (depD > 0.0 && depD < minD) { minD = depD; bestMv = mvD; }
+    } else {
+        float bestS = cScore * 1.08;
+        if (scL > bestS) { bestS = scL; bestMv = mvL; }
+        if (scR > bestS) { bestS = scR; bestMv = mvR; }
+        if (scU > bestS) { bestS = scU; bestMv = mvU; }
+        if (scD > bestS) { bestS = scD; bestMv = mvD; }
+    }
+
+    imageStore(u_dilatedOut, px, vec4(bestMv, maxSpread, cConf));
+}

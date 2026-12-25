@@ -1,0 +1,82 @@
+/*
+ * Copyright (C) 2026 Project ChromaOS Contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * Single-dispatch fused FSR 3.0 inpainting pyramid reduction (pyr0 -> pyr1, pyr2, pyr3)
+ * using Adreno 830 Wave64 subgroup shuffles (ZERO shared memory, ZERO barriers!).
+ * Early-exits completely when IndBuf.indX == 0.
+ */
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#include "prism_defines.h"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_pyr0;
+layout(set = 0, binding = 1) writeonly uniform image2D u_pyr1;
+layout(set = 0, binding = 2) writeonly uniform image2D u_pyr2;
+layout(set = 0, binding = 3) writeonly uniform image2D u_pyr3;
+layout(set = 0, binding = 4, std430) readonly buffer IndBuf {
+    uint indX;
+    uint indY;
+    uint indZ;
+    uint indPad;
+};
+
+layout(push_constant) uniform PC {
+    prism_fg_args pc; /* dst_w/dst_h = pyr0 extent */
+};
+
+void main()
+{
+    if (indX == 0u)
+        return;
+
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    ivec2 base = ivec2(gl_WorkGroupID.xy) * 8;
+    ivec2 p0 = base + ivec2(lx, ly);
+
+    vec4 v = (p0.x < int(pc.dst_w) && p0.y < int(pc.dst_h)) ? texelFetch(u_pyr0, p0, 0) : vec4(0.0);
+    vec4 acc = vec4(v.rgb * v.a, v.a);
+
+    /* Level 1: 2x2 reduce via wave64 shuffleDown (row stride 8) */
+    acc += subgroupShuffleDown(acc, 1u);
+    acc += subgroupShuffleDown(acc, 8u);
+    uint p1w = (pc.dst_w + 1u) >> 1;
+    uint p1h = (pc.dst_h + 1u) >> 1;
+    vec4 o1 = (acc.a > 1e-4) ? vec4(acc.rgb / acc.a, clamp(acc.a * 0.25, 0.0, 1.0)) : vec4(0.0);
+    if ((lx & 1u) == 0u && (ly & 1u) == 0u) {
+        ivec2 d1 = (base >> 1) + ivec2(lx >> 1, ly >> 1);
+        if (d1.x < int(p1w) && d1.y < int(p1h))
+            imageStore(u_pyr1, d1, o1);
+    }
+
+    /* Level 2: 2x2 over Level 1 (offsets 2 and 16) */
+    acc = vec4(o1.rgb * o1.a, o1.a);
+    acc += subgroupShuffleDown(acc, 2u);
+    acc += subgroupShuffleDown(acc, 16u);
+    uint p2w = (pc.dst_w + 3u) >> 2;
+    uint p2h = (pc.dst_h + 3u) >> 2;
+    vec4 o2 = (acc.a > 1e-4) ? vec4(acc.rgb / acc.a, clamp(acc.a * 0.25, 0.0, 1.0)) : vec4(0.0);
+    if ((lx & 3u) == 0u && (ly & 3u) == 0u) {
+        ivec2 d2 = (base >> 2) + ivec2(lx >> 2, ly >> 2);
+        if (d2.x < int(p2w) && d2.y < int(p2h))
+            imageStore(u_pyr2, d2, o2);
+    }
+
+    /* Level 3: 2x2 over Level 2 (offsets 4 and 32) */
+    acc = vec4(o2.rgb * o2.a, o2.a);
+    acc += subgroupShuffleDown(acc, 4u);
+    acc += subgroupShuffleDown(acc, 32u);
+    if (lx == 0u && ly == 0u) {
+        uint p3w = (pc.dst_w + 7u) >> 3;
+        uint p3h = (pc.dst_h + 7u) >> 3;
+        vec4 o3 = (acc.a > 1e-4) ? vec4(acc.rgb / acc.a, clamp(acc.a * 0.25, 0.0, 1.0)) : vec4(0.0);
+        ivec2 d3 = base >> 3;
+        if (d3.x < int(p3w) && d3.y < int(p3h))
+            imageStore(u_pyr3, d3, o3);
+    }
+}

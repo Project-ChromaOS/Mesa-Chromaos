@@ -1,0 +1,92 @@
+/*
+ * Copyright (C) 2026 Project ChromaOS Contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * 1-workgroup FSR 3.0-inspired Scene Change Detector (SCD).
+ * Builds Gaussian-smoothed 64-bin luminance histograms for curr & prev frames
+ * (adapted from FidelityFX SDK ffx_opticalflow_compute_scd_divergence.h, MIT)
+ * and outputs cutFlag = 1.0 when normalized L1 histogram divergence exceeds threshold.
+ */
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "prism_defines.h"
+
+layout(local_size_x = 64, local_size_y = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_currLuma;
+layout(set = 0, binding = 1) uniform sampler2D u_prevLuma;
+layout(set = 0, binding = 2, r16f) writeonly uniform image2D u_scdOut;
+
+layout(push_constant) uniform PC {
+    prism_flow_args pc;
+};
+
+shared uint hCurr[64];
+shared uint hPrev[64];
+shared float fCurr[64];
+shared float fPrev[64];
+shared float sMad[64];
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.reset != 0u) {
+        if (tid == 0u)
+            imageStore(u_scdOut, ivec2(0, 0), vec4(1.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    hCurr[tid] = 0u;
+    hPrev[tid] = 0u;
+    barrier();
+
+    /* 32x32 = 1024 stratified samples across the frame (16 taps/thread) */
+    float madSum = 0.0;
+    for (uint s = tid; s < 1024u; s += 64u) {
+        uint gx = s & 31u;
+        uint gy = s >> 5u;
+        vec2 uv = (vec2(float(gx), float(gy)) + 0.5) * (1.0 / 32.0);
+        float lc = clamp(textureLod(u_currLuma, uv, 0.0).r, 0.0, 1.0);
+        float lp = clamp(textureLod(u_prevLuma, uv, 0.0).r, 0.0, 1.0);
+        uint bc = min(uint(lc * 63.99), 63u);
+        uint bp = min(uint(lp * 63.99), 63u);
+        atomicAdd(hCurr[bc], 1u);
+        atomicAdd(hPrev[bp], 1u);
+        madSum += abs(lc - lp);
+    }
+    sMad[tid] = madSum;
+    barrier();
+
+    /* Smooth histograms with 5-tap Gaussian kernel (FSR 3.0 SCD pattern) */
+    const float k[5] = float[5](0.0625, 0.25, 0.375, 0.25, 0.0625);
+    float vc = 0.0, vp = 0.0;
+    for (int d = -2; d <= 2; ++d) {
+        int b = clamp(int(tid) + d, 0, 63);
+        vc += k[d + 2] * float(hCurr[b]);
+        vp += k[d + 2] * float(hPrev[b]);
+    }
+    fCurr[tid] = vc;
+    fPrev[tid] = vp;
+    barrier();
+
+    /* Compute normalized L1 histogram divergence + global MAD in parallel */
+    float div = abs(fCurr[tid] - fPrev[tid]) * (1.0 / 1024.0);
+    fCurr[tid] = div;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            fCurr[tid] += fCurr[tid + stride];
+            sMad[tid] += sMad[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float histDiv = fCurr[0];
+        float meanMad = sMad[0] * (1.0 / 1024.0);
+        /* Hard scene cut if histogram diverges sharply AND pixels actually changed */
+        float isCut = (histDiv > 0.62 && meanMad > 0.14) ? 1.0 : ((meanMad > 0.42) ? 1.0 : 0.0);
+        imageStore(u_scdOut, ivec2(0, 0), vec4(isCut, histDiv, meanMad, 1.0));
+    }
+}

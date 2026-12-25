@@ -20,7 +20,7 @@ layout(set = 0, binding = 1) uniform sampler2D u_prevHistory;
 layout(set = 0, binding = 2) uniform sampler2D u_flowOrMv;
 layout(set = 0, binding = 3) uniform sampler2D u_depth;
 layout(set = 0, binding = 4) writeonly uniform image2D u_dstColor;
-layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D u_currHistory;
+layout(set = 0, binding = 5) writeonly uniform image2D u_currHistory;
 layout(set = 0, binding = 6) uniform sampler2D u_npuEnh;
 layout(set = 0, binding = 7) uniform sampler2DArray u_nnRes;
 
