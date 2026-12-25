@@ -281,6 +281,7 @@ enum tu_cmd_flush_bits {
 enum tu_cmd_ccu_state {
    TU_CMD_CCU_SYSMEM,
    TU_CMD_CCU_GMEM,
+   TU_CMD_CCU_HYBRID_Z,
    TU_CMD_CCU_UNKNOWN,
 };
 
@@ -585,6 +586,7 @@ struct tu_cmd_state
     */
    tu_gmem_layout gmem_layout;
    uint32_t gmem_layout_divisor;
+   bool hybrid_z;
 
    const struct tu_render_pass *pass;
    const struct tu_subpass *subpass;
@@ -611,6 +613,7 @@ struct tu_cmd_state
       bool fdm_custom_resolve_subsampled;
       enum tu_gmem_layout gmem_layout;
       uint32_t gmem_layout_divisor;
+      bool hybrid_z;
 
       const struct tu_image_view **attachments;
       VkClearValue *clear_values;
@@ -850,6 +853,8 @@ tu_attachment_gmem_offset(struct tu_cmd_buffer *cmd,
                           uint32_t layer)
 {
    assert(cmd->state.gmem_layout < TU_GMEM_LAYOUT_COUNT);
+   if (cmd->state.hybrid_z)
+      return 0;
    return att->gmem_offset[cmd->state.gmem_layout] +
       layer * cmd->state.tiling->tile0.width * cmd->state.tiling->tile0.height *
       att->cpp;

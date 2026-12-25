@@ -5813,6 +5813,13 @@ tu_compute_pipeline_create(VkDevice device,
                                         stage_info, &key, MESA_SHADER_COMPUTE,
                                         &info);
 
+      unsigned orig_rq = nir->info.ray_queries;
+      bool orig_wg_var = nir->info.workgroup_size_variable;
+      uint32_t orig_wg = nir->info.workgroup_size[0] *
+                         nir->info.workgroup_size[1] *
+                         nir->info.workgroup_size[2];
+      uint32_t orig_shared = nir->info.shared_size;
+
       nir_initial_disasm = executable_info ?
          nir_shader_as_str(nir, pipeline->base.executables_mem_ctx) : NULL;
 
@@ -5822,6 +5829,59 @@ tu_compute_pipeline_create(VkDevice device,
                                 executable_info);
       if (!shader) {
          goto fail;
+      }
+
+      /* For register-pressure-bound compute ray-query shaders (<= 6 waves),
+       * retry with a zero-bank-conflict SoA LDS traversal stack when >= 8
+       * workgroups still fit in LDS and occupancy improves or code shrinks.
+       */
+      static int disable_rq_lds = -1;
+      if (disable_rq_lds < 0)
+         disable_rq_lds = debug_get_bool_option("TU_NO_RQ_LDS", false) ? 1 : 0;
+
+      if (!disable_rq_lds &&
+          orig_rq > 0 && !orig_wg_var &&
+          orig_wg > 0 && orig_wg <= 128 &&
+          orig_shared + orig_wg * 6u * 8u <= dev->physical_device->info->cs_shared_mem_size &&
+          shader->variant &&
+          shader->variant->info.max_waves <= 6 &&
+          !executable_info) {
+         struct tu_shader_info lds_info = {};
+         struct ir3_shader_key lds_ir3_key = {};
+         nir_shader *lds_nir = tu_spirv_to_nir(dev, pipeline_mem_ctx, flags,
+                                               stage_info, &key, MESA_SHADER_COMPUTE,
+                                               &lds_info, true);
+         bool has_lds_stack = false;
+         if (lds_nir) {
+            nir_foreach_variable_with_modes (var, lds_nir, nir_var_mem_shared) {
+               if (var->name && strcmp(var->name, "__tu_rq_lds_base") == 0) {
+                  has_lds_stack = true;
+                  break;
+               }
+            }
+         }
+         if (has_lds_stack) {
+            tu_lower_nir(dev, lds_nir, &key, &lds_ir3_key, &lds_info);
+            struct tu_shader *lds_shader = NULL;
+            if (tu_shader_create(dev, &lds_shader, lds_nir, &key, &lds_info, &lds_ir3_key,
+                                 pipeline_blake3, sizeof(pipeline_blake3), layout,
+                                 false) == VK_SUCCESS &&
+                lds_shader && lds_shader->variant) {
+               const unsigned orig_waves = shader->variant->info.max_waves;
+               const unsigned lds_waves = lds_shader->variant->info.max_waves;
+               const unsigned orig_size = shader->variant->info.size;
+               const unsigned lds_size = lds_shader->variant->info.size;
+               if (lds_waves > orig_waves ||
+                   (lds_waves == orig_waves && lds_size < orig_size)) {
+                  tu_shader_destroy(dev, shader);
+                  shader = lds_shader;
+               } else {
+                  tu_shader_destroy(dev, lds_shader);
+               }
+            } else if (lds_shader) {
+               tu_shader_destroy(dev, lds_shader);
+            }
+         }
       }
 
       shader = tu_pipeline_cache_insert(cache, shader);

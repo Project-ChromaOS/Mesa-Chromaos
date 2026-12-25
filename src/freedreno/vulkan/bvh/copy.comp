@@ -89,12 +89,15 @@ main(void)
          uint64_t idx = (offset - instance_offset) / SIZEOF(tu_instance_descriptor);
 
          uint32_t bvh_offset = DEREF(REF(tu_instance_descriptor)(copy_src_addr + offset)).bvh_offset;
+         uint64_t old_bvh_ptr = DEREF(REF(tu_instance_descriptor)(copy_src_addr + offset)).bvh_ptr;
+         uint64_t packed_bit = old_bvh_ptr & uint64_t(1);
          if (args.mode == TU_COPY_MODE_SERIALIZE) {
             DEREF(INDEX(uint64_t, instance_base, idx)) =
-               DEREF(REF(tu_instance_descriptor)(copy_src_addr + offset)).bvh_ptr - bvh_offset;
+               (old_bvh_ptr & ~uint64_t(1)) - bvh_offset;
          } else { /* TU_COPY_MODE_DESERIALIZE */
             uint64_t blas_addr = DEREF(INDEX(uint64_t, instance_base, idx));
-            DEREF(REF(tu_instance_descriptor)(copy_dst_addr + offset)).bvh_ptr = blas_addr + bvh_offset;
+            DEREF(REF(tu_instance_descriptor)(copy_dst_addr + offset)).bvh_ptr =
+               (blas_addr + bvh_offset) | packed_bit;
          }
       }
    }

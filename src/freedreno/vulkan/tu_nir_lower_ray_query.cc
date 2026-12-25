@@ -73,6 +73,7 @@ enum rq_var_index {
 #define TU_INTERSECTION_TYPE_NO_INTERSECTION (1u << 0)
 
 #define MAX_STACK_DEPTH 8
+#define MAX_STACK_DEPTH_LDS 6
 #define MAX_STACK_DEPTH_RT 4
 
 static const glsl_type *
@@ -689,14 +690,167 @@ omm_barycentrics_to_sfc_index(nir_builder *b, nir_def *u, nir_def *v, nir_def *l
    return nir_ior(b, b0, nir_ishl_imm(b, b1, 1));
 }
 
+struct tu_rq_lds_ctx {
+   bool enabled;
+   unsigned depth;
+   unsigned wg_size;
+   nir_variable *base;
+   nir_variable *children;
+};
+
+static bool
+can_share_lds_stack(nir_shader *shader, struct hash_table *query_ht,
+                    uint32_t max_lds_size, unsigned lds_depth,
+                    unsigned *wg_out)
+{
+   if (shader->info.stage != MESA_SHADER_COMPUTE ||
+       shader->info.workgroup_size_variable ||
+       max_lds_size == 0)
+      return false;
+
+   unsigned wg = shader->info.workgroup_size[0] *
+                 shader->info.workgroup_size[1] *
+                 shader->info.workgroup_size[2];
+   if (wg == 0 || wg > 128)
+      return false;
+
+   uint32_t stack_bytes = wg * lds_depth * 8u;
+   uint32_t total_shared = shader->info.shared_size + stack_bytes;
+   if (total_shared > max_lds_size)
+      return false;
+
+   /* Require at least 8 concurrent workgroups to fit in LDS so LDS capacity
+    * does not cap occupancy below the GPR-bound threshold (<= 6 waves).
+    */
+   uint32_t hw_chunk = MAX2(((int)total_shared - 1) / 1024 + 1, 2) * 1024u;
+   if (max_lds_size / hw_chunk < 8u)
+      return false;
+
+   unsigned num_funcs = 0;
+   nir_function_impl *entry = NULL;
+   nir_foreach_function (fn, shader) {
+      if (fn->impl) {
+         entry = fn->impl;
+         num_funcs++;
+      }
+   }
+   if (num_funcs != 1 || !entry)
+      return false;
+
+   unsigned n_rq = _mesa_hash_table_num_entries(query_ht);
+   if (n_rq == 0 || n_rq > 32)
+      return false;
+
+   struct hash_table *idx_ht = _mesa_pointer_hash_table_create(NULL);
+   unsigned idx = 0;
+   bool ok = true;
+   hash_table_foreach (query_ht, he) {
+      const nir_variable *orig_var = static_cast<const nir_variable *>(he->key);
+      if (glsl_type_is_array(orig_var->type)) {
+         ok = false;
+         break;
+      }
+      _mesa_hash_table_insert(idx_ht, he->data, (void *)(uintptr_t)(idx + 1));
+      idx++;
+   }
+   if (!ok) {
+      _mesa_hash_table_destroy(idx_ht, NULL);
+      return false;
+   }
+
+   nir_metadata_require(entry, nir_metadata_block_index);
+   unsigned num_blocks = entry->num_blocks;
+   uint32_t *live_in = rzalloc_array(NULL, uint32_t, num_blocks);
+   uint32_t *live_out = rzalloc_array(NULL, uint32_t, num_blocks);
+
+   auto get_rq_bit = [&](nir_def *ssa) -> uint32_t {
+      if (!ssa)
+         return 0;
+      nir_deref_instr *d = nir_def_as_deref(ssa);
+      if (!d)
+         return 0;
+      nir_variable *v = nir_deref_instr_get_variable(d);
+      struct hash_entry *he = _mesa_hash_table_search(query_ht, v);
+      if (!he)
+         return 0;
+      struct hash_entry *ie = _mesa_hash_table_search(idx_ht, he->data);
+      if (!ie)
+         return 0;
+      return 1u << ((unsigned)(uintptr_t)ie->data - 1u);
+   };
+
+   bool changed = true;
+   while (changed) {
+      changed = false;
+      nir_foreach_block_reverse (block, entry) {
+         uint32_t out_mask = 0;
+         for (unsigned s = 0; s < 2; s++) {
+            if (block->successors[s] && block->successors[s] != entry->end_block)
+               out_mask |= live_in[block->successors[s]->index];
+         }
+         live_out[block->index] = out_mask;
+
+         uint32_t cur = out_mask;
+         nir_foreach_instr_reverse (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_rq_initialize) {
+               cur &= ~get_rq_bit(intr->src[0].ssa);
+            } else if (intr->intrinsic == nir_intrinsic_rq_proceed) {
+               cur |= get_rq_bit(intr->src[0].ssa);
+            }
+         }
+         if (cur != live_in[block->index]) {
+            live_in[block->index] = cur;
+            changed = true;
+         }
+      }
+   }
+
+   /* Safe to share one LDS stack slot iff at every rq_proceed(v), no other
+    * ray query w != v has its traversal stack live after rq_proceed(v).
+    */
+   nir_foreach_block (block, entry) {
+      uint32_t cur = live_out[block->index];
+      nir_foreach_instr_reverse (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_rq_initialize) {
+            cur &= ~get_rq_bit(intr->src[0].ssa);
+         } else if (intr->intrinsic == nir_intrinsic_rq_proceed) {
+            uint32_t bit = get_rq_bit(intr->src[0].ssa);
+            if ((cur & ~bit) != 0) {
+               ok = false;
+               break;
+            }
+            cur |= bit;
+         }
+      }
+      if (!ok)
+         break;
+   }
+
+   ralloc_free(live_in);
+   ralloc_free(live_out);
+   _mesa_hash_table_destroy(idx_ht, NULL);
+   if (ok)
+      *wg_out = wg;
+   return ok;
+}
+
 static nir_def *
 build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                     nir_def *tlas, nir_def *uav_index,
                     gl_access_qualifier access,
                     const struct tu_hw_rt_ops *rt,
-                    bool allow_omm)
+                    bool allow_omm,
+                    const struct tu_rq_lds_ctx *lds = NULL)
 {
-   const unsigned stack_depth = rt ? MAX_STACK_DEPTH_RT : MAX_STACK_DEPTH;
+   const bool use_lds = lds && lds->enabled;
+   const unsigned stack_depth =
+      rt ? MAX_STACK_DEPTH_RT : (use_lds ? lds->depth : MAX_STACK_DEPTH);
    nir_deref_instr *candidate = rq_deref(b, rq, candidate);
    nir_deref_instr *closest = rq_deref(b, rq, closest);
 
@@ -762,11 +916,29 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
 
             nir_def *stack_idx =
                nir_umod_imm(b, stack_ptr, stack_depth);
-            nir_deref_instr *stack_deref =
-               nir_build_deref_array(b, rq_deref(b, rq, stack), stack_idx);
-            nir_def *stack_entry = nir_load_deref(b, stack_deref);
-            nir_def *children_base = nir_channel(b, stack_entry, 0);
-            nir_def *children = nir_channel(b, stack_entry, 1);
+            nir_deref_instr *stack_deref = NULL;
+            nir_deref_instr *lds_children_deref = NULL;
+            nir_def *children_base;
+            nir_def *children;
+            if (use_lds) {
+               /* SoA transposed layout: stack_idx * wg + lid avoids bank
+                * conflicts across a wave and lets partial child updates write
+                * only a single 32-bit dword.
+                */
+               nir_def *slot = nir_iadd(b, nir_imul_imm(b, stack_idx, lds->wg_size),
+                                        nir_load_local_invocation_index(b));
+               lds_children_deref =
+                  nir_build_deref_array(b, nir_build_deref_var(b, lds->children), slot);
+               children = nir_load_deref(b, lds_children_deref);
+               children_base =
+                  nir_load_deref(b, nir_build_deref_array(b, nir_build_deref_var(b, lds->base), slot));
+            } else {
+               stack_deref =
+                  nir_build_deref_array(b, rq_deref(b, rq, stack), stack_idx);
+               nir_def *stack_entry = nir_load_deref(b, stack_deref);
+               children_base = nir_channel(b, stack_entry, 0);
+               children = nir_channel(b, stack_entry, 1);
+            }
 
             nir_def *next_child_idx =
                nir_iadd_imm(b, nir_iand_imm(b, children, 0x1f), -3);
@@ -784,9 +956,13 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                children = nir_bitfield_insert(b, children, next_child_idx,
                                               nir_imm_int(b, 0),
                                               nir_imm_int(b, 5));
-               nir_store_deref(b, stack_deref,
-                               nir_vec2(b, nir_undef(b, 1, 32), children),
-                               0x2);
+               if (use_lds) {
+                  nir_store_deref(b, lds_children_deref, children, 0x1);
+               } else {
+                  nir_store_deref(b, stack_deref,
+                                  nir_vec2(b, nir_undef(b, 1, 32), children),
+                                  0x2);
+               }
             }
             nir_pop_if(b, NULL);
 
@@ -904,11 +1080,12 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
             nir_def *inst_hdr =
                load_instance(b, tlas, uav_index, access, intersection_id,
                              bvh_ptr, 4);
-            nir_def *blas_bvh = nir_trim_vector(b, inst_hdr, 2);
+            nir_def *blas_bvh_lo = nir_channel(b, inst_hdr, 0);
+            nir_def *blas_bvh_hi = nir_channel(b, inst_hdr, 1);
+            nir_def *inst_packed_id = nir_iand_imm(b, blas_bvh_lo, 1);
+            nir_def *blas_bvh =
+               nir_vec2(b, nir_iand_imm(b, blas_bvh_lo, ~1u), blas_bvh_hi);
             nir_def *sbt_offset_and_flags = nir_channel(b, inst_hdr, 3);
-            nir_def *inst_packed_id =
-               load_instance_offset(b, tlas, uav_index, access, intersection_id,
-                                    reserved, 0, 1);
             rq_store(b, rq, packed_id, nir_ine_imm(b, inst_packed_id, 0), 0x1);
 
             nir_def *instance_flags = nir_iand_imm(b, sbt_offset_and_flags,
@@ -1367,12 +1544,21 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                   nir_def *stack_ptr = rq_load(b, rq, stack_ptr);
                   nir_def *stack_idx = nir_umod_imm(b, stack_ptr,
                                                     stack_depth);
-                  nir_def *stack_entry =
-                     nir_vec2(b, intersection_id, children);
-                  nir_store_deref(b,
-                                  nir_build_deref_array(b, rq_deref(b, rq, stack),
-                                                        stack_idx),
-                                  stack_entry, 0x7);
+                  if (use_lds) {
+                     nir_def *slot = nir_iadd(b, nir_imul_imm(b, stack_idx, lds->wg_size),
+                                              nir_load_local_invocation_index(b));
+                     nir_store_deref(b, nir_build_deref_array(b, nir_build_deref_var(b, lds->base), slot),
+                                     intersection_id, 0x1);
+                     nir_store_deref(b, nir_build_deref_array(b, nir_build_deref_var(b, lds->children), slot),
+                                     children, 0x1);
+                  } else {
+                     nir_def *stack_entry =
+                        nir_vec2(b, intersection_id, children);
+                     nir_store_deref(b,
+                                     nir_build_deref_array(b, rq_deref(b, rq, stack),
+                                                           stack_idx),
+                                     stack_entry, 0x7);
+                  }
                   rq_store(b, rq, stack_ptr,
                            nir_iadd_imm(b, rq_load(b, rq, stack_ptr), 1), 0x1);
 
@@ -1446,7 +1632,7 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
 
 static nir_def *
 lower_rq_proceed(nir_builder *b, struct hash_table *ht, nir_intrinsic_instr *intr,
-                 bool allow_omm)
+                 bool allow_omm, const struct tu_rq_lds_ctx *lds)
 {
    struct rq_var *var;
    nir_deref_instr *rq = get_rq_deref(b, ht, intr->src[0].ssa, &var);
@@ -1456,7 +1642,7 @@ lower_rq_proceed(nir_builder *b, struct hash_table *ht, nir_intrinsic_instr *int
 
    nir_push_if(b, nir_load_deref(b, rq_deref(b, rq, incomplete)));
    {
-      nir_def *incomplete = build_ray_traversal(b, rq, tlas, uav_index, access, NULL, allow_omm);
+      nir_def *incomplete = build_ray_traversal(b, rq, tlas, uav_index, access, NULL, allow_omm, lds);
       nir_store_deref(b, rq_deref(b, rq, incomplete), incomplete, 0x1);
    }
    nir_pop_if(b, NULL);
@@ -1477,13 +1663,54 @@ tu_nir_build_hw_ray_traversal(nir_builder *b,
                               const struct tu_rt_traversal_cbs *cbs,
                               void *cb_data,
                               bool allow_omm,
-                              struct tu_rt_traversal_result *out)
+                              struct tu_rt_traversal_result *out,
+                              uint32_t max_lds_size)
 {
    nir_variable *rq_var =
       temp_mode == nir_var_function_temp
          ? nir_local_variable_create(b->impl, get_rq_type(MAX_STACK_DEPTH_RT), "rt_rq")
          : nir_variable_create(b->shader, temp_mode, get_rq_type(MAX_STACK_DEPTH_RT), "rt_rq");
    nir_deref_instr *rq = nir_build_deref_var(b, rq_var);
+
+   struct tu_rq_lds_ctx lds_ctx = {};
+   static int disable_rt_lds = -1;
+   if (disable_rt_lds < 0)
+      disable_rt_lds = debug_get_bool_option("TU_NO_RQ_LDS", false) ? 1 : 0;
+   if (!disable_rt_lds && max_lds_size > 0 &&
+       b->shader->info.stage == MESA_SHADER_COMPUTE &&
+       !b->shader->info.workgroup_size_variable) {
+      unsigned wg = b->shader->info.workgroup_size[0] *
+                    b->shader->info.workgroup_size[1] *
+                    b->shader->info.workgroup_size[2];
+      uint32_t stack_bytes = wg * MAX_STACK_DEPTH_RT * 8u;
+      if (wg > 0 && wg <= 128 &&
+          b->shader->info.shared_size + stack_bytes <= max_lds_size) {
+         uint32_t total = b->shader->info.shared_size + stack_bytes;
+         uint32_t hw_chunk = MAX2(((int)total - 1) / 1024 + 1, 2) * 1024u;
+         if (max_lds_size / hw_chunk >= 8u) {
+            nir_variable *vb = NULL, *vc = NULL;
+            nir_foreach_variable_with_modes (v, b->shader, nir_var_mem_shared) {
+               if (v->name && strcmp(v->name, "__tu_rt_lds_base") == 0)
+                  vb = v;
+               else if (v->name && strcmp(v->name, "__tu_rt_lds_children") == 0)
+                  vc = v;
+            }
+            if (!vb) {
+               const struct glsl_type *arr_t =
+                  glsl_array_type(glsl_uint_type(), wg * MAX_STACK_DEPTH_RT, 0);
+               vb = nir_variable_create(b->shader, nir_var_mem_shared, arr_t, "__tu_rt_lds_base");
+               vb->data.how_declared = nir_var_hidden;
+               vc = nir_variable_create(b->shader, nir_var_mem_shared, arr_t, "__tu_rt_lds_children");
+               vc->data.how_declared = nir_var_hidden;
+            }
+            lds_ctx.enabled = true;
+            lds_ctx.depth = MAX_STACK_DEPTH_RT;
+            lds_ctx.wg_size = wg;
+            lds_ctx.base = vb;
+            lds_ctx.children = vc;
+         }
+      }
+   }
 
    struct tu_hw_rt_ops rt = {};
    rt.cbs = cbs;
@@ -1506,7 +1733,7 @@ tu_nir_build_hw_ray_traversal(nir_builder *b,
 
    nir_push_if(b, nir_ine_imm(b, accel_struct, 0));
    {
-      build_ray_traversal(b, rq, tlas_base, NULL, (gl_access_qualifier)0, &rt, allow_omm);
+      build_ray_traversal(b, rq, tlas_base, NULL, (gl_access_qualifier)0, &rt, allow_omm, &lds_ctx);
    }
    nir_pop_if(b, NULL);
 
@@ -2270,7 +2497,8 @@ lower_ho_instr(nir_builder *b, struct hash_table *query_ht,
 }
 
 bool
-tu_nir_lower_ray_queries(nir_shader *shader, bool allow_omm)
+tu_nir_lower_ray_queries(nir_shader *shader, bool allow_omm,
+                         bool use_lds_stack, uint32_t max_lds_size)
 {
    bool has_ho = false;
    nir_foreach_variable_in_list (var, &shader->variables) {
@@ -2329,6 +2557,25 @@ tu_nir_lower_ray_queries(nir_shader *shader, bool allow_omm)
       if (shader->info.ray_queries > 0)
          calc_uav_index(function->impl, query_ht);
 
+      struct tu_rq_lds_ctx lds_ctx = {};
+      if (use_lds_stack && shader->info.ray_queries > 0) {
+         unsigned wg_size = 0;
+         if (can_share_lds_stack(shader, query_ht, max_lds_size,
+                                 MAX_STACK_DEPTH_LDS, &wg_size)) {
+            const struct glsl_type *arr_t =
+               glsl_array_type(glsl_uint_type(), wg_size * MAX_STACK_DEPTH_LDS, 0);
+            lds_ctx.enabled = true;
+            lds_ctx.depth = MAX_STACK_DEPTH_LDS;
+            lds_ctx.wg_size = wg_size;
+            lds_ctx.base =
+               nir_variable_create(shader, nir_var_mem_shared, arr_t, "__tu_rq_lds_base");
+            lds_ctx.base->data.how_declared = nir_var_hidden;
+            lds_ctx.children =
+               nir_variable_create(shader, nir_var_mem_shared, arr_t, "__tu_rq_lds_children");
+            lds_ctx.children->data.how_declared = nir_var_hidden;
+         }
+      }
+
       nir_foreach_block (block, function->impl) {
          nir_foreach_instr_safe (instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
@@ -2355,7 +2602,7 @@ tu_nir_lower_ray_queries(nir_shader *shader, bool allow_omm)
                   new_dest = lower_rq_load(&builder, query_ht, intrinsic);
                   break;
                case nir_intrinsic_rq_proceed:
-                  new_dest = lower_rq_proceed(&builder, query_ht, intrinsic, allow_omm);
+                  new_dest = lower_rq_proceed(&builder, query_ht, intrinsic, allow_omm, &lds_ctx);
                   break;
                case nir_intrinsic_rq_terminate:
                   lower_rq_terminate(&builder, query_ht, intrinsic);

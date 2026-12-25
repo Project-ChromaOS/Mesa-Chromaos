@@ -114,6 +114,8 @@ struct tu_physical_device
 
    uint32_t usable_gmem_size_gmem;
    struct fd6_gmem_config config_gmem, config_sysmem;
+   uint32_t usable_gmem_size_hybrid_z;
+   struct fd6_gmem_config config_hybrid_z;
 
    uint64_t uche_trap_base;
 
@@ -450,6 +452,7 @@ struct tu_device
    struct tu_cs_entry cmdbuf_QCTDD09112208_cmdbuf_start_cs_entry;
 
    struct tu_cs_entry bin_preamble_entry, bin_preamble_bv_entry;
+   struct tu_cs_entry bin_preamble_hybrid_z_entry;
 
    struct tu_cs_entry switch_away_amble_entry, switch_back_amble_entry;
 
@@ -637,6 +640,7 @@ struct tu_framebuffer
    uint32_t max_tile_h_constraint;
    uint32_t initd_divisor; /* The tile divisors up to this have been initialized, for lazy init. */
    struct tu_tiling_config tiling[TU_GMEM_LAYOUT_COUNT * TU_GMEM_LAYOUT_DIVISOR_MAX];
+   struct tu_tiling_config tiling_hybrid_z;
 
    uint32_t attachment_count;
    const struct tu_image_view *attachments[0];

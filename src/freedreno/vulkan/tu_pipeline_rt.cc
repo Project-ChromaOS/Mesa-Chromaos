@@ -116,6 +116,7 @@ struct tu_rt_mono_state {
    uint32_t trav_pc;
    uint32_t cur_isec_scratch;
    bool allow_omm;
+   uint32_t max_lds_size;
 
    struct tu_rt_mono_stage_pcs *stage_pcs;
    uint32_t next_pc;
@@ -1534,7 +1535,7 @@ tu_lower_monolithic_calls(struct tu_rt_mono_state *st, uint32_t stage_idx,
          struct tu_rt_traversal_result trav = {};
          tu_nir_build_hw_ray_traversal(
             &rb, nir_var_function_temp, accel, rflags, cmask, worig, tmin_v,
-            wdir, tmax_v, &cbs, st, st->allow_omm, &trav);
+            wdir, tmax_v, &cbs, st, st->allow_omm, &trav, st->max_lds_size);
 
          nir_def *has_hit = nir_ine_imm(&rb, trav.committed_type, 0);
          nir_def *z1 = nir_imm_int(&rb, 0);
@@ -1821,6 +1822,10 @@ tu_compile_monolithic_rt_shader(struct tu_device *dev,
    for (unsigned v = 0; v < 3; v++)
       st.ho_trace_res[v] = nir_variable_create(cs, nir_var_shader_temp, glsl_vector_type(GLSL_TYPE_UINT, 4), "st_hores");
    st.allow_omm = dev->vk.enabled_extensions.KHR_opacity_micromap;
+   /* Native A8xx OPC_SIN/OPC_COS lowers RT pipeline register pressure enough
+    * that keeping the traversal stack in GPRs outperforms the LDS stack on
+    * PathTrace (114.5 vs 118.9 ms @ 1100 MHz). Keep auto-LDS in compute RQ. */
+   st.max_lds_size = 0;
    st.cur_isec_scratch = 0;
    for (uint32_t k = 0; k < pipeline->stage_count; k++) {
       if (pipeline->stages[k].stage == MESA_SHADER_INTERSECTION)
@@ -1985,7 +1990,7 @@ tu_compile_monolithic_rt_shader(struct tu_device *dev,
             struct tu_rt_traversal_result trav = {};
             tu_nir_build_hw_ray_traversal(
                &b, nir_var_function_temp, accel, rflags, cmask, worig, tmin_v,
-               wdir, tmax_v, &cbs, &st, st.allow_omm, &trav);
+               wdir, tmax_v, &cbs, &st, st.allow_omm, &trav, st.max_lds_size);
 
             nir_def *has_hit = nir_ine_imm(&b, trav.committed_type, 0);
             nir_def *z1 = nir_imm_int(&b, 0);

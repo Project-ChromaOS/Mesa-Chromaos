@@ -337,10 +337,13 @@ tu_nir_build_hw_ray_traversal(nir_builder *b,
                               const struct tu_rt_traversal_cbs *cbs,
                               void *cb_data,
                               bool allow_omm,
-                              struct tu_rt_traversal_result *out);
+                              struct tu_rt_traversal_result *out,
+                              uint32_t max_lds_size = 0);
 
 bool
-tu_nir_lower_ray_queries(nir_shader *nir, bool allow_omm);
+tu_nir_lower_ray_queries(nir_shader *nir, bool allow_omm,
+                         bool use_lds_stack = false,
+                         uint32_t max_lds_size = 0);
 
 bool
 tu_nir_lower_mesh_shader(nir_shader *nir,
@@ -378,7 +381,8 @@ tu_spirv_to_nir(struct tu_device *dev,
                 const VkPipelineShaderStageCreateInfo *stage_info,
                 const struct tu_shader_key *key,
                 mesa_shader_stage stage,
-                struct tu_shader_info *info);
+                struct tu_shader_info *info,
+                bool use_lds_rq_stack = false);
 
 template <chip CHIP>
 void

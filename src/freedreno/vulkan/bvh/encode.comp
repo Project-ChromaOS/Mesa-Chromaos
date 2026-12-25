@@ -146,7 +146,9 @@ encode_leaf_node(uint32_t type, uint64_t src_node, uint64_t dst_node, uint64_t d
 
       uint32_t sbt_offset_and_flags = src.sbt_offset_and_flags;
       uint32_t custom_instance_and_mask = src.custom_instance_and_mask;
-      DEREF(dst_instance).bvh_ptr = bvh_ptr;
+      uint32_t instance_flags = DEREF(blas_header).instance_flags;
+      uint32_t packed_id_bit = (instance_flags & TU_INSTANCE_PACKED_ID) != 0u ? 1u : 0u;
+      DEREF(dst_instance).bvh_ptr = bvh_ptr | uint64_t(packed_id_bit);
       DEREF(dst_instance).custom_instance_index = custom_instance_and_mask & 0xffffffu;
       DEREF(dst_instance).sbt_offset_and_flags = sbt_offset_and_flags;
       DEREF(dst_instance).bvh_offset = bvh_offset;
@@ -167,8 +169,7 @@ encode_leaf_node(uint32_t type, uint64_t src_node, uint64_t dst_node, uint64_t d
       
       type_flags |= TU_NODE_TYPE_TLAS;
 
-      uint32_t instance_flags = DEREF(blas_header).instance_flags;
-      DEREF(dst_instance).reserved[0] = (instance_flags & TU_INSTANCE_PACKED_ID) != 0u ? 1u : 0u;
+      DEREF(dst_instance).reserved[0] = packed_id_bit;
 
       /* Apply VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR and
        * VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR to correct the

@@ -706,18 +706,27 @@ tu_emit_cache_flush_renderpass(struct tu_cmd_buffer *cmd_buffer)
 }
 TU_GENX(tu_emit_cache_flush_renderpass);
 
+static const struct fd6_gmem_config *
+tu_get_gmem_config(const struct tu_device *dev, enum tu_cmd_ccu_state ccu_state)
+{
+   if (ccu_state == TU_CMD_CCU_HYBRID_Z)
+      return &dev->physical_device->config_hybrid_z;
+   return (ccu_state == TU_CMD_CCU_GMEM) ?
+      &dev->physical_device->config_gmem :
+      &dev->physical_device->config_sysmem;
+}
+
 template <chip CHIP>
 static void
-emit_vpc_attr_buf(struct tu_cs *cs, struct tu_device *dev, bool gmem)
+emit_vpc_attr_buf(struct tu_cs *cs, struct tu_device *dev,
+                  enum tu_cmd_ccu_state ccu_state)
 {
    if (!dev->physical_device->info->props.has_gmem_vpc_attr_buf)
       return;
 
    tu_crb crb(cs, 9);
 
-   const struct fd6_gmem_config *cfg = gmem ?
-      &dev->physical_device->config_gmem :
-      &dev->physical_device->config_sysmem;
+   const struct fd6_gmem_config *cfg = tu_get_gmem_config(dev, ccu_state);
 
    crb.add(VPC_ATTR_BUF_GMEM_SIZE(CHIP, cfg->vpc_attr_buf_size));
    crb.add(VPC_ATTR_BUF_GMEM_BASE(CHIP, cfg->vpc_attr_buf_offset));
@@ -735,7 +744,8 @@ emit_vpc_attr_buf(struct tu_cs *cs, struct tu_device *dev, bool gmem)
 
 template <chip CHIP>
 static void
-emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
+emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev,
+                 enum tu_cmd_ccu_state ccu_state)
 {
    /* The CCUs are a cache that allocates memory from GMEM while facilitating
     * framebuffer caching for sysmem rendering. The CCU is split into two parts,
@@ -759,9 +769,8 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
     * end of GMEM for the color CCU or color + depth CCU. The GMEM size
     * available to the GMEM layout calculations is adjusted accordingly.
     */
-   const struct fd6_gmem_config *cfg = gmem ?
-      &dev->physical_device->config_gmem :
-      &dev->physical_device->config_sysmem;
+   const bool gmem = ccu_state == TU_CMD_CCU_GMEM;
+   const struct fd6_gmem_config *cfg = tu_get_gmem_config(dev, ccu_state);
 
    uint32_t color_offset = cfg->color_ccu_offset;
    uint32_t color_offset_hi = color_offset >> 21;
@@ -850,13 +859,11 @@ tu_emit_cache_flush_ccu(struct tu_cmd_buffer *cmd_buffer,
    tu_emit_cache_flush<CHIP>(cmd_buffer);
 
    if (ccu_state != cmd_buffer->state.ccu_state) {
-      emit_rb_ccu_cntl<CHIP>(cs, cmd_buffer->device,
-                             ccu_state == TU_CMD_CCU_GMEM);
+      emit_rb_ccu_cntl<CHIP>(cs, cmd_buffer->device, ccu_state);
       if (cmd_buffer->device->physical_device->info->props.has_gmem_vpc_attr_buf) {
          tu7_thread_control(cs, CP_SET_THREAD_BOTH);
 
-         emit_vpc_attr_buf<CHIP>(cs, cmd_buffer->device,
-                                 ccu_state == TU_CMD_CCU_GMEM);
+         emit_vpc_attr_buf<CHIP>(cs, cmd_buffer->device, ccu_state);
 
          tu7_set_thread_br_patchpoint(cmd_buffer, cs, false);
       }
@@ -1044,6 +1051,7 @@ struct tu_bin_size_params {
    bool force_lrz_dis;
    bool cons_vis_in_binning;
    bool force_bi_dir_lrz_disable;
+   bool hybrid_z;
 };
 
 template <chip CHIP>
@@ -1083,8 +1091,8 @@ tu6_emit_bin_size(struct tu_cs *cs,
       for (int i = 0; i < 8; i++) {
          // gen8 TODO: 0x0 if !cbuf_cpp[i]
          crb.add(RB_MRT_GMEM_DIMENSION_REG(CHIP, i,
-            .width = bin_w,
-            .height = bin_h,
+            .width = p.hybrid_z ? 0 : bin_w,
+            .height = p.hybrid_z ? 0 : bin_h,
          ));
       }
       // gen8 TODO: 0x0 if !zsbuf_cpp[0]
@@ -1454,6 +1462,9 @@ tu_vsc_config(struct tu_cmd_buffer *cmd, const struct tu_tiling_config *tiling)
 static bool
 use_hw_binning(struct tu_cmd_buffer *cmd)
 {
+   if (cmd->state.hybrid_z)
+      return false;
+
    struct tu_framebuffer *fb = cmd->state.framebuffer;
    const struct tu_tiling_config *tiling =
       tu_framebuffer_get_tiling_config(fb, cmd->device, cmd->state.pass, cmd->state.gmem_layout, cmd->state.gmem_layout_divisor);
@@ -1653,6 +1664,7 @@ tu6_emit_bin_size_gmem(struct tu_cmd_buffer *cmd,
          .lrz_feedback_zmode_mask = feedback_mask,
          .force_lrz_dis = CHIP >= A7XX && disable_lrz,
          .force_bi_dir_lrz_disable = cmd->state.pass->has_fdm,
+         .hybrid_z = cmd->state.hybrid_z,
       });
 
 }
@@ -1660,9 +1672,24 @@ tu6_emit_bin_size_gmem(struct tu_cmd_buffer *cmd,
 /* Set always-identical registers used specifically for GMEM */
 template <chip CHIP>
 static void
-tu7_emit_tile_render_begin_regs(struct tu_cs *cs)
+tu7_emit_tile_render_begin_regs(struct tu_cs *cs, bool hybrid_z = false)
 {
-   tu_cs_emit_regs(cs, RB_BUFFER_CNTL(CHIP, 0x0));
+   if (CHIP >= A8XX && hybrid_z) {
+      tu_cs_emit_regs(cs, RB_BUFFER_CNTL(CHIP,
+         .rt0_sysmem = true,
+         .rt1_sysmem = true,
+         .rt2_sysmem = true,
+         .rt3_sysmem = true,
+         .rt4_sysmem = true,
+         .rt5_sysmem = true,
+         .rt6_sysmem = true,
+         .rt7_sysmem = true,
+         .z_full_in_gmem = true,
+         .s_full_in_gmem = true,
+      ));
+   } else {
+      tu_cs_emit_regs(cs, RB_BUFFER_CNTL(CHIP, 0x0));
+   }
    tu_cs_emit_regs(cs, RB_CLEAR_TARGET(CHIP, .clear_mode = CLEAR_MODE_GMEM));
 }
 
@@ -2299,6 +2326,8 @@ tu6_emit_gmem_stores(struct tu_cmd_buffer *cmd,
 
    for (uint32_t a = 0; a < pass->attachment_count; ++a) {
       const struct tu_render_pass_attachment *att = &pass->attachments[a];
+      if (cmd->state.hybrid_z && (int32_t)a != pass->hybrid_z_ds_att)
+         continue;
       /* Note: att->cond_store_allowed implies at least one of att->store_* set */
       if (pass->attachments[a].gmem && att->last_subpass_idx == subpass_idx) {
          if (!scissor_emitted && !per_layer_render_area) {
@@ -2570,16 +2599,20 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
  */
 template <chip CHIP>
 static void
-tu_emit_bin_preamble(struct tu_device *dev, struct tu_cs *cs, bool bv)
+tu_emit_bin_preamble(struct tu_device *dev, struct tu_cs *cs, bool bv,
+                     bool hybrid_z = false)
 {
    tu6_init_static_regs<CHIP>(dev, cs);
 
+   enum tu_cmd_ccu_state ccu_state =
+      hybrid_z ? TU_CMD_CCU_HYBRID_Z : TU_CMD_CCU_GMEM;
+
    if (!bv)
-      emit_rb_ccu_cntl<CHIP>(cs, dev, true);
-   emit_vpc_attr_buf<CHIP>(cs, dev, true);
+      emit_rb_ccu_cntl<CHIP>(cs, dev, ccu_state);
+   emit_vpc_attr_buf<CHIP>(cs, dev, ccu_state);
 
    if (CHIP >= A7XX && !bv) {
-      tu7_emit_tile_render_begin_regs<CHIP>(cs);
+      tu7_emit_tile_render_begin_regs<CHIP>(cs, hybrid_z);
    }
 
    if (CHIP == A6XX) {
@@ -2597,7 +2630,7 @@ tu_init_bin_preamble(struct tu_device *device)
    if (result != VK_SUCCESS)
       return vk_startup_errorf(device->instance, result, "bin restore");
 
-   TU_CALLX(device, tu_emit_bin_preamble)(device, &preamble_cs, false);
+   TU_CALLX(device, tu_emit_bin_preamble)(device, &preamble_cs, false, false);
 
    device->bin_preamble_entry = tu_cs_end_sub_stream(&device->sub_cs, &preamble_cs);
 
@@ -2606,9 +2639,19 @@ tu_init_bin_preamble(struct tu_device *device)
       if (result != VK_SUCCESS)
          return vk_startup_errorf(device->instance, result, "bin restore");
 
-      TU_CALLX(device, tu_emit_bin_preamble)(device, &preamble_cs, true);
+      TU_CALLX(device, tu_emit_bin_preamble)(device, &preamble_cs, true, false);
 
       device->bin_preamble_bv_entry = tu_cs_end_sub_stream(&device->sub_cs, &preamble_cs);
+   }
+
+   if (device->physical_device->usable_gmem_size_hybrid_z > 0) {
+      result = tu_cs_begin_sub_stream(&device->sub_cs, 256, &preamble_cs);
+      if (result != VK_SUCCESS)
+         return vk_startup_errorf(device->instance, result, "hybrid-z bin restore");
+
+      TU_CALLX(device, tu_emit_bin_preamble)(device, &preamble_cs, false, true);
+
+      device->bin_preamble_hybrid_z_entry = tu_cs_end_sub_stream(&device->sub_cs, &preamble_cs);
    }
 
    uint32_t switch_away_size = device->autotune->get_switch_away_amble_size();
@@ -2692,8 +2735,8 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    tu6_init_static_regs<CHIP>(cmd->device, cs);
    tu_init_hw_rp<CHIP>(cs);
 
-   emit_rb_ccu_cntl<CHIP>(cs, cmd->device, false);
-   emit_vpc_attr_buf<CHIP>(cs, cmd->device, false);
+   emit_rb_ccu_cntl<CHIP>(cs, cmd->device, TU_CMD_CCU_SYSMEM);
+   emit_vpc_attr_buf<CHIP>(cs, cmd->device, TU_CMD_CCU_SYSMEM);
    cmd->state.ccu_state = TU_CMD_CCU_SYSMEM;
 
    tu_disable_draw_states(cmd, cs);
@@ -3874,12 +3917,21 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    cmd->device->autotune->init_renderpass(rp_ctx, false, tile_count);
 
    /* User flushes should always be executed on BR. */
-   tu_emit_cache_flush_ccu<CHIP>(cmd, cs, TU_CMD_CCU_GMEM);
+   tu_emit_cache_flush_ccu<CHIP>(cmd, cs,
+      cmd->state.hybrid_z ? TU_CMD_CCU_HYBRID_Z : TU_CMD_CCU_GMEM);
 
    bool use_cb = false;
 
    if (CHIP >= A7XX) {
-      tu7_emit_tile_render_begin_regs<CHIP>(cs);
+      if (cmd->state.hybrid_z && cmd->device->bin_preamble_hybrid_z_entry.bo) {
+         tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
+         tu_cs_emit_qw(cs, cmd->device->bin_preamble_hybrid_z_entry.bo->iova +
+                           cmd->device->bin_preamble_hybrid_z_entry.offset);
+         tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(cmd->device->bin_preamble_hybrid_z_entry.size /
+                                              sizeof(uint32_t)) |
+                        CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE));
+      }
+      tu7_emit_tile_render_begin_regs<CHIP>(cs, cmd->state.hybrid_z);
       use_cb = tu7_emit_concurrent_binning_gmem(cmd, cs, use_binning);
    }
 
@@ -4153,6 +4205,18 @@ tu6_tile_render_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
                      CP_EVENT_WRITE7_0_WRITE_ENABLED);
       tu_cs_emit_qw(cs, TU_ONCHIP_CB_RESLIST_OVERFLOW);
       tu_cs_emit(cs, 0); /* value */
+   }
+
+   if (cmd->state.hybrid_z) {
+      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_COLOR);
+      if (cmd->device->bin_preamble_entry.bo) {
+         tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
+         tu_cs_emit_qw(cs, cmd->device->bin_preamble_entry.bo->iova +
+                           cmd->device->bin_preamble_entry.offset);
+         tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(cmd->device->bin_preamble_entry.size /
+                                              sizeof(uint32_t)) |
+                        CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE));
+      }
    }
 
    tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_BLIT_CACHE);
@@ -4491,6 +4555,7 @@ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
    cmd_buffer->state.clear_values = NULL;
    cmd_buffer->state.gmem_layout = TU_GMEM_LAYOUT_COUNT; /* invalid value to prevent looking up gmem offsets */
    cmd_buffer->state.gmem_layout_divisor = 0;
+   cmd_buffer->state.hybrid_z = false;
    cmd_buffer->state.renderpass_cb_disabled = false;
    memset(&cmd_buffer->state.rp, 0, sizeof(cmd_buffer->state.rp));
 
@@ -7009,8 +7074,11 @@ tu_restore_suspended_pass(struct tu_cmd_buffer *cmd,
       suspended->state.suspended_pass.fdm_custom_resolve_subsampled;
    cmd->state.gmem_layout = suspended->state.suspended_pass.gmem_layout;
    cmd->state.gmem_layout_divisor = suspended->state.suspended_pass.gmem_layout_divisor;
-   cmd->state.tiling = tu_framebuffer_get_tiling_config(cmd->state.framebuffer, cmd->device, cmd->state.pass,
-                                                        cmd->state.gmem_layout, cmd->state.gmem_layout_divisor);
+   cmd->state.hybrid_z = suspended->state.suspended_pass.hybrid_z;
+   cmd->state.tiling = cmd->state.hybrid_z ?
+      &cmd->state.framebuffer->tiling_hybrid_z :
+      tu_framebuffer_get_tiling_config(cmd->state.framebuffer, cmd->device, cmd->state.pass,
+                                       cmd->state.gmem_layout, cmd->state.gmem_layout_divisor);
    cmd->state.lrz = suspended->state.suspended_pass.lrz;
    cmd->state.rp.lrz_write_disabled |= suspended->state.suspended_pass.lrz_write_disabled;
 
@@ -7473,6 +7541,8 @@ tu_emit_subpass_begin_gmem(struct tu_cmd_buffer *cmd, struct tu_resolve_group *r
    bool emitted_scissor = false;
    for (uint32_t i = 0; i < cmd->state.pass->attachment_count; ++i) {
       struct tu_render_pass_attachment *att = &cmd->state.pass->attachments[i];
+      if (cmd->state.hybrid_z && (int32_t)i != cmd->state.pass->hybrid_z_ds_att)
+         continue;
       if ((att->load || att->load_stencil) && att->first_subpass_idx == subpass_idx) {
          if (!emitted_scissor && !per_layer_render_area) {
             tu6_emit_blit_scissor(cmd, cs, 0, true);
@@ -7574,25 +7644,68 @@ tu7_emit_subpass_clear(struct tu_cmd_buffer *cmd, struct tu_resolve_group *resol
    if (cmd->state.fdm_enabled)
       tu_cs_set_writeable(cs, true);
 
-   tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
-                          CP_COND_REG_EXEC_0_GMEM |
-                          CP_COND_REG_EXEC_0_SYSMEM);
+   if (!cmd->state.hybrid_z) {
+      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
+                             CP_COND_REG_EXEC_0_GMEM |
+                             CP_COND_REG_EXEC_0_SYSMEM);
 
-   bool emitted_scissor = false;
-   for (uint32_t i = 0; i < cmd->state.pass->attachment_count; ++i) {
-      struct tu_render_pass_attachment *att =
-         &cmd->state.pass->attachments[i];
-      if (att->clear_mask && att->first_subpass_idx == subpass_idx) {
-         if (!emitted_scissor && emit_blit_scissor) {
-            tu6_emit_blit_scissor(cmd, cs, 0, false);
-            emitted_scissor = true;
+      bool emitted_scissor = false;
+      for (uint32_t i = 0; i < cmd->state.pass->attachment_count; ++i) {
+         struct tu_render_pass_attachment *att =
+            &cmd->state.pass->attachments[i];
+         if (att->clear_mask && att->first_subpass_idx == subpass_idx) {
+            if (!emitted_scissor && emit_blit_scissor) {
+               tu6_emit_blit_scissor(cmd, cs, 0, false);
+               emitted_scissor = true;
+            }
+            tu7_generic_clear_attachment(cmd, cs, resolve_group,
+                                         cmd->state.per_layer_render_area, i);
          }
-         tu7_generic_clear_attachment(cmd, cs, resolve_group,
-                                      cmd->state.per_layer_render_area, i);
       }
-   }
 
-   tu_cond_exec_end(cs);
+      tu_cond_exec_end(cs);
+   } else {
+      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
+                             CP_COND_REG_EXEC_0_SYSMEM);
+      bool emitted_scissor = false;
+      for (uint32_t i = 0; i < cmd->state.pass->attachment_count; ++i) {
+         struct tu_render_pass_attachment *att =
+            &cmd->state.pass->attachments[i];
+         if (att->clear_mask && att->first_subpass_idx == subpass_idx) {
+            if (!emitted_scissor && emit_blit_scissor) {
+               tu6_emit_blit_scissor(cmd, cs, 0, false);
+               emitted_scissor = true;
+            }
+            tu7_generic_clear_attachment(cmd, cs, resolve_group,
+                                         cmd->state.per_layer_render_area, i);
+         }
+      }
+      tu_cond_exec_end(cs);
+
+      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
+                             CP_COND_REG_EXEC_0_GMEM);
+      emitted_scissor = false;
+      for (uint32_t i = 0; i < cmd->state.pass->attachment_count; ++i) {
+         struct tu_render_pass_attachment *att =
+            &cmd->state.pass->attachments[i];
+         if (att->clear_mask && att->first_subpass_idx == subpass_idx) {
+            if (!emitted_scissor && emit_blit_scissor) {
+               tu6_emit_blit_scissor(cmd, cs, 0, false);
+               emitted_scissor = true;
+            }
+            if ((int32_t)i != cmd->state.pass->hybrid_z_ds_att) {
+               tu_cs_emit_regs(cs, RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_SYSMEM));
+               tu7_generic_clear_attachment(cmd, cs, resolve_group,
+                                            cmd->state.per_layer_render_area, i);
+               tu_cs_emit_regs(cs, RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_GMEM));
+            } else {
+               tu7_generic_clear_attachment(cmd, cs, resolve_group,
+                                            cmd->state.per_layer_render_area, i);
+            }
+         }
+      }
+      tu_cond_exec_end(cs);
+   }
 
    if (cmd->state.fdm_enabled)
       tu_cs_set_writeable(cs, false);
@@ -8159,6 +8272,7 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
       cmd->state.suspended_pass.clear_values = cmd->state.clear_values;
       cmd->state.suspended_pass.gmem_layout = cmd->state.gmem_layout;
       cmd->state.suspended_pass.gmem_layout_divisor = cmd->state.gmem_layout_divisor;
+      cmd->state.suspended_pass.hybrid_z = cmd->state.hybrid_z;
    }
 
    tu_fill_render_pass_state(&cmd->state.vk_rp,

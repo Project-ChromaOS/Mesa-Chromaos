@@ -267,7 +267,12 @@ tu_autotune::get_env_config()
    static std::once_flag once;
    static config_t at_config;
    std::call_once(once, [&] {
-      algorithm algo = algorithm::DEFAULT;
+      /* Default to PROFILED on A8xx: the legacy BANDWIDTH heuristic ignores
+       * A8xx's large CCU caches and picks GMEM even when SYSMEM is faster,
+       * while PROFILED measures live GPU timestamps per render pass. */
+      algorithm algo = (device->physical_device->info->chip >= 8)
+                          ? algorithm::PROFILED
+                          : algorithm::DEFAULT;
       const char *algo_str = os_get_option("TU_AUTOTUNE_ALGO");
       std::string_view algo_strv;
 

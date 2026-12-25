@@ -2292,6 +2292,26 @@ tu_physical_device_init(struct tu_physical_device *device,
                                      &device->config_gmem,
                                      &device->config_sysmem);
 
+      /* A8xx hybrid-Z layout: keep full SYSMEM-sized color CCU and VPC
+       * buffers while shrinking the depth CCU carveout to QUARTER (64 KiB/CCU)
+       * since depth/stencil resides directly in GMEM. This frees ~9.56 MiB on
+       * A830 (12 MiB GMEM), fitting 1920x1080 / 1920x1200 D24S8 in 1 tile.
+       */
+      device->usable_gmem_size_hybrid_z = 0;
+      if (info.chip == 8 && info.num_ccu >= 2) {
+         uint32_t depth_cache_per_ccu = 64 * 1024;
+         uint32_t depth_cache_total = info.num_ccu * depth_cache_per_ccu;
+         if (device->config_sysmem.color_ccu_offset > depth_cache_total &&
+             device->gmem_size > 2 * (device->gmem_size - device->config_sysmem.color_ccu_offset + depth_cache_total)) {
+            device->config_hybrid_z = device->config_sysmem;
+            device->config_hybrid_z.depth_cache_fraction = CCU_CACHE_SIZE_QUARTER;
+            device->config_hybrid_z.depth_cache_size = depth_cache_per_ccu;
+            device->config_hybrid_z.depth_ccu_offset =
+               device->config_hybrid_z.color_ccu_offset - depth_cache_total;
+            device->usable_gmem_size_hybrid_z = device->config_hybrid_z.depth_ccu_offset;
+         }
+      }
+
       if (!instance->drirc.misc.dont_reserve_descriptor_set) {
          device->usable_sets = device->reserved_set_idx = device->info->props.max_sets - 1;
       } else {

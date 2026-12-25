@@ -5583,12 +5583,21 @@ tu_clear_attachments_generic(struct tu_cmd_buffer *cmd,
    tu_cs_emit_wfi(cs);
    tu_cond_exec_end(cs);
 
+   if (cmd->state.hybrid_z && (clear_aspects & VK_IMAGE_ASPECT_COLOR_BIT)) {
+      tu_cond_exec_start(cs, CP_COND_EXEC_0_RENDER_MODE_GMEM);
+      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 1);
+      tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = CCU_FLUSH_COLOR).value);
+      tu_cs_emit_wfi(cs);
+      tu_cond_exec_end(cs);
+   }
+
    struct tu_resolve_group resolve_group = {};
 
    const struct tu_subpass *subpass = cmd->state.subpass;
    for (uint32_t i = 0; i < attachmentCount; i++) {
       uint32_t a;
-      if (pAttachments[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
+      bool is_color = (pAttachments[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+      if (is_color) {
          uint32_t c = pAttachments[i].colorAttachment;
          a = subpass->color_attachments[c].attachment;
       } else {
@@ -5597,6 +5606,11 @@ tu_clear_attachments_generic(struct tu_cmd_buffer *cmd,
       if (a != VK_ATTACHMENT_UNUSED) {
          const struct tu_render_pass_attachment *att = &cmd->state.pass->attachments[a];
          const struct tu_image_view *iview = cmd->state.attachments[a];
+         if (cmd->state.hybrid_z && is_color) {
+            tu_cond_exec_start(cs, CP_COND_EXEC_0_RENDER_MODE_GMEM);
+            tu_cs_emit_regs(cs, RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_SYSMEM));
+            tu_cond_exec_end(cs);
+         }
          trace_start_generic_clear(&cmd->rp_trace, cs, cmd, att->format,
                                    iview->view.ubwc_enabled, att->samples);
          for (unsigned j = 0; j < rectCount; j++) {
@@ -5604,6 +5618,11 @@ tu_clear_attachments_generic(struct tu_cmd_buffer *cmd,
                cmd, cs, &resolve_group, att, &pAttachments[i], a, &pRects[j]);
          }
          trace_end_generic_clear(&cmd->rp_trace, cs);
+         if (cmd->state.hybrid_z && is_color) {
+            tu_cond_exec_start(cs, CP_COND_EXEC_0_RENDER_MODE_GMEM);
+            tu_cs_emit_regs(cs, RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_GMEM));
+            tu_cond_exec_end(cs);
+         }
       }
    }
 
@@ -6589,6 +6608,20 @@ tu_choose_gmem_layout(struct tu_cmd_buffer *cmd)
             cmd->state.gmem_layout = TU_GMEM_LAYOUT_AVOID_CCU;
          }
       }
+   }
+
+   cmd->state.hybrid_z = false;
+   const struct tu_tiling_config *base_tiling =
+      &cmd->state.framebuffer->tiling[cmd->state.gmem_layout];
+   if (cmd->state.pass->gmem_pixels_hybrid_z > 0 &&
+       cmd->state.framebuffer->tiling_hybrid_z.possible &&
+       !TU_DEBUG(FORCEBIN) && !cmd->state.predication_active &&
+       (!base_tiling->possible ||
+        base_tiling->vsc.tile_count.width * base_tiling->vsc.tile_count.height > 1)) {
+      cmd->state.hybrid_z = true;
+      cmd->state.gmem_layout_divisor = 1;
+      cmd->state.tiling = &cmd->state.framebuffer->tiling_hybrid_z;
+      return;
    }
 
    cmd->state.gmem_layout_divisor = cmd->device->autotune->get_tile_size_divisor(cmd);

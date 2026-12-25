@@ -934,6 +934,54 @@ tu_render_pass_gmem_config(struct tu_render_pass *pass,
       }
    }
 out:
+   pass->gmem_pixels_hybrid_z = 0;
+   pass->hybrid_z_ds_att = -1;
+   static int disable_hybrid_z = -1;
+   if (disable_hybrid_z < 0)
+      disable_hybrid_z = debug_get_bool_option("TU_NO_HYBRID_Z", false) ? 1 : 0;
+
+   if (!disable_hybrid_z && phys_dev->info->chip >= 8 &&
+       phys_dev->usable_gmem_size_hybrid_z > 0 &&
+       !pass->has_fdm && !custom_resolve_depth_stencil &&
+       pass->subpass_count == 1 && pass->gmem_pixels[TU_GMEM_LAYOUT_FULL] > 0) {
+      const struct tu_subpass *sp = &pass->subpasses[0];
+      if (!sp->input_count && !sp->resolve_count && !sp->unresolve_count &&
+          !sp->raster_order_attachment_access &&
+          !sp->feedback_loop_color && !sp->feedback_loop_ds) {
+         bool has_color = false, ok = true;
+         int32_t ds_idx = -1;
+         for (uint32_t i = 0; i < pass->attachment_count; i++) {
+            const struct tu_render_pass_attachment *att = &pass->attachments[i];
+            if (!att->gmem)
+               continue;
+            if (att->samples > 1) {
+               ok = false;
+               break;
+            }
+            if (vk_format_is_depth_or_stencil(att->format)) {
+               if (ds_idx >= 0 || att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+                  ok = false;
+                  break;
+               }
+               ds_idx = (int32_t)i;
+            } else {
+               has_color = true;
+            }
+         }
+         if (ok && has_color && ds_idx >= 0) {
+            const struct tu_render_pass_attachment *ds = &pass->attachments[ds_idx];
+            uint32_t gmem_align = 8 * phys_dev->info->tile_align_w * phys_dev->info->tile_align_h;
+            uint32_t align = MAX2(1, ds->cpp >> 3);
+            uint32_t gmem_blocks = phys_dev->usable_gmem_size_hybrid_z / gmem_align;
+            uint32_t nblocks = gmem_blocks & ~(align - 1);
+            if (nblocks >= align && ds->cpp > 0) {
+               pass->gmem_pixels_hybrid_z = (uint32_t)((uint64_t)nblocks * gmem_align / ds->cpp);
+               pass->hybrid_z_ds_att = ds_idx;
+            }
+         }
+      }
+   }
+
    STACK_ARRAY_FINISH(gmem_alloc);
    STACK_ARRAY_FINISH(att_gmem_alloc);
 }

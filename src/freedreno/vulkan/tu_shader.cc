@@ -969,7 +969,8 @@ tu_spirv_to_nir(struct tu_device *dev,
                 const VkPipelineShaderStageCreateInfo *stage_info,
                 const struct tu_shader_key *key,
                 mesa_shader_stage stage,
-                struct tu_shader_info *info)
+                struct tu_shader_info *info,
+                bool use_lds_rq_stack)
 {
    const nir_shader_compiler_options *nir_options =
       ir3_get_compiler_options(dev->compiler);
@@ -1078,7 +1079,9 @@ tu_spirv_to_nir(struct tu_device *dev,
       NIR_PASS(_, nir, nir_opt_ray_query_ranges);
    }
    NIR_PASS(_, nir, tu_nir_lower_ray_queries,
-            dev->vk.enabled_extensions.KHR_opacity_micromap);
+            dev->vk.enabled_extensions.KHR_opacity_micromap,
+            use_lds_rq_stack,
+            dev->physical_device->info->cs_shared_mem_size);
 
    if (mesa_shader_stage_uses_workgroup(nir->info.stage) &&
        nir->info.cs.has_cooperative_matrix) {

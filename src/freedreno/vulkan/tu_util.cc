@@ -542,6 +542,29 @@ tu_framebuffer_init_tiling_config(struct tu_framebuffer *fb,
       }
    }
 
+   fb->tiling_hybrid_z = (struct tu_tiling_config) {
+      .tile0 = (VkExtent2D) { ~0, ~0 },
+      .possible = false,
+   };
+   if (pass->gmem_pixels_hybrid_z > 0 && fb->layers == 1 && pass->num_views <= 1) {
+      const uint32_t align_w = device->physical_device->info->tile_align_w;
+      const uint32_t align_h = device->physical_device->info->tile_align_h;
+      const uint32_t tw = util_align_npot(fb->width, align_w);
+      const uint32_t th = align(fb->height, align_h);
+      if (tw <= device->physical_device->info->tile_max_w &&
+          th <= device->physical_device->info->tile_max_h &&
+          tw <= fb->max_tile_w_constraint &&
+          th <= fb->max_tile_h_constraint &&
+          (uint64_t)tw * th <= pass->gmem_pixels_hybrid_z) {
+         fb->tiling_hybrid_z.possible = true;
+         fb->tiling_hybrid_z.tile0 = (VkExtent2D) { tw, th };
+         fb->tiling_hybrid_z.vsc.tile_count = (VkExtent2D) { 1, 1 };
+         tu_tiling_config_update_pipe_layout(&fb->tiling_hybrid_z.vsc, device, false);
+         tu_tiling_config_update_pipes(&fb->tiling_hybrid_z.vsc, device);
+         tu_tiling_config_update_binning(&fb->tiling_hybrid_z.vsc, device);
+      }
+   }
+
    fb->initd_divisor = 1;
 }
 

@@ -152,6 +152,8 @@ struct tu_render_pass
    uint32_t attachment_count, user_attachment_count;
    uint32_t subpass_count;
    uint32_t gmem_pixels[TU_GMEM_LAYOUT_COUNT];
+   uint32_t gmem_pixels_hybrid_z;
+   int32_t hybrid_z_ds_att;
    uint32_t tile_align_w;
    uint32_t min_cpp;
    uint64_t autotune_hash;

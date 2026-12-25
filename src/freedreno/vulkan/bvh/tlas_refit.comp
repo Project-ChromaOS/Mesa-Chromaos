@@ -128,7 +128,10 @@ void main()
                mat3x4 old_otw = DEREF(dst_inst).otw_matrix;
                bool moved = (old_otw[0] != new_otw[0]) || (old_otw[1] != new_otw[1]) || (old_otw[2] != new_otw[2]);
                uint64_t old_bvh = DEREF(dst_inst).bvh_ptr;
-               uint64_t new_bvh = DEREF(blas_hdr).bvh_ptr;
+               uint64_t raw_new_bvh = DEREF(blas_hdr).bvh_ptr;
+               uint32_t inst_flags = DEREF(blas_hdr).instance_flags;
+               uint32_t packed_id_bit = (inst_flags & TU_INSTANCE_PACKED_ID) != 0u ? 1u : 0u;
+               uint64_t new_bvh = raw_new_bvh | uint64_t(packed_id_bit);
 
                if (moved || old_bvh != new_bvh) {
                   mat4 tm = mat4(new_otw);
@@ -136,11 +139,10 @@ void main()
                   DEREF(dst_inst).wto_matrix = mat3x4(itm);
                   DEREF(dst_inst).otw_matrix = new_otw;
                   DEREF(dst_inst).bvh_ptr = new_bvh;
-                  DEREF(dst_inst).bvh_offset = uint32_t(new_bvh - inst.accelerationStructureReference);
+                  DEREF(dst_inst).bvh_offset = uint32_t(raw_new_bvh - inst.accelerationStructureReference);
                   DEREF(dst_inst).custom_instance_index = inst.custom_instance_and_mask & 0xffffffu;
                   DEREF(dst_inst).sbt_offset_and_flags = inst.sbt_offset_and_flags;
-                  uint32_t inst_flags = DEREF(blas_hdr).instance_flags;
-                  DEREF(dst_inst).reserved[0] = (inst_flags & TU_INSTANCE_PACKED_ID) != 0u ? 1u : 0u;
+                  DEREF(dst_inst).reserved[0] = packed_id_bit;
 
                   vk_aabb nb = calc_inst_bounds(blas_aabb, new_otw);
                   DEREF(lnode).coords[0][0] = nb.min.x;

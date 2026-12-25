@@ -136,6 +136,10 @@ struct tu_compressed_node {
 };
 
 struct tu_instance_descriptor {
+   /* Bit 0 encodes TU_INSTANCE_PACKED_ID so ray traversal only needs to fetch
+    * cacheline 0 (bytes 0..63) on TLAS -> BLAS transition; bvh_ptr is always
+    * 64-byte aligned (AS_NODE_SIZE).
+    */
    uint64_t bvh_ptr;
 
    uint32_t custom_instance_index;

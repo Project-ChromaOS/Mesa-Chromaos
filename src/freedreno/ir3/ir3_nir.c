@@ -1351,9 +1351,13 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
    }
 
    /* we cannot ensure that ir3_finalize_nir() is only called once, so
-    * we also need to do any run-once workarounds here:
+    * we also need to do any run-once workarounds here.
+    * Adreno A8xx hardware OPC_SIN/OPC_COS perform accurate range reduction
+    * natively (verified on A830: 1.1e-7 max err on [-1e4, 1e4] and 4.9e-6 at
+    * 1e10 vs 1.87 with the legacy 2*pi*fract(x/(2*pi)+0.5)-pi workaround).
     */
-   OPT(s, ir3_nir_apply_trig_workarounds);
+   if (compiler->gen < 8)
+      OPT(s, ir3_nir_apply_trig_workarounds);
 
    const nir_lower_image_options lower_image_opts = {
       /* resinfo returns a cube (array)'s layer count, not its cube count. */
