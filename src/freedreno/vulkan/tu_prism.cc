@@ -713,6 +713,8 @@ prism_load_sr_unet_v2(struct tu_device *device, struct tu_prism_session *s)
       fp = fopen(path, "rb");
    } else {
       static const char *const kDefaultModels[] = {
+         "/usr/share/chromaos/prism/prism_k1_flash_fp16.bin",
+         "/var/tmp/prismd/prism_k1_flash_fp16.bin",
          "/usr/share/chromaos/prism/prism_dlss5_multi_400k_fp16.bin",
          "/var/tmp/prismd/prism_dlss5_multi_400k_fp16.bin",
          "/var/tmp/prismd/prism_sr_unet_v2_fp16.bin",
