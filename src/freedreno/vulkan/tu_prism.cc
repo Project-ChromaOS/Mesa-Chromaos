@@ -1217,8 +1217,12 @@ tu_prism_device_init(struct tu_device *device)
          st->auto_mode = 5; st->auto_dst_w = pw; st->auto_dst_h = ph;
       }
       const char *fg = getenv("CHROMAPRISM_FG");
-      if (fg)
-         st->auto_fg = (uint32_t)atoi(fg);
+      if (fg) {
+         int n = atoi(fg);
+         st->auto_fg = (n >= 2) ? (uint32_t)(n > 4 ? 4 : n) : 1u;
+      } else {
+         st->auto_fg = 1u;
+      }
    }
    const char *npu = getenv("PRISM_NPU");
    st->use_npu = (npu && npu[0] != '0');
@@ -1237,24 +1241,47 @@ prism_auto_cleanup_locked(struct tu_device *device)
       device->vk.dispatch_table.WaitForFences(dev, 1, &st->auto_fence, VK_TRUE, UINT64_MAX);
       st->auto_fence_used = false;
    }
+   for (int k = 0; k < 3; k++) {
+      if (st->auto_fg_fence[k] && st->auto_fg_fence_used[k]) {
+         device->vk.dispatch_table.WaitForFences(dev, 1, &st->auto_fg_fence[k], VK_TRUE, UINT64_MAX);
+         st->auto_fg_fence_used[k] = false;
+      }
+      if (st->auto_fg_fence[k])    device->vk.dispatch_table.DestroyFence(dev, st->auto_fg_fence[k], NULL);
+      if (st->auto_fg_sem_acq[k])  device->vk.dispatch_table.DestroySemaphore(dev, st->auto_fg_sem_acq[k], NULL);
+      st->auto_fg_fence[k] = VK_NULL_HANDLE;
+      st->auto_fg_sem_acq[k] = VK_NULL_HANDLE;
+      st->auto_fg_cmd[k] = VK_NULL_HANDLE;
+   }
+   for (int k = 0; k < 8; k++) {
+      if (st->auto_pres_sem[k]) device->vk.dispatch_table.DestroySemaphore(dev, st->auto_pres_sem[k], NULL);
+      st->auto_pres_sem[k] = VK_NULL_HANDLE;
+   }
+   for (int k = 0; k < 2; k++) {
+      if (st->auto_fg_chain_sem[k]) device->vk.dispatch_table.DestroySemaphore(dev, st->auto_fg_chain_sem[k], NULL);
+      st->auto_fg_chain_sem[k] = VK_NULL_HANDLE;
+   }
+   if (st->auto_fg_dep_sem) device->vk.dispatch_table.DestroySemaphore(dev, st->auto_fg_dep_sem, NULL);
+   st->auto_fg_dep_sem = VK_NULL_HANDLE;
    if (st->auto_src_view) tu_DestroyImageView(dev, st->auto_src_view, NULL);
    if (st->auto_src_img)  tu_DestroyImage(dev, st->auto_src_img, NULL);
    if (st->auto_src_mem)  tu_FreeMemory(dev, st->auto_src_mem, NULL);
    if (st->auto_dst_view) tu_DestroyImageView(dev, st->auto_dst_view, NULL);
    if (st->auto_dst_img)  tu_DestroyImage(dev, st->auto_dst_img, NULL);
    if (st->auto_dst_mem)  tu_FreeMemory(dev, st->auto_dst_mem, NULL);
+   if (st->auto_fg_view)  tu_DestroyImageView(dev, st->auto_fg_view, NULL);
+   if (st->auto_fg_img)   tu_DestroyImage(dev, st->auto_fg_img, NULL);
+   if (st->auto_fg_mem)   tu_FreeMemory(dev, st->auto_fg_mem, NULL);
    if (st->auto_pool)     device->vk.dispatch_table.DestroyCommandPool(dev, st->auto_pool, NULL);
    if (st->auto_fence)    device->vk.dispatch_table.DestroyFence(dev, st->auto_fence, NULL);
-   if (st->auto_sem)      device->vk.dispatch_table.DestroySemaphore(dev, st->auto_sem, NULL);
-   st->auto_src_view = st->auto_dst_view = VK_NULL_HANDLE;
-   st->auto_src_img  = st->auto_dst_img  = VK_NULL_HANDLE;
-   st->auto_src_mem  = st->auto_dst_mem  = VK_NULL_HANDLE;
+   st->auto_src_view = st->auto_dst_view = st->auto_fg_view = VK_NULL_HANDLE;
+   st->auto_src_img  = st->auto_dst_img  = st->auto_fg_img  = VK_NULL_HANDLE;
+   st->auto_src_mem  = st->auto_dst_mem  = st->auto_fg_mem  = VK_NULL_HANDLE;
    st->auto_pool = VK_NULL_HANDLE;
    st->auto_cmd = VK_NULL_HANDLE;
    st->auto_fence = VK_NULL_HANDLE;
-   st->auto_sem = VK_NULL_HANDLE;
    st->auto_src_w = st->auto_src_h = 0;
    st->auto_out_w = st->auto_out_h = 0;
+   st->auto_fg_gen = 0;
    if (st->auto_session) {
       for (int i = 0; i < TU_PRISM_MAX_SESSIONS; i++) {
          struct tu_prism_session *s = (struct tu_prism_session *)st->sessions[i];
@@ -2671,18 +2698,32 @@ prism_auto_ensure_resources(struct tu_device *device, struct tu_queue *queue,
    mtx_lock(&st->mtx);
    prism_auto_cleanup_locked(device);
 
-   struct tu_prism_img src = {0}, dst = {0};
+   VkFormat sc_fmt = st->auto_sc_format;
+   bool sc_is_hdr = (sc_fmt == VK_FORMAT_R16G16B16A16_SFLOAT ||
+                     sc_fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+                     sc_fmt == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
+                     sc_fmt == VK_FORMAT_R32G32B32A32_SFLOAT);
+   VkFormat auto_fmt = sc_is_hdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+
+   struct tu_prism_img src = {0}, dst = {0}, fg = {0};
    const VkImageUsageFlags usg =
       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-   VkResult res = prism_create_img(device, sw, sh, VK_FORMAT_R16G16B16A16_SFLOAT, usg, &src);
+   VkResult res = prism_create_img(device, sw, sh, auto_fmt, usg, &src);
    if (res == VK_SUCCESS)
-      res = prism_create_img(device, dw, dh, VK_FORMAT_R16G16B16A16_SFLOAT, usg, &dst);
+      res = prism_create_img(device, dw, dh, auto_fmt, usg, &dst);
+   if (res == VK_SUCCESS && st->auto_fg >= 2u)
+      res = prism_create_img(device, dw, dh, auto_fmt, usg, &fg);
 
    VkCommandPool pool = VK_NULL_HANDLE;
    VkCommandBuffer cmd = VK_NULL_HANDLE;
+   VkCommandBuffer fg_cmd[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
    VkFence fence = VK_NULL_HANDLE;
-   VkSemaphore sem = VK_NULL_HANDLE;
+   VkSemaphore pres_sem[8] = {0};
+   VkFence fg_fence[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+   VkSemaphore fg_acq[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+   VkSemaphore fg_chain[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+   VkSemaphore fg_dep = VK_NULL_HANDLE;
    if (res == VK_SUCCESS) {
       VkCommandPoolCreateInfo cpci = {
          .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -2692,39 +2733,79 @@ prism_auto_ensure_resources(struct tu_device *device, struct tu_queue *queue,
       res = device->vk.dispatch_table.CreateCommandPool(dev, &cpci, NULL, &pool);
    }
    if (res == VK_SUCCESS) {
+      VkCommandBuffer cbs[4] = {0};
       VkCommandBufferAllocateInfo cbai = {
          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
          .commandPool = pool,
          .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-         .commandBufferCount = 1,
+         .commandBufferCount = (st->auto_fg >= 2u) ? 4u : 1u,
       };
-      res = device->vk.dispatch_table.AllocateCommandBuffers(dev, &cbai, &cmd);
+      res = device->vk.dispatch_table.AllocateCommandBuffers(dev, &cbai, cbs);
+      if (res == VK_SUCCESS) {
+         cmd = cbs[0];
+         if (st->auto_fg >= 2u) {
+            fg_cmd[0] = cbs[1];
+            fg_cmd[1] = cbs[2];
+            fg_cmd[2] = cbs[3];
+         }
+      }
    }
-   if (res == VK_SUCCESS) {
-      VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+   VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+   VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+   if (res == VK_SUCCESS)
       res = device->vk.dispatch_table.CreateFence(dev, &fci, NULL, &fence);
-   }
-   if (res == VK_SUCCESS) {
-      VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-      res = device->vk.dispatch_table.CreateSemaphore(dev, &sci, NULL, &sem);
+   for (int k = 0; k < 8 && res == VK_SUCCESS; k++)
+      res = device->vk.dispatch_table.CreateSemaphore(dev, &sci, NULL, &pres_sem[k]);
+   if (res == VK_SUCCESS && st->auto_fg >= 2u) {
+      res = device->vk.dispatch_table.CreateSemaphore(dev, &sci, NULL, &fg_dep);
+      for (int k = 0; k < 3 && res == VK_SUCCESS; k++)
+         res = device->vk.dispatch_table.CreateFence(dev, &fci, NULL, &fg_fence[k]);
+      for (int k = 0; k < 3 && res == VK_SUCCESS; k++)
+         res = device->vk.dispatch_table.CreateSemaphore(dev, &sci, NULL, &fg_acq[k]);
+      for (int k = 0; k < 2 && res == VK_SUCCESS; k++)
+         res = device->vk.dispatch_table.CreateSemaphore(dev, &sci, NULL, &fg_chain[k]);
    }
    if (res != VK_SUCCESS) {
       prism_destroy_img(device, &src);
       prism_destroy_img(device, &dst);
-      if (pool)  device->vk.dispatch_table.DestroyCommandPool(dev, pool, NULL);
-      if (fence) device->vk.dispatch_table.DestroyFence(dev, fence, NULL);
-      if (sem)   device->vk.dispatch_table.DestroySemaphore(dev, sem, NULL);
+      prism_destroy_img(device, &fg);
+      if (pool)   device->vk.dispatch_table.DestroyCommandPool(dev, pool, NULL);
+      if (fence)  device->vk.dispatch_table.DestroyFence(dev, fence, NULL);
+      if (fg_dep) device->vk.dispatch_table.DestroySemaphore(dev, fg_dep, NULL);
+      for (int k = 0; k < 8; k++) {
+         if (pres_sem[k]) device->vk.dispatch_table.DestroySemaphore(dev, pres_sem[k], NULL);
+      }
+      for (int k = 0; k < 3; k++) {
+         if (fg_fence[k]) device->vk.dispatch_table.DestroyFence(dev, fg_fence[k], NULL);
+         if (fg_acq[k])   device->vk.dispatch_table.DestroySemaphore(dev, fg_acq[k], NULL);
+      }
+      for (int k = 0; k < 2; k++) {
+         if (fg_chain[k]) device->vk.dispatch_table.DestroySemaphore(dev, fg_chain[k], NULL);
+      }
       mtx_unlock(&st->mtx);
       return false;
    }
 
    st->auto_src_img = src.image; st->auto_src_mem = src.memory; st->auto_src_view = src.view;
    st->auto_dst_img = dst.image; st->auto_dst_mem = dst.memory; st->auto_dst_view = dst.view;
-   st->auto_pool = pool; st->auto_cmd = cmd; st->auto_fence = fence; st->auto_sem = sem;
+   st->auto_fg_img  = fg.image;  st->auto_fg_mem  = fg.memory;  st->auto_fg_view  = fg.view;
+   st->auto_pool = pool; st->auto_cmd = cmd; st->auto_fence = fence;
+   st->auto_fg_dep_sem = fg_dep;
+   for (int k = 0; k < 8; k++)
+      st->auto_pres_sem[k] = pres_sem[k];
+   for (int k = 0; k < 3; k++) {
+      st->auto_fg_cmd[k] = fg_cmd[k];
+      st->auto_fg_fence[k] = fg_fence[k];
+      st->auto_fg_sem_acq[k] = fg_acq[k];
+      st->auto_fg_fence_used[k] = false;
+   }
+   for (int k = 0; k < 2; k++)
+      st->auto_fg_chain_sem[k] = fg_chain[k];
    st->auto_src_w = sw; st->auto_src_h = sh;
    st->auto_out_w = dw; st->auto_out_h = dh;
    st->auto_qf = queue->vk.queue_family_index;
    st->auto_fence_used = false;
+   st->auto_fg_gen = 0;
    mtx_unlock(&st->mtx);
 
    const char *a_enh = getenv("PRISM_ENH");
@@ -2738,7 +2819,7 @@ prism_auto_ensure_resources(struct tu_device *device, struct tu_queue *queue,
       .flags = a_flags,
       .maxSrcExtent = { sw, sh },
       .maxDstExtent = { dw, dh },
-      .dstFormat = VK_FORMAT_R16G16B16A16_SFLOAT,
+      .dstFormat = auto_fmt,
    };
    uint64_t sess = 0;
    if (tu_CreatePrismSessionCHROMA(dev, &pci, &sess) != VK_SUCCESS) {
@@ -2751,8 +2832,9 @@ prism_auto_ensure_resources(struct tu_device *device, struct tu_queue *queue,
    st->auto_session = sess;
    st->auto_frames = 0;
    mtx_unlock(&st->mtx);
-   fprintf(stderr, "[ChromaVK PRISM] auto intercept armed: %ux%u -> %ux%u (%.2fx, sharp=%.2f, npu=%d)\n",
-           sw, sh, dw, dh, (float)dw / (float)sw, st->auto_sharpness, st->use_npu ? 1 : 0);
+   fprintf(stderr, "[ChromaVK PRISM] auto intercept armed: %ux%u -> %ux%u (%.2fx, sharp=%.2f, fg=%ux, fmt=%s, npu=%d)\n",
+           sw, sh, dw, dh, (float)dw / (float)sw, st->auto_sharpness,
+           st->auto_fg, sc_is_hdr ? "RGBA16F" : "A2B10G10R10", st->use_npu ? 1 : 0);
    return true;
 }
 
@@ -2764,16 +2846,30 @@ tu_prism_CreateSwapchainKHR(VkDevice _device,
 {
    VK_FROM_HANDLE(tu_device, device, _device);
    struct tu_prism_state *st = &device->prism;
-   if (likely(!st->auto_enabled) || !pCreateInfo || !pSwapchain ||
-       st->auto_dst_w == 0 || st->auto_dst_h == 0)
+   if (likely(!st->auto_enabled) || !pCreateInfo || !pSwapchain)
       return wsi_CreateSwapchainKHR(_device, pCreateInfo, pAllocator, pSwapchain);
 
+   st->auto_sc_format = pCreateInfo->imageFormat;
    uint32_t sw = pCreateInfo->imageExtent.width;
    uint32_t sh = pCreateInfo->imageExtent.height;
    uint32_t dw = st->auto_dst_w;
    uint32_t dh = st->auto_dst_h;
-   if (sw < 128 || sh < 64 || (sw >= dw && sh >= dh))
+   bool want_proxy = (dw != 0 && dh != 0 && sw >= 128 && sh >= 64 && !(sw >= dw && sh >= dh));
+   uint32_t extra_imgs = (st->auto_fg >= 2u) ? (st->auto_fg - 1u) : 0u;
+
+   if (!want_proxy) {
+      if (extra_imgs == 0u)
+         return wsi_CreateSwapchainKHR(_device, pCreateInfo, pAllocator, pSwapchain);
+      /* Same-resolution FG: ensure spare swapchain images for intermediate frames */
+      VkSwapchainCreateInfoKHR fg_ci = *pCreateInfo;
+      fg_ci.minImageCount = pCreateInfo->minImageCount + extra_imgs;
+      if (fg_ci.minImageCount > 8u) fg_ci.minImageCount = 8u;
+      fg_ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      VkResult fres = wsi_CreateSwapchainKHR(_device, &fg_ci, pAllocator, pSwapchain);
+      if (fres == VK_SUCCESS)
+         return VK_SUCCESS;
       return wsi_CreateSwapchainKHR(_device, pCreateInfo, pAllocator, pSwapchain);
+   }
 
    /* Skip proxy if app already manages an explicit VK_CHROMA_prism session */
    mtx_lock(&st->mtx);
@@ -2794,9 +2890,17 @@ tu_prism_CreateSwapchainKHR(VkDevice _device,
    real_ci.imageExtent.width = dw;
    real_ci.imageExtent.height = dh;
    real_ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   if (extra_imgs > 0u) {
+      real_ci.minImageCount = pCreateInfo->minImageCount + extra_imgs;
+      if (real_ci.minImageCount > 8u) real_ci.minImageCount = 8u;
+   }
 
    VkSwapchainKHR real_sc = VK_NULL_HANDLE;
    VkResult res = wsi_CreateSwapchainKHR(_device, &real_ci, pAllocator, &real_sc);
+   if (res != VK_SUCCESS && extra_imgs > 0u) {
+      real_ci.minImageCount = pCreateInfo->minImageCount;
+      res = wsi_CreateSwapchainKHR(_device, &real_ci, pAllocator, &real_sc);
+   }
    if (res != VK_SUCCESS)
       return wsi_CreateSwapchainKHR(_device, pCreateInfo, pAllocator, pSwapchain);
 
@@ -2968,6 +3072,40 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
    if (st->auto_fence_used) {
       device->vk.dispatch_table.WaitForFences(dev, 1, &st->auto_fence, VK_TRUE, UINT64_MAX);
       device->vk.dispatch_table.ResetFences(dev, 1, &st->auto_fence);
+      st->auto_fence_used = false;
+   }
+   for (int k = 0; k < 3; k++) {
+      if (st->auto_fg_fence[k] && st->auto_fg_fence_used[k]) {
+         device->vk.dispatch_table.WaitForFences(dev, 1, &st->auto_fg_fence[k], VK_TRUE, UINT64_MAX);
+         device->vk.dispatch_table.ResetFences(dev, 1, &st->auto_fg_fence[k]);
+         st->auto_fg_fence_used[k] = false;
+      }
+   }
+
+   /* Non-blocking acquire of spare swapchain images for intermediate FG frames (zero deadlock) */
+   uint32_t want_fg = (st->auto_fg >= 2u && st->auto_frames >= 1u && st->auto_fg_img) ? (st->auto_fg - 1u) : 0u;
+   if (want_fg > 3u) want_fg = 3u;
+   uint32_t n_fg = 0u;
+   uint32_t fg_idx[3] = { 0u, 0u, 0u };
+   VkImage fg_vk_img[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+   for (uint32_t k = 0; k < want_fg; k++) {
+      VkAcquireNextImageInfoKHR ai = {
+         .sType = VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR,
+         .swapchain = pPresentInfo->pSwapchains[0],
+         .timeout = 0,
+         .semaphore = st->auto_fg_sem_acq[k],
+         .deviceMask = 1u,
+      };
+      uint32_t idx = 0u;
+      VkResult ares = wsi_common_acquire_next_image2(device->physical_device->vk.wsi_device, dev, &ai, &idx);
+      if (ares != VK_SUCCESS && ares != VK_SUBOPTIMAL_KHR)
+         break;
+      struct wsi_image *fw = chain->get_wsi_image(chain, idx);
+      if (!fw || !fw->image || idx == img_idx)
+         break;
+      fg_idx[n_fg] = idx;
+      fg_vk_img[n_fg] = fw->image;
+      n_fg++;
    }
 
    VkCommandBuffer cb = st->auto_cmd;
@@ -3063,6 +3201,8 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       for (uint32_t i = 0; i < wc; i++)
          stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
    }
+   VkSemaphore cur_pres_sem = st->auto_pres_sem[img_idx & 7u];
+   VkSemaphore cb1_sigs[2] = { cur_pres_sem, st->auto_fg_dep_sem };
    VkSubmitInfo si = {
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
       .waitSemaphoreCount = wc,
@@ -3070,8 +3210,8 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       .pWaitDstStageMask = stages,
       .commandBufferCount = 1,
       .pCommandBuffers = &cb,
-      .signalSemaphoreCount = 1,
-      .pSignalSemaphores = &st->auto_sem,
+      .signalSemaphoreCount = (n_fg > 0u) ? 2u : 1u,
+      .pSignalSemaphores = cb1_sigs,
    };
    VkResult sres = device->vk.dispatch_table.QueueSubmit(_queue, 1, &si, st->auto_fence);
    if (stages && stages != stack_stages)
@@ -3082,12 +3222,91 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
    st->auto_fence_used = true;
    st->auto_frames++;
 
+   /* Generate & present intermediate FG v2 frames BEFORE real frame (chronological order!) */
+   for (uint32_t k = 0; k < n_fg; k++) {
+      VkCommandBuffer fcb = st->auto_fg_cmd[k];
+      device->vk.dispatch_table.ResetCommandBuffer(fcb, 0);
+      device->vk.dispatch_table.BeginCommandBuffer(fcb, &bi);
+
+      prism_img_barrier(device, fcb, st->auto_fg_img,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                        0, VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      tu_prism_execute_info fei = {
+         .sType = (VkStructureType)1000739001,
+         .srcColorView = st->auto_src_view,
+         .dstColorView = st->auto_fg_view,
+         .srcExtent = { sw, sh },
+         .dstExtent = { dw, dh },
+         .interpAlpha = (float)(k + 1u) / (float)st->auto_fg,
+         .flags = PRISM_FLAG_GENERATE_FRAME,
+      };
+      tu_CmdPrismExecuteCHROMA(fcb, st->auto_session, &fei);
+
+      prism_img_barrier(device, fcb, st->auto_fg_img,
+                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
+      prism_img_barrier(device, fcb, fg_vk_img[k],
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        0, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
+      device->vk.dispatch_table.CmdBlitImage(fcb, st->auto_fg_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                             fg_vk_img[k], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                             1, &blit_out, VK_FILTER_NEAREST);
+      prism_img_barrier(device, fcb, fg_vk_img[k],
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT, 0,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+      device->vk.dispatch_table.EndCommandBuffer(fcb);
+
+      VkSemaphore fg_waits[2] = {
+         st->auto_fg_sem_acq[k],
+         (k == 0u) ? st->auto_fg_dep_sem : st->auto_fg_chain_sem[k - 1u],
+      };
+      VkPipelineStageFlags fg_wstages[2] = {
+         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+      };
+      VkSemaphore fg_pres_sem = st->auto_pres_sem[fg_idx[k] & 7u];
+      VkSemaphore fg_sigs[2] = {
+         fg_pres_sem,
+         (k + 1u < n_fg) ? st->auto_fg_chain_sem[k] : VK_NULL_HANDLE,
+      };
+      VkSubmitInfo fsi = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .waitSemaphoreCount = 2u,
+         .pWaitSemaphores = fg_waits,
+         .pWaitDstStageMask = fg_wstages,
+         .commandBufferCount = 1u,
+         .pCommandBuffers = &fcb,
+         .signalSemaphoreCount = (k + 1u < n_fg) ? 2u : 1u,
+         .pSignalSemaphores = fg_sigs,
+      };
+      if (device->vk.dispatch_table.QueueSubmit(_queue, 1, &fsi, st->auto_fg_fence[k]) != VK_SUCCESS)
+         break;
+      st->auto_fg_fence_used[k] = true;
+      st->auto_fg_gen++;
+
+      VkPresentInfoKHR fg_pi = {
+         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+         .waitSemaphoreCount = 1u,
+         .pWaitSemaphores = &fg_pres_sem,
+         .swapchainCount = 1u,
+         .pSwapchains = pPresentInfo->pSwapchains,
+         .pImageIndices = &fg_idx[k],
+      };
+      wsi_common_queue_present(device->physical_device->vk.wsi_device, &queue->vk, &fg_pi);
+   }
+
    if (st->auto_frames == 1 || st->auto_frames == 10 || (st->auto_frames % 60) == 0) {
       tu_prism_status pst = { .sType = (VkStructureType)1000739002 };
       if (tu_GetPrismStatusCHROMA(dev, st->auto_session, &pst) == VK_SUCCESS) {
-         fprintf(stderr, "[ChromaVK PRISM] %s frame=%llu %ux%u->%ux%u backend=%s npuConn=%u flow=%uus\n",
+         fprintf(stderr, "[ChromaVK PRISM] %s frame=%llu gen=%llu %ux%u->%ux%u fg=%ux backend=%s npuConn=%u flow=%uus\n",
                  is_proxy ? "proxy" : "auto",
-                 (unsigned long long)st->auto_frames, sw, sh, dw, dh,
+                 (unsigned long long)st->auto_frames,
+                 (unsigned long long)st->auto_fg_gen,
+                 sw, sh, dw, dh, st->auto_fg,
                  pst.activeBackend == 1 ? "NPU-HVX" : "GPU",
                  pst.npuConnected, pst.lastFlowUs);
       }
@@ -3095,7 +3314,7 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
 
    VkPresentInfoKHR mod_pi = *pPresentInfo;
    mod_pi.waitSemaphoreCount = 1;
-   mod_pi.pWaitSemaphores = &st->auto_sem;
+   mod_pi.pWaitSemaphores = &cur_pres_sem;
    return wsi_common_queue_present(device->physical_device->vk.wsi_device,
                                    &queue->vk, &mod_pi);
 }

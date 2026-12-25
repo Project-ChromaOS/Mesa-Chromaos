@@ -77,15 +77,24 @@ struct tu_prism_state {
    uint32_t auto_out_w, auto_out_h;
    uint32_t auto_qf;
    float auto_sharpness;
-   VkImage auto_src_img, auto_dst_img;
-   VkDeviceMemory auto_src_mem, auto_dst_mem;
-   VkImageView auto_src_view, auto_dst_view;
+   VkImage auto_src_img, auto_dst_img, auto_fg_img;
+   VkDeviceMemory auto_src_mem, auto_dst_mem, auto_fg_mem;
+   VkImageView auto_src_view, auto_dst_view, auto_fg_view;
+   VkFormat auto_sc_format;
    VkCommandPool auto_pool;
    VkCommandBuffer auto_cmd;
    VkFence auto_fence;
-   VkSemaphore auto_sem;
+   VkSemaphore auto_pres_sem[8];
    bool auto_fence_used;
+   /* Up to 3 generated intermediate frames per real frame (FG 2x/3x/4x) */
+   VkCommandBuffer auto_fg_cmd[3];
+   VkFence auto_fg_fence[3];
+   VkSemaphore auto_fg_sem_acq[3];
+   VkSemaphore auto_fg_chain_sem[2];
+   VkSemaphore auto_fg_dep_sem;
+   bool auto_fg_fence_used[3];
    uint64_t auto_frames;
+   uint64_t auto_fg_gen;
 
    /* Cross-resolution swapchain proxy (unmodified app src WxH -> real dst WxH) */
    VkSwapchainKHR proxy_sc;
