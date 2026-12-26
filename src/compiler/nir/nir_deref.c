@@ -1324,9 +1324,27 @@ is_vector_bitcast_deref(nir_deref_instr *cast,
    if (bytes_used > parent_bytes)
       return false;
 
+   if (!is_write && cast_bit_size != parent_bit_size) {
+      unsigned parent_bits = parent_bytes * 8;
+      if (parent_bits % cast_bit_size != 0)
+         return false;
+      unsigned n = parent_bits / cast_bit_size;
+      if (n != 1 && n != 2 && n != 3 && n != 4 && n != 5 && n != 8 && n != 16)
+         return false;
+   }
+
    if (is_write && !nir_component_mask_can_reinterpret(mask, cast_bit_size,
                                                        parent_bit_size))
       return false;
+
+   if (is_write && cast_bit_size != parent_bit_size) {
+      unsigned used_bits = util_last_bit(mask) * cast_bit_size;
+      if (used_bits % parent_bit_size != 0)
+         return false;
+      unsigned n = used_bits / parent_bit_size;
+      if (n != 1 && n != 2 && n != 3 && n != 4 && n != 5 && n != 8 && n != 16)
+         return false;
+   }
 
    return true;
 }

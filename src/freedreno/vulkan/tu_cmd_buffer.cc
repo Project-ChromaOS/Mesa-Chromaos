@@ -3498,6 +3498,76 @@ tu_renderpass_begin(struct tu_cmd_buffer *cmd)
          break;
       }
    }
+
+   /* On A830, high-IOVA GRAS_QUALITY_BUFFER_BASE (observed in both 0x12cxxxxxx
+    * and >= 0x140000000 ranges) faults in UCHE (PLVL=1). Copy FSR attachments
+    * into the early low-IOVA device->fsr_shadow_bo on &cmd->cs before draw_cs
+    * executes the render pass.
+    */
+   cmd->state.fsr_shadow_count = 0;
+   if (cmd->device->fsr_shadow_bo && cmd->state.pass && cmd->state.attachments) {
+      struct tu_bo *shadow_bo = cmd->device->fsr_shadow_bo;
+      uint64_t shadow_off = 0;
+      bool emitted_flush = false;
+      for (unsigned i = 0; i < cmd->state.pass->subpass_count; i++) {
+         const struct tu_subpass *subpass = &cmd->state.pass->subpasses[i];
+         if (subpass->fsr_attachment == VK_ATTACHMENT_UNUSED)
+            continue;
+         const struct tu_image_view *iview =
+            cmd->state.attachments[subpass->fsr_attachment];
+         if (!iview || !iview->image)
+            continue;
+         if ((iview->view.base_addr & 3ull) != 0)
+            continue;
+
+         bool seen = false;
+         for (unsigned k = 0; k < cmd->state.fsr_shadow_count; k++) {
+            if (cmd->state.fsr_shadows[k].orig_iova == iview->view.base_addr) {
+               seen = true;
+               break;
+            }
+         }
+         if (seen || cmd->state.fsr_shadow_count >= ARRAY_SIZE(cmd->state.fsr_shadows))
+            continue;
+
+         uint64_t img_end = iview->image->iova + iview->image->total_size;
+         uint64_t copy_size = img_end > iview->view.base_addr
+                                 ? align64(img_end - iview->view.base_addr, 4)
+                                 : 0;
+         if (copy_size == 0 || copy_size > UINT32_MAX ||
+             shadow_off + copy_size > shadow_bo->size ||
+             shadow_bo->iova + shadow_off + copy_size > 0x140000000ull)
+            continue;
+
+         if (!emitted_flush) {
+            cmd->state.cache.flush_bits |= TU_CMD_FLAG_CACHE_CLEAN |
+                                           TU_CMD_FLAG_WAIT_MEM_WRITES |
+                                           TU_CMD_FLAG_WAIT_FOR_IDLE |
+                                           TU_CMD_FLAG_WAIT_FOR_ME;
+            TU_CALLX(cmd->device, tu_emit_cache_flush)(cmd);
+            emitted_flush = true;
+         }
+
+         uint64_t shadow_iova = shadow_bo->iova + shadow_off;
+         tu_cs_emit_pkt7(&cmd->cs, CP_MEMCPY, 5);
+         tu_cs_emit(&cmd->cs, copy_size / sizeof(uint32_t));
+         tu_cs_emit_qw(&cmd->cs, iview->view.base_addr);
+         tu_cs_emit_qw(&cmd->cs, shadow_iova);
+
+         cmd->state.fsr_shadows[cmd->state.fsr_shadow_count].orig_iova =
+            iview->view.base_addr;
+         cmd->state.fsr_shadows[cmd->state.fsr_shadow_count].shadow_iova =
+            shadow_iova;
+         cmd->state.fsr_shadow_count++;
+
+         shadow_off = align64(shadow_off + copy_size, 4096);
+      }
+      if (emitted_flush) {
+         tu_cs_emit_pkt7(&cmd->cs, CP_WAIT_MEM_WRITES, 0);
+         tu_cs_emit_pkt7(&cmd->cs, CP_WAIT_FOR_ME, 0);
+         tu_cs_emit_wfi(&cmd->cs);
+      }
+   }
 }
 
 static inline bool
@@ -7747,8 +7817,15 @@ tu7_emit_subpass_shading_rate(struct tu_cmd_buffer *cmd,
    tu_cs_emit_regs(
       cs, GRAS_QUALITY_BUFFER_PITCH(CHIP, .pitch = iview->view.pitch,
                                     .array_pitch = iview->view.layer_size));
+   uint64_t fsr_base = iview->view.base_addr;
+   for (unsigned k = 0; k < cmd->state.fsr_shadow_count; k++) {
+      if (cmd->state.fsr_shadows[k].orig_iova == fsr_base) {
+         fsr_base = cmd->state.fsr_shadows[k].shadow_iova;
+         break;
+      }
+   }
    tu_cs_emit_regs(
-      cs, GRAS_QUALITY_BUFFER_BASE(CHIP, .qword = iview->view.base_addr));
+      cs, GRAS_QUALITY_BUFFER_BASE(CHIP, .qword = fsr_base));
 
    tu_emit_raw_event_write<A7XX>(cmd, cs, LRZ_Q_CACHE_INVALIDATE, false);
    cmd->prev_fsr_is_null = false;

@@ -436,13 +436,13 @@ void main()
       }
 
       if (gcnt >= 2u) {
-         bool replace_self = (gcnt == child_count);
-         uint64_t dst_addr = replace_self
-            ? node_addr
-            : (args.output_bvh + uint64_t(base_child + group[0]) * AS_NODE_SIZE);
+         /* Never overwrite this internal node in-place: a parent thread may
+          * concurrently read child type_flags/geometry_id (data race -> corrupt
+          * BVH node -> rb 2 GPU hang). Always place merged leaf in group[0].
+          */
+         uint64_t dst_addr =
+            args.output_bvh + uint64_t(base_child + group[0]) * AS_NODE_SIZE;
          if (pack_group_to_node(base_child, group, gcnt, true, dst_addr)) {
-            if (replace_self)
-               return;
 
             uint8_t mn0 = DEREF(node).mantissas[group[0]][0][0];
             uint8_t mn1 = DEREF(node).mantissas[group[0]][0][1];

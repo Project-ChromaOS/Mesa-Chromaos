@@ -2460,8 +2460,13 @@ tu_CmdWriteAccelerationStructuresPropertiesKHR(VkCommandBuffer commandBuffer,
 
    struct tu_cs *cs = &cmd->cs;
 
-   /* Flush any AS builds */
-   tu_emit_cache_flush<A7XX>(cmd);
+   /* Flush any AS builds before CP_MEM_TO_MEM reads the AS header on ME. */
+   cmd->state.cache.flush_bits |= TU_CMD_FLAG_CACHE_CLEAN |
+                                  TU_CMD_FLAG_CACHE_INVALIDATE |
+                                  TU_CMD_FLAG_WAIT_MEM_WRITES |
+                                  TU_CMD_FLAG_WAIT_FOR_IDLE |
+                                  TU_CMD_FLAG_WAIT_FOR_ME;
+   TU_CALLX(cmd->device, tu_emit_cache_flush)(cmd);
 
    for (uint32_t i = 0; i < accelerationStructureCount; ++i) {
       uint32_t query = i + firstQuery;

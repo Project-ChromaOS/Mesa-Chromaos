@@ -1113,7 +1113,6 @@ retarget_jump(struct ir3_instruction *instr, struct ir3_block *new_target)
    instr->cat0.target = new_target;
 
    if (old_target->predecessors_count == 0) {
-      remove_unused_block(old_target);
       return true;
    }
 
@@ -1139,17 +1138,28 @@ static bool
 opt_jump(struct ir3 *ir)
 {
    bool progress = false;
+   bool need_sweep = false;
+   struct ir3_block *start_block = ir3_start_block(ir);
 
    unsigned index = 0;
    foreach_block (block, &ir->block_list)
       block->index = index++;
 
+   /* Retarget all jumps in one pass and defer dead-block removal until after
+    * the loop so large shaders (e.g. monolithic DXR pipelines) don't trigger
+    * O(B^2) full-IR restarts in opt_jump().
+    */
    foreach_block (block, &ir->block_list) {
       /* This pass destroys the physical CFG so don't keep it around to avoid
        * validation errors.
        */
       block->physical_successors_count = 0;
       block->physical_predecessors_count = 0;
+
+      if (block != start_block && block->predecessors_count == 0) {
+         need_sweep = true;
+         continue;
+      }
 
       foreach_instr (instr, &block->instr_list) {
          if (!is_flow(instr) || !instr->cat0.target)
@@ -1158,15 +1168,27 @@ opt_jump(struct ir3 *ir)
          struct ir3_block *tblock = resolve_dest_block(instr->cat0.target);
          if (tblock != instr->cat0.target) {
             progress = true;
-
-            /* Exit early if we deleted a block to avoid iterator
-             * weirdness/assert fails
-             */
             if (retarget_jump(instr, tblock))
-               return true;
+               need_sweep = true;
          }
       }
+   }
 
+   if (need_sweep) {
+      bool removed;
+      do {
+         removed = false;
+         foreach_block_safe (block, &ir->block_list) {
+            if (block != start_block && block->predecessors_count == 0) {
+               remove_unused_block(block);
+               removed = true;
+               progress = true;
+            }
+         }
+      } while (removed);
+   }
+
+   foreach_block (block, &ir->block_list) {
       /* Detect the case where the block ends either with:
        * - A single unconditional jump to the next block.
        * - Two jump instructions with opposite conditions, and one of the

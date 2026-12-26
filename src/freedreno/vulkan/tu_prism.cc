@@ -1304,6 +1304,12 @@ prism_proxy_cleanup_locked(struct tu_device *device)
       device->vk.dispatch_table.WaitForFences(dev, 1, &st->auto_fence, VK_TRUE, UINT64_MAX);
       st->auto_fence_used = false;
    }
+   for (int k = 0; k < 3; k++) {
+      if (st->auto_fg_fence[k] && st->auto_fg_fence_used[k]) {
+         device->vk.dispatch_table.WaitForFences(dev, 1, &st->auto_fg_fence[k], VK_TRUE, UINT64_MAX);
+         st->auto_fg_fence_used[k] = false;
+      }
+   }
    for (uint32_t i = 0; i < st->proxy_count; i++) {
       if (st->proxy_imgs[i]) tu_DestroyImage(dev, st->proxy_imgs[i], NULL);
       if (st->proxy_mems[i]) tu_FreeMemory(dev, st->proxy_mems[i], NULL);
@@ -3012,6 +3018,51 @@ tu_prism_DestroySwapchainKHR(VkDevice _device,
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
+tu_prism_AcquireNextImage2KHR(VkDevice _device,
+                              const VkAcquireNextImageInfoKHR *pAcquireInfo,
+                              uint32_t *pImageIndex)
+{
+   VK_FROM_HANDLE(tu_device, device, _device);
+   struct tu_prism_state *st = &device->prism;
+   VkResult res = wsi_common_acquire_next_image2(
+      device->physical_device->vk.wsi_device, _device, pAcquireInfo, pImageIndex);
+   if (likely(!st->auto_enabled) || !pAcquireInfo)
+      return res;
+   mtx_lock(&st->mtx);
+   bool is_proxy = (st->proxy_sc != VK_NULL_HANDLE && st->proxy_sc == pAcquireInfo->swapchain);
+   mtx_unlock(&st->mtx);
+   if (is_proxy && res == VK_SUBOPTIMAL_KHR)
+      return VK_SUCCESS;
+   if (is_proxy && res != VK_SUCCESS) {
+      static VkResult last_acq_res = VK_SUCCESS;
+      if (res != last_acq_res) {
+         last_acq_res = res;
+         fprintf(stderr, "[ChromaVK PRISM] proxy acquire returned %d\n", (int)res);
+      }
+   }
+   return res;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+tu_prism_AcquireNextImageKHR(VkDevice _device,
+                             VkSwapchainKHR swapchain,
+                             uint64_t timeout,
+                             VkSemaphore semaphore,
+                             VkFence fence,
+                             uint32_t *pImageIndex)
+{
+   VkAcquireNextImageInfoKHR ai = {
+      .sType = VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR,
+      .swapchain = swapchain,
+      .timeout = timeout,
+      .semaphore = semaphore,
+      .fence = fence,
+      .deviceMask = 1u,
+   };
+   return tu_prism_AcquireNextImage2KHR(_device, &ai, pImageIndex);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
 tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
 {
    VK_FROM_HANDLE(tu_queue, queue, _queue);
@@ -3315,8 +3366,24 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
    VkPresentInfoKHR mod_pi = *pPresentInfo;
    mod_pi.waitSemaphoreCount = 1;
    mod_pi.pWaitSemaphores = &cur_pres_sem;
-   return wsi_common_queue_present(device->physical_device->vk.wsi_device,
-                                   &queue->vk, &mod_pi);
+   VkResult pres_res = wsi_common_queue_present(device->physical_device->vk.wsi_device,
+                                                &queue->vk, &mod_pi);
+   /* Proxy intentionally presents dw x dh onto an app-sized sw x sh surface;
+    * WSI reports VK_SUBOPTIMAL_KHR every frame, which causes DXGI/vkd3d-proton
+    * to destroy and recreate the swapchain in a loop. */
+   if (is_proxy && pres_res == VK_SUBOPTIMAL_KHR) {
+      if (pPresentInfo->pResults)
+         pPresentInfo->pResults[0] = VK_SUCCESS;
+      return VK_SUCCESS;
+   }
+   if (is_proxy && pres_res != VK_SUCCESS) {
+      static VkResult last_pres_res = VK_SUCCESS;
+      if (pres_res != last_pres_res) {
+         last_pres_res = pres_res;
+         fprintf(stderr, "[ChromaVK PRISM] proxy present returned %d\n", (int)pres_res);
+      }
+   }
+   return pres_res;
 }
 
 PFN_vkVoidFunction
@@ -3338,6 +3405,10 @@ tu_prism_get_device_proc_addr(const char *pName)
       return (PFN_vkVoidFunction)tu_prism_GetSwapchainImagesKHR;
    if (!strcmp(pName, "vkDestroySwapchainKHR"))
       return (PFN_vkVoidFunction)tu_prism_DestroySwapchainKHR;
+   if (!strcmp(pName, "vkAcquireNextImageKHR"))
+      return (PFN_vkVoidFunction)tu_prism_AcquireNextImageKHR;
+   if (!strcmp(pName, "vkAcquireNextImage2KHR"))
+      return (PFN_vkVoidFunction)tu_prism_AcquireNextImage2KHR;
    if (!strcmp(pName, "vkQueuePresentKHR"))
       return (PFN_vkVoidFunction)tu_prism_QueuePresentKHR;
    return NULL;

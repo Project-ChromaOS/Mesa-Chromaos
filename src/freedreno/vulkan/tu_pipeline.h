@@ -333,6 +333,7 @@ struct tu_ray_tracing_pipeline {
    uint32_t max_recursion_depth;
    uint32_t default_stack_size;
    bool is_library;
+   bool uses_heaps;
 };
 
 TU_DECL_PIPELINE_DOWNCAST(graphics_lib, TU_PIPELINE_GRAPHICS_LIB)

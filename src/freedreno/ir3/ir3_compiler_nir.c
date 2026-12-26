@@ -2896,6 +2896,8 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
       break;
    case nir_intrinsic_load_global:
    case nir_intrinsic_load_global_offset:
+   case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_global_constant_offset:
       ctx->funcs->emit_intrinsic_load_global(ctx, intr, dst);
       break;
 

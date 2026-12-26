@@ -358,6 +358,7 @@ struct tu_device
    struct tu6_global *global_bo_map;
 
    struct tu_bo *null_accel_struct_bo;
+   struct tu_bo *fsr_shadow_bo;
 
    uint32_t implicit_sync_bo_count;
 

@@ -78,7 +78,17 @@ main(void)
       DEREF(REF(uvec4)(copy_dst_addr + offset)) =
          DEREF(REF(uvec4)(copy_src_addr + offset));
 
-      if (is_omm && args.mode != TU_COPY_MODE_SERIALIZE && offset == uint64_t(80)) {
+      if (!is_omm && args.mode == TU_COPY_MODE_COPY && offset == uint64_t(16)) {
+         uint64_t old_bvh_ptr = DEREF(header).bvh_ptr;
+         if (old_bvh_ptr != uint64_t(0)) {
+            DEREF(REF(tu_accel_struct_header)(copy_dst_addr)).bvh_ptr =
+               copy_dst_addr + (old_bvh_ptr - copy_src_addr);
+         }
+      }
+
+      if (args.mode == TU_COPY_MODE_COPY && offset == uint64_t(80)) {
+         DEREF(REF(tu_accel_struct_header)(copy_dst_addr)).self_ptr = copy_dst_addr;
+      } else if (is_omm && args.mode != TU_COPY_MODE_SERIALIZE && offset == uint64_t(80)) {
          DEREF(REF(tu_accel_struct_header)(copy_dst_addr)).self_ptr = copy_dst_addr;
       }
 

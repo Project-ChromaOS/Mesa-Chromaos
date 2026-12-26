@@ -258,9 +258,12 @@ tu_encode(VkCommandBuffer commandBuffer,
       struct bvh_layout bvh_layout;
       get_bvh_layout(geometry_type, state->leaf_node_count, &bvh_layout);
 
+      /* Compressed 2/3/4-triangle leaves trigger rb 2 GPU hangchecks on A830
+       * (reproduced in Cyberpunk 2077 DXR 1.2); keep opt-in until fixed.
+       */
       static int compress_env = -1;
       if (compress_env < 0)
-         compress_env = debug_get_bool_option("TU_NO_COMPRESS_LEAVES", false) ? 0 : 1;
+         compress_env = debug_get_bool_option("TU_COMPRESS_LEAVES", false) ? 1 : 0;
 
       bool state_has_omm = false;
       if (geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
@@ -326,7 +329,7 @@ tu_encode(VkCommandBuffer commandBuffer,
 
       static int compress_env2 = -1;
       if (compress_env2 < 0)
-         compress_env2 = debug_get_bool_option("TU_NO_COMPRESS_LEAVES", false) ? 0 : 1;
+         compress_env2 = debug_get_bool_option("TU_COMPRESS_LEAVES", false) ? 1 : 0;
 
       for (uint32_t i = 0; i < build_count; i++) {
          const struct vk_acceleration_structure_build_state *state = &states[i];

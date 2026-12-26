@@ -3849,6 +3849,24 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    device->global_bo_map = global;
    tu_init_clear_blit_shaders(device);
 
+   if (physical_device->info->chip >= 8 &&
+       physical_device->info->props.has_attachment_shading_rate) {
+      /* On A830, high-IOVA GRAS_QUALITY_BUFFER_BASE (observed in both
+       * 0x12cxxxxxx and >= 0x140000000 ranges) triggers UCHE PLVL=1 read
+       * translation faults. Keep a small low-IOVA shadow buffer allocated
+       * early during device creation for CP_MEMCPY relocation.
+       */
+      VkResult fsr_res = tu_bo_init_new(device, NULL, &device->fsr_shadow_bo,
+                                        0x100000, TU_BO_ALLOC_NO_FLAGS,
+                                        "fsr shadow");
+      if (fsr_res != VK_SUCCESS)
+         device->fsr_shadow_bo = NULL;
+      else if (device->fsr_shadow_bo->iova >= 0x108000000ull) {
+         tu_bo_finish(device, device->fsr_shadow_bo);
+         device->fsr_shadow_bo = NULL;
+      }
+   }
+
    if (device->vk.enabled_features.accelerationStructure &&
        device->vk.enabled_features.nullDescriptor) {
       result = tu_init_null_accel_struct(device);
@@ -4045,6 +4063,8 @@ fail_dynamic_rendering:
 fail_empty_shaders:
    if (device->null_accel_struct_bo)
       tu_bo_finish(device, device->null_accel_struct_bo);
+   if (device->fsr_shadow_bo)
+      tu_bo_finish(device, device->fsr_shadow_bo);
 fail_null_accel_struct:
    tu_destroy_clear_blit_shaders(device);
 fail_global_bo_map:
@@ -4154,6 +4174,8 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    if (device->null_accel_struct_bo)
       tu_bo_finish(device, device->null_accel_struct_bo);
+   if (device->fsr_shadow_bo)
+      tu_bo_finish(device, device->fsr_shadow_bo);
    if (device->rt_scratch_bo)
       tu_bo_finish(device, device->rt_scratch_bo);
    util_dynarray_foreach(&device->old_rt_scratch_bos, struct tu_bo *, bo)

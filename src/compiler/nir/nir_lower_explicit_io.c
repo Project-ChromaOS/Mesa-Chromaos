@@ -1416,12 +1416,12 @@ build_addr(nir_builder *b, nir_intrinsic_instr *intrin, nir_def *base_addr,
    nir_io_offset addr;
    unsigned max_shift = get_max_shift(intrin, b->shader->options);
 
-   if (max_shift) {
+   if (max_shift && base_addr == &deref->def) {
       /* In order to calculate a shifted address, we have to walk the full
-       * deref chain. In that case, providing a base_addr that's not the
-       * actual deref probably won't produce the desired result.
+       * deref chain. Only do this when base_addr is the deref itself; callers
+       * passing a precomputed base_addr (e.g. vk_nir_lower_descriptor_heaps
+       * lowering direct-address mappings to 64bit_global) must use base_addr.
        */
-      assert(base_addr == &deref->def);
 
       /* Don't try to shift more than the alignment would allow. This ensures
        * we can just right-shift casts.

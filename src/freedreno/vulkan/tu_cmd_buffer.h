@@ -515,6 +515,12 @@ struct tu_cmd_state
 
    struct tu_bandwidth bandwidth;
 
+   struct {
+      uint64_t orig_iova;
+      uint64_t shadow_iova;
+   } fsr_shadows[4];
+   uint32_t fsr_shadow_count;
+
    /* Vertex buffers
     * the states for these can be updated partially, so we need to save these
     * to be able to emit a complete draw state
