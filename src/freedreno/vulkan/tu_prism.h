@@ -14,6 +14,7 @@ extern "C" {
 
 struct tu_device;
 struct tu_cmd_buffer;
+struct tu_image;
 
 /* Public-compatible ABI structs matching VK_CHROMA_prism (vk_chroma_prism.h) */
 #define TU_PRISM_MAX_SESSIONS 8
@@ -134,6 +135,24 @@ struct tu_prism_state {
    uint32_t proxy_count;
    VkImage proxy_imgs[8];
    VkDeviceMemory proxy_mems[8];
+
+   /* Track B direct game-hook bridge (amd_fidelityfx_framegeneration_dx12.dll shim):
+    * slots: 0 = HUD-less color, 1 = motion vectors, 2 = depth */
+   bool trackb_active;
+   bool trackb_depth_inv;
+   bool trackb_mv_in_px;
+   bool trackb_mv_flip_y;
+   bool trackb_reset_pending;
+   bool trackb_logged_arm;
+   struct tu_image *trackb_img[3];
+   VkImageView trackb_view[3];
+   struct tu_image *trackb_view_img[3];
+   VkImageView trackb_stale_view[3];
+   uint64_t trackb_seq[3];
+   uint64_t trackb_last_frame;
+   uint32_t trackb_mv_w, trackb_mv_h;
+   uint32_t trackb_dep_w, trackb_dep_h;
+   uint32_t trackb_hl_w, trackb_hl_h;
 };
 
 void tu_prism_device_init(struct tu_device *device);
@@ -164,6 +183,13 @@ PFN_vkVoidFunction tu_prism_get_device_proc_addr(const char *pName);
 void tu_prism_note_depth_pass(struct tu_cmd_buffer *cmd,
                               VkImageView depth_view,
                               VkExtent2D extent);
+
+void tu_prism_trackb_tag(struct tu_cmd_buffer *cmd,
+                         struct tu_image *src_image,
+                         uint32_t tag);
+
+void tu_prism_on_destroy_image(struct tu_device *device,
+                               struct tu_image *image);
 
 #ifdef __cplusplus
 }

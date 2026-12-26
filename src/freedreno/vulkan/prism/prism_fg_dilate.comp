@@ -137,11 +137,19 @@ void main()
 
     vec2 bestMv = cMv;
     if (hasDep) {
-        float minD = (cDep > 0.0) ? cDep : 1e9;
-        if (depL > 0.0 && depL < minD) { minD = depL; bestMv = mvL; }
-        if (depR > 0.0 && depR < minD) { minD = depR; bestMv = mvR; }
-        if (depU > 0.0 && depU < minD) { minD = depU; bestMv = mvU; }
-        if (depD > 0.0 && depD < minD) { minD = depD; bestMv = mvD; }
+        if ((pc.flags & PRISM_FLAG_DEPTH_INVERTED) != 0u) {
+            float maxD = cDep;
+            if (depL > maxD) { maxD = depL; bestMv = mvL; }
+            if (depR > maxD) { maxD = depR; bestMv = mvR; }
+            if (depU > maxD) { maxD = depU; bestMv = mvU; }
+            if (depD > maxD) { maxD = depD; bestMv = mvD; }
+        } else {
+            float minD = (cDep > 0.0) ? cDep : 1e9;
+            if (depL > 0.0 && depL < minD) { minD = depL; bestMv = mvL; }
+            if (depR > 0.0 && depR < minD) { minD = depR; bestMv = mvR; }
+            if (depU > 0.0 && depU < minD) { minD = depU; bestMv = mvU; }
+            if (depD > 0.0 && depD < minD) { minD = depD; bestMv = mvD; }
+        }
     } else if (cStatic > 0.65 && cConf > 0.75) {
         /* FSR 3.1 UI preservation: keep confident static center pinned at 0 */
         bestMv = vec2(0.0);

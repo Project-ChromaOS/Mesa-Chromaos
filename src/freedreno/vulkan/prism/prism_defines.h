@@ -17,6 +17,7 @@
 #define PRISM_FLAG_NN_SR          (1u << 9)
 #define PRISM_FLAG_NN_ENH         (1u << 10)
 #define PRISM_FLAG_NN_GI_SINGLE   (1u << 11)
+#define PRISM_FLAG_DEPTH_INVERTED (1u << 12)
 
 #ifdef __cplusplus
 #include <stdint.h>

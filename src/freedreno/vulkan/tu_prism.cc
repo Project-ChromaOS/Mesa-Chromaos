@@ -1463,10 +1463,24 @@ void
 tu_prism_device_finish(struct tu_device *device)
 {
    struct tu_prism_state *st = &device->prism;
+   VkDevice dev = tu_device_to_handle(device);
    mtx_lock(&st->mtx);
    prism_pacer_stop(st);
    prism_auto_cleanup_locked(device);
    prism_proxy_cleanup_locked(device);
+   for (int i = 0; i < 3; i++) {
+      if (st->trackb_view[i]) {
+         device->vk.dispatch_table.DestroyImageView(dev, st->trackb_view[i], NULL);
+         st->trackb_view[i] = VK_NULL_HANDLE;
+      }
+      if (st->trackb_stale_view[i]) {
+         device->vk.dispatch_table.DestroyImageView(dev, st->trackb_stale_view[i], NULL);
+         st->trackb_stale_view[i] = VK_NULL_HANDLE;
+      }
+      st->trackb_img[i] = NULL;
+      st->trackb_view_img[i] = NULL;
+   }
+   st->trackb_active = false;
    for (int i = 0; i < TU_PRISM_MAX_SESSIONS; i++) {
       if (st->sessions[i]) {
          prism_session_destroy_locked(device, (struct tu_prism_session *)st->sessions[i]);
@@ -1478,6 +1492,100 @@ tu_prism_device_finish(struct tu_device *device)
    pthread_cond_destroy(&st->pacer_cv);
    pthread_mutex_destroy(&st->pacer_mtx);
    mtx_destroy(&st->mtx);
+}
+
+void
+tu_prism_trackb_tag(struct tu_cmd_buffer *cmd,
+                    struct tu_image *src_image,
+                    uint32_t tag)
+{
+   if (!cmd || !src_image)
+      return;
+   uint32_t slot = tag & 0x3u;
+   if (slot >= 3u)
+      return;
+   if (src_image->vk.extent.width < 128u || src_image->vk.extent.height < 64u)
+      return;
+
+   struct tu_prism_state *st = &cmd->device->prism;
+   mtx_lock(&st->mtx);
+   st->trackb_active = true;
+   st->trackb_img[slot] = src_image;
+   st->trackb_seq[slot]++;
+   st->trackb_last_frame = st->auto_frames;
+   if (slot == 0u) {
+      st->trackb_hl_w = src_image->vk.extent.width;
+      st->trackb_hl_h = src_image->vk.extent.height;
+   } else if (slot == 1u) {
+      st->trackb_mv_w = src_image->vk.extent.width;
+      st->trackb_mv_h = src_image->vk.extent.height;
+      if (tag & 0x04u)
+         st->trackb_reset_pending = true;
+      st->trackb_depth_inv = (tag & 0x08u) != 0u;
+      st->trackb_mv_in_px = (tag & 0x10u) != 0u;
+      st->trackb_mv_flip_y = (tag & 0x20u) != 0u;
+   } else if (slot == 2u) {
+      st->trackb_dep_w = src_image->vk.extent.width;
+      st->trackb_dep_h = src_image->vk.extent.height;
+   }
+   mtx_unlock(&st->mtx);
+}
+
+void
+tu_prism_on_destroy_image(struct tu_device *device,
+                          struct tu_image *image)
+{
+   struct tu_prism_state *st = &device->prism;
+   VkDevice dev = tu_device_to_handle(device);
+   mtx_lock(&st->mtx);
+   for (int i = 0; i < 3; i++) {
+      if (st->trackb_img[i] == image)
+         st->trackb_img[i] = NULL;
+      if (st->trackb_view_img[i] == image) {
+         if (st->trackb_stale_view[i])
+            device->vk.dispatch_table.DestroyImageView(dev, st->trackb_stale_view[i], NULL);
+         st->trackb_stale_view[i] = st->trackb_view[i];
+         st->trackb_view[i] = VK_NULL_HANDLE;
+         st->trackb_view_img[i] = NULL;
+      }
+   }
+   mtx_unlock(&st->mtx);
+}
+
+static VkImageView
+prism_trackb_ensure_view_locked(struct tu_device *device, int slot)
+{
+   struct tu_prism_state *st = &device->prism;
+   struct tu_image *img = st->trackb_img[slot];
+   if (!img)
+      return VK_NULL_HANDLE;
+   if (st->trackb_view_img[slot] == img && st->trackb_view[slot])
+      return st->trackb_view[slot];
+
+   VkDevice dev = tu_device_to_handle(device);
+   if (st->trackb_view[slot]) {
+      if (st->trackb_stale_view[slot])
+         device->vk.dispatch_table.DestroyImageView(dev, st->trackb_stale_view[slot], NULL);
+      st->trackb_stale_view[slot] = st->trackb_view[slot];
+      st->trackb_view[slot] = VK_NULL_HANDLE;
+      st->trackb_view_img[slot] = NULL;
+   }
+
+   VkImageAspectFlags aspect = vk_format_is_depth_or_stencil(img->vk.format)
+      ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+   VkImageViewCreateInfo ivci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = tu_image_to_handle(img),
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = img->vk.format,
+      .subresourceRange = { aspect, 0, 1, 0, 1 },
+   };
+   VkImageView view = VK_NULL_HANDLE;
+   if (device->vk.dispatch_table.CreateImageView(dev, &ivci, NULL, &view) == VK_SUCCESS) {
+      st->trackb_view[slot] = view;
+      st->trackb_view_img[slot] = img;
+   }
+   return view;
 }
 
 void
@@ -3368,14 +3476,79 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
                      0, VK_ACCESS_2_SHADER_WRITE_BIT,
                      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
+   /* Snapshot optional Track B direct engine MV / Depth / HUD-less views */
+   VkImageView tb_mv_view = VK_NULL_HANDLE;
+   VkImageView tb_dep_view = VK_NULL_HANDLE;
+   uint32_t tb_flags = 0u;
+   float tb_mv_sx = 1.0f, tb_mv_sy = 1.0f;
+   bool tb_active_now = false;
+   if (unlikely(st->trackb_active)) {
+      bool any_stale = st->trackb_stale_view[0] || st->trackb_stale_view[1] || st->trackb_stale_view[2];
+      if (any_stale)
+         prism_wait_all_slots_locked(device);
+      mtx_lock(&st->mtx);
+      for (int i = 0; i < 3; i++) {
+         if (st->trackb_stale_view[i]) {
+            device->vk.dispatch_table.DestroyImageView(dev, st->trackb_stale_view[i], NULL);
+            st->trackb_stale_view[i] = VK_NULL_HANDLE;
+         }
+      }
+      bool fresh = st->trackb_img[1] && (st->auto_frames - st->trackb_last_frame <= 4u);
+      if (fresh) {
+         tb_mv_view = prism_trackb_ensure_view_locked(device, 1);
+         tb_dep_view = prism_trackb_ensure_view_locked(device, 2);
+         if (tb_mv_view) {
+            tb_active_now = true;
+            tb_flags |= PRISM_FLAG_USE_MV;
+            if (tb_dep_view)
+               tb_flags |= PRISM_FLAG_USE_DEPTH;
+            if (st->trackb_depth_inv)
+               tb_flags |= PRISM_FLAG_DEPTH_INVERTED;
+            if (st->trackb_mv_in_px)
+               tb_flags |= PRISM_FLAG_MV_IN_PIXELS;
+            if (st->trackb_mv_flip_y)
+               tb_flags |= PRISM_FLAG_MV_FLIP_Y;
+            if (st->trackb_reset_pending) {
+               tb_flags |= PRISM_FLAG_RESET_HISTORY;
+               st->trackb_reset_pending = false;
+            }
+            static int tb_env_init = 0;
+            static bool tb_neg = false, tb_flipy = false;
+            if (!tb_env_init) {
+               const char *e1 = getenv("PRISM_TRACKB_NEG_MV");
+               const char *e2 = getenv("PRISM_TRACKB_FLIP_Y");
+               tb_neg = (e1 && e1[0] != '0');
+               tb_flipy = (e2 && e2[0] != '0');
+               tb_env_init = 1;
+            }
+            if (tb_neg) { tb_mv_sx = -1.0f; tb_mv_sy = -1.0f; }
+            if (tb_flipy) tb_flags ^= PRISM_FLAG_MV_FLIP_Y;
+            if (!st->trackb_logged_arm) {
+               st->trackb_logged_arm = true;
+               fprintf(stderr, "[ChromaVK PRISM] Track B armed! mv=%ux%u dep=%ux%u hl=%ux%u depth_inv=%d mv_px=%d flip_y=%d neg=%d\n",
+                       st->trackb_mv_w, st->trackb_mv_h,
+                       st->trackb_dep_w, st->trackb_dep_h,
+                       st->trackb_hl_w, st->trackb_hl_h,
+                       (int)st->trackb_depth_inv, (int)st->trackb_mv_in_px,
+                       (int)((tb_flags & PRISM_FLAG_MV_FLIP_Y) != 0u), (int)tb_neg);
+            }
+         }
+      }
+      mtx_unlock(&st->mtx);
+   }
+
    tu_prism_execute_info ei = {
       .sType = (VkStructureType)1000739001,
       .srcColorView = st->auto_src_view,
       .dstColorView = st->auto_dst_view,
+      .depthView = tb_dep_view,
+      .motionVectorView = tb_mv_view,
       .srcExtent = { sw, sh },
       .dstExtent = { dw, dh },
+      .mvScaleX = tb_mv_sx,
+      .mvScaleY = tb_mv_sy,
       .sharpness = st->auto_sharpness,
-      .flags = (st->auto_frames == 0) ? PRISM_FLAG_RESET_HISTORY : 0u,
+      .flags = tb_flags | ((st->auto_frames == 0) ? PRISM_FLAG_RESET_HISTORY : 0u),
    };
    tu_CmdPrismExecuteCHROMA(cb, st->auto_session, &ei);
 
@@ -3487,10 +3660,14 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
          .sType = (VkStructureType)1000739001,
          .srcColorView = st->auto_src_view,
          .dstColorView = st->auto_fg_view,
+         .depthView = tb_dep_view,
+         .motionVectorView = tb_mv_view,
          .srcExtent = { sw, sh },
          .dstExtent = { dw, dh },
+         .mvScaleX = tb_mv_sx,
+         .mvScaleY = tb_mv_sy,
          .interpAlpha = (float)(k + 1u) / (float)st->auto_fg,
-         .flags = PRISM_FLAG_GENERATE_FRAME,
+         .flags = (tb_flags & ~PRISM_FLAG_RESET_HISTORY) | PRISM_FLAG_GENERATE_FRAME,
       };
       tu_CmdPrismExecuteCHROMA(fcb, st->auto_session, &fei);
 
@@ -3587,7 +3764,7 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
    if (st->auto_frames == 1 || st->auto_frames == 10 || (st->auto_frames % 60) == 0) {
       tu_prism_status pst = { .sType = (VkStructureType)1000739002 };
       if (tu_GetPrismStatusCHROMA(dev, st->auto_session, &pst) == VK_SUCCESS) {
-         fprintf(stderr, "[ChromaVK PRISM] %s frame=%llu gen=%llu skip=%llu %ux%u->%ux%u fg=%ux pace=%.1fms dt=%.1fms backend=%s npuConn=%u flow=%uus\n",
+         fprintf(stderr, "[ChromaVK PRISM] %s frame=%llu gen=%llu skip=%llu %ux%u->%ux%u fg=%ux pace=%.1fms dt=%.1fms trackB=%d mv=%ux%u dep=%ux%u hl=%ux%u backend=%s npuConn=%u flow=%uus\n",
                  is_proxy ? "proxy" : "auto",
                  (unsigned long long)st->auto_frames,
                  (unsigned long long)st->auto_fg_gen,
@@ -3595,6 +3772,10 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
                  sw, sh, dw, dh, st->auto_fg,
                  (double)st->auto_last_pace_ns / 1e6,
                  (double)st->auto_ema_dt_ns / 1e6,
+                 tb_active_now ? 1 : 0,
+                 st->trackb_mv_w, st->trackb_mv_h,
+                 st->trackb_dep_w, st->trackb_dep_h,
+                 st->trackb_hl_w, st->trackb_hl_h,
                  pst.activeBackend == 1 ? "NPU-HVX" : "GPU",
                  pst.npuConnected, pst.lastFlowUs);
       }

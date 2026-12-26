@@ -1139,6 +1139,9 @@ tu_DestroyImage(VkDevice _device,
    if (!image)
       return;
 
+   if (unlikely(device->prism.trackb_active))
+      tu_prism_on_destroy_image(device, image);
+
    TU_RMV(image_destroy, device, image);
 
 #ifdef HAVE_PERFETTO

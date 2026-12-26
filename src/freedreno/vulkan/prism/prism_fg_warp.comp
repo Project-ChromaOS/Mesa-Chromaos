@@ -206,8 +206,13 @@ void main()
                             float relD = abs(dC - dP) / max(max(dC, dP), 1e-3);
                             depthOk = float16_t(clamp(1.0 - max(relD - 0.06, 0.0) * 5.0, 0.0, 1.0));
                             if (relD > 0.14) {
-                                prevCloser = (dP < dC);
-                                currCloser = (dC < dP);
+                                if ((pc.flags & PRISM_FLAG_DEPTH_INVERTED) != 0u) {
+                                    prevCloser = (dP > dC);
+                                    currCloser = (dC > dP);
+                                } else {
+                                    prevCloser = (dP < dC);
+                                    currCloser = (dC < dP);
+                                }
                             }
                         }
                     }

@@ -3741,6 +3741,22 @@ tu_CmdCopyImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_image, src_image, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(tu_image, dst_image, pCopyImageInfo->dstImage);
 
+   /* ChromaOS PRISM Track B zero-copy sentinel tag from FFX DX12 shim */
+   if (unlikely(dst_image->vk.extent.width == 2041u &&
+                dst_image->vk.extent.height == 1u &&
+                dst_image->vk.extent.depth == 1u &&
+                dst_image->vk.mip_levels == 1u &&
+                dst_image->vk.array_layers == 1u &&
+                pCopyImageInfo->regionCount == 1u &&
+                pCopyImageInfo->pRegions[0].extent.width == 1u &&
+                pCopyImageInfo->pRegions[0].extent.height == 1u &&
+                pCopyImageInfo->pRegions[0].dstOffset.x >= 0x500 &&
+                pCopyImageInfo->pRegions[0].dstOffset.x < 0x540)) {
+      tu_prism_trackb_tag(cmd, src_image,
+                          (uint32_t)pCopyImageInfo->pRegions[0].dstOffset.x);
+      return;
+   }
+
    trace_start_copy_image(&cmd->trace, &cmd->cs, cmd, src_image->vk.format,
                           dst_image->vk.format);
 
