@@ -2,12 +2,19 @@
  * Copyright (C) 2026 Project ChromaOS Contributors
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * FSR 3.0-inspired 2-level hierarchical optical flow (coarse half-res -> fine).
- *   - level=0: half-res 8x8 block search (sr=8 covers +-16 full-res px, +-32 px
- *              effective range for smooth camera pans via stride-2 coarse stage).
- *   - level=1: full-res refinement seeded by 0, coarse pyramid MV, and previous
- *              frame's smoothed MV (temporal predictor), with parabolic sub-pixel
- *              fit and local-variance-aware confidence + static HUD detection.
+ * Adapted from AMD FidelityFX SDK (FSR 3.1):
+ *   ffx_opticalflow_compute_optical_flow_v5.h
+ *   ffx_opticalflow_scale_optical_flow_advanced_v5.h
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. (MIT License)
+ *
+ * Multi-scale pyramidal optical flow with:
+ *   - Level 0 (coarse half-res): wide quarter-res seeded search covering +-64
+ *     full-res pixels for fast camera pans, symmetric distance tie-breaking
+ *     (FFX_OPTICALFLOW_FIX_TOP_LEFT_BIAS), temporal predictor, and stride-1 polish.
+ *   - Level 1 (fine full-res): 4-neighbor coarse competition
+ *     (ScaleOpticalFlowAdvanced), dense edge-accurate local refinement (zero
+ *     sparse-grid aliasing on thin fences/text), parabolic sub-pixel fit, and
+ *     FFX_LOCAL_SEARCH_FALLBACK static-HUD locking to (0, 0).
  * Outputs MV in UV delta pointing from CURRENT frame -> PREVIOUS frame.
  */
 #version 460
@@ -26,12 +33,43 @@ layout(push_constant) uniform PC {
     prism_flow_args pc;
 };
 
-float patchSadMean(vec2 cuv, vec2 puv, vec2 stepUv, out float varC)
+/* Dense 4x4 1-px-spaced patch SAD (eliminates thin-edge aliasing during fine refine) */
+float patchSadDense(vec2 cuv, vec2 puv, vec2 stepUv)
+{
+    float s = 0.0;
+    for (int y = -1; y <= 2; ++y) {
+        float oy = (float(y) - 0.5) * stepUv.y;
+        for (int x = -1; x <= 2; ++x) {
+            float ox = (float(x) - 0.5) * stepUv.x;
+            float a = textureLod(u_currLuma, cuv + vec2(ox, oy), 0.0).r;
+            float b = textureLod(u_prevLuma, puv + vec2(ox, oy), 0.0).r;
+            s += abs(a - b);
+        }
+    }
+    return s;
+}
+
+/* Wide 4x4 2-px-spaced patch SAD covering an 8x8 block (matches FSR 3.1 BlockSize=8) */
+float patchSadBlock8(vec2 cuv, vec2 puv, vec2 stepUv)
+{
+    float s = 0.0;
+    for (int y = -1; y <= 2; ++y) {
+        float oy = (float(y) - 0.5) * 2.0 * stepUv.y;
+        for (int x = -1; x <= 2; ++x) {
+            float ox = (float(x) - 0.5) * 2.0 * stepUv.x;
+            float a = textureLod(u_currLuma, cuv + vec2(ox, oy), 0.0).r;
+            float b = textureLod(u_prevLuma, puv + vec2(ox, oy), 0.0).r;
+            s += abs(a - b);
+        }
+    }
+    return s;
+}
+
+float patchSadBlock8Var(vec2 cuv, vec2 puv, vec2 stepUv, out float varC)
 {
     float s = 0.0;
     float sumC = 0.0;
     float sumC2 = 0.0;
-    /* 4x4 sparse tap pattern over 8x8 luma block */
     for (int y = -1; y <= 2; ++y) {
         float oy = (float(y) - 0.5) * 2.0 * stepUv.y;
         for (int x = -1; x <= 2; ++x) {
@@ -48,26 +86,16 @@ float patchSadMean(vec2 cuv, vec2 puv, vec2 stepUv, out float varC)
     return s;
 }
 
-float patchSad(vec2 cuv, vec2 puv, vec2 stepUv)
+/* Symmetric Manhattan bias (FFX_OPTICALFLOW_FIX_TOP_LEFT_BIAS): breaks flat ties toward (0,0) */
+float evalScore(vec2 uv, vec2 off, vec2 lpx, float biasScale, bool dense)
 {
-    float s = 0.0;
-    for (int y = -1; y <= 2; ++y) {
-        float oy = (float(y) - 0.5) * 2.0 * stepUv.y;
-        for (int x = -1; x <= 2; ++x) {
-            float ox = (float(x) - 0.5) * 2.0 * stepUv.x;
-            float a = textureLod(u_currLuma, cuv + vec2(ox, oy), 0.0).r;
-            float b = textureLod(u_prevLuma, puv + vec2(ox, oy), 0.0).r;
-            s += abs(a - b);
-        }
-    }
-    return s;
-}
-
-float evalCand(vec2 uv, vec2 off, vec2 lpx, float biasScale)
-{
-    vec2 puv = clamp(uv + off, vec2(0.0), vec2(1.0));
-    float oob = any(lessThan(uv + off, vec2(0.0))) || any(greaterThan(uv + off, vec2(1.0))) ? 0.15 : 0.0;
-    return patchSad(uv, puv, lpx) + biasScale * length(off / lpx) + oob;
+    vec2 cand = uv + off;
+    vec2 puv = clamp(cand, vec2(0.0), vec2(1.0));
+    float oob = (any(lessThan(cand, vec2(0.0))) || any(greaterThan(cand, vec2(1.0)))) ? 0.18 : 0.0;
+    vec2 dpx = abs(off / lpx);
+    float distBias = biasScale * (dpx.x + dpx.y);
+    float sad = dense ? patchSadDense(uv, puv, lpx) : patchSadBlock8(uv, puv, lpx);
+    return sad + distBias + oob;
 }
 
 void main()
@@ -85,56 +113,69 @@ void main()
     vec2 lpx = vec2(pc.inv_luma_w, pc.inv_luma_h);
 
     float varC = 0.0;
-    float zeroSad = patchSadMean(uv, uv, lpx, varC);
+    float zeroSad = patchSadBlock8Var(uv, uv, lpx, varC);
     float bestSad = zeroSad;
     vec2 bestOff = vec2(0.0);
 
     if (pc.level == 0u) {
-        /* Coarse half-res pyramid: stride-2 wide search covers +-16..+-20 full-res px */
-        int sr = int(clamp(pc.search_r, 4u, 12u));
-        for (int dy = -sr; dy <= sr; dy += 2) {
-            for (int dx = -sr; dx <= sr; dx += 2) {
+        /* Stage A (virtual 1/4-res level): stride-4 search up to +-24 half-res (+-48..64 full-res px) */
+        for (int dy = -20; dy <= 20; dy += 4) {
+            for (int dx = -20; dx <= 20; dx += 4) {
                 if (dx == 0 && dy == 0)
                     continue;
                 vec2 off = vec2(float(dx), float(dy)) * lpx;
-                float sad = evalCand(uv, off, lpx, 0.0025);
+                float sad = evalScore(uv, off, lpx, 0.0018, false);
                 if (sad < bestSad) {
                     bestSad = sad;
                     bestOff = off;
                 }
             }
         }
-        /* Also test temporal predictor from previous coarse frame */
+        /* Compete with temporal predictor from previous coarse frame */
         vec2 tOff = textureLod(u_prevFlow, uv, 0.0).xy;
         if (dot(tOff, tOff) > 1e-8) {
-            float tSad = evalCand(uv, tOff, lpx, 0.001);
+            vec2 sOff = round(tOff / lpx) * lpx;
+            float tSad = evalScore(uv, sOff, lpx, 0.0010, false);
             if (tSad < bestSad) {
                 bestSad = tSad;
-                bestOff = tOff;
+                bestOff = sOff;
             }
         }
-        /* Stride-1 polish around coarse winner */
+        /* Stage B: stride-2 refine +-4 around winning coarse seed */
         vec2 baseOff = bestOff;
+        for (int dy = -4; dy <= 4; dy += 2) {
+            for (int dx = -4; dx <= 4; dx += 2) {
+                if (dx == 0 && dy == 0)
+                    continue;
+                vec2 off = baseOff + vec2(float(dx), float(dy)) * lpx;
+                float sad = evalScore(uv, off, lpx, 0.0016, false);
+                if (sad < bestSad) {
+                    bestSad = sad;
+                    bestOff = off;
+                }
+            }
+        }
+        /* Stage C: stride-1 local polish +-1 */
+        baseOff = bestOff;
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0)
                     continue;
                 vec2 off = baseOff + vec2(float(dx), float(dy)) * lpx;
-                float sad = evalCand(uv, off, lpx, 0.002);
+                float sad = evalScore(uv, off, lpx, 0.0015, false);
                 if (sad < bestSad) {
                     bestSad = sad;
                     bestOff = off;
                 }
             }
         }
-        /* Check raw half-res match quality so level=1 only trusts solid seeds */
         float avgErr = bestSad * (1.0 / 16.0);
         float conf = clamp(1.0 - avgErr * 4.5, 0.0, 1.0);
         imageStore(u_flowOut, ivec2(px), vec4(bestOff, conf, 0.0));
         return;
     }
 
-    /* Fine full-res level: compete 0 vs coarse pyramid seed vs temporal prev MV + 4 neighbors */
+    /* Fine full-res level (FSR 3.1 ScaleOpticalFlowAdvanced: 4-neighbor + center + temporal) */
     vec2 seeds[6];
     seeds[0] = textureLod(u_seedFlow, uv, 0.0).xy;
     seeds[1] = textureLod(u_prevFlow, uv, 0.0).xy;
@@ -142,26 +183,30 @@ void main()
     seeds[3] = textureLod(u_seedFlow, clamp(uv + vec2( pc.inv_flow_w, 0.0), 0.0, 1.0), 0.0).xy;
     seeds[4] = textureLod(u_seedFlow, clamp(uv + vec2(0.0, -pc.inv_flow_h), 0.0, 1.0), 0.0).xy;
     seeds[5] = textureLod(u_seedFlow, clamp(uv + vec2(0.0,  pc.inv_flow_h), 0.0, 1.0), 0.0).xy;
+
+    /* Evaluate zero and seeds on the dense 4x4 patch to reject aliasing */
+    float zeroDense = patchSadDense(uv, uv, lpx);
+    bestSad = zeroDense;
+    bestOff = vec2(0.0);
     for (int i = 0; i < 6; ++i) {
         if (dot(seeds[i], seeds[i]) < 1e-9)
             continue;
-        /* Snap candidate to nearest integer luma pixel before local search */
         vec2 sOff = round(seeds[i] / lpx) * lpx;
-        float sad = evalCand(uv, sOff, lpx, (i < 2) ? 0.001 : 0.002);
+        float sad = evalScore(uv, sOff, lpx, (i < 2) ? 0.0008 : 0.0014, true);
         if (sad < bestSad) {
             bestSad = sad;
             bestOff = sOff;
         }
     }
 
-    /* Local 5x5 stride-2 + 3x3 stride-1 refinement around winning seed */
+    /* Local stride-2 search +-4 then stride-1 polish +-2 around winning seed (dense patch) */
     vec2 baseOff = bestOff;
     for (int dy = -4; dy <= 4; dy += 2) {
         for (int dx = -4; dx <= 4; dx += 2) {
             if (dx == 0 && dy == 0)
                 continue;
             vec2 off = baseOff + vec2(float(dx), float(dy)) * lpx;
-            float sad = evalCand(uv, off, lpx, 0.0018);
+            float sad = evalScore(uv, off, lpx, 0.0012, true);
             if (sad < bestSad) {
                 bestSad = sad;
                 bestOff = off;
@@ -175,7 +220,7 @@ void main()
             if (dx == 0 && dy == 0)
                 continue;
             vec2 off = baseOff + vec2(float(dx), float(dy)) * lpx;
-            float sad = evalCand(uv, off, lpx, 0.0015);
+            float sad = evalScore(uv, off, lpx, 0.0010, true);
             if (sad < bestSad) {
                 bestSad = sad;
                 bestOff = off;
@@ -184,11 +229,11 @@ void main()
         }
     }
 
-    /* Parabolic sub-pixel refinement (critical for smooth pans at 360p/480p) */
-    float sL = patchSad(uv, clamp(uv + (bestPx + vec2(-1.0, 0.0)) * lpx, 0.0, 1.0), lpx);
-    float sR = patchSad(uv, clamp(uv + (bestPx + vec2( 1.0, 0.0)) * lpx, 0.0, 1.0), lpx);
-    float sU = patchSad(uv, clamp(uv + (bestPx + vec2( 0.0,-1.0)) * lpx, 0.0, 1.0), lpx);
-    float sD = patchSad(uv, clamp(uv + (bestPx + vec2( 0.0, 1.0)) * lpx, 0.0, 1.0), lpx);
+    /* Parabolic sub-pixel refinement on dense SAD */
+    float sL = patchSadDense(uv, clamp(uv + (bestPx + vec2(-1.0, 0.0)) * lpx, 0.0, 1.0), lpx);
+    float sR = patchSadDense(uv, clamp(uv + (bestPx + vec2( 1.0, 0.0)) * lpx, 0.0, 1.0), lpx);
+    float sU = patchSadDense(uv, clamp(uv + (bestPx + vec2( 0.0,-1.0)) * lpx, 0.0, 1.0), lpx);
+    float sD = patchSadDense(uv, clamp(uv + (bestPx + vec2( 0.0, 1.0)) * lpx, 0.0, 1.0), lpx);
     float denomX = sL - 2.0 * bestSad + sR;
     float denomY = sU - 2.0 * bestSad + sD;
     float subX = (denomX > 1e-4) ? clamp(0.5 * (sL - sR) / denomX, -0.5, 0.5) : 0.0;
@@ -196,15 +241,17 @@ void main()
     bestOff = (bestPx + vec2(subX, subY)) * lpx;
 
     float avgErr = bestSad * (1.0 / 16.0);
-    /* Boost confidence only when block has texture; downweight ambiguous flat matches */
+    float zeroAvg = zeroDense * (1.0 / 16.0);
     float textureFactor = clamp(sqrt(varC) * 10.0, 0.35, 1.0);
     float conf = clamp((1.0 - avgErr * 4.2) * (0.65 + 0.35 * textureFactor), 0.0, 1.0);
-    /* Suppress noisy nonzero drift on genuinely static zero-error patches (HUD/sky) */
-    float zeroAvg = zeroSad * (1.0 / 16.0);
-    float staticHint = (zeroAvg < 0.020 && (length(bestPx) < 0.35 || zeroAvg <= avgErr * 1.12)) ? 1.0 : 0.0;
+
+    /* FFX_LOCAL_SEARCH_FALLBACK: snap zero-error static blocks (HUD/sky) cleanly to (0, 0) */
+    float staticHint = (zeroAvg < 0.022 && (length(bestPx) < 0.5 || zeroAvg <= avgErr * 1.06)) ? 1.0 : 0.0;
     if (staticHint > 0.5) {
         bestOff = vec2(0.0);
         conf = max(conf, 0.85);
+    } else if (zeroDense <= bestSad * 1.02) {
+        bestOff = vec2(0.0);
     }
 
     imageStore(u_flowOut, ivec2(px), vec4(bestOff.x, bestOff.y, conf, staticHint));

@@ -2,13 +2,19 @@
  * Copyright (C) 2026 Project ChromaOS Contributors
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * FSR 3.0-inspired Bidirectional Frame Interpolation — Wave64 Ballot + FP16 Fast Path.
- *   - Issues u_mvCenter and u_mvDilated fetches in parallel to hide DRAM latency.
- *   - Uses subgroupBallot + findLSB + direct single-lane imageStore (ZERO shared memory,
- *     ZERO barriers, ZERO subgroupAdd, ZERO subgroupShuffle loops!).
- *   - Tight register lifetime targeting 24+ max_waves on Adreno 830.
- *   - Reverse-MV consistency samples exact u_mvCenter on edge/mismatch pixels only.
- *   - Writes clean pixels straight to dstColorView (zero fg_work traffic on clean pixels).
+ * Adapted from AMD FidelityFX SDK (FSR 3.1):
+ *   ffx_frameinterpolation.h — computeInterpolatedColor()
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. (MIT License)
+ *
+ * Bidirectional Frame Interpolation — Wave64 Ballot + FP16 Fast Path:
+ *   - FSR 3.1 NormalizedDot3 color similarity + single-sided out-of-bounds
+ *     disocclusion fallback (uses valid prev or curr frame cleanly instead of
+ *     smearing clamped screen borders).
+ *   - Competes dilated foreground MV vs center MV using photometric similarity.
+ *   - Snaps disoccluded regions cleanly to the unoccluded neighbor frame rather
+ *     than blending a 50/50 ghost silhouette.
+ *   - Preserves static UI/HUD via confidence + staticHint gate.
+ *   - Zero shared memory, zero barriers on Adreno 830 Wave64.
  */
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -56,6 +62,16 @@ float16_t colorDist(f16vec3 a, f16vec3 b)
     return dot(abs(a - b), f16vec3(0.30, 0.59, 0.11));
 }
 
+/* FSR 3.1 NormalizedDot3 similarity in [0, 1] */
+float16_t normDot3(f16vec3 a, f16vec3 b)
+{
+    float la = dot(vec3(a), vec3(a));
+    float lb = dot(vec3(b), vec3(b));
+    if (la < 1e-6 || lb < 1e-6)
+        return float16_t(1.0);
+    return float16_t(clamp(dot(vec3(a), vec3(b)) * inversesqrt(la * lb), 0.0, 1.0));
+}
+
 void main()
 {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -77,27 +93,21 @@ void main()
 
     if (inImg) {
         vec2 uv = (vec2(px) + 0.5) * vec2(pc.inv_dst_w, pc.inv_dst_h);
-        vec4 dil;
+        vec4 dil = textureLod(u_mvDilated, uv, 0.0);
         vec4 rawC = vec4(0.0);
         bool fetchedC = false;
         if (!useMv) {
-            /* Track A: u_mvCenter is tiny L2-cached flow_smooth; overlap both fetches */
-            dil = textureLod(u_mvDilated, uv, 0.0);
             rawC = textureLod(u_mvCenter, uv, 0.0);
             fetchedC = true;
-        } else {
-            /* Track B: skip full-res u_mvCenter DRAM read in flat-MV interior (mvSpread == 0) */
-            dil = textureLod(u_mvDilated, uv, 0.0);
-            if (float16_t(dil.z) > float16_t(0.01)) {
-                rawC = textureLod(u_mvCenter, uv, 0.0);
-                fetchedC = true;
-            }
+        } else if (float16_t(dil.z) > float16_t(0.01)) {
+            rawC = textureLod(u_mvCenter, uv, 0.0);
+            fetchedC = true;
         }
         float16_t mvSpread = float16_t(dil.z);
         float16_t conf = float16_t(useMv ? 1.0 : rawC.z);
         float16_t staticHud = float16_t(useMv ? 0.0 : rawC.w);
 
-        if (conf < float16_t(0.15) || staticHud > float16_t(0.78)) {
+        if (conf < float16_t(0.15) || staticHud > float16_t(0.75)) {
             outCol = f16vec3(textureLod(u_currHi, uv, 0.0).rgb);
             validRep = true;
             imageStore(u_dstOut, px, vec4(vec3(outCol), 1.0));
@@ -116,30 +126,33 @@ void main()
 
             vec2 uvCurr = uv - mvD * float(oneMinusA);
             vec2 uvPrev = uv + mvD * float(a);
-            /* Undo FP16 rounding jitter when warped UV lies within 0.03px of a pixel center
-             * so hardware bilinear collapses from 4-tap tile-spanning fetches to 1-tap. */
+            bool inCurr = all(greaterThanEqual(uvCurr, vec2(0.0))) && all(lessThanEqual(uvCurr, vec2(1.0)));
+            bool inPrev = all(greaterThanEqual(uvPrev, vec2(0.0))) && all(lessThanEqual(uvPrev, vec2(1.0)));
+            bool inBounds = inCurr && inPrev;
+
             vec2 fC = fract(uvCurr * dstPxScale) - 0.5;
             vec2 fP = fract(uvPrev * dstPxScale) - 0.5;
             vec2 invDst = vec2(pc.inv_dst_w, pc.inv_dst_h);
             vec2 sCurr = (all(lessThan(abs(fC), vec2(0.03)))) ? (uvCurr - fC * invDst) : uvCurr;
             vec2 sPrev = (all(lessThan(abs(fP), vec2(0.03)))) ? (uvPrev - fP * invDst) : uvPrev;
-            bool inBounds = all(greaterThanEqual(min(uvCurr, uvPrev), vec2(0.0))) &&
-                            all(lessThanEqual(max(uvCurr, uvPrev), vec2(1.0)));
             f16vec3 cCurr = f16vec3(textureLod(u_currHi, clamp(sCurr, 0.0, 1.0), 0.0).rgb);
             f16vec3 cPrev = f16vec3(textureLod(u_prevHi, clamp(sPrev, 0.0, 1.0), 0.0).rgb);
-            float16_t err = colorDist(cCurr, cPrev) + (inBounds ? float16_t(0.0) : float16_t(0.45));
+            float16_t err = colorDist(cCurr, cPrev) + (inBounds ? float16_t(0.0) : float16_t(0.35));
             vec2 mv = mvD;
 
             if (!sameMv) {
                 vec2 uvCurrC = uv - mvC * float(oneMinusA);
                 vec2 uvPrevC = uv + mvC * float(a);
-                bool inC = all(greaterThanEqual(min(uvCurrC, uvPrevC), vec2(0.0))) &&
-                           all(lessThanEqual(max(uvCurrC, uvPrevC), vec2(1.0)));
+                bool inCC = all(greaterThanEqual(uvCurrC, vec2(0.0))) && all(lessThanEqual(uvCurrC, vec2(1.0)));
+                bool inPC = all(greaterThanEqual(uvPrevC, vec2(0.0))) && all(lessThanEqual(uvPrevC, vec2(1.0)));
+                bool inC = inCC && inPC;
                 f16vec3 cCurrC = f16vec3(textureLod(u_currHi, clamp(uvCurrC, 0.0, 1.0), 0.0).rgb);
                 f16vec3 cPrevC = f16vec3(textureLod(u_prevHi, clamp(uvPrevC, 0.0, 1.0), 0.0).rgb);
-                float16_t errC = colorDist(cCurrC, cPrevC) + (inC ? float16_t(0.0) : float16_t(0.45));
+                float16_t errC = colorDist(cCurrC, cPrevC) + (inC ? float16_t(0.0) : float16_t(0.35));
                 if (errC <= err + float16_t(0.008)) {
                     mv = mvC;
+                    inCurr = inCC;
+                    inPrev = inPC;
                     inBounds = inC;
                     cCurr = cCurrC;
                     cPrev = cPrevC;
@@ -147,8 +160,13 @@ void main()
                 }
             }
 
-            if (inBounds && err < float16_t(0.03) && mvSpread < float16_t(0.5)) {
+            if (inBounds && err < float16_t(0.035) && mvSpread < float16_t(0.6)) {
                 outCol = mix(cPrev, cCurr, a);
+                validRep = true;
+                imageStore(u_dstOut, px, vec4(vec3(outCol), 1.0));
+            } else if (!inBounds && (inCurr || inPrev)) {
+                /* FSR 3.1 single-sided disocclusion rule: use the valid frame instead of edge smear */
+                outCol = inCurr ? cCurr : cPrev;
                 validRep = true;
                 imageStore(u_dstOut, px, vec4(vec3(outCol), 1.0));
             } else {
@@ -170,13 +188,13 @@ void main()
                 }
 
                 if (!fastDone) {
-                    /* Recompute warped UVs from winning mv to free 4 full scalar regs on fast path */
                     uvCurr = clamp(uv - mv * float(oneMinusA), 0.0, 1.0);
                     uvPrev = clamp(uv + mv * float(a), 0.0, 1.0);
                     vec2 mvAtPrev = decodeMv(textureLod(u_mvCenter, uvPrev, 0.0).xy);
                     vec2 mvAtCurr = decodeMv(textureLod(u_mvCenter, uvCurr, 0.0).xy);
                     float maxDiffPx = max(length((mvAtPrev - mv) * dstPxScale), length((mvAtCurr - mv) * dstPxScale));
-                    float16_t mvCons = float16_t(exp(-maxDiffPx * 0.08));
+                    float16_t mvCons = float16_t(exp(-maxDiffPx * 0.09));
+                    float16_t sim = normDot3(cPrev, cCurr);
 
                     float16_t depthOk = float16_t(1.0);
                     bool prevCloser = false;
@@ -195,26 +213,27 @@ void main()
                     }
 
                     float16_t inpaintW = float16_t(0.0);
-                    float16_t agree = float16_t(exp(-float(err) * 7.5)) * mix(float16_t(0.45), float16_t(1.0), mvCons) * depthOk * conf;
+                    float16_t agree = float16_t(exp(-float(err) * 7.5)) * mix(float16_t(0.4), float16_t(1.0), mvCons) * sim * depthOk * conf;
                     if (prevCloser && !currCloser) {
                         outCol = cCurr;
-                        if (err > float16_t(0.30) && colorDist(cCurr, f16vec3(textureLod(u_currHi, uv, 0.0).rgb)) > float16_t(0.25))
+                        if (err > float16_t(0.28) && colorDist(cCurr, f16vec3(textureLod(u_currHi, uv, 0.0).rgb)) > float16_t(0.22))
                             inpaintW = float16_t(0.45);
                     } else if (currCloser && !prevCloser) {
                         outCol = cPrev;
-                        if (err > float16_t(0.30) && colorDist(cPrev, f16vec3(textureLod(u_currHi, uv, 0.0).rgb)) > float16_t(0.25))
+                        if (err > float16_t(0.28) && colorDist(cPrev, f16vec3(textureLod(u_currHi, uv, 0.0).rgb)) > float16_t(0.22))
                             inpaintW = float16_t(0.45);
                     } else {
                         outCol = mix(cPrev, cCurr, a);
                         if (!inBounds) {
                             outCol = f16vec3(textureLod(u_currHi, uv, 0.0).rgb);
-                            inpaintW = float16_t(0.85);
-                        } else if (agree < float16_t(0.28)) {
+                            inpaintW = float16_t(0.90);
+                        } else if (agree < float16_t(0.32)) {
+                            /* Disoccluded / mismatched MV: snap cleanly to whichever frame matches real pos */
                             f16vec3 cReal = f16vec3(textureLod(u_currHi, uv, 0.0).rgb);
                             f16vec3 cBest = (colorDist(cCurr, cReal) <= colorDist(cPrev, cReal)) ? cCurr : cPrev;
-                            float16_t tHole = clamp((float16_t(0.28) - agree) * float16_t(3.5714), float16_t(0.0), float16_t(1.0));
-                            outCol = mix(outCol, cBest, tHole * float16_t(0.90));
-                            inpaintW = tHole * float16_t(0.80);
+                            float16_t tHole = clamp((float16_t(0.32) - agree) * float16_t(3.125), float16_t(0.0), float16_t(1.0));
+                            outCol = mix(outCol, cBest, tHole);
+                            inpaintW = tHole * float16_t(0.75);
                         }
                     }
                     outCol = clamp(outCol, min(cPrev, cCurr) - f16vec3(0.02), max(cPrev, cCurr) + f16vec3(0.02));
@@ -230,7 +249,6 @@ void main()
         }
     }
 
-    /* Wave64 ballot-only tile summary: ZERO shared memory, ZERO barriers, ZERO shuffles! */
     uvec4 hMask = subgroupBallot(isHole);
     uvec4 vMask = subgroupBallot(validRep);
     bool hasValid = ((vMask.x | vMask.y) != 0u);

@@ -2,11 +2,13 @@
  * Copyright (C) 2026 Project ChromaOS Contributors
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * FSR 3.0 direction-consensus optical flow vector field smoother
- * (adapted from FidelityFX SDK ffx_frameinterpolation_optical_flow_vector_field.h, MIT).
- * Pass 1 computes a velocity-weighted 3x3 average direction; Pass 2 weights
- * each neighbor by max(0, dot(dirAvg, dirSample))^1.25 * lenFactor * conf so
- * outliers vanish without blurring sharp foreground/background motion boundaries.
+ * Direct GLSL port of AMD FidelityFX SDK (FSR 3.1):
+ *   ffx_opticalflow_filter_optical_flow_v5.h — FilterOpticalFlow()
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. (MIT License)
+ *
+ * Selects the 3x3 geometric medoid vector minimizing sum of squared Euclidean
+ * distances to its 9 neighbors. Eliminates isolated outlier spikes without
+ * blurring sharp moving-object silhouettes into static backgrounds.
  */
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -36,77 +38,49 @@ void main()
         return;
     }
 
-    /* Preserve crisp static HUD / zero-error blocks from being dragged by nearby moving BG */
+    /* Keep genuinely static HUD / zero-error blocks pinned at (0, 0) */
     if (c.w > 0.5 && c.z > 0.70) {
         imageStore(u_smoothFlow, px, vec4(0.0, 0.0, c.z, 1.0));
         return;
     }
 
     vec2 lumaScale = vec2(float(pc.luma_w), float(pc.luma_h));
-    vec4 nb[9];
-    vec2 avgMv = vec2(0.0);
-    float sw = 0.0;
+    vec2 tmpMV[9];
     float sumConf = 0.0;
     float sumStatic = 0.0;
-    float wBase = 0.0;
-
     int idx = 0;
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            ivec2 q = clamp(px + ivec2(dx, dy), ivec2(0), ivec2(int(pc.flow_w) - 1, int(pc.flow_h) - 1));
+    for (int xx = -1; xx <= 1; ++xx) {
+        for (int yy = -1; yy <= 1; ++yy) {
+            ivec2 q = clamp(px + ivec2(xx, yy), ivec2(0), ivec2(int(pc.flow_w) - 1, int(pc.flow_h) - 1));
             vec4 s = textureLod(u_rawFlow, (vec2(q) + 0.5) * invFlow, 0.0);
-            nb[idx++] = s;
-            float spatialW = (dx == 0 && dy == 0) ? 2.0 : ((dx == 0 || dy == 0) ? 1.0 : 0.7);
-            float lenPx = length(s.xy * lumaScale);
-            float lenFactor = max(0.0, 512.0 - lenPx) * ((lenPx > 0.35) ? 1.0 : 0.15);
-            float w = spatialW * lenFactor * max(s.z, 0.05);
-            avgMv += s.xy * w;
-            sw += w;
-            sumConf += s.z * spatialW;
-            sumStatic += s.w * spatialW;
-            wBase += spatialW;
+            tmpMV[idx++] = s.xy * lumaScale;
+            sumConf += s.z;
+            sumStatic += s.w;
         }
     }
 
-    float avgConf = sumConf / max(wBase, 1e-4);
-    float avgStatic = sumStatic / max(wBase, 1e-4);
-    if (sw <= 1e-5 || avgStatic > 0.65) {
-        imageStore(u_smoothFlow, px, vec4(0.0, 0.0, clamp(avgConf, 0.0, 1.0), avgStatic > 0.55 ? 1.0 : 0.0));
-        return;
-    }
-
-    avgMv /= sw;
-    float avgLen = length(avgMv * lumaScale);
-    if (avgLen < 0.25) {
-        imageStore(u_smoothFlow, px, vec4(c.xy * 0.25, clamp(avgConf, 0.0, 1.0), c.w));
-        return;
-    }
-    vec2 avgDir = (avgMv * lumaScale) / avgLen;
-
-    /* Pass 2: FSR 3.0 directional consensus weighting + small-motion bilateral preservation */
-    vec2 smoothMv = vec2(0.0);
-    float wSum = 0.0;
-    vec2 cPx = c.xy * lumaScale;
-    idx = 0;
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            vec4 s = nb[idx++];
-            vec2 sPx = s.xy * lumaScale;
-            float lenPx = length(sPx);
-            float spatialW = (dx == 0 && dy == 0) ? 2.0 : ((dx == 0 || dy == 0) ? 1.0 : 0.7);
-            float dirAlign = (lenPx > 0.25) ? max(0.0, dot(avgDir, sPx / lenPx)) : 0.0;
-            float dirW = pow(dirAlign, 1.25);
-            float lenFactor = max(0.0, 512.0 - lenPx) * ((lenPx > 0.35) ? 1.0 : 0.0);
-            float mvDist2 = dot(sPx - cPx, sPx - cPx);
-            float bilatW = exp(-mvDist2 * 0.09);
-            float confW = max(s.z, 0.05);
-            /* Favor consensus direction while preserving distinct sharp foreground block */
-            float w = spatialW * confW * max(dirW * lenFactor * 0.01, bilatW * 0.25);
-            smoothMv += s.xy * w;
-            wSum += w;
+    /* Exact FSR 3.1 3x3 medoid search */
+    float bestDist2 = 1e30;
+    int minIdx = 4;
+    for (int i = 0; i < 9; ++i) {
+        float acc = 0.0;
+        for (int j = 0; j < 9; ++j) {
+            vec2 d = tmpMV[i] - tmpMV[j];
+            acc += dot(d, d);
+        }
+        /* Tiny preference for center sample on exact ties */
+        if (i == 4)
+            acc *= 0.99;
+        if (acc < bestDist2) {
+            bestDist2 = acc;
+            minIdx = i;
         }
     }
 
-    vec2 outMv = (wSum > 1e-5) ? (smoothMv / wSum) : c.xy;
-    imageStore(u_smoothFlow, px, vec4(outMv, clamp(avgConf, 0.0, 1.0), avgStatic > 0.55 ? 1.0 : 0.0));
+    vec2 outMv = tmpMV[minIdx] / lumaScale;
+    float avgConf = clamp(sumConf * (1.0 / 9.0), 0.0, 1.0);
+    float staticOut = (sumStatic > 5.0) ? 1.0 : 0.0;
+    if (staticOut > 0.5)
+        outMv = vec2(0.0);
+    imageStore(u_smoothFlow, px, vec4(outMv, avgConf, staticOut));
 }

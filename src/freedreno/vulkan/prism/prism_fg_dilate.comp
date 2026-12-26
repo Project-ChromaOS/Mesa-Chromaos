@@ -2,14 +2,18 @@
  * Copyright (C) 2026 Project ChromaOS Contributors
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * FSR 3.0-inspired velocity-priority & nearest-depth motion vector dilation
- * (Wave64 texelFetch + subgroupShuffle cross — 3.3x fewer DRAM fetches and
- * ZERO bilinear 2x2 cacheline/UBWC spanning vs 5-tap linear textureLod!).
+ * Adapted from AMD FidelityFX SDK (FSR 3.1):
+ *   ffx_frameinterpolation_optical_flow_vector_field.h
+ * Copyright (C) 2026 Advanced Micro Devices, Inc. (MIT License)
+ *
+ * Velocity-priority & nearest-depth motion vector dilation (Wave64 subgroupShuffle
+ * cross). Adds FSR 3.1 sub-pixel noise floor (ignore <= 0.75px chatter) and
+ * protects static HUD blocks from neighbor drag.
  *
  * Writes flow_dilated (flow_w x flow_h, RGBA16F):
- *   xy = dilated UV motion vector (curr -> prev), flips Y / scales pixels properly
- *   z  = MV spread (divergence in pixels across cross; signals object edge / disocclusion)
- *   w  = confidence (Track A: flow conf; Track B: 1.0)
+ *   xy = dilated UV motion vector (curr -> prev)
+ *   z  = MV spread (divergence in pixels across cross; flags edges / disocclusion)
+ *   w  = confidence
  */
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -43,6 +47,17 @@ ivec2 flowToCoord(ivec2 fpx, vec2 invF, ivec2 sz)
     return clamp(ivec2((vec2(cf) + 0.5) * invF * vec2(sz)), ivec2(0), sz - 1);
 }
 
+/* FSR 3.1 priority factor: suppress tiny <0.75px flow chatter so edges & HUD stay stable */
+float flowPriority(vec2 mv, vec2 srcPxScale, float conf, float isStatic)
+{
+    if (isStatic > 0.65)
+        return 0.0;
+    float vel = length(mv * srcPxScale);
+    if (vel <= 0.75)
+        return 0.0;
+    return vel * clamp(conf, 0.15, 1.0);
+}
+
 void main()
 {
     uint lx = gl_LocalInvocationID.x;
@@ -57,14 +72,12 @@ void main()
     ivec2 mSz = textureSize(u_mvOrFlow, 0);
     ivec2 dSz = hasDep ? textureSize(u_depth, 0) : ivec2(1);
 
-    /* 1 exact texelFetch per lane (no 2x2 bilinear spanning!) */
     vec4 cRaw = texelFetch(u_mvOrFlow, flowToCoord(px, invF, mSz), 0);
     vec2 cMv = decodeMv(cRaw.xy);
     float cConf = useMv ? 1.0 : cRaw.z;
     float cStatic = useMv ? 0.0 : cRaw.w;
     float cDep = hasDep ? texelFetch(u_depth, flowToCoord(px, invF, dSz), 0).r : 0.0;
 
-    /* Share 4 cross neighbors inside the 8x8 Wave64 workgroup (compile-time shfl offsets!) */
     vec2 mvL = subgroupShuffleUp(cMv, 1u);
     vec2 mvR = subgroupShuffleDown(cMv, 1u);
     vec2 mvU = subgroupShuffleUp(cMv, 8u);
@@ -78,7 +91,7 @@ void main()
     float cScore = 0.0;
     float scL = 0.0, scR = 0.0, scU = 0.0, scD = 0.0;
     if (!hasDep) {
-        cScore = (cStatic > 0.65) ? 0.0 : (length(cMv * srcPxScale) * clamp(cConf, 0.1, 1.0));
+        cScore = flowPriority(cMv, srcPxScale, cConf, cStatic);
         scL = subgroupShuffleUp(cScore, 1u);
         scR = subgroupShuffleDown(cScore, 1u);
         scU = subgroupShuffleUp(cScore, 8u);
@@ -88,34 +101,33 @@ void main()
     if (!inImg)
         return;
 
-    /* Only 1-px workgroup halo fetches from DRAM (avg 0.5 extra taps/lane!) */
     if (lx == 0u) {
         ivec2 q = px + ivec2(-1, 0);
         vec4 r = texelFetch(u_mvOrFlow, flowToCoord(q, invF, mSz), 0);
         mvL = decodeMv(r.xy);
         if (hasDep) depL = texelFetch(u_depth, flowToCoord(q, invF, dSz), 0).r;
-        else { float qS = useMv ? 0.0 : r.w; float qC = useMv ? 1.0 : r.z; scL = (qS > 0.65) ? 0.0 : (length(mvL * srcPxScale) * clamp(qC, 0.1, 1.0)); }
+        else scL = flowPriority(mvL, srcPxScale, useMv ? 1.0 : r.z, useMv ? 0.0 : r.w);
     }
     if (lx == 7u || px.x + 1 >= int(pc.flow_w)) {
         ivec2 q = px + ivec2(1, 0);
         vec4 r = texelFetch(u_mvOrFlow, flowToCoord(q, invF, mSz), 0);
         mvR = decodeMv(r.xy);
         if (hasDep) depR = texelFetch(u_depth, flowToCoord(q, invF, dSz), 0).r;
-        else { float qS = useMv ? 0.0 : r.w; float qC = useMv ? 1.0 : r.z; scR = (qS > 0.65) ? 0.0 : (length(mvR * srcPxScale) * clamp(qC, 0.1, 1.0)); }
+        else scR = flowPriority(mvR, srcPxScale, useMv ? 1.0 : r.z, useMv ? 0.0 : r.w);
     }
     if (ly == 0u) {
         ivec2 q = px + ivec2(0, -1);
         vec4 r = texelFetch(u_mvOrFlow, flowToCoord(q, invF, mSz), 0);
         mvU = decodeMv(r.xy);
         if (hasDep) depU = texelFetch(u_depth, flowToCoord(q, invF, dSz), 0).r;
-        else { float qS = useMv ? 0.0 : r.w; float qC = useMv ? 1.0 : r.z; scU = (qS > 0.65) ? 0.0 : (length(mvU * srcPxScale) * clamp(qC, 0.1, 1.0)); }
+        else scU = flowPriority(mvU, srcPxScale, useMv ? 1.0 : r.z, useMv ? 0.0 : r.w);
     }
     if (ly == 7u || px.y + 1 >= int(pc.flow_h)) {
         ivec2 q = px + ivec2(0, 1);
         vec4 r = texelFetch(u_mvOrFlow, flowToCoord(q, invF, mSz), 0);
         mvD = decodeMv(r.xy);
         if (hasDep) depD = texelFetch(u_depth, flowToCoord(q, invF, dSz), 0).r;
-        else { float qS = useMv ? 0.0 : r.w; float qC = useMv ? 1.0 : r.z; scD = (qS > 0.65) ? 0.0 : (length(mvD * srcPxScale) * clamp(qC, 0.1, 1.0)); }
+        else scD = flowPriority(mvD, srcPxScale, useMv ? 1.0 : r.z, useMv ? 0.0 : r.w);
     }
 
     float maxSpread = max(
@@ -130,8 +142,11 @@ void main()
         if (depR > 0.0 && depR < minD) { minD = depR; bestMv = mvR; }
         if (depU > 0.0 && depU < minD) { minD = depU; bestMv = mvU; }
         if (depD > 0.0 && depD < minD) { minD = depD; bestMv = mvD; }
+    } else if (cStatic > 0.65 && cConf > 0.75) {
+        /* FSR 3.1 UI preservation: keep confident static center pinned at 0 */
+        bestMv = vec2(0.0);
     } else {
-        float bestS = cScore * 1.08;
+        float bestS = cScore * 1.06;
         if (scL > bestS) { bestS = scL; bestMv = mvL; }
         if (scR > bestS) { bestS = scR; bestMv = mvR; }
         if (scU > bestS) { bestS = scU; bestMv = mvU; }
