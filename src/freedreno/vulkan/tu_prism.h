@@ -6,6 +6,7 @@
 #define TU_PRISM_H
 
 #include "tu_common.h"
+#include <pthread.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -58,6 +59,16 @@ typedef struct tu_prism_status {
    uint32_t        lastFlowUs;
 } tu_prism_status;
 
+struct tu_prism_pacer_item {
+   struct tu_queue *queue;
+   VkSwapchainKHR swapchain;
+   uint32_t img_idx;
+   VkSemaphore pres_sem;
+   bool is_proxy;
+   uint64_t target_ns;
+   uint64_t seq;
+};
+
 struct tu_prism_state {
    mtx_t mtx;
    void *sessions[TU_PRISM_MAX_SESSIONS];
@@ -65,6 +76,7 @@ struct tu_prism_state {
    bool auto_enabled;
    uint32_t auto_mode;
    uint32_t auto_fg;
+   uint32_t auto_pace_mode; /* 0=off, 1=async thread (Wayland), 2=inline (default, X11/gamescope-safe) */
    bool use_npu;
    /* Track A+ depth sniffer: last depth attachment observed in CmdBeginRendering */
    VkImageView last_depth_view;
@@ -82,19 +94,38 @@ struct tu_prism_state {
    VkImageView auto_src_view, auto_dst_view, auto_fg_view;
    VkFormat auto_sc_format;
    VkCommandPool auto_pool;
-   VkCommandBuffer auto_cmd;
-   VkFence auto_fence;
    VkSemaphore auto_pres_sem[8];
-   bool auto_fence_used;
+   /* Double-buffered submit slots to eliminate per-frame synchronous CPU fence stalls */
+   VkCommandBuffer auto_cmd[2];
+   VkFence auto_fence[2];
+   bool auto_fence_used[2];
    /* Up to 3 generated intermediate frames per real frame (FG 2x/3x/4x) */
-   VkCommandBuffer auto_fg_cmd[3];
-   VkFence auto_fg_fence[3];
-   VkSemaphore auto_fg_sem_acq[3];
-   VkSemaphore auto_fg_chain_sem[2];
-   VkSemaphore auto_fg_dep_sem;
-   bool auto_fg_fence_used[3];
+   VkCommandBuffer auto_fg_cmd[2][3];
+   VkFence auto_fg_fence[2][3];
+   VkSemaphore auto_fg_sem_acq[2][3];
+   VkSemaphore auto_fg_chain_sem[2][2];
+   VkSemaphore auto_fg_dep_sem[2];
+   bool auto_fg_fence_used[2][3];
    uint64_t auto_frames;
    uint64_t auto_fg_gen;
+   uint64_t auto_fg_skip;
+   uint64_t auto_last_real_ns;
+   uint64_t auto_ema_dt_ns;
+   uint64_t auto_last_pace_ns;
+
+   /* Async frame-pacing presenter thread (strict lock order: st->mtx -> pacer_mtx;
+    * pacer thread never takes st->mtx). */
+   pthread_t pacer_thread;
+   bool pacer_started;
+   bool pacer_stop;
+   pthread_mutex_t pacer_mtx;
+   pthread_cond_t pacer_cv;
+   pthread_cond_t pacer_idle_cv;
+   uint32_t pacer_head, pacer_tail, pacer_count;
+   bool pacer_busy;
+   uint64_t pacer_next_seq, pacer_flush_seq;
+   VkResult pacer_last_res;
+   struct tu_prism_pacer_item pacer_ring[16];
 
    /* Cross-resolution swapchain proxy (unmodified app src WxH -> real dst WxH) */
    VkSwapchainKHR proxy_sc;
