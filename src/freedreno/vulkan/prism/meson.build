@@ -14,6 +14,7 @@ prism_shaders = [
   ['prism_fg_warp.comp',        'prism_fg_warp'],
   ['prism_fg_inpaint_pyr.comp', 'prism_fg_inpaint_pyr'],
   ['prism_fg_inpaint.comp',     'prism_fg_inpaint'],
+  ['prism_fg_ui.comp',          'prism_fg_ui'],
 ]
 
 tu_prism_include_dir = dir_source_root + '/src/freedreno/vulkan/prism'

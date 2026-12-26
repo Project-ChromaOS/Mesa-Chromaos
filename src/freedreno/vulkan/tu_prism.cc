@@ -91,6 +91,9 @@ static const uint32_t prism_fg_inpaint_pyr_spv[] = {
 static const uint32_t prism_fg_inpaint_spv[] = {
 #include "prism/prism_fg_inpaint.spv.h"
 };
+static const uint32_t prism_fg_ui_spv[] = {
+#include "prism/prism_fg_ui.spv.h"
+};
 
 #define PRISM_IPC_MAGIC 0x5052534Du /* "PRSM" */
 
@@ -199,6 +202,10 @@ struct tu_prism_session {
    VkDescriptorSetLayout dsl_fg_inpaint;
    VkPipelineLayout pl_fg_inpaint;
    VkPipeline pipe_fg_inpaint;
+
+   VkDescriptorSetLayout dsl_fg_ui;
+   VkPipelineLayout pl_fg_ui;
+   VkPipeline pipe_fg_ui;
 
    bool fg_depth_valid[2];
    bool luma_half_valid[2];
@@ -1881,6 +1888,17 @@ tu_CreatePrismSessionCHROMA(VkDevice _device,
                                      prism_fg_inpaint_spv, sizeof(prism_fg_inpaint_spv),
                                      sizeof(struct prism_fg_args),
                                      &s->dsl_fg_inpaint, &s->pl_fg_inpaint, &s->pipe_fg_inpaint);
+   if (res == VK_SUCCESS) {
+      const VkDescriptorSetLayoutBinding b_fg_ui[] = {
+         ds_bind(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+      };
+      res = prism_build_compute_pipe(device, "prism_fg_ui_v1", b_fg_ui, 3,
+                                     prism_fg_ui_spv, sizeof(prism_fg_ui_spv),
+                                     sizeof(struct prism_fg_args),
+                                     &s->dsl_fg_ui, &s->pl_fg_ui, &s->pipe_fg_ui);
+   }
    if (res != VK_SUCCESS) {
       prism_session_destroy_locked(device, s);
       return res;
@@ -2432,6 +2450,30 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
       device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_fg_inpaint, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
       device->vk.dispatch_table.CmdDispatchIndirect(commandBuffer, s->fg_ind_buf.buffer, 0);
 
+      /* Track B HUD-less UI diff composite: stamp crisp HUD pixels where |withHud - hudless| > threshold */
+      if ((pInfo->flags & PRISM_FLAG_HUDLESS) && pInfo->hudlessView != VK_NULL_HANDLE &&
+          pInfo->srcColorView != VK_NULL_HANDLE) {
+         VK_FROM_HANDLE(tu_image_view, dst_iv, pInfo->dstColorView);
+         prism_img_barrier(device, commandBuffer, tu_image_to_handle(dst_iv->image),
+                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+         VkDescriptorImageInfo du_hud = { s->linear_sampler, pInfo->srcColorView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo du_hl  = { s->linear_sampler, pInfo->hudlessView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo du_dst = { VK_NULL_HANDLE, pInfo->dstColorView, VK_IMAGE_LAYOUT_GENERAL };
+         VkWriteDescriptorSet w_ui[3] = {
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &du_hud },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &du_hl },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &du_dst },
+         };
+         struct prism_fg_args upc = pc;
+         upc.pad0 = 0u;
+         device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_fg_ui);
+         device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_fg_ui, 0, 3, w_ui);
+         device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_fg_ui, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(upc), &upc);
+         device->vk.dispatch_table.CmdDispatch(commandBuffer, (dw + 7u) / 8u, (dh + 7u) / 8u, 1);
+      }
+
       s->frames_gen++;
       tu_restore_compute_state(cmd, &saved);
       return;
@@ -2902,6 +2944,32 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
    device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_tsr, 0, 8, w_tsr);
    device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_tsr, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(tpc), &tpc);
    device->vk.dispatch_table.CmdDispatch(commandBuffer, (dw + 7u) / 8u, (dh + 7u) / 8u, 1);
+
+   /* Track B HUD-less history copy: store pure HUD-less scene in hi_hist[cur] so FG never warps UI */
+   if ((pInfo->flags & PRISM_FLAG_HUDLESS) && pInfo->hudlessView != VK_NULL_HANDLE) {
+      prism_img_barrier(device, commandBuffer, s->hi_hist[cur].image,
+                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      VkDescriptorImageInfo dh_hud = { s->linear_sampler, pInfo->srcColorView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo dh_hl  = { s->linear_sampler, pInfo->hudlessView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo dh_out = { VK_NULL_HANDLE, s->hi_hist[cur].view, VK_IMAGE_LAYOUT_GENERAL };
+      VkWriteDescriptorSet w_hl[3] = {
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dh_hud },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dh_hl },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &dh_out },
+      };
+      struct prism_fg_args hpc = {
+         .dst_w = dw, .dst_h = dh,
+         .inv_dst_w = 1.0f / (float)dw,
+         .inv_dst_h = 1.0f / (float)dh,
+         .pad0 = 1u,
+      };
+      device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_fg_ui);
+      device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_fg_ui, 0, 3, w_hl);
+      device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_fg_ui, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(hpc), &hpc);
+      device->vk.dispatch_table.CmdDispatch(commandBuffer, (dw + 7u) / 8u, (dh + 7u) / 8u, 1);
+   }
 
    /* Transition current history to SHADER_READ_ONLY for next frame / FG */
    prism_img_barrier(device, commandBuffer, s->hi_hist[cur].image,
@@ -3479,6 +3547,7 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
    /* Snapshot optional Track B direct engine MV / Depth / HUD-less views */
    VkImageView tb_mv_view = VK_NULL_HANDLE;
    VkImageView tb_dep_view = VK_NULL_HANDLE;
+   VkImageView tb_hl_view = VK_NULL_HANDLE;
    uint32_t tb_flags = 0u;
    float tb_mv_sx = 1.0f, tb_mv_sy = 1.0f;
    bool tb_active_now = false;
@@ -3495,13 +3564,28 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       }
       bool fresh = st->trackb_img[1] && (st->auto_frames - st->trackb_last_frame <= 4u);
       if (fresh) {
+         static int tb_env_init = 0;
+         static bool tb_neg = false, tb_flipy = false, tb_use_hl = true;
+         if (!tb_env_init) {
+            const char *e1 = getenv("PRISM_TRACKB_NEG_MV");
+            const char *e2 = getenv("PRISM_TRACKB_FLIP_Y");
+            const char *e3 = getenv("PRISM_TRACKB_HUDLESS");
+            tb_neg = (e1 && e1[0] != '0');
+            tb_flipy = (e2 && e2[0] != '0');
+            tb_use_hl = !(e3 && e3[0] == '0');
+            tb_env_init = 1;
+         }
          tb_mv_view = prism_trackb_ensure_view_locked(device, 1);
          tb_dep_view = prism_trackb_ensure_view_locked(device, 2);
+         if (tb_use_hl)
+            tb_hl_view = prism_trackb_ensure_view_locked(device, 0);
          if (tb_mv_view) {
             tb_active_now = true;
             tb_flags |= PRISM_FLAG_USE_MV;
             if (tb_dep_view)
                tb_flags |= PRISM_FLAG_USE_DEPTH;
+            if (tb_hl_view)
+               tb_flags |= PRISM_FLAG_HUDLESS;
             if (st->trackb_depth_inv)
                tb_flags |= PRISM_FLAG_DEPTH_INVERTED;
             if (st->trackb_mv_in_px)
@@ -3512,25 +3596,17 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
                tb_flags |= PRISM_FLAG_RESET_HISTORY;
                st->trackb_reset_pending = false;
             }
-            static int tb_env_init = 0;
-            static bool tb_neg = false, tb_flipy = false;
-            if (!tb_env_init) {
-               const char *e1 = getenv("PRISM_TRACKB_NEG_MV");
-               const char *e2 = getenv("PRISM_TRACKB_FLIP_Y");
-               tb_neg = (e1 && e1[0] != '0');
-               tb_flipy = (e2 && e2[0] != '0');
-               tb_env_init = 1;
-            }
             if (tb_neg) { tb_mv_sx = -1.0f; tb_mv_sy = -1.0f; }
             if (tb_flipy) tb_flags ^= PRISM_FLAG_MV_FLIP_Y;
             if (!st->trackb_logged_arm) {
                st->trackb_logged_arm = true;
-               fprintf(stderr, "[ChromaVK PRISM] Track B armed! mv=%ux%u dep=%ux%u hl=%ux%u depth_inv=%d mv_px=%d flip_y=%d neg=%d\n",
+               fprintf(stderr, "[ChromaVK PRISM] Track B armed! mv=%ux%u dep=%ux%u hl=%ux%u depth_inv=%d mv_px=%d flip_y=%d neg=%d hudless=%d\n",
                        st->trackb_mv_w, st->trackb_mv_h,
                        st->trackb_dep_w, st->trackb_dep_h,
                        st->trackb_hl_w, st->trackb_hl_h,
                        (int)st->trackb_depth_inv, (int)st->trackb_mv_in_px,
-                       (int)((tb_flags & PRISM_FLAG_MV_FLIP_Y) != 0u), (int)tb_neg);
+                       (int)((tb_flags & PRISM_FLAG_MV_FLIP_Y) != 0u), (int)tb_neg,
+                       tb_hl_view ? 1 : 0);
             }
          }
       }
@@ -3543,6 +3619,7 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       .dstColorView = st->auto_dst_view,
       .depthView = tb_dep_view,
       .motionVectorView = tb_mv_view,
+      .hudlessView = tb_hl_view,
       .srcExtent = { sw, sh },
       .dstExtent = { dw, dh },
       .mvScaleX = tb_mv_sx,
@@ -3662,6 +3739,7 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
          .dstColorView = st->auto_fg_view,
          .depthView = tb_dep_view,
          .motionVectorView = tb_mv_view,
+         .hudlessView = tb_hl_view,
          .srcExtent = { sw, sh },
          .dstExtent = { dw, dh },
          .mvScaleX = tb_mv_sx,

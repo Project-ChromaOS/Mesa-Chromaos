@@ -1,0 +1,43 @@
+/*
+ * Copyright (C) 2026 Project ChromaOS Contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * Track B HUD-less helper pass (zero imageLoad, zero extra VRAM):
+ *   - pc.pad0 == 1: copy pure HUD-less scene into hi_hist[cur] (never alters game image layout)
+ *   - pc.pad0 == 0: stamp crisp UI pixels where |currWithHud - currHudless| > threshold
+ *                   straight onto the interpolated HUD-less output image
+ */
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "prism_defines.h"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_currHud;
+layout(set = 0, binding = 1) uniform sampler2D u_currHudless;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D u_dstOut;
+
+layout(push_constant) uniform PC {
+    prism_fg_args pc;
+};
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.dst_w) || px.y >= int(pc.dst_h))
+        return;
+
+    vec2 uv = (vec2(px) + 0.5) * vec2(pc.inv_dst_w, pc.inv_dst_h);
+    vec3 cHl = textureLod(u_currHudless, uv, 0.0).rgb;
+
+    if (pc.pad0 != 0u) {
+        imageStore(u_dstOut, px, vec4(cHl, 1.0));
+        return;
+    }
+
+    vec3 cHud = textureLod(u_currHud, uv, 0.0).rgb;
+    vec3 diff = abs(cHud - cHl);
+    float d = max(diff.r, max(diff.g, diff.b));
+    if (d > 0.025)
+        imageStore(u_dstOut, px, vec4(cHud, 1.0));
+}
