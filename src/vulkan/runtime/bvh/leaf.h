@@ -257,15 +257,22 @@ main(void)
    DEREF(INDEX(uint32_t, args.ids, primitive_id)) = id;
 
    uvec4 ballot = subgroupBallot(is_active);
-   if (subgroupElect())
-      atomicAdd(DEREF(args.header).active_leaf_count, subgroupBallotBitCount(ballot));
+   uint32_t active_cnt = subgroupBallotBitCount(ballot);
 
-   if (is_active) {
-      atomicMin(DEREF(args.header).min_bounds[0], to_emulated_float(bounds.min.x));
-      atomicMin(DEREF(args.header).min_bounds[1], to_emulated_float(bounds.min.y));
-      atomicMin(DEREF(args.header).min_bounds[2], to_emulated_float(bounds.min.z));
-      atomicMax(DEREF(args.header).max_bounds[0], to_emulated_float(bounds.max.x));
-      atomicMax(DEREF(args.header).max_bounds[1], to_emulated_float(bounds.max.y));
-      atomicMax(DEREF(args.header).max_bounds[2], to_emulated_float(bounds.max.z));
+   int32_t minx = subgroupMin(is_active ? to_emulated_float(bounds.min.x) : 0x7fffffff);
+   int32_t miny = subgroupMin(is_active ? to_emulated_float(bounds.min.y) : 0x7fffffff);
+   int32_t minz = subgroupMin(is_active ? to_emulated_float(bounds.min.z) : 0x7fffffff);
+   int32_t maxx = subgroupMax(is_active ? to_emulated_float(bounds.max.x) : int32_t(0x80000000u));
+   int32_t maxy = subgroupMax(is_active ? to_emulated_float(bounds.max.y) : int32_t(0x80000000u));
+   int32_t maxz = subgroupMax(is_active ? to_emulated_float(bounds.max.z) : int32_t(0x80000000u));
+
+   if (active_cnt != 0u && subgroupElect()) {
+      atomicAdd(DEREF(args.header).active_leaf_count, active_cnt);
+      atomicMin(DEREF(args.header).min_bounds[0], minx);
+      atomicMin(DEREF(args.header).min_bounds[1], miny);
+      atomicMin(DEREF(args.header).min_bounds[2], minz);
+      atomicMax(DEREF(args.header).max_bounds[0], maxx);
+      atomicMax(DEREF(args.header).max_bounds[1], maxy);
+      atomicMax(DEREF(args.header).max_bounds[2], maxz);
    }
 }

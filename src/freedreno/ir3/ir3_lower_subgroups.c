@@ -845,19 +845,44 @@ lower_shuffle(nir_builder *b, nir_instr *instr, void *data)
    nir_def *val = intrin->src[0].ssa;
    nir_def *index = intrin->src[1].ssa;
 
-   if (intrin->intrinsic == nir_intrinsic_shuffle) {
-      /* The hw only does relative shuffles/rotates so transform shuffle(val, x)
-       * into rotate(val, x - gl_SubgroupInvocationID) which is valid since we
-       * make sure to only use it with uniform indices.
+   nir_intrinsic_op op = intrin->intrinsic;
+   if (op == nir_intrinsic_shuffle) {
+      /* Fold shuffle(val, gl_SubgroupInvocationID ^ uniform_mask) into
+       * shuffle_xor(val, uniform_mask) so it compiles to a single shfl.xor
+       * instead of a 64-iteration make_shuffle_uniform() loop.
        */
-      index = nir_isub(b, index, nir_load_subgroup_invocation(b));
+      if (index->num_components == 1 && nir_src_is_alu(intrin->src[1])) {
+         nir_alu_instr *alu = nir_def_as_alu(index);
+         if (alu->op == nir_op_ixor) {
+            nir_def *a = alu->src[0].src.ssa;
+            nir_def *c = alu->src[1].src.ssa;
+            bool a_is_id = nir_src_is_intrinsic(alu->src[0].src) &&
+               nir_def_as_intrinsic(a)->intrinsic == nir_intrinsic_load_subgroup_invocation;
+            bool c_is_id = nir_src_is_intrinsic(alu->src[1].src) &&
+               nir_def_as_intrinsic(c)->intrinsic == nir_intrinsic_load_subgroup_invocation;
+            if (a_is_id && !c->divergent) {
+               op = nir_intrinsic_shuffle_xor;
+               index = c;
+            } else if (c_is_id && !a->divergent) {
+               op = nir_intrinsic_shuffle_xor;
+               index = a;
+            }
+         }
+      }
+      if (op == nir_intrinsic_shuffle) {
+         /* The hw only does relative shuffles/rotates so transform shuffle(val, x)
+          * into rotate(val, x - gl_SubgroupInvocationID) which is valid since we
+          * make sure to only use it with uniform indices.
+          */
+         index = nir_isub(b, index, nir_load_subgroup_invocation(b));
+      }
    }
 
    if (!index->divergent) {
-      return shuffle_to_uniform(b, intrin->intrinsic, val, index);
+      return shuffle_to_uniform(b, op, val, index);
    }
 
-   return make_shuffle_uniform(b, val, index, intrin->intrinsic);
+   return make_shuffle_uniform(b, val, index, op);
 }
 
 /* Lower (relative) shuffles to be able to use the shfl instruction. One quirk

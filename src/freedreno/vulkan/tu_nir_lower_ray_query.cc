@@ -74,7 +74,7 @@ enum rq_var_index {
 
 #define MAX_STACK_DEPTH 8
 #define MAX_STACK_DEPTH_LDS 6
-#define MAX_STACK_DEPTH_RT 4
+#define MAX_STACK_DEPTH_RT 8
 
 static const glsl_type *
 get_rq_type(unsigned stack_depth)
@@ -1614,7 +1614,7 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                                0x7);
 
                nir_def *next =
-                  nir_bcsel(b, nir_ieq_imm(b, diff, 8 + 2),
+                  nir_bcsel(b, nir_uge_imm(b, diff, 8 + 2),
                             nir_imm_int(b, VK_BVH_INVALID_NODE),
                             nir_iadd(b, next_offset, intersection_id));
                rq_store(b, rq, current_node, next, 0x1);

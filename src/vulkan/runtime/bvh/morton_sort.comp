@@ -116,10 +116,10 @@ compare_key64_gt(key64_id_pair a, key64_id_pair b)
 }
 
 key64_id_pair
-shuffle_key64(key64_id_pair val, uint lane)
+shuffle_key64_xor(key64_id_pair val, uint mask)
 {
-   return key64_id_pair(subgroupShuffle(val.id, lane), subgroupShuffle(val.key_lo, lane),
-                        subgroupShuffle(val.key_hi, lane));
+   return key64_id_pair(subgroupShuffleXor(val.id, mask), subgroupShuffleXor(val.key_lo, mask),
+                        subgroupShuffleXor(val.key_hi, mask));
 }
 
 bool
@@ -135,9 +135,9 @@ compare_key32_gt(key32_id_pair a, key32_id_pair b)
 }
 
 key32_id_pair
-shuffle_key32(key32_id_pair val, uint lane)
+shuffle_key32_xor(key32_id_pair val, uint mask)
 {
-   return key32_id_pair(subgroupShuffle(val.id, lane), subgroupShuffle(val.key, lane));
+   return key32_id_pair(subgroupShuffleXor(val.id, mask), subgroupShuffleXor(val.key, mask));
 }
 
 #ifdef MORTON_SORT_KEY64
@@ -147,7 +147,7 @@ shuffle_key32(key32_id_pair val, uint lane)
 #define KEY_REF              REF(key64_id_pair)
 #define KEY_COMPARE          compare_key64
 #define KEY_COMPARE_GT       compare_key64_gt
-#define KEY_SUBGROUP_SHUFFLE shuffle_key64
+#define KEY_SUBGROUP_SHUFFLE_XOR shuffle_key64_xor
 #else
 #define KEY_T                key32_id_pair
 #define INVALID_KEY          key32_id_pair(0xFFFFFFFF, 0xFFFFFFFF)
@@ -155,7 +155,7 @@ shuffle_key32(key32_id_pair val, uint lane)
 #define KEY_REF              REF(key32_id_pair)
 #define KEY_COMPARE          compare_key32
 #define KEY_COMPARE_GT       compare_key32_gt
-#define KEY_SUBGROUP_SHUFFLE shuffle_key32
+#define KEY_SUBGROUP_SHUFFLE_XOR shuffle_key32_xor
 #endif
 
 layout(push_constant) uniform CONSTS
@@ -372,7 +372,7 @@ subgroup_bitonic_merge_step(inout KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD], u
          uint32_t input_idx = input_base + i;
          if (delta >= MORTON_SORT_KVS_PER_THREAD)
             test_kv =
-               KEY_SUBGROUP_SHUFFLE(local_kvs[i], gl_SubgroupInvocationID ^ (delta / MORTON_SORT_KVS_PER_THREAD));
+               KEY_SUBGROUP_SHUFFLE_XOR(local_kvs[i], delta / MORTON_SORT_KVS_PER_THREAD);
          else
             test_kv = local_kvs[i ^ delta];
 
