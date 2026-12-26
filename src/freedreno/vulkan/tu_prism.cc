@@ -3141,6 +3141,12 @@ prism_auto_ensure_resources(struct tu_device *device, struct tu_queue *queue,
    st->auto_fg_gen = 0;
    st->auto_fg_skip = 0;
    st->auto_last_real_ns = 0;
+   st->auto_ema_dt_ns = 33333333ULL;
+   st->auto_dt_var_ns = 0;
+   st->auto_last_sleep_ns = 0;
+   st->auto_pace_cap_ns = 0;
+   st->auto_pace_target_dt_ns = 0;
+   st->auto_pace_cooldown = 0;
    mtx_unlock(&st->mtx);
 
    const char *a_enh = getenv("PRISM_ENH");
@@ -3695,21 +3701,84 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
    st->auto_fence_used[slot] = true;
    st->auto_frames++;
 
-   /* Measure real frame cadence for smooth half-frame FG pacing */
+   /* Measure real frame cadence for smooth FG pacing.
+    * Adaptive inline mode (PACE=2) only sleeps when cadence is locked to a
+    * known frame-rate cap with idle limiter headroom; on CPU/GPU-bound or
+    * drifting frames (e.g. crowded scenes), it immediately drops sleep to 0
+    * so synchronous clock_nanosleep never compounds frame drops. */
    uint64_t now_ns = prism_mono_ns();
+   uint64_t raw_dt_ns = 0ULL;
    if (st->auto_last_real_ns > 0) {
       uint64_t raw_dt = now_ns - st->auto_last_real_ns;
-      if (raw_dt >= 8000000ULL && raw_dt <= 120000000ULL)
+      if (raw_dt >= 8000000ULL && raw_dt <= 120000000ULL) {
+         raw_dt_ns = raw_dt;
+         uint64_t diff = (raw_dt > st->auto_ema_dt_ns)
+            ? (raw_dt - st->auto_ema_dt_ns)
+            : (st->auto_ema_dt_ns - raw_dt);
          st->auto_ema_dt_ns = (st->auto_ema_dt_ns * 3ULL + raw_dt) / 4ULL;
+         st->auto_dt_var_ns = (st->auto_dt_var_ns * 3ULL + diff) / 4ULL;
+      }
    }
    st->auto_last_real_ns = now_ns;
    uint64_t step_ns = (n_fg > 0u) ? (st->auto_ema_dt_ns / (uint64_t)(n_fg + 1u)) : 0ULL;
    if (step_ns > 35000000ULL) step_ns = 35000000ULL;
    if (step_ns < 4000000ULL && n_fg > 0u) step_ns = 4000000ULL;
-   st->auto_last_pace_ns = step_ns;
+
+   if (st->auto_pace_mode == 2u && n_fg > 0u) {
+      static const uint64_t cap_periods_ns[] = {
+         13888889ULL, /* 72 fps (144 Hz / 2) */
+         16666667ULL, /* 60 fps */
+         20833333ULL, /* 48 fps (144 Hz / 3) */
+         25000000ULL, /* 40 fps */
+         27777778ULL, /* 36 fps (144 Hz / 4) */
+         33333333ULL, /* 30 fps */
+         41666667ULL, /* 24 fps */
+      };
+      if (st->auto_pace_target_dt_ns > 0ULL && raw_dt_ns > 0ULL) {
+         bool missed_raw = (raw_dt_ns > st->auto_pace_target_dt_ns + 2500000ULL);
+         bool missed_ema = (st->auto_ema_dt_ns > st->auto_pace_target_dt_ns + 1500000ULL);
+         bool drifted = (st->auto_dt_var_ns * 12ULL > st->auto_ema_dt_ns);
+         if (missed_raw || missed_ema || drifted) {
+            st->auto_pace_cap_ns = 0ULL;
+            st->auto_pace_target_dt_ns = 0ULL;
+            st->auto_pace_cooldown = 60u;
+         }
+      }
+      if (st->auto_pace_cooldown > 0u) {
+         st->auto_pace_cooldown--;
+         st->auto_pace_cap_ns = 0ULL;
+      } else if (st->auto_dt_var_ns * 20ULL <= st->auto_ema_dt_ns) {
+         uint64_t matched = 0ULL;
+         for (size_t ci = 0; ci < sizeof(cap_periods_ns) / sizeof(cap_periods_ns[0]); ci++) {
+            uint64_t cp = cap_periods_ns[ci];
+            uint64_t d = (st->auto_ema_dt_ns > cp) ? (st->auto_ema_dt_ns - cp) : (cp - st->auto_ema_dt_ns);
+            if (d <= 1200000ULL) {
+               matched = cp;
+               break;
+            }
+         }
+         if (matched > 0ULL) {
+            st->auto_pace_target_dt_ns = matched;
+            uint64_t goal = matched / (uint64_t)(n_fg + 1u);
+            if (goal > 16000000ULL) goal = 16000000ULL;
+            if (st->auto_pace_cap_ns + 1000000ULL < goal)
+               st->auto_pace_cap_ns += 1000000ULL;
+            else
+               st->auto_pace_cap_ns = goal;
+         } else {
+            st->auto_pace_target_dt_ns = 0ULL;
+            st->auto_pace_cap_ns = 0ULL;
+         }
+      } else if (st->auto_pace_target_dt_ns == 0ULL) {
+         st->auto_pace_cap_ns = 0ULL;
+      }
+   } else {
+      st->auto_pace_cap_ns = step_ns;
+   }
+   st->auto_last_pace_ns = (st->auto_pace_mode == 2u) ? st->auto_pace_cap_ns : step_ns;
 
    bool use_pacer = (st->auto_pace_mode == 1u) && n_fg > 0u;
-   bool use_inline_pace = (st->auto_pace_mode == 2u) && n_fg > 0u;
+   bool use_inline_pace = (st->auto_pace_mode == 2u) && n_fg > 0u && st->auto_pace_cap_ns >= 1000000ULL;
    if (use_pacer)
       prism_pacer_ensure_started(device);
    if (use_pacer && st->pacer_started) {
@@ -3724,6 +3793,7 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
 
    /* Generate intermediate FG v2 frames BEFORE real frame (chronological order!) */
    uint32_t fg_submitted = 0u;
+   uint64_t frame_sleep_ns = 0ULL;
    for (uint32_t k = 0; k < n_fg; k++) {
       VkCommandBuffer fcb = st->auto_fg_cmd[slot][k];
       device->vk.dispatch_table.ResetCommandBuffer(fcb, 0);
@@ -3824,7 +3894,8 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
          };
          wsi_common_queue_present(device->physical_device->vk.wsi_device, &queue->vk, &fg_pi);
          if (use_inline_pace) {
-            uint64_t next_target = now_ns + (uint64_t)(k + 1u) * step_ns;
+            uint64_t pace_step = st->auto_pace_cap_ns;
+            uint64_t next_target = now_ns + (uint64_t)(k + 1u) * pace_step;
             uint64_t max_target = now_ns + (uint64_t)(k + 1u) * 16000000ULL;
             if (next_target > max_target) next_target = max_target;
             uint64_t cur_ns = prism_mono_ns();
@@ -3834,15 +3905,19 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
                rts.tv_sec = (time_t)(rem / 1000000000ULL);
                rts.tv_nsec = (long)(rem % 1000000000ULL);
                clock_nanosleep(CLOCK_MONOTONIC, 0, &rts, NULL);
+               uint64_t after_ns = prism_mono_ns();
+               if (after_ns > cur_ns)
+                  frame_sleep_ns += after_ns - cur_ns;
             }
          }
       }
    }
+   st->auto_last_sleep_ns = frame_sleep_ns;
 
    if (st->auto_frames == 1 || st->auto_frames == 10 || (st->auto_frames % 60) == 0) {
       tu_prism_status pst = { .sType = (VkStructureType)1000739002 };
       if (tu_GetPrismStatusCHROMA(dev, st->auto_session, &pst) == VK_SUCCESS) {
-         fprintf(stderr, "[ChromaVK PRISM] %s frame=%llu gen=%llu skip=%llu %ux%u->%ux%u fg=%ux pace=%.1fms dt=%.1fms trackB=%d mv=%ux%u dep=%ux%u hl=%ux%u backend=%s npuConn=%u flow=%uus\n",
+         fprintf(stderr, "[ChromaVK PRISM] %s frame=%llu gen=%llu skip=%llu %ux%u->%ux%u fg=%ux pace=%.1fms dt=%.1fms trackB=%d mv=%ux%u dep=%ux%u hl=%ux%u backend=%s npuConn=%u flow=%uus sleep=%.1fms\n",
                  is_proxy ? "proxy" : "auto",
                  (unsigned long long)st->auto_frames,
                  (unsigned long long)st->auto_fg_gen,
@@ -3855,7 +3930,8 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
                  st->trackb_dep_w, st->trackb_dep_h,
                  st->trackb_hl_w, st->trackb_hl_h,
                  pst.activeBackend == 1 ? "NPU-HVX" : "GPU",
-                 pst.npuConnected, pst.lastFlowUs);
+                 pst.npuConnected, pst.lastFlowUs,
+                 (double)st->auto_last_sleep_ns / 1e6);
       }
    }
 

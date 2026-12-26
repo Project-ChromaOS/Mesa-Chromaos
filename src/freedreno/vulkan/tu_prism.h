@@ -112,7 +112,12 @@ struct tu_prism_state {
    uint64_t auto_fg_skip;
    uint64_t auto_last_real_ns;
    uint64_t auto_ema_dt_ns;
+   uint64_t auto_dt_var_ns;
    uint64_t auto_last_pace_ns;
+   uint64_t auto_last_sleep_ns;
+   uint64_t auto_pace_cap_ns;
+   uint64_t auto_pace_target_dt_ns;
+   uint32_t auto_pace_cooldown;
 
    /* Async frame-pacing presenter thread (strict lock order: st->mtx -> pacer_mtx;
     * pacer thread never takes st->mtx). */
