@@ -1176,7 +1176,8 @@ static void si_postprocess_nir(struct si_nir_shader_ctx *ctx)
     * to args and lowering int64.
     */
    if (nir->info.use_aco_amd)
-      progress |= ac_nir_optimize_uniform_atomics(nir);
+      progress |= ac_nir_optimize_uniform_atomics(nir, sel->screen->info.gfx_level,
+                                                  shader->wave_size);
 
    NIR_PASS(progress, nir, nir_opt_uniform_subgroup,
          &(struct nir_lower_subgroups_options){
@@ -1271,7 +1272,8 @@ static void si_postprocess_nir(struct si_nir_shader_ctx *ctx)
    /* This helps LLVM form VMEM clauses and thus get more GPU cache hits.
     * 200 is tuned for Viewperf. It should be done last.
     */
-   NIR_PASS(_, nir, nir_opt_group_loads, nir_group_same_resource_only, 200);
+   if (!nir->info.use_aco_amd)
+      NIR_PASS(_, nir, nir_opt_group_loads, nir_group_same_resource_only, 200);
 }
 
 static void get_input_nir(struct si_shader *shader, struct si_nir_shader_ctx *ctx)

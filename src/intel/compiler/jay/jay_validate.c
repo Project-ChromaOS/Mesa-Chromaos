@@ -115,6 +115,15 @@ get_src_words(struct validate_state *validate, jay_inst *I, unsigned s)
       return jay_grf_size_B(shader) / 2;
    }
 
+   if (I->op == JAY_OPCODE_INTERLEAVE) {
+      if (I->dst.file == GPR) {
+         return jay_grf_per_gpr(shader) * jay_grf_size_B(shader) / 4;
+      } else {
+         assert(I->dst.file == UGPR);
+         return jay_num_regs(I->dst) / 2;
+      }
+   }
+
    if (I->op == JAY_OPCODE_DPAS) {
       const unsigned dpas_exec_size = 8 * reg_unit(shader->devinfo);
       const unsigned grf_size = shader->devinfo->grf_size;
@@ -335,6 +344,9 @@ validate_inst(struct validate_state *validate, jay_inst *I)
       if (jay_is_ssa(I->src[s]) && !jay_is_null(I->src[s])) {
          unsigned expected = get_src_words(validate, I, s);
          if ((I->op != JAY_OPCODE_SEND || s < 3) &&
+             I->op != JAY_OPCODE_REPLICATE &&
+             I->op != JAY_OPCODE_REPLICATE_U64_HALF &&
+             I->op != JAY_OPCODE_DEINTERLEAVE &&
              I->op != JAY_OPCODE_SHUFFLE &&
              I->op != JAY_OPCODE_MOV_INDIRECT &&
              I->op != JAY_OPCODE_BROADCAST_IMM &&
@@ -390,6 +402,12 @@ validate_inst(struct validate_state *validate, jay_inst *I)
       CHECK(jay_broadcast_imm_lane(I) <
                validate->func->shader->dispatch_width &&
             "jay_nir.c ensures this and codegen relies on it");
+   } else if (I->op == JAY_OPCODE_REPLICATE) {
+      CHECK(I->dst.file == GPR);
+      CHECK(I->src[0].file == UGPR);
+   } else if (I->op == JAY_OPCODE_DEINTERLEAVE) {
+      CHECK(I->dst.file == UGPR && I->src[0].file == UGPR);
+      CHECK(jay_num_values(I->src[0]) == 2 * jay_num_values(I->dst));
    }
 }
 

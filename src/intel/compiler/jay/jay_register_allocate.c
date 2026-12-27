@@ -61,20 +61,21 @@ struct affinity {
    /** Preferred SIMD split for the block */
    unsigned split:2;
 
-   unsigned nr:8;
+   unsigned nr:10;
 
    /**
-    * If align is nonzero, this SSA def should be assigned to a register of the
-    * form (k * align) + align_offs for some integer k. In other words, align is
-    * the alignment of the whole vector and align_offs is this def's channel.
+    * This SSA def should be assigned to a register of the form
+    * (k * (1 << align_log2)) + align_offs for some integer k. In other words,
+    * align_log2 is the log2 alignment of the whole vector and align_offs is
+    * this def's channel.
     */
-   unsigned align     :8;
+   unsigned align_log2:4;
    unsigned align_offs:8;
 
    /** If the representative: offset in registers from the base.
     *
     * If not the representative: offset in registers from the representative. */
-   signed offset:8;
+   signed offset:10;
 };
 static_assert(sizeof(struct affinity) == 20, "packed");
 
@@ -94,8 +95,8 @@ struct phi_web_node {
    /* Parent index, or circular for root */
    uint32_t parent;
 
-   /* If root, assigned register, or ~0 if no register assigned. */
-   uint16_t reg;
+   /* If root, assigned register, or NO_REG if no register assigned. */
+   jay_reg reg;
 
    /* Rank, at most log2(n) so need ~5-bits */
    uint16_t rank;
@@ -103,7 +104,7 @@ struct phi_web_node {
    /* If root, affinity for the whole web */
    struct affinity affinity;
 };
-static_assert(sizeof(struct phi_web_node) == 28, "packed");
+static_assert(sizeof(struct phi_web_node) == 32, "packed");
 
 static unsigned
 phi_web_find(struct phi_web_node *web, unsigned x)
@@ -134,27 +135,30 @@ phi_web_union(struct phi_web_node *web, unsigned x, unsigned y)
    }
 }
 
-#define NO_REG 0xFFFF
+#define NO_REG 0xFFFFFFFF
+#define REG_FILE_OFFSET 29
 
 static inline jay_reg
-make_reg(enum jay_file file, uint16_t reg)
+make_reg(enum jay_file file, uint32_t reg)
 {
-   return (((uint16_t) file) << 13) | reg;
+   static_assert(JAY_REG_BITS < REG_FILE_OFFSET);
+   assert(reg < (1 << JAY_REG_BITS));
+   return (((uint32_t) file) << REG_FILE_OFFSET) | reg;
 }
 
 static inline unsigned
 r_reg(jay_reg r)
 {
    assert(r != NO_REG);
-   return r & BITFIELD_MASK(13);
+   return r & BITFIELD_MASK(JAY_REG_BITS);
 }
 
 static inline enum jay_file
 r_file(jay_reg r)
 {
    assert(r != NO_REG);
-   assert((r >> 13) < JAY_NUM_RA_FILES);
-   return r >> 13;
+   assert((r >> REG_FILE_OFFSET) < JAY_NUM_RA_FILES);
+   return r >> REG_FILE_OFFSET;
 }
 
 static jay_def
@@ -774,6 +778,7 @@ pick_regs_from_block(jay_ra_state *ra,
       }
    }
 
+   const unsigned affinity_alignment = 1u << affinity.align_log2;
    first = align(first, alignment);
    for (unsigned i = first; i + size <= block.len_gpr; i += alignment) {
       unsigned r = block.start_gpr + i;
@@ -797,6 +802,14 @@ pick_regs_from_block(jay_ra_state *ra,
          }
       }
 
+      /* Shuffle up/down can't fall off the register file (since that would
+       * hang the GPU given the element offsetting we do).
+       */
+      if ((I->op == JAY_OPCODE_SHUFFLE_UP ||
+           I->op == JAY_OPCODE_SHUFFLE_DOWN) &&
+          i + size >= block.len_gpr)
+         continue;
+
       /* Any move we can coalesce, we should */
       if (I->op == JAY_OPCODE_MOV)
          cost += !tied;
@@ -804,9 +817,8 @@ pick_regs_from_block(jay_ra_state *ra,
       /* If there are stricter alignment requirements later, model the cost of
        * inserting copies for that.
        */
-      if (affinity.align &&
-          (i < affinity.align_offs ||
-           !util_is_aligned(i - affinity.align_offs, affinity.align)))
+      if (i < affinity.align_offs ||
+          !util_is_aligned(i - affinity.align_offs, affinity_alignment))
          cost += size;
 
       if (affinity.repr == jay_channel(var, 0)) {
@@ -814,7 +826,7 @@ pick_regs_from_block(jay_ra_state *ra,
           * actually be usable, the whole vector will need to be copied.
           */
          if (i < affinity.offset ||
-             !util_is_aligned(i - affinity.offset, MAX2(affinity.align, 1)) ||
+             !util_is_aligned(i - affinity.offset, affinity_alignment) ||
              (i - affinity.offset) + affinity.nr > block.len_gpr) {
             cost += affinity.nr;
          }
@@ -881,7 +893,9 @@ pick_regs(jay_ra_state *ra,
    bool eot = jay_is_early_eot_send(ra->b.shader, I) && file != FLAG;
    bool allow_split = !jay_is_send_like(I) &&
                       I->op != JAY_OPCODE_DPAS &&
-                      I->op != JAY_OPCODE_SLICE_REPACK;
+                      I->op != JAY_OPCODE_SLICE_REPACK &&
+                      !(I->op == JAY_OPCODE_SHUFFLE && is_src &&
+                        jay_defs_equivalent(var, I->src[0]));
    unsigned split = I->simd_split;
    struct affinity affinity =
       ra->phi_web[phi_web_find(ra->phi_web, jay_channel(var, 0))].affinity;
@@ -1592,6 +1606,17 @@ jay_register_allocate_function(jay_function *f)
          }
       }
 
+      if (I->op == JAY_OPCODE_SEND) {
+         if (I->src[0].file == J_ADDRESS) {
+            /* DESC is already at a0.0, so just check it is right. */
+            assert(I->src[0].reg == JAY_ADDR_SEND_DESC);
+         }
+         if (I->src[1].file == J_ADDRESS) {
+            def[jay_base_index(I->src[1])]->dst.reg = JAY_ADDR_SEND_EX_DESC;
+            I->src[1].reg = JAY_ADDR_SEND_EX_DESC;
+         }
+      }
+
       bool is_sendg = I->op == JAY_OPCODE_SEND && !jay_is_null(I->src[2]);
 
       for (unsigned s_start = 0, s_end = 1; s_start < I->num_srcs;
@@ -1649,7 +1674,7 @@ jay_register_allocate_function(jay_function *f)
                   uint32_t base_c = repr != index ? repr_c : 0;
                   ra.affinities[index].repr = repr;
                   ra.affinities[index].offset = c + j - base_c;
-                  ra.affinities[index].nr = MIN2(nr, 255);
+                  ra.affinities[index].nr = nr;
                }
 
                if (I->op == JAY_OPCODE_SEND) {
@@ -1664,8 +1689,10 @@ jay_register_allocate_function(jay_function *f)
                unsigned al = jay_src_alignment(shader, I, s);
                al = MAX2(al, util_next_power_of_two(jay_num_values(I->src[s])));
 
-               if (al >= ra.affinities[index].align) {
-                  ra.affinities[index].align = al;
+               assert(util_is_power_of_two_nonzero(al));
+               unsigned al_log2 = util_logbase2(al);
+               if (al_log2 >= ra.affinities[index].align_log2) {
+                  ra.affinities[index].align_log2 = al_log2;
                   ra.affinities[index].align_offs = j;
                }
 
@@ -1716,7 +1743,7 @@ jay_register_allocate_function(jay_function *f)
    }
 }
 
-void
+bool
 jay_register_allocate(jay_shader *s)
 {
    s->num_regs[ACCUM] = 8 / jay_grf_per_gpr(s);
@@ -1732,10 +1759,33 @@ jay_register_allocate(jay_shader *s)
       s->num_regs[file] *= factor;
    }
 
+   s->num_regs[J_ADDRESS] *= 2;
+
    /* Lower to 16-bit just before RA. This could be improved in the future. */
    jay_lower_to_16b(s);
+
+   /* Bail before RA if post-schedule MEM demand already exceeds the per-thread
+    * scratch limit.
+    */
+   uint64_t max_scratch = s->devinfo->max_scratch_size_per_thread;
+   uint64_t max_spill = (uint64_t) s->dispatch_width * s->num_regs[MEM] * 2;
+   if (max_spill > 0 && s->info.total_scratch + max_spill > max_scratch) {
+      uint64_t min_scratch = s->info.total_scratch;
+      jay_foreach_function(s, f) {
+         /* jay_lower_to_16b() already recomputed liveness and last-use. */
+         jay_calculate_register_demands(f);
+         min_scratch += (uint64_t) s->dispatch_width * f->demand[MEM] * 4;
+      }
+
+      if (min_scratch > max_scratch) {
+         s->info.total_scratch = MIN2(min_scratch, UINT32_MAX);
+         return false;
+      }
+   }
 
    jay_foreach_function(s, f) {
       jay_register_allocate_function(f);
    }
+
+   return true;
 }

@@ -38,8 +38,9 @@
 
 #include "glxclient.h"
 #include "glxextensions.h"
-#include "apple/apple_glx_context.h"
-#include "apple/apple_glx.h"
+#include "apple/applegl/apple_glx_context.h"
+#include "apple/applegl/apple_glx_glapi.h"
+#include "apple/applegl/apple_glx.h"
 #include "dri_common.h"
 #include "glx_error.h"
 
@@ -63,13 +64,13 @@ applegl_bind_context(
        gc ? gc->driContext : NULL, draw);
 
    if (error) {
-      apple_glx_log_error("%s: apple_glx_make_current_context failed", __func__);
+      apple_log_error("%s: apple_glx_make_current_context failed", __func__);
       return 1; /* GLXBadContext is the same as Success (0) */
    }
 
-   apple_glx_log_debug("%s: apple_glx_make_current_context succeeded", __func__);
+   apple_log_debug("%s: apple_glx_make_current_context succeeded", __func__);
 
-   apple_mesa_glapi_set_dispatch();
+   apple_glx_glapi_set_dispatch();
 
    return Success;
 }
@@ -88,10 +89,36 @@ applegl_unbind_context(struct glx_context *gc)
 
    error = apple_glx_make_current_context(dpy, (gc != &dummyContext) ? gc->driContext : NULL, NULL, None);
    if (error) {
-      apple_glx_log_error("%s: apple_glx_make_current_context failed", __func__);
+      apple_log_error("%s: apple_glx_make_current_context failed", __func__);
    } else {
-      apple_glx_log_debug("%s: apple_glx_make_current_context succeeded", __func__);
+      apple_log_debug("%s: apple_glx_make_current_context succeeded", __func__);
    }
+}
+
+static int
+applegl_rebind_context(struct glx_context *gc, struct glx_context *old,
+                       GLXDrawable draw, GLXDrawable read)
+{
+   Display *dpy = gc->psc->dpy;
+
+   /* Only pass oldptr when switching contexts; when old == gc we are only
+    * rebinding the same context to a new drawable.
+    */
+   bool error = apple_glx_make_current_context(
+       dpy,
+       (old != gc) ? old->driContext : NULL,
+       gc->driContext, draw);
+
+   if (error) {
+      apple_log_error("%s: apple_glx_make_current_context failed", __func__);
+      return !Success;
+   }
+
+   apple_log_debug("%s: apple_glx_make_current_context succeeded", __func__);
+
+   apple_glx_glapi_set_dispatch();
+
+   return Success;
 }
 
 static void
@@ -137,10 +164,13 @@ static const struct glx_context_vtable applegl_context_vtable = {
    .destroy             = applegl_destroy_context,
    .bind                = applegl_bind_context,
    .unbind              = applegl_unbind_context,
+   .rebind              = applegl_rebind_context,
    .wait_gl             = applegl_wait_gl,
    .wait_x              = applegl_wait_x,
    .copy_context        = applegl_copy_context,
    .swap_buffers        = applegl_swap_buffers,
+   .set_swap_interval   = apple_glx_set_swap_interval,
+   .get_swap_interval   = apple_glx_get_swap_interval,
 };
 
 static struct glx_context *
@@ -529,6 +559,37 @@ applegl_destroy_glx_pixmap(Display *dpy, GLXPixmap glxpixmap)
       __glXSendError(dpy, GLXBadPixmap, glxpixmap, X_GLXDestroyPixmap, false);
 }
 
+/* CGL has no equivalent for these extensions; keep them as no-ops to avoid
+ * sending unsupported protocol requests to the X server.
+ */
+static void
+applegl_copy_sub_buffer(Display *dpy, GLXDrawable drawable, int x, int y, int width, int height)
+{
+   (void) dpy;
+   (void) drawable;
+   (void) x;
+   (void) y;
+   (void) width;
+   (void) height;
+}
+
+static void
+applegl_bind_tex_image(Display *dpy, GLXDrawable drawable, int buffer, const int *attrib_list)
+{
+   (void) dpy;
+   (void) drawable;
+   (void) buffer;
+   (void) attrib_list;
+}
+
+static void
+applegl_release_tex_image(Display *dpy, GLXDrawable drawable, int buffer)
+{
+   (void) dpy;
+   (void) drawable;
+   (void) buffer;
+}
+
 static const struct glx_drawable_vtable applegl_drawable_vtable = {
    .create_pbuffer     = applegl_create_pbuffer,
    .destroy_pbuffer    = applegl_destroy_pbuffer,
@@ -541,6 +602,10 @@ static const struct glx_drawable_vtable applegl_drawable_vtable = {
    .query_drawable     = applegl_query_drawable,
    .create_glx_pixmap  = applegl_create_glx_pixmap,
    .destroy_glx_pixmap = applegl_destroy_glx_pixmap,
+   .swap_interval_ext  = apple_glx_swap_interval_ext,
+   .copy_sub_buffer    = applegl_copy_sub_buffer,
+   .bind_tex_image     = applegl_bind_tex_image,
+   .release_tex_image  = applegl_release_tex_image,
 };
 
 /* CGL does not support texture-from-pixmap, transparent pixels, or optimal

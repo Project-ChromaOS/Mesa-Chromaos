@@ -53,6 +53,7 @@
 #include "blorp/blorp.h"
 #include "compiler/brw/brw_compiler.h"
 #include "compiler/brw/brw_rt.h"
+#include "common/intel_common.h"
 #include "ds/intel_driver_ds.h"
 #include "dev/virtio/intel_virtio.h"
 #include "shaders/libintel_shaders.h"
@@ -1793,6 +1794,18 @@ struct anv_physical_device {
     struct hash_table_u64                      *shader_workarounds;
     VkResult                                    drirc_status;
 };
+
+static inline uint32_t
+anv_cs_over_dispatch(const struct anv_physical_device *pdevice,
+                     bool uses_systolic,
+                     bool ray_queries)
+{
+   if (uses_systolic)
+      return pdevice->drirc.perf.cs_systolic_overdispatch;
+   if (ray_queries)
+      return pdevice->drirc.perf.cs_ray_query_overdispatch;
+   return pdevice->drirc.perf.cs_overdispatch;
+}
 
 static inline const struct anv_va_range *
 anv_physical_device_get_bindless_surface_state_pool_va(const struct anv_physical_device *pdevice)
@@ -3625,7 +3638,7 @@ struct anv_descriptor_set_binding_layout {
    uint32_t descriptor_surface_offset;
 
    /* Offset into the descriptor buffer where the sampler descriptor lives */
-   uint16_t descriptor_sampler_offset;
+   uint32_t descriptor_sampler_offset;
 
    /* Pre computed surface stride (with multiplane descriptor, the descriptor
     * includes all the planes)
@@ -4680,6 +4693,7 @@ struct anv_cmd_compute_state {
    bool pipeline_dirty;
 
    uint32_t scratch_size;
+   uint32_t over_dispatch;
    bool cfe_state_emitted;
 
    uint8_t pixel_async_compute_thread_limit;
@@ -5619,6 +5633,30 @@ anv_shader_get_pointer(const struct anv_device *device,
       shader_alloc->offset;
 }
 
+static inline uint64_t
+anv_rt_pack_ksp64(const struct anv_device *device, struct anv_shader_alloc kernel,
+                  const struct intel_shader_info *info)
+{
+   assert(device->physical->uses_efficient_64bit);
+   return brw_rt_pack_ksp64(anv_shader_get_pointer(device, &kernel),
+                           info->bs.simd_size,
+                           intel_register_blocks(device->info, info->grf_used));
+}
+
+static inline void
+anv_rt_apply_ksp64_handler(const struct anv_device *device, void *globals)
+{
+   if (!device->physical->uses_efficient_64bit)
+      return;
+
+   const struct anv_shader_internal *handler = device->rt_trivial_return;
+   uint64_t ksp =
+      anv_rt_pack_ksp64(device, handler->kernel, &handler->bin->info);
+
+   /* CallStackHandler occupies DW2:3 in RT_DISPATCH_GLOBALS in both modes. */
+   memcpy((uint32_t *)globals + 2, &ksp, sizeof(ksp));
+}
+
 void anv_shader_init_uuid(struct anv_physical_device *device);
 
 static inline bool
@@ -5915,6 +5953,11 @@ struct anv_image_memory_range {
     * vkBindImageMemory, not to the start of the bo.
     */
    uint64_t offset;
+
+   /**
+    * Amount of size used for padding.
+    */
+   uint32_t padding;
 };
 
 /**

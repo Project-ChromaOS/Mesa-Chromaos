@@ -1252,6 +1252,17 @@ nir_def_only_used_by_if(const nir_def *def)
    return true;
 }
 
+static inline bool
+nir_def_only_used_by_instr(const nir_def *def, const nir_instr *instr)
+{
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src) || nir_src_use_instr(src) != instr)
+         return false;
+   }
+
+   return true;
+}
+
 static inline nir_src
 nir_src_for_ssa(nir_def *def)
 {
@@ -6460,6 +6471,7 @@ typedef struct nir_lower_compute_system_values_options {
    bool lower_local_invocation_index : 1;
    bool lower_cs_local_id_to_index : 1;
    bool lower_workgroup_id_to_index : 1;
+   bool lower_global_invocation_id : 1;
    bool global_id_is_32bit : 1;
    /* At shader execution time, check if WorkGroupId should be 1D
     * and compute it quickly. Fall back to slow computation if not.

@@ -1841,12 +1841,12 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
                        S_00B12C_SO_EN(!!info->so.enabled_stream_buffers_mask);
    }
 
+   const unsigned vgprs = radv_shader_encode_vgprs(compiler_info->ac, num_vgprs, info->wave_size);
+   config->rsrc1 = S_00B848_DX10_CLAMP(dx10_clamp) | S_00B848_FLOAT_MODE(config->float_mode);
    if (gfx_level >= GFX13)
-      config->rsrc1 = S_00B848_VGPRS_GFX13((num_vgprs - 1) / (info->wave_size == 32 ? 8 : 4)) |
-                      S_00B848_DX10_CLAMP(dx10_clamp) | S_00B848_FLOAT_MODE(config->float_mode);
+      config->rsrc1 |= S_00B848_VGPRS_GFX13(vgprs);
    else
-      config->rsrc1 = S_00B848_VGPRS_GFX6((num_vgprs - 1) / (info->wave_size == 32 ? 8 : 4)) |
-                      S_00B848_DX10_CLAMP(dx10_clamp) | S_00B848_FLOAT_MODE(config->float_mode);
+      config->rsrc1 |= S_00B848_VGPRS_GFX6(vgprs);
 
    if (gfx_level >= GFX10) {
       /* Compute doesn't have this field. */
@@ -2423,11 +2423,8 @@ radv_get_max_waves(const struct radv_device *device, const struct ac_shader_conf
 
    if (conf->num_vgprs) {
       unsigned physical_vgprs = gpu_info->compiler_info.num_physical_wave64_vgprs_per_simd * (64 / wave_size);
-      unsigned vgprs = align(conf->num_vgprs, wave_size == 32 ? 8 : 4);
-      if (gfx_level >= GFX10_3) {
-         unsigned real_vgpr_gran = gpu_info->compiler_info.num_physical_wave64_vgprs_per_simd / 64;
-         vgprs = util_align_npot(vgprs, real_vgpr_gran * (wave_size == 32 ? 2 : 1));
-      }
+      unsigned vgpr_alloc_granularity = gpu_info->compiler_info.wave64_vgpr_alloc_granularity * 64 / wave_size;
+      unsigned vgprs = util_align_npot(conf->num_vgprs, vgpr_alloc_granularity);
       max_simd_waves = MIN2(max_simd_waves, physical_vgprs / vgprs);
    }
 
@@ -2641,12 +2638,13 @@ radv_shader_part_create(struct radv_device *device, struct radv_shader_part_bina
 
    shader_part->ref_count = 1;
    shader_part->code_size = binary->code_size;
-   if (pdev->info.gfx_level >= GFX13) {
-      shader_part->rsrc1 = S_00B848_VGPRS_GFX13((binary->num_vgprs - 1) / (wave_size == 32 ? 8 : 4));
-   } else {
-      shader_part->rsrc1 = S_00B848_VGPRS_GFX6((binary->num_vgprs - 1) / (wave_size == 32 ? 8 : 4)) |
-                           S_00B228_SGPRS((binary->num_sgprs - 1) / 8);
-   }
+
+   const unsigned vgprs = radv_shader_encode_vgprs(&pdev->info.compiler_info, binary->num_vgprs, wave_size);
+   if (pdev->info.gfx_level >= GFX13)
+      shader_part->rsrc1 = S_00B848_VGPRS_GFX13(vgprs);
+   else
+      shader_part->rsrc1 = S_00B848_VGPRS_GFX6(vgprs) | S_00B228_SGPRS((binary->num_sgprs - 1) / 8);
+
    shader_part->disasm_string = binary->disasm_size ? strdup((const char *)(binary->data + binary->code_size)) : NULL;
 
    shader_part->spi_shader_col_format = binary->info.spi_shader_col_format;
@@ -3151,7 +3149,7 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
     * to args and lowering int64.
     */
    if (!use_llvm)
-      ac_nir_optimize_uniform_atomics(stage->nir);
+      ac_nir_optimize_uniform_atomics(stage->nir, gfx_level, stage->info.wave_size);
 
    NIR_PASS(_, stage->nir, nir_opt_uniform_subgroup,
             &(struct nir_lower_subgroups_options){

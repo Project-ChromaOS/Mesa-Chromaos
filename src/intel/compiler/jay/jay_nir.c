@@ -33,7 +33,8 @@ index_ssa_def_cb(nir_def *def, void *state)
    unsigned nr = def->num_components;
 
    nir_intrinsic_instr *intr = nir_def_as_intrinsic_or_null(def);
-   if (intr && intr->intrinsic == nir_intrinsic_select_active_intel) {
+   if (intr && (intr->intrinsic == nir_intrinsic_select_active_intel ||
+                intr->intrinsic == nir_intrinsic_interleave_intel)) {
       nr = 32;
    }
 
@@ -101,25 +102,39 @@ lower_reduce(nir_builder *b, nir_intrinsic_instr *intr, unsigned simd_width)
    nir_def *handle = nir_select_active_intel(b, intr->src[0].ssa,
                                              .inactive_value = identity.u64);
    if (cluster_size && cluster_size < simd_width) {
-      nir_def *out[32] = {};
+      nir_def *vec = handle;
+      unsigned end_width = simd_width / cluster_size;
 
-      for (unsigned c = 0; c < simd_width / cluster_size; ++c) {
-         nir_def *sum = nir_read_handle_intel(b, 1, handle, c * cluster_size);
+      if (vec->bit_size == 32) {
+         /* Implement clustered reductions with <2> strides, requiring
+          * 3*log2(cluster size) operations.
+          */
+         for (unsigned width = simd_width / 2; width >= end_width; width /= 2) {
+            nir_def *left = nir_deinterleave_intel(b, width, vec, 0);
+            nir_def *right = nir_deinterleave_intel(b, width, vec, 1);
+            vec = nir_build_alu2(b, binop, left, right);
+         }
+      } else {
+         /* Implement clustered reductions without strides, not logarithmic
+          * time. We should optimize these cases in the future (TODO).
+          */
+         nir_def *value[16] = {};
+         unsigned clusters = simd_width / cluster_size;
+         assert(clusters <= ARRAY_SIZE(value));
 
-         for (unsigned i = 1; i < cluster_size; ++i) {
-            nir_def *x =
-               nir_read_handle_intel(b, 1, handle, (c * cluster_size) + i);
-            sum = nir_build_alu2(b, binop, sum, x);
+         for (unsigned c = 0; c < clusters; ++c) {
+            value[c] = nir_read_handle_intel(b, 1, handle, c * cluster_size);
+            for (unsigned i = 1; i < cluster_size; ++i) {
+               nir_def *x =
+                  nir_read_handle_intel(b, 1, handle, (c * cluster_size) + i);
+               value[c] = nir_build_alu2(b, binop, value[c], x);
+            }
          }
 
-         for (unsigned i = 0; i < cluster_size; ++i) {
-            out[(c * cluster_size) + i] = sum;
-         }
+         vec = nir_vec(b, value, clusters);
       }
 
-      nir_def *lo = nir_vec(b, out, MIN2(simd_width, 16));
-      nir_def *hi = simd_width == 32 ? nir_vec(b, &out[16], 16) : lo;
-      return nir_gather_lanes_intel(b, lo, hi);
+      return nir_replicate_intel(b, vec);
    } else {
       nir_def *accum = NULL;
 
@@ -150,6 +165,37 @@ lower_reduce(nir_builder *b, nir_intrinsic_instr *intr, unsigned simd_width)
 }
 
 static nir_def *
+exclusive_scan(nir_builder *b, nir_op binop, nir_def *vec, unsigned width)
+{
+   /* Base case: exclusive scan with scalar math */
+   if (width <= 8) {
+      nir_const_value identity = nir_alu_binop_identity(binop, vec->bit_size);
+      nir_def *x[8] = {
+         nir_imm_intN_t(b, identity.u64, vec->bit_size),
+         nir_channel(b, vec, 0),
+      };
+
+      for (unsigned c = 2; c < width; ++c) {
+         x[c] = nir_build_alu2(b, binop, x[c - 1], nir_channel(b, vec, c - 1));
+      }
+
+      return nir_vec(b, x, width);
+   }
+
+   /* Recursive case: first, do a pairwise sum */
+   nir_def *left = nir_deinterleave_intel(b, width / 2, vec, 0);
+   nir_def *right = nir_deinterleave_intel(b, width / 2, vec, 1);
+   nir_def *pair_sums = nir_build_alu2(b, binop, left, right);
+
+   /* Then exclusive scan the pairwise sums */
+   nir_def *lscan = exclusive_scan(b, binop, pair_sums, width / 2);
+
+   /* Finally add together */
+   nir_def *rscan = nir_build_alu2(b, binop, lscan, left);
+   return nir_interleave_intel(b, width == 32 ? 1 : width, lscan, rscan);
+}
+
+static nir_def *
 lower_scan(nir_builder *b, nir_intrinsic_instr *intr, unsigned simd_width)
 {
    bool exclusive = intr->intrinsic == nir_intrinsic_exclusive_scan;
@@ -157,6 +203,26 @@ lower_scan(nir_builder *b, nir_intrinsic_instr *intr, unsigned simd_width)
    nir_const_value identity = nir_alu_binop_identity(binop, intr->def.bit_size);
    nir_def *handle = nir_select_active_intel(b, intr->src[0].ssa,
                                              .inactive_value = identity.u64);
+
+   if (handle->bit_size == 32) {
+      nir_def *scan = exclusive_scan(b, binop, handle, simd_width);
+      nir_def *lo = scan, *hi = scan;
+
+      /* Resolve the handle if we have one */
+      if (simd_width == 32) {
+         lo = nir_read_handle_intel(b, 16, scan, 0);
+         hi = nir_read_handle_intel(b, 16, scan, 16);
+      }
+
+      scan = nir_gather_lanes_intel(b, lo, hi);
+
+      /* Our optimized implementation is for exclusive scans. To get an
+       * inclusive scan, just apply the operation once more at the end.
+       */
+      return exclusive ? scan :
+                         nir_build_alu2(b, binop, scan, intr->src[0].ssa);
+   }
+
    nir_def *out[32] = {};
    out[0] = exclusive ? nir_imm_intN_t(b, identity.u64, intr->def.bit_size) :
                         nir_read_handle_intel(b, 1, handle, 0);
@@ -811,7 +877,7 @@ jay_process_nir(const struct intel_device_info *devinfo,
       brw_nir_opt_vectorize_urb(pt);
       nir_lower_gs_intrinsics(nir, 0);
 
-      jay_populate_shader_info(devinfo, nir, info, key, NULL);
+      jay_populate_shader_info(devinfo, info, params, NULL);
 
       /* Get constant offsets out of the way for proper clip/cull handling */
       JAY_NIR_PASS(nir_lower_io_to_scalar, nir_var_shader_out, NULL, NULL);
@@ -1014,7 +1080,7 @@ jay_process_nir(const struct intel_device_info *devinfo,
       /* Do this before lower_fs_config_intel so that the pass has the right
        * information.
        */
-      jay_populate_shader_info(devinfo, nir, info, key, fs_perprim);
+      jay_populate_shader_info(devinfo, info, params, fs_perprim);
 
       /* Although its not required by the spec, other vendors mask out helper
        * lanes entirely unless the shader uses derivatives. Some applications
@@ -1333,7 +1399,7 @@ jay_process_nir_for_simd(const struct intel_device_info *devinfo,
          }
       }
    } else {
-      jay_populate_shader_info(devinfo, nir, info, params->key, NULL);
+      jay_populate_shader_info(devinfo, info, params, NULL);
    }
 
    /* This must be the very last pass since nir_print itself will reindex! */

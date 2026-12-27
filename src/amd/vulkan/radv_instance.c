@@ -104,6 +104,7 @@ static const struct debug_control_bitset radv_debug_options[] = {
    OPT1("notmz", RADV_DEBUG_NO_TMZ),
    OPT1("noheap", RADV_DEBUG_NO_HEAP),
    OPT1("blitinfo", RADV_DEBUG_BLIT),
+   OPT1("nodgceiv2", RADV_DEBUG_NO_DGC_EIV2),
    {
       NULL,
    }
@@ -174,6 +175,7 @@ static const struct debug_control radv_queue_disable_options[] = {
    {"venc", RADV_QUEUE_DISABLE_VIDEO_ENC},
    {"transfer", RADV_QUEUE_DISABLE_TRANSFER},
    {"sparse", RADV_QUEUE_DISABLE_SPARSE},
+   {NULL, 0},
 };
 // clang-format on
 

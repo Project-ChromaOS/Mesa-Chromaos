@@ -194,7 +194,7 @@ option(
   value : ['auto'],
   choices : ['auto', 'amd', 'broadcom', 'freedreno', 'intel', 'intel_hasvk',
              'panfrost', 'swrast', 'virtio', 'imagination',
-             'microsoft-experimental', 'nouveau', 'asahi', 'gfxstream',
+             'microsoft-experimental', 'nouveau', 'asahi',
              'kosmickrisp', 'all'],
   description : 'List of vulkan drivers to build. If this is set to auto ' +
                 'all drivers applicable to the target OS/architecture ' +
@@ -907,7 +907,8 @@ option(
   'virtgpu_kumquat',
   type : 'boolean',
   value : false,
-  description : 'Build virtgpu_kumquat (only useful with gfxstream currently)'
+  deprecated : true,
+  description : 'Does nothing, left here for a while to avoid build breakages.'
 )
 
 option(

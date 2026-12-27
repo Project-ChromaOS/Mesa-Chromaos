@@ -101,7 +101,7 @@ to_gen_reg_nr(jay_shader *s,
        * by the required amount.
        */
       simd_offs = 0;
-   } else if (I->op == JAY_OPCODE_QUAD_SWAP) {
+   } else if (I->op == JAY_OPCODE_QUAD_SWAP || I->op == JAY_OPCODE_INTERLEAVE) {
       simd_offs = 0;
    }
 
@@ -159,6 +159,10 @@ to_gen_reg_nr(jay_shader *s,
       }
 
       unsigned simd_offs_lanes = simd_offs * simd_width_instr;
+      if (I->op == JAY_OPCODE_BROADCAST_IMM && idx == 0) {
+         simd_offs_lanes = jay_broadcast_imm_lane(I);
+      }
+
       unsigned offs_in_subblock_lanes = simd_offs_lanes % simd_width_block;
       unsigned subblock_idx = simd_offs_lanes / simd_width_block;
 
@@ -354,6 +358,7 @@ static const struct {
    OP(CMP, CMP, 2),
    OP(CSEL, CSEL, 3),
    OP(CVT, MOV, 1),
+   OP(DEINTERLEAVE, MOV, 1),
    OP(DESWIZZLE_EVEN, MOV, 1),
    OP(DESWIZZLE_ODD, MOV, 2),
    OP(DP4A_SS, DP4A, 3),
@@ -370,6 +375,7 @@ static const struct {
    OP(FRC, FRC, 1),
    OP(HALT, HALT, 0),
    OP(IF, IF, 0),
+   OP(INTERLEAVE, MOV, 2),
    OP(LANE_ID_8, MOV, 0),
    OP(LZD, LZD, 1),
    OP(MAC, MAC, 2),
@@ -396,6 +402,8 @@ static const struct {
    OP(QUAD_RIGHT, MOV, 1),
    OP(QUAD_SWAP, MOV, 1),
    OP(RELOC, MOV, 0),
+   OP(REPLICATE, MOV, 1),
+   OP(REPLICATE_U64_HALF, MOV, 1),
    OP(RNDD, RNDD, 1),
    OP(RNDE, RNDE, 1),
    OP(RNDZ, RNDZ, 1),
@@ -404,6 +412,8 @@ static const struct {
    OP(SEL, SEL, 2),
    OP(SEND, SEND, 0),
    OP(SHL, SHL, 2),
+   OP(SHUFFLE_UP, MOV, 1),
+   OP(SHUFFLE_DOWN, MOV, 1),
    OP(SHR_ODD_SUBSPANS_BY_4, SHR, 1),
    OP(SHR, SHR, 2),
    OP(MOV_INDIRECT, MOV, 0),
@@ -523,6 +533,52 @@ emit(struct jay_codegen *jc,
       gen->src[0] = gen_imm_uq(jay_mov_imm64_imm(I));
       break;
 
+   case JAY_OPCODE_SHUFFLE_UP:
+      gen->dst = gen_element_offset(jc->devinfo, gen->dst, jay_shuffle_up_k(I));
+      break;
+
+   case JAY_OPCODE_SHUFFLE_DOWN:
+      gen->src[0] =
+         gen_element_offset(jc->devinfo, gen->src[0], jay_shuffle_down_k(I));
+      break;
+
+   case JAY_OPCODE_DEINTERLEAVE:
+      gen->src[0] =
+         gen_element_offset(jc->devinfo, gen_restride(gen->src[0], 2, 1, 0),
+                            jay_deinterleave_hi(I));
+      break;
+
+   case JAY_OPCODE_REPLICATE_U64_HALF: {
+      bool hi = jay_replicate_u64_half_hi(I);
+      unsigned factor = (f->shader->dispatch_width * jay_num_values(I->dst)) /
+                        jay_num_values(I->src[0]);
+
+      unsigned dst_offs = hi;
+      unsigned src_offs = (2 * (gen->chan_offset / factor)) + hi;
+
+      gen->dst = gen_element_offset(jc->devinfo,
+                                    gen_restride(gen->dst, 0, 0, 2), dst_offs);
+      gen->src[0] =
+         gen_element_offset(jc->devinfo,
+                            gen_restride(gen->src[0], 2, factor, 0), src_offs);
+      break;
+   }
+
+   case JAY_OPCODE_REPLICATE: {
+      unsigned factor = (f->shader->dispatch_width * jay_num_values(I->dst)) /
+                        jay_num_values(I->src[0]);
+      gen->src[0] = gen_restride(gen->src[0], 1, factor, 0);
+      break;
+   }
+
+   case JAY_OPCODE_INTERLEAVE: {
+      gen->dst =
+         gen_element_offset(jc->devinfo, gen_restride(gen->dst, 0, 0, 2),
+                            I->simd_offs);
+      gen->chan_offset = 0; /* It's NoMask */
+      break;
+   }
+
    case JAY_OPCODE_RELOC: {
       util_dynarray_append(&jc->relocs,
                            ((struct intel_shader_reloc){
@@ -577,8 +633,6 @@ emit(struct jay_codegen *jc,
 
    case JAY_OPCODE_BROADCAST_IMM: {
       if (gen->src[0].file != GEN_IMM) {
-         gen->src[0] = gen_element_offset(jc->devinfo, gen->src[0],
-                                          jay_broadcast_imm_lane(I));
          gen->src[0] = gen_restride(gen->src[0], 0, 1, 0);
       }
       break;

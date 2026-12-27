@@ -147,6 +147,7 @@ a6xx_gen1_low = GPUProps(
         draw_auto_stale_stride_quirk = True,
         predicated_binning_quirk = True,
         depth_bounds_require_depth_test_quirk = True,
+        QCTDD04741152 = True,
         QCTDD05884411 = True,
 
         has_gmem_fast_clear = False,
@@ -170,6 +171,7 @@ a6xx_gen1 = GPUProps(
         draw_auto_stale_stride_quirk = True,
         predicated_binning_quirk = True,
         depth_bounds_require_depth_test_quirk = True,
+        QCTDD04741152 = True,
         QCTDD05884411 = True,
     )
 
@@ -186,6 +188,7 @@ a6xx_gen2 = GPUProps(
         depth_bounds_require_depth_test_quirk = True, # TODO: check if true
         has_dp2acc = False, # TODO: check if true
         has_8bpp_ubwc = False,
+        QCTDD04741152 = True,
         QCTDD05884411 = True,
     )
 
@@ -216,6 +219,7 @@ a6xx_gen3 = GPUProps(
         # Be safe and don't enable it either.
         # supports_linear_mipmap_threshold_in_blocks = True,
         round_robin_errata = True,
+        QCTDD04741152 = True,
         QCTDD05884411 = True,
     )
 
@@ -780,6 +784,7 @@ a7xx_base = GPUProps(
         has_separate_chroma_filter = True,
         has_sample_locations = True,
         has_lpac = True,
+        has_bv = True,
         has_getfiberid = True,
         has_movs = True,
         has_dp2acc = True,
@@ -1101,11 +1106,11 @@ add_gpus([
         GPUId(chip_id=0xffff07010000, name="FD710"), # Default no-speedbin fallback
     ], A6xxGPUInfo(
         CHIP.A7XX,
-        [a7xx_base, a7xx_gen1],
+        [a7xx_base, a7xx_gen1, GPUProps(has_bv = False)],
         gmem_size = 512 * 1024,
         num_ccu = 1,
-        tile_align_w = 64,
-        tile_align_h = 32,
+        tile_align_w = 32,
+        tile_align_h = 16,
         tile_max_w = 1024,
         tile_max_h = 1024,
         num_vsc_pipes = 32,
@@ -1121,11 +1126,11 @@ add_gpus([
         GPUId(chip_id=0xffff43020000, name="FD720"), # Default no-speedbin fallback
     ], A6xxGPUInfo(
         CHIP.A7XX,
-        [a7xx_base, a7xx_gen1],
+        [a7xx_base, a7xx_gen1, GPUProps(has_bv = False)],
         gmem_size = 1024 * 1024,
         num_ccu = 2,
-        tile_align_w = 64,
-        tile_align_h = 32,
+        tile_align_w = 32,
+        tile_align_h = 16,
         tile_max_w = 1024,
         tile_max_h = 1024,
         num_vsc_pipes = 32,
@@ -1141,10 +1146,10 @@ add_gpus([
         GPUId(chip_id=0xffff43020100, name="Adreno (TM) 722"),
     ], A6xxGPUInfo(
         CHIP.A7XX,
-        [a7xx_base, a7xx_gen1],
+        [a7xx_base, a7xx_gen1, GPUProps(has_bv = False)],
         gmem_size = 1024 * 1024,
         num_ccu = 2,
-        tile_align_w = 64,
+        tile_align_w = 32,
         tile_align_h = 16,
         tile_max_w = 1024,
         tile_max_h = 1024,

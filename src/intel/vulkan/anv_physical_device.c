@@ -335,7 +335,7 @@ get_device_extensions(const struct anv_physical_device *device,
       .KHR_depth_clamp_zero_one              = true,
       .KHR_depth_stencil_resolve             = true,
       .KHR_descriptor_update_template        = true,
-      .KHR_device_fault                      = device->can_get_vm_faults,
+      .KHR_device_fault                      = true,
       .KHR_device_group                      = true,
       .KHR_device_address_commands           = true,
       .KHR_draw_indirect_count               = true,
@@ -494,7 +494,7 @@ get_device_extensions(const struct anv_physical_device *device,
        * for later.
        */
       .EXT_device_generated_commands         = device->info.verx10 >= 125 || ANV_DEBUG(EXPERIMENTAL),
-      .EXT_device_fault                      = device->can_get_vm_faults,
+      .EXT_device_fault                      = true,
       .EXT_device_memory_report              = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control                   = true,
@@ -1261,10 +1261,10 @@ get_features(const struct anv_physical_device *pdevice,
       .imageCompressionControlSwapchain = pdevice->expose_compression_control,
 
       /* VK_EXT_device_fault */
-      .deviceFaultEXT = pdevice->can_get_vm_faults,
+      .deviceFaultEXT = true,
 
       /* VK_KHR_device_fault */
-      .deviceFault = pdevice->can_get_vm_faults,
+      .deviceFault = true,
 
       /* VK_KHR_shader_fma */
       .shaderFmaFloat16 = true,
@@ -3261,8 +3261,17 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
     * PVC (unsupported by our Mesa driver), so we keep the scratch page enabled
     * for anything before Xe2 since debugging it would be impossible.
     */
+   const bool page_fault_support =
+      device->info.ver >= 20 && device->info.kmd_type != INTEL_KMD_TYPE_I915;
+
+   assert((device->drirc.features.scratch_page ||
+           device->drirc.debug.surface_padding ||
+           !page_fault_support) &&
+          "Must have scratch page enabled to disable surface padding");
+
    device->has_scratch_page =
-      device->info.ver < 20 || device->info.kmd_type == INTEL_KMD_TYPE_I915 ||
+      !page_fault_support ||
+      !device->drirc.debug.surface_padding ||
       device->drirc.features.scratch_page;
 
    device->can_get_vm_faults =
@@ -3285,7 +3294,8 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
    device->isl_dev.buffer_length_in_aux_addr = !intel_needs_workaround(device->isl_dev.info, 14019708328);
    device->isl_dev.sampler_route_to_lsc = device->drirc.debug.sampler_route_to_lsc;
    device->isl_dev.l1_storage_wt = device->drirc.debug.storage_l1_wt;
-   device->isl_dev.requires_padding = !device->has_scratch_page;
+   device->isl_dev.requires_padding =
+      page_fault_support && device->drirc.debug.surface_padding;
 
    result = anv_physical_device_init_uuids(device);
    if (result != VK_SUCCESS)
