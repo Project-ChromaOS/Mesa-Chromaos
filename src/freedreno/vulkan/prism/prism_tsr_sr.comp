@@ -23,6 +23,7 @@ layout(set = 0, binding = 4) writeonly uniform image2D u_dstColor;
 layout(set = 0, binding = 5) writeonly uniform image2D u_currHistory;
 layout(set = 0, binding = 6) uniform sampler2D u_npuEnh;
 layout(set = 0, binding = 7) uniform sampler2DArray u_nnRes;
+layout(set = 0, binding = 8) uniform sampler2D u_hudless;
 
 layout(push_constant) uniform PC {
     prism_tsr_args pc;
@@ -97,42 +98,62 @@ void main()
     vec3 curr = baseCurr;
     vec3 nnShiftYcc = vec3(0.0);
     if ((pc.flags & PRISM_FLAG_NN_SR) != 0u) {
-        bool singleL = (pc.flags & PRISM_FLAG_NN_GI_SINGLE) != 0u;
-        vec3 guideC = textureLod(u_srcColor, srcSampleUv, 0.0).rgb;
-        float useDep = ((pc.flags & PRISM_FLAG_USE_DEPTH) != 0u) ? 1.0 : 0.0;
-        float guideD = (useDep > 0.5) ? textureLod(u_depth, dstUv, 0.0).r : 0.0;
-        vec3 dSum = vec3(0.0);
-        float wSum = 0.0;
-        const ivec2 bOffs[5] = ivec2[5](
-            ivec2( 0,  0),
-            ivec2(-2,  0), ivec2( 2,  0), ivec2( 0, -2), ivec2( 0,  2)
-        );
-        const float bSp[5] = float[5](1.0, 0.78, 0.78, 0.78, 0.78);
-        for (int bi = 0; bi < 5; ++bi) {
-            vec2 nbUv = clamp(srcSampleUv + vec2(bOffs[bi]) * invSrc, vec2(0.0), vec2(1.0));
-            vec3 gNb = (bi == 0) ? guideC : textureLod(u_srcColor, nbUv, 0.0).rgb;
-            vec3 dg = gNb - guideC;
-            float wr = exp(-dot(dg, dg) * 195.0);
-            float wd = 1.0;
-            if (bi != 0 && useDep > 0.5) {
-                float dNb = textureLod(u_depth, nbUv, 0.0).r;
-                float dd = abs(dNb - guideD) / max(max(abs(guideD), abs(dNb)), 0.05);
-                wd = exp(-dd * 28.0);
+        vec3 nnDelta;
+        if ((pc.flags & PRISM_FLAG_NN_SUBPIXEL_HR) != 0u) {
+            /* PRISM K2 (PRSN v6): True 2x2 Sub-Pixel HR Residual Decoder.
+             * Bit-exact match to evaluate_subpixel_hr() in modeling_k2.py:
+             * 3 texture fetches (vs 10-14 for 5-tap bilateral) with 4x HR spatial density. */
+            vec2 nnSize = vec2(textureSize(u_nnRes, 0).xy);
+            vec2 f = fract(srcSampleUv * nnSize - 0.5);
+            float w00 = (1.0 - f.x) * (1.0 - f.y);
+            float w10 = f.x * (1.0 - f.y);
+            float w01 = (1.0 - f.x) * f.y;
+            float w11 = f.x * f.y;
+            vec4 s0 = textureLod(u_nnRes, vec3(srcSampleUv, 0.0), 0.0);
+            vec4 s1 = textureLod(u_nnRes, vec3(srcSampleUv, 1.0), 0.0);
+            vec4 s2 = textureLod(u_nnRes, vec3(srcSampleUv, 2.0), 0.0);
+            nnDelta = w00 * s0.rgb
+                    + w10 * vec3(s0.a, s1.r, s1.g)
+                    + w01 * vec3(s1.b, s1.a, s2.r)
+                    + w11 * s2.gba;
+        } else {
+            bool singleL = (pc.flags & PRISM_FLAG_NN_GI_SINGLE) != 0u;
+            vec3 guideC = textureLod(u_srcColor, srcSampleUv, 0.0).rgb;
+            float useDep = ((pc.flags & PRISM_FLAG_USE_DEPTH) != 0u) ? 1.0 : 0.0;
+            float guideD = (useDep > 0.5) ? textureLod(u_depth, dstUv, 0.0).r : 0.0;
+            vec3 dSum = vec3(0.0);
+            float wSum = 0.0;
+            const ivec2 bOffs[5] = ivec2[5](
+                ivec2( 0,  0),
+                ivec2(-2,  0), ivec2( 2,  0), ivec2( 0, -2), ivec2( 0,  2)
+            );
+            const float bSp[5] = float[5](1.0, 0.78, 0.78, 0.78, 0.78);
+            for (int bi = 0; bi < 5; ++bi) {
+                vec2 nbUv = clamp(srcSampleUv + vec2(bOffs[bi]) * invSrc, vec2(0.0), vec2(1.0));
+                vec3 gNb = (bi == 0) ? guideC : textureLod(u_srcColor, nbUv, 0.0).rgb;
+                vec3 dg = gNb - guideC;
+                float wr = exp(-dot(dg, dg) * 195.0);
+                float wd = 1.0;
+                if (bi != 0 && useDep > 0.5) {
+                    float dNb = textureLod(u_depth, nbUv, 0.0).r;
+                    float dd = abs(dNb - guideD) / max(max(abs(guideD), abs(dNb)), 0.05);
+                    wd = exp(-dd * 28.0);
+                }
+                float w = bSp[bi] * wr * wd;
+                vec3 dSample;
+                if (singleL) {
+                    dSample = textureLod(u_nnRes, vec3(nbUv, 0.0), 0.0).rgb;
+                } else {
+                    vec4 s0 = textureLod(u_nnRes, vec3(nbUv, 0.0), 0.0);
+                    vec4 s1 = textureLod(u_nnRes, vec3(nbUv, 1.0), 0.0);
+                    vec4 s2 = textureLod(u_nnRes, vec3(nbUv, 2.0), 0.0);
+                    dSample = 0.25 * (s0.rgb + vec3(s0.a, s1.r, s1.g) + vec3(s1.b, s1.a, s2.r) + s2.gba);
+                }
+                dSum += dSample * w;
+                wSum += w;
             }
-            float w = bSp[bi] * wr * wd;
-            vec3 dSample;
-            if (singleL) {
-                dSample = textureLod(u_nnRes, vec3(nbUv, 0.0), 0.0).rgb;
-            } else {
-                vec4 s0 = textureLod(u_nnRes, vec3(nbUv, 0.0), 0.0);
-                vec4 s1 = textureLod(u_nnRes, vec3(nbUv, 1.0), 0.0);
-                vec4 s2 = textureLod(u_nnRes, vec3(nbUv, 2.0), 0.0);
-                dSample = 0.25 * (s0.rgb + vec3(s0.a, s1.r, s1.g) + vec3(s1.b, s1.a, s2.r) + s2.gba);
-            }
-            dSum += dSample * w;
-            wSum += w;
+            nnDelta = dSum / max(wSum, 1e-4);
         }
-        vec3 nnDelta = dSum / max(wSum, 1e-4);
         curr = clamp(baseCurr + nnDelta, vec3(0.0), vec3(1.0));
         nnShiftYcc = rgbToYCoCg(curr) - rgbToYCoCg(baseCurr);
     }
@@ -198,8 +219,16 @@ void main()
                  all(greaterThanEqual(prevUv, vec2(0.0))) &&
                  all(lessThanEqual(prevUv, vec2(1.0)));
 
+    bool isHud = false;
+    vec3 cHl = vec3(0.0);
+    if ((pc.flags & PRISM_FLAG_HUDLESS) != 0u) {
+        cHl = textureLod(u_hudless, srcSampleUv, 0.0).rgb;
+        vec3 uiDiff = abs(cC - cHl);
+        isHud = max(uiDiff.r, max(uiDiff.g, uiDiff.b)) > 0.015;
+    }
+
     vec3 outCol = curr;
-    if (valid) {
+    if (valid && !isHud) {
         float mvMag = length(mv * srcSize);
         /* Avoid recursive Catmull-Rom ringing on static sub-pixel edges (also saves 4 taps!) */
         vec3 hist = (mvMag > 0.08)
@@ -226,8 +255,16 @@ void main()
         outCol = mix(clampedHist, curr, alpha);
     }
 
-    /* Save unsharpened temporal accumulation to history (prevents runaway ringing!) */
-    imageStore(u_currHistory, ivec2(px), vec4(outCol, 1.0));
+    /* Save unsharpened temporal accumulation to history (prevents runaway ringing!).
+     * Under Track B HUD-less, keep 100% super-resolved HR scene in history and only
+     * substitute clean Catmull-Rom5 HUD-less background under UI pixels so FG never
+     * warps UI and neither 3D nor UI is ever degraded to raw LR bilinear! */
+    vec3 histOut = outCol;
+    if (isHud) {
+        vec2 hlSize = vec2(textureSize(u_hudless, 0));
+        histOut = sampleCatmullRom5(u_hudless, srcSampleUv, hlSize, 1.0 / max(hlSize, vec2(1.0)));
+    }
+    imageStore(u_currHistory, ivec2(px), vec4(histOut, 1.0));
 
     vec3 sharpCol = outCol;
     vec3 blur = nbSum * 0.25;
