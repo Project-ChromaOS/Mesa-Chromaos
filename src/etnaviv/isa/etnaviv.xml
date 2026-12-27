@@ -15,7 +15,7 @@ SPDX-License-Identifier: MIT
 </template>
 
 <template name="INSTR_TEX">
-	{NAME}{THREAD}
+	{NAME}{TYPE}{THREAD}
 </template>
 
 <template name="INSTR_CF">
@@ -1119,8 +1119,8 @@ SPDX-License-Identifier: MIT
 	<pattern low="35" high="42">00000000</pattern><!-- TEX_SWIZ -->
 
 	<pattern low="99" high="102">0000</pattern>
-	<field name="TARGET" low="103" high="117" type="absbranch"/>
-	<pattern low="118" high="127">0000000000</pattern>
+	<field name="TARGET" low="103" high="122" type="absbranch"/>
+	<pattern low="123" high="127">00000</pattern>
 </bitset>
 
 <bitset name="#instruction-cf-no-src" extends="#instruction-cf">
@@ -1712,6 +1712,15 @@ SPDX-License-Identifier: MIT
 	<pattern pos="80">1</pattern> <!-- OPCODE_BIT6 -->
 </bitset>
 
+<bitset name="bit_insert_scalar" extends="#instruction-alu-src0-src1-src2">
+	<doc>
+		Like bit_insert, with the offset and the bit count in one scalar:
+		src2 = (bits &lt;&lt; 8) | offset.
+	</doc>
+	<pattern low="0" high="5">010100</pattern> <!-- OPC -->
+	<pattern pos="80">1</pattern> <!-- OPCODE_BIT6 -->
+</bitset>
+
 <bitset name="movai" extends="#instruction-alu-src2">
 	<meta has_dest="false"/>
 
@@ -1995,6 +2004,10 @@ SPDX-License-Identifier: MIT
 
 <bitset name="bit_findmsb" extends="#extended-instruction-alu-src0">
 	<pattern low="100" high="108">000001100</pattern> <!-- OPC -->
+</bitset>
+
+<bitset name="lodq" extends="#extended-instruction-tex-src0-src1">
+	<pattern low="100" high="108">000000100</pattern> <!-- OPC -->
 </bitset>
 
 <bitset name="txf_ms" extends="#extended-instruction-tex-src0-src1">

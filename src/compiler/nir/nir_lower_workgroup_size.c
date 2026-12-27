@@ -1103,7 +1103,8 @@ nlwgs_lower_shader(nir_shader *shader, uint32_t factor, const uint32_t target_wg
  *
  * Only applicable to shader stages that use workgroups.
  * Creates local variables, lower them with nir_lower_vars_to_ssa.
- * Always flattens workgroup size to 1D.
+ * Flattens workgroup size to 1D, unless the shader is already at the
+ * target workgroup size.
  * Does not change subgroup size.
  * Does not support variable workgroup size.
  *
@@ -1115,35 +1116,27 @@ nir_lower_workgroup_size(nir_shader *shader, const uint32_t target_wg_size)
    assert(mesa_shader_stage_uses_workgroup(shader->info.stage));
    assert(!shader->info.workgroup_size_variable);
 
+   /* Check if shader is already at the target workgroup size. */
+   const uint32_t orig_wg_size = nlwgs_calc_1d_size(shader->info.workgroup_size);
+   assert(orig_wg_size >= target_wg_size);
+   if (orig_wg_size == target_wg_size)
+      return nir_no_progress(nir_shader_get_entrypoint(shader));
+
    /* Eliminate local invocation ID and only rely on index.  This allows us to
     * set the real workgroup size in 1D and we won't have to deal with the 3D
     * intrinsics.
     *
     * If the caller really needs 3D invocation ID, it will need to lower it
     * back later.
+    *
+    * A global invocation ID of the hardware counts the real workgroups,
+    * so compute it from the workgroup ID and the local invocation ID.
     */
    nir_lower_compute_system_values_options nlcsv_options = {
       .lower_cs_local_id_to_index = true,
+      .lower_global_invocation_id = true,
    };
    bool progress = nir_lower_compute_system_values(shader, &nlcsv_options);
-
-   /* Check if shader is already at the target workgroup size.
-    *
-    * The call to nir_lower_compute_system_values() above already cleans up
-    * metadata for us so we don't need to bother here.
-    */
-   if (shader->info.workgroup_size[0] == target_wg_size &&
-       shader->info.workgroup_size[1] == 1 &&
-       shader->info.workgroup_size[2] == 1)
-      return progress;
-
-   const uint32_t orig_wg_size = nlwgs_calc_1d_size(shader->info.workgroup_size);
-   assert(orig_wg_size >= target_wg_size);
-   if (orig_wg_size == target_wg_size) {
-      /* Flatten it to 1D, regardless of whether or not we need lowering */
-      nlwgs_adjust_workgroup_size(shader, target_wg_size);
-      return true;
-   }
 
    /* Calculate factor, ie. number of logical subgroups per real subgroup. */
    const uint32_t factor = DIV_ROUND_UP(orig_wg_size, target_wg_size);

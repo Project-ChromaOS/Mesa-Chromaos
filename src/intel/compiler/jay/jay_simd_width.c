@@ -59,6 +59,8 @@ max_simd_width(const jay_shader *shader, const jay_inst *I)
          (jay_quad_swap_direction(I) == JAY_QUAD_SWAP_HORIZONTAL) ? 2 : 4;
 
       return base / splits;
+   } else if (I->op == JAY_OPCODE_INTERLEAVE) {
+      return jay_simd_width_logical(shader, I) / 2;
    }
 
    unsigned grf_simd = shader->devinfo->ver >= 20 ? 16 : 8;
@@ -67,6 +69,8 @@ max_simd_width(const jay_shader *shader, const jay_inst *I)
    if (I->op == JAY_OPCODE_DESWIZZLE_ODD ||
        I->op == JAY_OPCODE_MUL_32 ||
        I->op == JAY_OPCODE_ZIP ||
+       I->op == JAY_OPCODE_SHUFFLE_UP ||
+       I->op == JAY_OPCODE_SHUFFLE_DOWN ||
        jay_clobbers_address_reg(I)) {
       return grf_simd;
    }
@@ -206,12 +210,13 @@ pass(jay_function *func)
          I->op = JAY_OPCODE_MUL_32_PART;
       } else if (I->op == JAY_OPCODE_SHUFFLE) {
          /* Use a dedicated address register for 1x1 indirects to avoid
-          * interfering with a0.0 and a0.2 users. This affects UGPR spilling.
+          * interfering with other existing users (see jay_address_subreg).
+          * This affects UGPR spilling.
           */
          bool VxH = !jay_is_uniform(I->src[1]);
          bool use_movi = movi_promotable(func->shader, I);
          unsigned nr = VxH ? jay_simd_width_physical(func->shader, I) : 1;
-         unsigned addr = VxH ? 0 : 4;
+         unsigned addr = VxH ? 0 : JAY_ADDR_SHUFFLE_1X1;
 
          jay_def a0 = jay_bare_regs(J_ADDRESS, 16, addr, nr);
          assert(jay_num_regs(I->src[1]) == 1);
@@ -262,7 +267,15 @@ pass(jay_function *func)
          } else {
             unsigned offset_B = jay_reg_offset_B(func->shader, I, 0);
 
-            jay_inst *add = jay_ADD(&b, JAY_TYPE_U16, a0, I->src[1], offset_B);
+            jay_inst *add;
+            if (jay_is_imm(I->src[1])) {
+               /* Fold now to avoid two immediates. */
+               add = jay_MOV(&b, a0,
+                             (offset_B + jay_as_uint(I->src[1])) & 0xffffu);
+               add->type = JAY_TYPE_U16;
+            } else {
+               add = jay_ADD(&b, JAY_TYPE_U16, a0, I->src[1], offset_B);
+            }
             add->uniform = !VxH;
             add->simd_split = I->simd_split;
             add->simd_offs = I->simd_offs;

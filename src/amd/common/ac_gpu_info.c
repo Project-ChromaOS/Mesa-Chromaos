@@ -23,6 +23,10 @@
 #include <ctype.h>
 #include <inttypes.h>
 
+#if AMD_LLVM_AVAILABLE
+#include <llvm/Config/llvm-config.h>
+#endif
+
 #define AMDGPU_MI100_RANGE       0x32, 0x3C
 #define AMDGPU_MI200_RANGE       0x3C, 0x46
 #define AMDGPU_GFX940_RANGE      0x46, 0xFF
@@ -1076,11 +1080,12 @@ void ac_fill_bug_info(struct radeon_info *info)
 
    info->has_export_conflict_bug = info->gfx_level == GFX11;
 
-   /* When LLVM is fixed to handle multiparts shaders, this value will depend
-    * on the known good versions of LLVM. Until then, enable the equivalent WA
-    * in the nir -> llvm backend.
-    */
-   info->needs_llvm_wait_wa = info->gfx_level == GFX11;
+   /* LLVM 24+ waits for VALU writes at the end of each shader part itself. */
+#if AMD_LLVM_AVAILABLE
+   info->needs_llvm_wait_wa = info->gfx_level == GFX11 && LLVM_VERSION_MAJOR < 24;
+#else
+   info->needs_llvm_wait_wa = false;
+#endif
 
    info->never_stop_sq_perf_counters = info->gfx_level == GFX10 ||
                                        info->gfx_level == GFX10_3;
@@ -1246,6 +1251,9 @@ void ac_fill_feature_info(struct radeon_info *info, const struct drm_amdgpu_info
 
    /* AMDGPU allows to attach a syncobj to a VA operation. */
    info->has_vm_timeline_syncobj_out = info->drm_minor >= 64;
+
+   /* GFX12 firmware older than 3030 uses another layout of EXECUTE_INDIRECT_V2. */
+   info->has_execute_indirect_v2 = info->gfx_level == GFX12 && info->pfp_fw_version >= 3030;
 }
 
 void ac_fill_hw_info(struct radeon_info *info, const struct drm_amdgpu_info_device *device_info)
@@ -2094,6 +2102,7 @@ void ac_print_gpu_info(FILE *f, const struct radeon_info *info, int fd)
    fprintf(f, "    has_set_sh_pairs = %i\n", info->has_set_sh_pairs);
    fprintf(f, "    has_set_sh_pairs_packed = %i\n", info->has_set_sh_pairs_packed);
    fprintf(f, "    has_set_uconfig_pairs = %i\n", info->has_set_uconfig_pairs);
+   fprintf(f, "    has_execute_indirect_v2 = %i\n", info->has_execute_indirect_v2);
    fprintf(f, "    has_smem_partial_oob_access_bug = %i\n", info->has_smem_partial_oob_access_bug);
    fprintf(f, "    has_out_of_order_uncached_l2 = %i\n", info->has_out_of_order_uncached_l2);
    fprintf(f, "    has_cp_dma_unaligned_copy_perf_issue = %i\n", info->has_cp_dma_unaligned_copy_perf_issue);
@@ -2725,4 +2734,10 @@ uint32_t ac_gfx103_get_cu_mask_ps(const struct radeon_info *info)
     * tweak only for certain apps.
     */
    return BITFIELD_MASK(info->min_good_cu_per_sa);
+}
+
+bool ac_se_is_disabled(const struct radeon_info *info, unsigned se)
+{
+   /* No active CU on the SE means it is disabled. */
+   return info->cu_mask[se][0] == 0;
 }

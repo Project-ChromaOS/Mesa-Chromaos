@@ -1001,7 +1001,8 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
       .NV_cooperative_matrix2 = radv_cooperative_matrix2_nv_enabled(pdev),
       .NV_cooperative_matrix_decode_vector = radv_cooperative_matrix2_nv_enabled(pdev),
       .VALVE_mutable_descriptor_type = true,
-      .VALVE_shader_mixed_float_dot_product = pdev->info.compiler_info.has_accelerated_dot_product,
+      .VALVE_shader_mixed_float_dot_product =
+         pdev->info.compiler_info.has_accelerated_dot_product && pdev->info.gfx_level < GFX13,
       .VALVE_video_encode_rgb_conversion =
          pdev->video_encode_enabled && pdev->info.video_caps.enc[AC_VIDEO_CODEC_AVC].efc,
    };
@@ -2878,6 +2879,8 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
 
    /* PKT3_LOAD_SH_REG_INDEX is supported on GFX8+, but it hangs with compute queues until GFX10.3. */
    pdev->load_grid_size_from_user_sgpr = pdev->info.gfx_level >= GFX10_3;
+
+   pdev->use_dgc_eiv2 = pdev->info.has_execute_indirect_v2 && !RADV_DEBUG(instance, NO_DGC_EIV2);
 
    /* Determine the number of threads per wave for all stages. */
    pdev->cs_wave_size = 64;

@@ -320,6 +320,7 @@ struct radeon_info {
    bool has_set_sh_pairs;
    bool has_set_sh_pairs_packed;
    bool has_set_uconfig_pairs;
+   bool has_execute_indirect_v2;
    bool needs_llvm_wait_wa; /* True if the chip needs to workarounds based on s_waitcnt_deptr but
                              * the LLVM version doesn't work with multiparts shaders.
                              */
@@ -584,6 +585,8 @@ void ac_get_task_info(const struct radeon_info *info,
 uint32_t ac_memory_ops_per_clock(uint32_t vram_type);
 
 uint32_t ac_gfx103_get_cu_mask_ps(const struct radeon_info *info);
+
+bool ac_se_is_disabled(const struct radeon_info *info, unsigned se);
 
 /* Number of entries in the mesh shader scratch ring.
  * This depends on VGT_GS_MAX_WAVE_ID which is set by the kernel

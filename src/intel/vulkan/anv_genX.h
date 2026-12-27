@@ -266,8 +266,15 @@ void genX(cmd_emit_conditional_render_predicate)(struct anv_cmd_buffer *cmd_buff
 
 struct anv_address genX(cmd_buffer_ray_query_globals)(struct anv_cmd_buffer *cmd_buffer);
 
+void genX(batch_emit_cfe_state)(struct anv_batch *batch,
+                                struct anv_device *device,
+                                bool protected,
+                                uint32_t total_scratch,
+                                uint32_t over_dispatch);
+
 void genX(cmd_buffer_ensure_cfe_state)(struct anv_cmd_buffer *cmd_buffer,
-                                       uint32_t total_scratch);
+                                       uint32_t total_scratch,
+                                       uint32_t over_dispatch);
 
 void
 genX(emit_urb_setup)(struct anv_batch *batch,

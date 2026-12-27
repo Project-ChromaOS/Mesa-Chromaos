@@ -714,17 +714,6 @@ jay_emit_alu(struct nir_to_jay_state *nj, nir_alu_instr *alu)
       jay_ADD(b, type, dst, src[0], jay_negate(src[1]))->saturate = true;
       break;
 
-   case nir_op_ihadd:
-   case nir_op_uhadd: {
-      /* AVG(x, y) - ((x ^ y) & 1) */
-      jay_def avg = jay_alloc_def(b, dst.file, 32, 1);
-      jay_def bfn = jay_alloc_def(b, dst.file, 32, 1);
-      jay_AVG(b, type, avg, src[0], src[1]);
-      jay_BFN(b, JAY_TYPE_U32, bfn, 1, src[0], src[1], UTIL_LUT3(a & (b ^ c)));
-      jay_ADD(b, type, dst, avg, jay_negate(bfn));
-      break;
-   }
-
    case nir_op_unpack_64_2x32_split_x:
       jay_MOV(b, dst, jay_extract(src[0], 0));
       break;
@@ -2350,6 +2339,13 @@ load_push_data(struct nir_to_jay_state *nj,
       unsigned range = DIV_ROUND_UP(nir_intrinsic_range(intr), 4);
       unsigned range_base = jay_base_index(push_data[base_offset / 4]);
       jay_def push_data = jay_contiguous_def(UGPR, 32, range_base, range);
+
+      if (range == 1 && intr->def.bit_size == 32) {
+         assert(jay_num_values(dst) == 1);
+         jay_MOV(b, dst, push_data);
+         return;
+      }
+
       jay_def offset = nj_src(b, intr->src[0]);
       if (!intr->def.divergent)
          offset = emit_uniformize(nj, offset);
@@ -2767,16 +2763,20 @@ jay_emit_intrinsic(struct nir_to_jay_state *nj, nir_intrinsic_instr *intr)
       jay_def icp_handles = tcs ? tcs->icp_handles : gs->icp_handles;
       nir_src vertex_id = intr->src[0];
 
-      if (nir_src_is_const(vertex_id)) {
-         jay_copy(b, dst, jay_extract(icp_handles, nir_src_as_uint(vertex_id)));
+      if (nir_src_is_const(vertex_id) || jay_num_values(icp_handles) == 1) {
+         unsigned idx =
+            nir_src_is_const(vertex_id) ? nir_src_as_uint(vertex_id) : 0;
+         jay_copy(b, dst, jay_extract(icp_handles, idx));
       } else {
          jay_def addr = nj_src(b, vertex_id);
 
-         if (tcs) {
-            addr = jay_SHL_u32(b, addr, shift);
-         } else if (gs && s->info.gs.invocations == 1) {
-            addr =
-               jay_MAD_u32(b, jay_SHL_u32(b, lane_id(b), 2), addr, 1u << shift);
+         if (tcs || s->info.gs.invocations == 1) {
+            if (jay_is_uniform(addr)) {
+               addr = jay_SHL_u32(b, addr, shift);
+            } else {
+               addr = jay_MAD_u32(b, jay_SHL_u32(b, lane_id(b), 2u), addr,
+                                  1u << shift);
+            }
          } else {
             addr = jay_SHL_u32(b, addr, 2u);
          }
@@ -3041,6 +3041,16 @@ jay_emit_intrinsic(struct nir_to_jay_state *nj, nir_intrinsic_instr *intr)
       break;
    }
 
+   case nir_intrinsic_shuffle_up:
+      jay_SHUFFLE_UP(b, jay_type(JAY_TYPE_U, intr->def.bit_size), dst,
+                     nj_src(b, intr->src[0]), nir_src_as_uint(intr->src[1]));
+      break;
+
+   case nir_intrinsic_shuffle_down:
+      jay_SHUFFLE_DOWN(b, jay_type(JAY_TYPE_U, intr->def.bit_size), dst,
+                       nj_src(b, intr->src[0]), nir_src_as_uint(intr->src[1]));
+      break;
+
    case nir_intrinsic_select_active_intel: {
       uint64_t inactive_val = nir_intrinsic_inactive_value(intr);
       unsigned nr = jay_num_values(dst) * jay_ugpr_per_gpr(b->shader);
@@ -3071,6 +3081,41 @@ jay_emit_intrinsic(struct nir_to_jay_state *nj, nir_intrinsic_instr *intr)
          jay_MOV(b, dst, jay_extract_range(x, 0, width))->type =
             jay_type(JAY_TYPE_U, MAX2(intr->def.bit_size, 16));
       }
+      break;
+   }
+
+   case nir_intrinsic_replicate_intel:
+      jay_REPLICATE(b, jay_type(JAY_TYPE_U, intr->def.bit_size), dst,
+                    nj_src(b, intr->src[0]));
+      break;
+
+   case nir_intrinsic_interleave_intel: {
+      /* The NIR intrinsic is generic over real NIR vectors and long (vec32)
+       * handles. Expand the def to the full vector length here.
+       */
+      enum jay_type type = jay_type(JAY_TYPE_U, intr->def.bit_size);
+      if (jay_num_values(dst) == jay_type_vector_length(type)) {
+         dst.num_values_m1 =
+            (jay_num_values(dst) * jay_ugpr_per_gpr(b->shader)) - 1;
+      }
+
+      jay_INTERLEAVE(b, dst, nj_src(b, intr->src[0]), nj_src(b, intr->src[1]));
+      break;
+   }
+
+   case nir_intrinsic_deinterleave_intel: {
+      jay_def x = nj_src(b, intr->src[0]);
+      enum jay_type type = jay_type(JAY_TYPE_U, intr->def.bit_size);
+
+      /* The NIR intrinsic is generic over real NIR vectors and long (vec32)
+       * handles. Expand the def to the full vector length here.
+       */
+      if (jay_num_values(x) == jay_type_vector_length(type)) {
+         x.num_values_m1 =
+            (jay_num_values(x) * jay_ugpr_per_gpr(b->shader)) - 1;
+      }
+
+      jay_DEINTERLEAVE(b, type, dst, x, nir_intrinsic_base(intr));
       break;
    }
 
@@ -5089,7 +5134,16 @@ jay_compile_simd(const struct intel_device_info *devinfo,
       jay_print(stderr, s);
    }
 
-   JAY_PASS(s, jay_register_allocate);
+   if (!JAY_TRY_PASS(s, jay_register_allocate)) {
+      *params->error_str =
+         ralloc_asprintf(params->mem_ctx,
+                         "SIMD%u shader requires at least %u bytes of scratch, "
+                         "but the device supports at most %u bytes",
+                         simd_width, s->info.total_scratch,
+                         devinfo->max_scratch_size_per_thread);
+      ralloc_free(s);
+      return NULL;
+   }
 
    /* We currently only support up to 2MB of scratch space.  If we need to
     * support more eventually, the documentation suggests that we could allocate
@@ -5259,9 +5313,7 @@ jay_compile(const struct intel_device_info *devinfo,
    void *mem_ctx = params->mem_ctx;
    nir_shader *nir = params->nir;
 
-   struct jay_fs_perprim_data fs_perprim = {
-      .mue = params->fs.mue_map,
-   };
+   struct jay_fs_perprim_data fs_perprim = {};
 
    struct intel_shader_info info = {
       .source_hash = params->source_hash,

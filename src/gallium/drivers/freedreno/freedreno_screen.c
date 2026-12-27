@@ -82,6 +82,7 @@ static const struct debug_named_value fd_debug_options[] = {
    {"nosbin",    FD_DBG_NOSBIN,   "Execute GMEM bins in raster order instead of 'S' pattern"},
    {"stomp",     FD_DBG_STOMP,    "Enable register stomper"},
    {"abort",     FD_DBG_ABORT,    "Abort on GPU reset"},
+   {"nouservm",  0,               "Disable native MSM userspace IOVA allocation"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -717,6 +718,13 @@ fd_init_screen_caps(struct fd_screen *screen)
    caps->query_memory_info = get_memory_size(screen) != 0;
 
    caps->uma = true;
+
+   uint64_t va_start, va_end;
+   if (fd_device_get_va_range(screen->dev, &va_start, &va_end)) {
+      caps->min_vma = va_start;
+      caps->max_vma = va_end;
+   }
+
    caps->memobj = fd_device_version(screen->dev) >= FD_VERSION_MEMORY_FD;
    caps->native_fence_fd = fd_device_version(screen->dev) >= FD_VERSION_FENCE_FD;
    caps->fence_signal = screen->has_syncobj;

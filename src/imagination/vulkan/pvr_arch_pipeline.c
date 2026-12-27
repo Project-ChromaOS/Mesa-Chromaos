@@ -2259,6 +2259,9 @@ static void pvr_early_init_shader_data(pco_data *data,
    data->common.image_2d_view_of_3d =
       device->vk.enabled_features.image2DViewOf3D;
 
+   data->common.sampler_2d_view_of_3d =
+      device->vk.enabled_features.sampler2DViewOf3D;
+
    data->common.image_sliced_view_of_3d =
       device->vk.enabled_features.imageSlicedViewOf3D;
 
@@ -2598,6 +2601,7 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
    nir_shader *consumer = NULL;
    pco_data shader_data[MESA_SHADER_STAGES] = { 0 };
    pco_data *producer_data = NULL;
+   pco_data *consumer_data = NULL;
    nir_shader *nir_shaders[MESA_SHADER_STAGES] = { 0 };
    pco_shader *pco_shaders[MESA_SHADER_STAGES] = { 0 };
    pco_shader **vs = &pco_shaders[MESA_SHADER_VERTEX];
@@ -2653,9 +2657,14 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
          continue;
 
       if (consumer)
-         pco_rev_link_nir(pco_ctx, nir_shaders[stage], consumer);
+         pco_rev_link_nir(pco_ctx,
+                          nir_shaders[stage],
+                          consumer,
+                          &shader_data[stage],
+                          consumer_data);
 
       consumer = nir_shaders[stage];
+      consumer_data = &shader_data[stage];
    }
 
    /* Check if the fragment passthrough shader should be built. */
