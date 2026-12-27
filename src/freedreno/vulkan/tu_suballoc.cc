@@ -104,6 +104,23 @@ tu_suballoc_bo_alloc(struct tu_suballoc_bo *suballoc_bo,
    return VK_SUCCESS;
 }
 
+/* Shrinks an allocation to the part that was used. The space is only given
+ * back when nothing was allocated after it.
+ */
+void
+tu_suballoc_bo_trim(struct tu_suballocator *suballoc, struct tu_suballoc_bo *bo,
+                    uint32_t size)
+{
+   assert(size <= bo->size);
+
+   if (suballoc->bo != bo->bo ||
+       bo->iova + bo->size != bo->bo->iova + suballoc->next_offset)
+      return;
+
+   suballoc->next_offset -= bo->size - size;
+   bo->size = size;
+}
+
 void
 tu_suballoc_bo_free(struct tu_suballocator *suballoc, struct tu_suballoc_bo *bo)
 {

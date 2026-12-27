@@ -63,14 +63,25 @@ struct tu_disable_fs
    bool valid;
 };
 
+struct tu_serialized_nir
+{
+   void *data;
+   size_t size;
+};
+
 struct tu_nir_shaders
 {
    struct vk_pipeline_cache_object base;
 
    /* This is optional, and is only filled out when a library pipeline is
     * compiled with RETAIN_LINK_TIME_OPTIMIZATION_INFO.
+    *
+    * The NIR is kept serialized. Live NIR takes a 32 KiB ralloc slab for
+    * every instruction size it uses, and an app that retains thousands of
+    * libraries (CS2 pre-warming its pipeline cache) runs out of memory
+    * mappings on Android.
     */
-   nir_shader *nir[MESA_SHADER_MESH_STAGES];
+   struct tu_serialized_nir nir[MESA_SHADER_MESH_STAGES];
 };
 
 extern const struct vk_pipeline_cache_object_ops tu_nir_shaders_ops;
@@ -248,7 +259,7 @@ struct tu_graphics_lib_pipeline {
 
    struct tu_nir_shaders *nir_shaders;
    struct {
-      nir_shader *nir;
+      struct tu_serialized_nir nir;
       struct tu_shader_key key;
    } shaders[MESA_SHADER_MESH_STAGES];
 

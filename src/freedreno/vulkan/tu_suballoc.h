@@ -52,6 +52,10 @@ VkResult
 tu_suballoc_bo_alloc(struct tu_suballoc_bo *suballoc_bo, struct tu_suballocator *suballoc,
                      uint32_t size, uint32_t alignment);
 
+void
+tu_suballoc_bo_trim(struct tu_suballocator *suballoc, struct tu_suballoc_bo *bo,
+                    uint32_t size);
+
 void *
 tu_suballoc_bo_map(struct tu_suballoc_bo *bo);
 

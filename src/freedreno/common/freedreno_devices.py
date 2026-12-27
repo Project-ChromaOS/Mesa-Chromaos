@@ -1445,6 +1445,7 @@ a8xx_base = GPUProps(
         round_robin_errata = False,
         max_texel_buffer_range_elements = (1 << 29) - 1,
         max_storage_buffer_range_bytes = (1 << 31) - 1,
+        cube_coord_hang_quirk = True,
 
         QCTDD10204462 = False,
         QCTDD10497382 = False,
@@ -1470,6 +1471,7 @@ a8xx_base_raw_magic_regs = [
         [A6XXRegs.REG_A6XX_RB_UNKNOWN_881D,   0x00000000],
         [A6XXRegs.REG_A6XX_RB_UNKNOWN_881E,   0x00000000],
         [A6XXRegs.REG_A7XX_RB_LRZ_CNTL2,      0x00000000],
+        [A6XXRegs.REG_A8XX_RB_RESOLVE_CR_CNTL, 0x00000001],
         [A6XXRegs.REG_A8XX_RB_RESOLVE_CNTL_5, 0x00000001],
 
         [A6XXRegs.REG_A7XX_SP_UNKNOWN_AB01,   0x00000000],
@@ -1595,7 +1597,8 @@ add_gpus([
     ], A6xxGPUInfo(
         CHIP.A8XX,
         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1, a8xx_vpc_cache_lg,
-         GPUProps(QCTDD11454083 = True)],
+         GPUProps(QCTDD11454083 = True),
+         GPUProps(has_indexed_draw_split_quirk = True)],
         gmem_size = 12 * 1024 * 1024,
         num_ccu = 6,
         num_slices = 3,

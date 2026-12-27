@@ -117,6 +117,7 @@ struct tu_cs
    bool writeable;
    /* Whether entries of this CS may be submitted to the kernel as IB1s. */
    bool ib1;
+   uint32_t initial_size;
    uint32_t next_bo_size;
    VkResult status;
 
@@ -253,6 +254,10 @@ void
 tu_cs_init_external(struct tu_cs *cs, struct tu_device *device,
                     uint32_t *start, uint32_t *end, uint64_t iova,
                     bool writeable);
+
+void
+tu_cs_trim_suballoc(struct tu_cs *cs, struct tu_suballocator *suballoc,
+                    mtx_t *mtx, struct tu_suballoc_bo *bo);
 
 void
 tu_cs_init_suballoc(struct tu_cs *cs, struct tu_device *device,

@@ -192,6 +192,8 @@ struct tu_physical_device
    struct tu_memory_heap heap;
    /* Heap usage, shared with other instances using the same device */
    struct vk_memory_budget *memory_budget;
+   uint64_t mem_available;
+   uint64_t mem_available_at;
 
    struct vk_sync_type syncobj_type;
    struct vk_sync_timeline_type timeline_type;
@@ -329,6 +331,10 @@ struct tu_device
    struct tu_physical_device *physical_device;
    uint32_t device_idx;
    int fd;
+
+   /* Indexed-draw split for the Cyberpunk 2077 hang workaround. */
+   bool split_indexed_draws;
+   uint32_t indexed_draw_chunk;
 
    struct ir3_compiler *compiler;
 

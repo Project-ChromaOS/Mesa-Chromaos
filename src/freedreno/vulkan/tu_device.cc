@@ -37,6 +37,7 @@ static const uint8_t chromavk_origin_fingerprint[16] __attribute__((used, retain
 #include "util/hex.h"
 #include "util/os_misc.h"
 #include "util/os_time.h"
+#include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
 #include "util/u_process.h"
@@ -1643,7 +1644,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->apiVersion =
       ((pdevice->info->chip >= 7) ? TU_API_VERSION :
          VK_MAKE_VERSION(1, 3, VK_HEADER_VERSION));
-   props->driverVersion = VK_MAKE_VERSION(27, 0, 1);
+   props->driverVersion = VK_MAKE_VERSION(27, 0, 2);
    props->vendorID = pdevice->instance->drirc.debug.force_vk_vendor != 0 ?
                      pdevice->instance->drirc.debug.force_vk_vendor : 0x5143;
    props->deviceID = pdevice->dev_id.chip_id;
@@ -2725,6 +2726,25 @@ tu_get_system_heap_size(struct tu_physical_device *physical_device)
    return available_ram;
 }
 
+static bool
+tu_get_available_system_memory(struct tu_physical_device *physical_device,
+                               uint64_t *available)
+{
+   const uint64_t now = os_time_get_nano();
+   const uint64_t at = p_atomic_read(&physical_device->mem_available_at);
+   if (at && now - at < 100000000ull) {
+      *available = p_atomic_read(&physical_device->mem_available);
+      return true;
+   }
+
+   if (!os_get_available_system_memory(available))
+      return false;
+
+   p_atomic_set(&physical_device->mem_available, *available);
+   p_atomic_set(&physical_device->mem_available_at, now);
+   return true;
+}
+
 static inline VkDeviceSize
 tu_get_budget_memory(struct tu_physical_device *physical_device, uint64_t heap_used)
 {
@@ -2732,13 +2752,24 @@ tu_get_budget_memory(struct tu_physical_device *physical_device, uint64_t heap_u
 
    /*
     * Let's not incite the app to starve the system: report at most 90% of
-    * available system memory.
+    * available system memory, reserving 1/8 of total RAM for the system.
     */
    const float percent = 0.9f;
 
-   return vk_physical_device_heap_budget_from_system(&physical_device->vk,
-                                                     percent, heap_size,
-                                                     heap_used);
+   uint64_t available;
+   if (!tu_get_available_system_memory(physical_device, &available)) {
+      mesa_loge("tu: failed to query available system memory");
+      return 0;
+   }
+
+   uint64_t total;
+   if (os_get_total_physical_memory(&total)) {
+      const uint64_t reserve = total / 8;
+      available = available > reserve ? available - reserve : 0;
+   }
+
+   return vk_physical_device_heap_budget(available, percent, heap_size,
+                                         heap_used);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3639,6 +3670,24 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    device->instance = physical_device->instance;
    device->physical_device = physical_device;
    mtx_init(&device->rt_scratch_mtx, mtx_plain);
+
+   {
+      const bool split_default =
+         physical_device->info->props.has_indexed_draw_split_quirk &&
+         physical_device->instance->drirc.misc.split_indexed_draws;
+      device->split_indexed_draws =
+         physical_device->info->chip >= A8XX &&
+         debug_get_bool_option("TU_DIAGNOSTIC_SPLIT_INDEXED", split_default);
+      int64_t chunk = debug_get_num_option("TU_DIAGNOSTIC_INDEXED_CHUNK",
+                                           split_default ? 6144 : 1536);
+      chunk = CLAMP(chunk, 3, 49152);
+      device->indexed_draw_chunk = (uint32_t) (chunk / 3 * 3);
+      if (TU_DEBUG(STARTUP))
+         mesa_logi("Indexed draw split: %s, chunk=%u, application default=%s",
+                   device->split_indexed_draws ? "enabled" : "disabled",
+                   device->indexed_draw_chunk,
+                   split_default ? "enabled" : "disabled");
+   }
    util_dynarray_init(&device->old_rt_scratch_bos, NULL);
    mtx_init(&device->mesh_scratch_mtx, mtx_plain);
    util_dynarray_init(&device->old_mesh_scratch_bos, NULL);

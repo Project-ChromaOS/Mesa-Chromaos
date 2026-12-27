@@ -126,6 +126,9 @@ def declare_options():
         B("tu_disable_conservative_fdm_binning", False,
           "Don't enable conservative rasterization during binning of a renderpass with FDM, for non-identity FDM tiles may result in tiny see-through gaps in the geometry in places with dense geometry. Improves performance up to 4% on A7XX.",
           c_name="disable_conservative_fdm_binning"),
+        B("tu_split_indexed_draws", False,
+          "Split safe indexed draws on GPUs requiring the indexed-draw hang workaround",
+          c_name="split_indexed_draws"),
     ]
 
     features_options = []

@@ -9,6 +9,8 @@
 #include "tu_rmv.h"
 #include "tu_suballoc.h"
 
+#include "util/u_math.h"
+
 uint32_t tu_cs_fail_sink[TU_CS_FAIL_SINK_SIZE];
 
 /* There is a limit to IB size supported by HW,
@@ -35,6 +37,7 @@ tu_cs_init(struct tu_cs *cs,
 
    cs->device = device;
    cs->mode = mode;
+   cs->initial_size = initial_size;
    cs->next_bo_size = initial_size;
    cs->name = name;
 }
@@ -66,6 +69,27 @@ tu_cs_init_external(struct tu_cs *cs, struct tu_device *device,
    cs->end = end;
    cs->external_iova = iova;
    cs->writeable = writeable;
+}
+
+/* Ends a sub-stream CS made by tu_cs_init_suballoc() and gives the space it
+ * did not use back to the suballocator.
+ */
+void
+tu_cs_trim_suballoc(struct tu_cs *cs, struct tu_suballocator *suballoc,
+                    mtx_t *mtx, struct tu_suballoc_bo *bo)
+{
+   assert(cs->mode == TU_CS_MODE_SUB_STREAM && cs->refcount_bo == bo->bo);
+
+   uint32_t used =
+      (cs->start - static_cast<uint32_t *>(tu_suballoc_bo_map(bo))) *
+      sizeof(uint32_t);
+
+   cs->end = cs->reserved_end = cs->cur = cs->start;
+
+   /* Keep one dword so that no two allocations have the same address. */
+   mtx_lock(mtx);
+   tu_suballoc_bo_trim(suballoc, bo, MAX2(used, sizeof(uint32_t)));
+   mtx_unlock(mtx);
 }
 
 /**
@@ -557,6 +581,15 @@ tu_cs_reset(struct tu_cs *cs)
       return;
    }
 
+   /* Dwords recorded since the last reset, when they can be counted. */
+   uint32_t used = UINT32_MAX;
+   if (cs->read_only.bo_count && !cs->read_write.bo_count &&
+       cs->start == cs->read_only.bos[cs->read_only.bo_count - 1]->map) {
+      used = cs->cur - cs->start;
+      for (uint32_t i = 0; i + 1 < cs->read_only.bo_count; ++i)
+         used += cs->read_only.bos[i]->size / sizeof(uint32_t);
+   }
+
    for (uint32_t i = 0; i + 1 < cs->read_only.bo_count; ++i) {
       TU_RMV(resource_destroy, cs->device, cs->read_only.bos[i]);
       tu_bo_finish(cs->device, cs->read_only.bos[i]);
@@ -570,12 +603,30 @@ tu_cs_reset(struct tu_cs *cs)
    assert(!cs->writeable);
 
    if (cs->read_only.bo_count) {
-      cs->read_only.bos[0] = cs->read_only.bos[cs->read_only.bo_count - 1];
-      cs->read_only.bo_count = 1;
+      struct tu_bo *last = cs->read_only.bos[cs->read_only.bo_count - 1];
+      uint32_t last_size = tu_sanitize_ib_size(last->size / sizeof(uint32_t));
 
-      cs->start = cs->cur = cs->reserved_end = static_cast<uint32_t *>(cs->read_only.bos[0]->map);
-      cs->end = cs->start + tu_sanitize_ib_size(cs->read_only.bos[0]->size /
-                                                sizeof(uint32_t));
+      /* The next BO's size doubles every time a stream runs out of space and
+       * the last, largest BO is kept, so without this a command buffer that
+       * is reused for smaller work keeps the largest BO it ever needed.
+       * Apps that recycle thousands of command buffers accumulate hundreds
+       * of MiB this way.
+       */
+      if (used != UINT32_MAX && last_size > cs->initial_size &&
+          last_size / 4 > used) {
+         TU_RMV(resource_destroy, cs->device, last);
+         tu_bo_finish(cs->device, last);
+         cs->read_only.bo_count = 0;
+         cs->start = cs->cur = cs->reserved_end = cs->end = NULL;
+         cs->next_bo_size = tu_sanitize_ib_size(
+            MAX2(cs->initial_size, util_next_power_of_two(MAX2(used, 1) * 2)));
+      } else {
+         cs->read_only.bos[0] = last;
+         cs->read_only.bo_count = 1;
+
+         cs->start = cs->cur = cs->reserved_end = static_cast<uint32_t *>(last->map);
+         cs->end = cs->start + last_size;
+      }
    }
 
    if (cs->read_write.bo_count) {

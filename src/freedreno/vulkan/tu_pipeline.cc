@@ -2070,7 +2070,7 @@ tu_nir_shaders_destroy(struct vk_device *device,
       container_of(object, struct tu_nir_shaders, base);
 
    for (unsigned i = 0; i < ARRAY_SIZE(shaders->nir); i++)
-      ralloc_free(shaders->nir[i]);
+      free(shaders->nir[i].data);
 
    vk_pipeline_cache_object_finish(&shaders->base);
    vk_free(&device->alloc, shaders);
@@ -2108,9 +2108,10 @@ tu_nir_shaders_serialize(struct vk_pipeline_cache_object *object,
       container_of(object, struct tu_nir_shaders, base);
 
    for (unsigned i = 0; i < ARRAY_SIZE(shaders->nir); i++) {
-      if (shaders->nir[i]) {
+      if (shaders->nir[i].data) {
          blob_write_uint8(blob, 1);
-         nir_serialize(blob, shaders->nir[i], true);
+         blob_write_uint64(blob, shaders->nir[i].size);
+         blob_write_bytes(blob, shaders->nir[i].data, shaders->nir[i].size);
       } else {
          blob_write_uint8(blob, 0);
       }
@@ -2135,12 +2136,42 @@ tu_nir_shaders_deserialize(struct vk_pipeline_cache *cache,
 
    for (unsigned i = 0; i < ARRAY_SIZE(shaders->nir); i++) {
       if (blob_read_uint8(blob)) {
-         shaders->nir[i] =
-            nir_deserialize(NULL, ir3_get_compiler_options(dev->compiler), blob);
+         size_t size = blob_read_uint64(blob);
+         const void *data = blob_read_bytes(blob, size);
+         if (blob->overrun || !(shaders->nir[i].data = malloc(size))) {
+            tu_nir_shaders_destroy(&dev->vk, &shaders->base);
+            return NULL;
+         }
+         memcpy(shaders->nir[i].data, data, size);
+         shaders->nir[i].size = size;
       }
    }
 
    return &shaders->base;
+}
+
+static bool
+tu_serialize_nir(nir_shader *nir, struct tu_serialized_nir *out)
+{
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, nir, true);
+   if (blob.out_of_memory) {
+      blob_finish(&blob);
+      return false;
+   }
+   blob_finish_get_buffer(&blob, &out->data, &out->size);
+   return true;
+}
+
+static nir_shader *
+tu_deserialize_nir(void *mem_ctx, struct tu_device *dev,
+                   const struct tu_serialized_nir *serialized)
+{
+   struct blob_reader reader;
+   blob_reader_init(&reader, serialized->data, serialized->size);
+   return nir_deserialize(mem_ctx, ir3_get_compiler_options(dev->compiler),
+                          &reader);
 }
 
 static struct tu_nir_shaders *
@@ -2212,6 +2243,7 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
    nir_shader *nir[ARRAY_SIZE(stage_infos)] = { NULL };
    struct tu_shader *shaders[ARRAY_SIZE(stage_infos)] = { NULL };
    nir_shader *post_link_nir[ARRAY_SIZE(nir)] = { NULL };
+   struct tu_serialized_nir retained_nir[ARRAY_SIZE(nir)] = {};
    char *nir_initial_disasm[ARRAY_SIZE(stage_infos)] = { NULL };
    bool cache_hit = false;
 
@@ -2325,10 +2357,12 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
          struct tu_graphics_lib_pipeline *library = builder->libraries[i];
 
          for (unsigned j = 0; j < ARRAY_SIZE(library->shaders); j++) {
-            if (library->shaders[j].nir) {
+            if (library->shaders[j].nir.data) {
                assert(!nir[j]);
-               nir[j] = nir_shader_clone(builder->mem_ctx,
-                     library->shaders[j].nir);
+               nir[j] = tu_deserialize_nir(builder->mem_ctx, builder->device,
+                                           &library->shaders[j].nir);
+               if (!nir[j])
+                  return VK_ERROR_OUT_OF_HOST_MEMORY;
                keys[j] = library->shaders[j].key;
                must_compile = true;
             }
@@ -2618,12 +2652,22 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       if (retain_nir) {
          nir_shaders =
             tu_nir_shaders_init(builder->device, &nir_blake3, sizeof(nir_blake3));
+         bool serialized = nir_shaders;
          for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
               stage < ARRAY_SIZE(nir); stage = static_cast<mesa_shader_stage>(stage + 1)) {
             if (!post_link_nir[stage])
                continue;
 
-            nir_shaders->nir[stage] = post_link_nir[stage];
+            if (serialized)
+               serialized = tu_serialize_nir(post_link_nir[stage],
+                                             &nir_shaders->nir[stage]);
+            ralloc_free(post_link_nir[stage]);
+            post_link_nir[stage] = NULL;
+         }
+
+         if (!serialized) {
+            result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            goto fail;
          }
 
          nir_shaders = tu_nir_cache_insert(builder->cache, nir_shaders);
@@ -2683,8 +2727,8 @@ done:
    if (nir_shaders) {
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
            stage < ARRAY_SIZE(nir); stage = static_cast<mesa_shader_stage>(stage + 1)) {
-         if (nir_shaders->nir[stage]) {
-            post_link_nir[stage] = nir_shaders->nir[stage];
+         if (nir_shaders->nir[stage].data) {
+            retained_nir[stage] = nir_shaders->nir[stage];
          }
       }
    }
@@ -2698,8 +2742,8 @@ done:
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
            stage < ARRAY_SIZE(library->shaders);
            stage = static_cast<mesa_shader_stage>(stage + 1)) {
-         if (!post_link_nir[stage] && library->shaders[stage].nir) {
-            post_link_nir[stage] = library->shaders[stage].nir;
+         if (!retained_nir[stage].data && library->shaders[stage].nir.data) {
+            retained_nir[stage] = library->shaders[stage].nir;
             keys[stage] = library->shaders[stage].key;
          }
 
@@ -2742,7 +2786,7 @@ done:
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
            stage < ARRAY_SIZE(library->shaders);
            stage = static_cast<mesa_shader_stage>(stage + 1)) {
-         library->shaders[stage].nir = post_link_nir[stage];
+         library->shaders[stage].nir = retained_nir[stage];
          library->shaders[stage].key = keys[stage];
       }
    }
@@ -3981,7 +4025,7 @@ tu6_blend_size(struct tu_device *dev,
 {
    unsigned num_rts = alpha_to_coverage_enable ?
       MAX2(cb->attachment_count, 1) : cb->attachment_count;
-   return 8 + 5 * num_rts;
+   return 8 + (CHIP >= A8XX ? 2 : 0) + 5 * num_rts;
 }
 
 template <chip CHIP>
@@ -4052,6 +4096,7 @@ tu6_emit_blend(struct tu_cs *cs,
                                           .sample_mask = sample_mask));
 
    unsigned num_remapped_rts = 0;
+   uint32_t lrz_color_comp_mask = 0;
    for (unsigned i = 0; i < num_rts; i++) {
       if (cal->color_map[i] == MESA_VK_ATTACHMENT_UNUSED)
          continue;
@@ -4059,6 +4104,8 @@ tu6_emit_blend(struct tu_cs *cs,
       num_remapped_rts = MAX2(num_remapped_rts, remapped_idx + 1);
       const struct vk_color_blend_attachment_state *att = &cb->attachments[i];
       if ((cb->color_write_enables & (1u << i)) && i < cb->attachment_count) {
+         if (CHIP >= A8XX && remapped_idx < 8)
+            lrz_color_comp_mask |= (att->write_mask & 0xf) << (remapped_idx * 4);
          bool is_advanced = att->color_blend_op >= VK_BLEND_OP_ZERO_EXT;
          const enum a3xx_rb_blend_opcode color_op =
             is_advanced ? BLEND_DST_PLUS_SRC : tu6_blend_op(att->color_blend_op);
@@ -4117,6 +4164,8 @@ tu6_emit_blend(struct tu_cs *cs,
    }
    tu_cs_emit_regs(cs, A6XX_SP_PS_MRT_CNTL(.mrt = num_remapped_rts));
    tu_cs_emit_regs(cs, A6XX_RB_PS_MRT_CNTL(.mrt = num_remapped_rts));
+   if (CHIP >= A8XX)
+      tu_cs_emit_regs(cs, GRAS_LRZ_COLOR_COMP_MASK(CHIP, .dword = lrz_color_comp_mask));
 }
 
 static const enum mesa_vk_dynamic_graphics_state tu_blend_constants_state[] = {
@@ -5376,6 +5425,9 @@ tu_pipeline_builder_build(struct tu_pipeline_builder *builder,
 
    tu_pipeline_builder_emit_state<CHIP>(builder, *pipeline);
 
+   tu_cs_trim_suballoc(&(*pipeline)->cs, &builder->device->pipeline_suballoc,
+                       &builder->device->pipeline_mutex, &(*pipeline)->bo);
+
    if ((*pipeline)->type == TU_PIPELINE_GRAPHICS_LIB) {
       struct tu_graphics_lib_pipeline *library =
          tu_pipeline_to_graphics_lib(*pipeline);
@@ -5914,6 +5966,9 @@ tu_compute_pipeline_create(VkDevice device,
    if (CHIP == A6XX) {
       tu6_emit_load_state(dev, &pipeline->base, layout);
    }
+
+   tu_cs_trim_suballoc(&pipeline->base.cs, &dev->pipeline_suballoc,
+                       &dev->pipeline_mutex, &pipeline->base.bo);
 
    tu_append_executable(&pipeline->base, v, nir_initial_disasm);
 

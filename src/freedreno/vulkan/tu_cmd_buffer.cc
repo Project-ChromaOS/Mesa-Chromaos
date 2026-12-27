@@ -2525,8 +2525,11 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
    tu_cs_emit_write_reg(cs, REG_A6XX_VFD_RENDER_MODE, 0x00000000);
 
    tu_cs_emit_regs(cs, A6XX_RB_ALPHA_TEST_CNTL()); /* always disable alpha test */
-   if (CHIP >= A8XX)
+   if (CHIP >= A8XX) {
       tu_cs_emit_regs(cs, SP_ALPHA_TEST_CNTL(CHIP));
+      tu_cs_emit_regs(cs, SP_PS_HYSTERESIS(CHIP, .dword = 0x00000c00));
+      tu_cs_emit_regs(cs, SP_VS_HYSTERESIS(CHIP, .dword = 0x00000400));
+   }
 
    tu_cs_emit_regs(cs, A6XX_TPL1_GFX_BORDER_COLOR_BASE(.qword = dev->global_bo->iova + gb_offset(bcolor_builtin)));
    tu_cs_emit_regs(cs, A6XX_TPL1_CS_BORDER_COLOR_BASE(.qword = dev->global_bo->iova + gb_offset(bcolor_builtin)));
@@ -2722,6 +2725,8 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
          .gfx_shared_const = true,
          .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
          .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,));
+   if (CHIP >= A8XX)
+      tu_emit_bindless_invalidate<CHIP>(cs, true, true);
 
    tu_cs_emit_wfi(cs);
 
@@ -5364,10 +5369,9 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
       }
    }
 
-   tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
-      .cs_bindless = (bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS) ? CHIP == A6XX ? 0x1f : 0xff : 0,
-      .gfx_bindless = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? CHIP == A6XX ? 0x1f : 0xff : 0,
-   ));
+   tu_emit_bindless_invalidate<CHIP>(cs,
+      bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS,
+      bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS);
 
    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
       assert(cs->cur == cs->end); /* validate draw state size */
@@ -6475,6 +6479,10 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
       u_foreach_bit(i, set_state_mask)
          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i, pipeline->dynamic_state[i]);
    }
+
+   if (cmd->state.pipeline_draw_states & ~set_state_mask)
+      BITSET_SET_RANGE(cmd->vk.dynamic_graphics_state.dirty, 0,
+                       MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX - 1);
 
    cmd->state.pipeline_draw_states = set_state_mask;
    u_foreach_bit(i, set_state_mask)
@@ -8315,6 +8323,13 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cmd->state.suspending = suspending;
    cmd->state.resuming = resuming;
 
+   /* A chain still suspended at vkEndCommandBuffer() is rendered from a new
+    * command buffer by tu_insert_dynamic_cmdbufs(), which starts with no
+    * pending flushes, so emit the flushes of earlier barriers here.
+    */
+   if (suspending && !resuming)
+      tu_emit_cache_flush<CHIP>(cmd);
+
    if (!resuming && cmd->device->dbg_renderpass_stomp_cs) {
       tu_cs_emit_call(&cmd->cs, cmd->device->dbg_renderpass_stomp_cs);
       cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
@@ -9168,8 +9183,8 @@ tu6_build_depth_plane_z_mode(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    /* If there is explicit depth direction in FS writing gl_FragDepth
     * may be compatible with LRZ test.
     */
-   if (cmd->state.lrz.enabled && fs->variant->writes_pos &&
-       zmode == A6XX_EARLY_Z) {
+   if (fs->variant->writes_pos && zmode == A6XX_EARLY_Z &&
+       (cmd->state.lrz.enabled || !cmd->state.lrz.force_late_z)) {
       zmode = A6XX_EARLY_Z_LATE_Z;
    }
 
@@ -10900,6 +10915,36 @@ tu_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
 }
 TU_GENX(tu_CmdDrawMultiEXT);
 
+/* Splitting must preserve primitive assembly and shader side effects. */
+template <chip CHIP>
+static bool
+tu_indexed_draw_can_split(struct tu_cmd_buffer *cmd,
+                          uint32_t indexCount,
+                          uint32_t instanceCount)
+{
+   if (CHIP < A8XX || !cmd->device->split_indexed_draws ||
+       instanceCount != 1 || indexCount <= cmd->device->indexed_draw_chunk)
+      return false;
+
+   const struct vk_dynamic_graphics_state *ds = &cmd->vk.dynamic_graphics_state;
+   if (ds->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+       ds->ia.primitive_restart_enable)
+      return false;
+
+   if (cmd->state.shaders[MESA_SHADER_TESS_CTRL]->variant ||
+       cmd->state.shaders[MESA_SHADER_GEOMETRY]->variant)
+      return false;
+
+   const struct ir3_shader_variant *vs =
+      cmd->state.shaders[MESA_SHADER_VERTEX]->variant;
+   if (!vs || !vs->has_no_side_effects || vs->stream_output.num_outputs)
+      return false;
+
+   const struct ir3_shader_variant *fs =
+      cmd->state.shaders[MESA_SHADER_FRAGMENT]->variant;
+   return !fs || !fs->reads_primid;
+}
+
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdDrawIndexed(VkCommandBuffer commandBuffer,
@@ -10915,6 +10960,24 @@ tu_CmdDrawIndexed(VkCommandBuffer commandBuffer,
    tu6_emit_vs_params<CHIP>(cmd, NULL, 0, vertexOffset, firstInstance);
 
    tu6_draw_common<CHIP>(cmd, cs, true, indexCount);
+
+   if (tu_indexed_draw_can_split<CHIP>(cmd, indexCount, instanceCount)) {
+      const uint32_t chunk = cmd->device->indexed_draw_chunk;
+      for (uint32_t offset = 0; offset < indexCount;) {
+         const uint32_t count = MIN2(chunk, indexCount - offset);
+         tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 7);
+         tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
+         tu_cs_emit(cs, 1);
+         tu_cs_emit(cs, count);
+         tu_cs_emit(cs, firstIndex + offset);
+         tu_cs_emit_qw(cs, cmd->state.index_va);
+         tu_cs_emit(cs, cmd->state.max_index_count);
+         tu_cs_emit_pkt7(cs, CP_WAIT_FOR_IDLE, 0);
+         offset += count;
+      }
+      trace_end_draw(&cmd->rp_trace, cs);
+      return;
+   }
 
    tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 7);
    tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));

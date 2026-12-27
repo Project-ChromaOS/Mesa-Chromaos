@@ -4419,6 +4419,9 @@ tu_upload_shader(struct tu_device *dev,
       }
    }
 
+   tu_cs_trim_suballoc(&shader->cs, &dev->pipeline_suballoc,
+                       &dev->pipeline_mutex, &shader->bo);
+
    return VK_SUCCESS;
 }
 
