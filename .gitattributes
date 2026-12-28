@@ -5,3 +5,6 @@
 *.gif binary
 *.ico binary
 *.cl gitlab-language=c
+
+# Keep third-party files byte-for-byte, including original whitespace.
+ports/arc32/sources/** -text -whitespace
