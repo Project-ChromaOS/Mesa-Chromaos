@@ -9,7 +9,10 @@
 // - Small 11-bit immediate folding into Cat2 `#multisrc`
 // - Reverse-liveness Dead Code Elimination (DCE)
 
-use compiler::bindings::{MESA_SHADER_FRAGMENT, SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL};
+use compiler::bindings::{
+    FRAG_RESULT_DATA0, FRAG_RESULT_DATA7, MESA_SHADER_FRAGMENT, SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL,
+};
+use ir_next_bindings::{ir3_compiler, ir3_shader_variant};
 
 use crate::ir::{
     Cat2Op, Cat3Op, Cat5Desc, Cat5Op, Dst, Instr, Op, Reg, Shader, Src, SrcMod, SsaId,
@@ -149,6 +152,9 @@ fn simplify_split_collect(shader: &mut Shader) {
         // (distinct outputs must hold distinct physical regs at `end`).
         let mut used_out_ssas: Vec<SsaId> = Vec::new();
         for out in &mut shader.stage_outputs {
+            if !out.has_gpr {
+                continue;
+            }
             if let Some(orig) = vec_repl[out.ssa.0 as usize] {
                 if !used_out_ssas.contains(&orig) {
                     out.ssa = orig;
@@ -704,9 +710,11 @@ fn fuse_mad(shader: &mut Shader) {
 pub fn dce(shader: &mut Shader) {
     let n = shader.ssa.len();
     let mut live = vec![false; n];
-    // Seed live set with all stage outputs (VS varyings / FS color & depth).
+    // Seed live set with all non-fully-aliased stage outputs (VS varyings / FS color & depth).
     for out in &shader.stage_outputs {
-        live[out.ssa.0 as usize] = true;
+        if out.has_gpr {
+            live[out.ssa.0 as usize] = true;
+        }
     }
     let mut changed = true;
 
@@ -930,7 +938,9 @@ pub fn trim_dead_tex_channels(shader: &mut Shader) {
         }
     }
     for out in &shader.stage_outputs {
-        non_split_use[out.ssa.0 as usize] = true;
+        if out.has_gpr {
+            non_split_use[out.ssa.0 as usize] = true;
+        }
     }
 
     // Track which SSA IDs were trimmed so we can compact their `Split.comp` indices.
@@ -1097,6 +1107,231 @@ pub fn lower_cat5_alias_tex(shader: &mut Shader) {
     }
 
     if changed {
+        dce(shader);
+    }
+}
+
+/// Convert a `#flut` index into its exact 32-bit IEEE float bit pattern.
+fn flut_to_f32_bits(idx: u8) -> Option<u32> {
+    match idx {
+        0 => Some(0x0000_0000),
+        1 => Some(0x3f00_0000),
+        2 => Some(0x3f80_0000),
+        3 => Some(0x4000_0000),
+        4 => Some(0x402d_f854),
+        5 => Some(0x4049_0fdb),
+        6 => Some(0x3ea2_f983),
+        7 => Some(0x3f31_7218),
+        8 => Some(0x3fb8_aa3b),
+        9 => Some(0x3e9a_209b),
+        10 => Some(0x4054_9a78),
+        11 => Some(0x4080_0000),
+        _ => None,
+    }
+}
+
+/// Gen7/Gen8 `alias.rt`: replace constant trailing (or all-4) components of FS
+/// render-target outputs (`FRAG_RESULT_DATA0..7`) with zero-per-pixel preamble
+/// `alias.rt.b{16,32}.0 rt{rt}.{comp}, src` instructions!
+pub fn lower_fs_alias_rt(
+    shader: &mut Shader,
+    compiler: &ir3_compiler,
+    variant: &ir3_shader_variant,
+) {
+    if shader.stage != MESA_SHADER_FRAGMENT
+        || !unsafe { (*compiler.info).props.has_alias_rt }
+        || variant.shader_options.fragdata_dynamic_remap
+    {
+        return;
+    }
+
+    let n = shader.ssa.len();
+    // Map each SSA ID to its aliasable constant/immediate source if defined by a pure Mov/Copy.
+    let mut const_val: Vec<Option<Src>> = vec![None; n];
+    // Locate each `Op::Collect` instruction `(block_idx, instr_idx)` for SSA defs.
+    let mut collect_loc: Vec<Option<(usize, usize)>> = vec![None; n];
+
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        for (ii, ins) in b.instrs.iter().enumerate() {
+            let Dst::Ssa(SsaId(did)) = ins.dst else { continue };
+            let di = did as usize;
+            let is_half = shader.ssa[di].file.is_half();
+            match &ins.op {
+                Op::Mov {
+                    src_ty,
+                    dst_ty,
+                    src,
+                    round: 0,
+                } if src_ty == dst_ty && !ins.flags.sat => match *src {
+                    Src::ImmU(u) => {
+                        const_val[di] = Some(Src::ImmU(if is_half { u & 0xffff } else { u }));
+                    }
+                    Src::ImmI(i) => {
+                        let u = i as u32;
+                        const_val[di] = Some(Src::ImmU(if is_half { u & 0xffff } else { u }));
+                    }
+                    Src::Flut(k) if !is_half => {
+                        if let Some(bits) = flut_to_f32_bits(k) {
+                            const_val[di] = Some(Src::ImmU(bits));
+                        }
+                    }
+                    // Per Adreno hardware quirk, `alias.rt` only supports full 32-bit Consts.
+                    Src::Const(c) if !is_half => {
+                        const_val[di] = Some(Src::Const(c));
+                    }
+                    Src::Ssa(SsaId(sid)) => {
+                        const_val[di] = const_val[sid as usize];
+                    }
+                    _ => {}
+                },
+                Op::Copy { src, .. } if !ins.flags.sat => match *src {
+                    Src::ImmU(u) => {
+                        const_val[di] = Some(Src::ImmU(if is_half { u & 0xffff } else { u }));
+                    }
+                    Src::ImmI(i) => {
+                        let u = i as u32;
+                        const_val[di] = Some(Src::ImmU(if is_half { u & 0xffff } else { u }));
+                    }
+                    Src::Const(c) if !is_half => {
+                        const_val[di] = Some(Src::Const(c));
+                    }
+                    Src::Ssa(SsaId(sid)) => {
+                        const_val[di] = const_val[sid as usize];
+                    }
+                    _ => {}
+                },
+                Op::Collect { .. } => {
+                    collect_loc[di] = Some((bi, ii));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut ssa_use_cnt = vec![0u32; n];
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            ins.for_each_src(|s| {
+                if let Src::Ssa(SsaId(sid)) = s {
+                    ssa_use_cnt[sid as usize] += 1;
+                }
+            });
+        }
+    }
+    for out in &shader.stage_outputs {
+        if out.has_gpr {
+            ssa_use_cnt[out.ssa.0 as usize] += 1;
+        }
+    }
+
+    let resolve_elem = |s: Src, is_half: bool| -> Option<Src> {
+        match s {
+            Src::Ssa(SsaId(sid)) => const_val[sid as usize],
+            Src::ImmU(u) => Some(Src::ImmU(if is_half { u & 0xffff } else { u })),
+            Src::ImmI(i) => {
+                let u = i as u32;
+                Some(Src::ImmU(if is_half { u & 0xffff } else { u }))
+            }
+            Src::Flut(k) if !is_half => flut_to_f32_bits(k).map(Src::ImmU),
+            Src::Const(c) if !is_half => Some(Src::Const(c)),
+            _ => None,
+        }
+    };
+
+    let mut new_aliases: Vec<Instr> = Vec::new();
+    let mut changed = false;
+
+    for out in &mut shader.stage_outputs {
+        if !out.has_gpr
+            || (out.slot as u32) < FRAG_RESULT_DATA0
+            || (out.slot as u32) > FRAG_RESULT_DATA7
+        {
+            continue;
+        }
+        let cid = out.ssa.0 as usize;
+        if ssa_use_cnt[cid] != 1 {
+            continue;
+        }
+        let Some((bi, ii)) = collect_loc[cid] else { continue };
+        let rt = (out.slot as u32 - FRAG_RESULT_DATA0) as u8;
+        let is_half = out.half;
+
+        let ins = &mut shader.blocks[bi].instrs[ii];
+        let Op::Collect { srcs, ty } = &mut ins.op else { continue };
+        let orig_len = srcs.len();
+        if !(2..=4).contains(&orig_len) {
+            continue;
+        }
+
+        // Find longest trailing suffix of constant/immediate components.
+        let mut suffix_vals: [Option<Src>; 4] = [None; 4];
+        let mut first_aliased = orig_len;
+        for c in (0..orig_len).rev() {
+            if let Some(cv) = resolve_elem(srcs[c], is_half) {
+                suffix_vals[c] = Some(cv);
+                first_aliased = c;
+            } else {
+                break;
+            }
+        }
+        if first_aliased == orig_len {
+            continue;
+        }
+        // Only allow full elimination (`first_aliased == 0`) when all 4 RT components
+        // (`orig_len == 4` -> `aliased_components == 0xf`) are aliased (Turnip ABI invariant).
+        if first_aliased == 0 && orig_len < 4 {
+            first_aliased = 1;
+            if first_aliased == orig_len {
+                continue;
+            }
+        }
+
+        for c in first_aliased..orig_len {
+            let src = suffix_vals[c].unwrap();
+            let mut ains = Instr::new(
+                Dst::None,
+                Op::AliasRt {
+                    rt,
+                    comp: c as u8,
+                    src,
+                    is_half,
+                },
+            );
+            if matches!(src, Src::Const(_)) {
+                ains.flags.ss = true;
+                ains.flags.sy = true;
+            }
+            new_aliases.push(ains);
+            out.aliased_components |= 1u8 << (c as u8);
+        }
+
+        if first_aliased == 0 {
+            out.has_gpr = false;
+            out.regid = 0xfc; // INVALID_REG
+            ins.op = Op::Undef;
+            ins.dst_comps = 1;
+            shader.ssa[cid].comps = 1;
+        } else if first_aliased == 1 {
+            let kept = srcs[0];
+            let kept_ty = *ty;
+            ins.op = Op::Copy {
+                src: kept,
+                ty: kept_ty,
+            };
+            ins.dst_comps = 1;
+            shader.ssa[cid].comps = 1;
+        } else {
+            srcs.truncate(first_aliased);
+            ins.dst_comps = first_aliased as u8;
+            shader.ssa[cid].comps = first_aliased as u8;
+        }
+        changed = true;
+    }
+
+    if changed {
+        // Place all `alias.rt` at the very end of the preamble (per Adreno HW rule).
+        shader.preamble_instrs.extend(new_aliases);
+        shader.has_early_preamble = true;
         dce(shader);
     }
 }

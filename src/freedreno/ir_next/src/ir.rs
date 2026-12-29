@@ -774,6 +774,13 @@ pub enum Op {
         table_size_minus_one: u8,
         is_half: bool,
     },
+    /// Gen7/Gen8 preamble render-target constant alias (`alias.rt.b{16,32}.0 rt{rt}.{comp}, src`).
+    AliasRt {
+        rt: u8,
+        comp: u8,
+        src: Src,
+        is_half: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -901,7 +908,7 @@ impl Instr {
                     f(*s2);
                 }
             }
-            Op::AliasTex { src, .. } => f(*src),
+            Op::AliasTex { src, .. } | Op::AliasRt { src, .. } => f(*src),
             Op::Ldg { addr, .. } | Op::Ldl { addr, .. } | Op::Ldp { addr, .. } => f(*addr),
             Op::Stg { addr, data, .. }
             | Op::Stl { addr, data, .. }
@@ -1022,7 +1029,7 @@ impl Instr {
                     f(s2);
                 }
             }
-            Op::AliasTex { src, .. } => f(src),
+            Op::AliasTex { src, .. } | Op::AliasRt { src, .. } => f(src),
             Op::Ldg { addr, .. } | Op::Ldl { addr, .. } | Op::Ldp { addr, .. } => f(addr),
             Op::Stg { addr, data, .. }
             | Op::Stl { addr, data, .. }
@@ -1083,6 +1090,7 @@ impl Instr {
                 | Op::Bar { .. }
                 | Op::Fence { .. }
                 | Op::AliasTex { .. }
+                | Op::AliasRt { .. }
         )
     }
 
@@ -1158,6 +1166,10 @@ pub struct ShaderOutputDesc {
     pub regid: u8,
     pub half: bool,
     pub view: u8,
+    /// Bitmask of render-target components aliased via Gen7/Gen8 preamble `alias.rt`.
+    pub aliased_components: u8,
+    /// False when all 4 RT components are aliased (`regid = 0xfc` = `INVALID_REG`).
+    pub has_gpr: bool,
 }
 
 /// Hardware FS initial texture prefetch entry (`SP_PS_INITIAL_TEX_LOAD_CMD`).

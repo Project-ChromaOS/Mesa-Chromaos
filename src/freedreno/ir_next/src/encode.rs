@@ -51,6 +51,13 @@ fn enc_cat3_src(s: Src, half: bool, gpu_gen: u32, last: bool) -> Result<u32, Str
     }
 }
 
+fn preamble_needs_trailing_sync_nop(shader: &Shader) -> bool {
+    shader
+        .preamble_instrs
+        .iter()
+        .any(|i| matches!(i.op, Op::LdcK { .. }))
+}
+
 /// Exact number of 64-bit hardware preamble instructions emitted before `program.instrs[0]`.
 pub fn preamble_instr_count(shader: &Shader, v: &ir3_shader_variant) -> usize {
     let cs_ptr = unsafe { irn_variant_const_state(v) };
@@ -64,7 +71,7 @@ pub fn preamble_instr_count(shader: &Shader, v: &ir3_shader_variant) -> usize {
     }
     let body = usize::from(emit_stsc)
         + shader.preamble_instrs.len()
-        + usize::from(emit_general_preamble);
+        + usize::from(emit_general_preamble && preamble_needs_trailing_sync_nop(shader));
     body + 3
 }
 
@@ -1541,6 +1548,34 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             .encode())
         }
 
+        Op::AliasRt {
+            rt,
+            comp,
+            src,
+            is_half,
+        } => {
+            let (src_bits, src_reg_type) = match *src {
+                Src::Const(c) => (enc_reg_const(c), 1u32),
+                Src::ImmU(u) => (u, 2u32),
+                Src::ImmI(i) => (i as u32, 2u32),
+                other => return Err(format!("unsupported alias.rt src: {other:?}")),
+            };
+            Ok(isa::EncAlias {
+                src: src_bits,
+                dst: (((*rt as u32) & 0x7) << 2) | ((*comp as u32) & 0x3),
+                table_size_minus_one: 0,
+                ss: f.ss,
+                scope_lo: 1, // ALIAS_RT (SCOPE = 1)
+                ty: 1,       // `.b`
+                scope_hi: 0,
+                type_size: if *is_half { 0 } else { 1 },
+                src_reg_type,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
+
         other => Err(format!("unlowered pseudo op at encode stage: {other:?}")),
     }
 }
@@ -1587,8 +1622,8 @@ pub fn encode_variant(
         for pins in &shader.preamble_instrs {
             pre_body.push(encode_one(pins, 0, shader.gpu_gen)?);
         }
-        if emit_general_preamble {
-            // Explicit `(sy)(ss)nop` before `shpe` satisfies Gen8 uGPR/const sync.
+        if emit_general_preamble && preamble_needs_trailing_sync_nop(shader) {
+            // Explicit `(sy)(ss)nop` before `shpe` satisfies Gen8 `ldc.k` const sync.
             pre_body.push(
                 isa::EncNop {
                     ss: true,
@@ -1768,7 +1803,14 @@ pub fn encode_variant(
     // Register stage outputs (VS varyings / FS color & depth outputs).
     for out in &shader.stage_outputs {
         let rc = unsafe {
-            irn_variant_add_stage_output(v, out.slot, out.regid, out.half, out.view)
+            irn_variant_add_stage_output(
+                v,
+                out.slot,
+                out.regid,
+                out.half,
+                out.view,
+                out.aliased_components,
+            )
         };
         if rc < 0 {
             return Err("exceeded v->outputs capacity".to_string());

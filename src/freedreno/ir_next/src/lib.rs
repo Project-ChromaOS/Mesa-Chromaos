@@ -207,7 +207,7 @@ pub extern "C" fn irn_compile_shader(
     }
 
     // 4. Pure-SSA Mid-End Optimization + FS Hardware Initial Texture Prefetch +
-    //    Dead Texture Channel Trimming + Gen7/Gen8 `alias.tex` Zero-Copy Coords.
+    //    Dead Texture Channel Trimming + Gen7/Gen8 `alias.tex` & `alias.rt`.
     opt::optimize(&mut shader);
     if !cfg.disable_prefetch {
         opt::lower_fs_tex_prefetch(&mut shader);
@@ -215,6 +215,7 @@ pub extern "C" fn irn_compile_shader(
     opt::trim_dead_tex_channels(&mut shader);
     if !cfg.disable_alias {
         opt::lower_cat5_alias_tex(&mut shader);
+        opt::lower_fs_alias_rt(&mut shader, unsafe { &*compiler }, unsafe { &*v });
     }
 
     if cfg.dump_ir {

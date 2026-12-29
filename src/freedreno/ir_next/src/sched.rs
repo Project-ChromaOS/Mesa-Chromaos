@@ -533,7 +533,9 @@ pub fn schedule_pre_ra(shader: &mut Shader) {
         }
     }
     for out in &shader.stage_outputs {
-        global_uses[out.ssa.0 as usize] += 1;
+        if out.has_gpr {
+            global_uses[out.ssa.0 as usize] += 1;
+        }
     }
 
     for b in &mut shader.blocks {
@@ -553,8 +555,14 @@ pub fn schedule_pre_ra(shader: &mut Shader) {
             }
             let slice = &mut b.instrs[start..end];
             let tex_cnt = slice.iter().filter(|ins| is_batchable_tex(&ins.op)).count();
+            let sfu_cnt = slice
+                .iter()
+                .filter(|ins| matches!(ins.op, Op::Cat4 { .. }))
+                .count();
             if tex_cnt >= 2 && slice.len() > 4 {
                 schedule_pre_ra_region(slice, &shader.ssa, &global_uses);
+            } else if sfu_cnt >= 3 && slice.len() >= 8 {
+                schedule_pre_ra_sfu_region(slice, &shader.ssa, &global_uses);
             }
             start = end;
         }
@@ -834,6 +842,283 @@ fn schedule_pre_ra_region(
         }
 
         for &v in &succs[u] {
+            in_deg[v] -= 1;
+            if in_deg[v] == 0 {
+                ready.push(v);
+            }
+        }
+    }
+
+    debug_assert_eq!(order.len(), n);
+    if order.len() == n {
+        let mut orig: Vec<Option<Instr>> = instrs.iter().cloned().map(Some).collect();
+        for (dst_idx, &src_idx) in order.iter().enumerate() {
+            instrs[dst_idx] = orig[src_idx].take().unwrap();
+        }
+    }
+}
+
+/// Pre-RA Pure-SSA SFU-Batching & ALU-Interleaving Scheduler.
+///
+/// For compute/shading blocks with >= 2 Cat4 SFU ops (`rcp`/`rsq`/`log2`/`exp2`/etc.,
+/// e.g. Phong lighting & vector normalization), schedules BEFORE RA (where zero false
+/// WAR/WAW edges exist) to:
+///   1. Keep contiguous `bary.f` sequences grouped for `(rptN)` packing.
+///   2. Fire `rcp` and independent `dot -> rsq` chains interleaved so ALU RAW
+///      windows fill naturally (eliminating `(nop1)/(nop3)` stalls) and multiple
+///      SFU ops overlap in flight before a single `(ss)` sync.
+///   3. Respect a strict live-scalar budget (`<= 28` scalars -> `<= 7` full regs =
+///      full 32 `max_waves` occupancy on Adreno 830!).
+fn schedule_pre_ra_sfu_region(
+    instrs: &mut [Instr],
+    ssa_info: &[crate::ir::SsaInfo],
+    global_uses: &[u32],
+) {
+    let n = instrs.len();
+    let n_ssa = ssa_info.len();
+
+    let mut def_local: Vec<Option<usize>> = vec![None; n_ssa];
+    let mut local_uses: Vec<u32> = vec![0; n_ssa];
+    for (i, ins) in instrs.iter().enumerate() {
+        if let Dst::Ssa(SsaId(id)) = ins.dst {
+            def_local[id as usize] = Some(i);
+        }
+        ins.for_each_src(|s| {
+            if let Src::Ssa(SsaId(id)) = s {
+                local_uses[id as usize] += 1;
+            }
+        });
+    }
+
+    let mut succs: Vec<Vec<(usize, u32)>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_deg: Vec<u32> = vec![0; n];
+
+    let mut add_edge = |u: usize, v: usize, lat: u32| {
+        if u == v {
+            return;
+        }
+        if let Some(e) = succs[u].iter_mut().find(|(d, _)| *d == v) {
+            if lat > e.1 {
+                e.1 = lat;
+            }
+        } else {
+            succs[u].push((v, lat));
+            preds[v].push(u);
+            in_deg[v] += 1;
+        }
+    };
+
+    let mut last_mem_w: Option<usize> = None;
+    let mut mem_reads: Vec<usize> = Vec::new();
+    for (i, ins) in instrs.iter().enumerate() {
+        ins.for_each_src(|s| {
+            if let Src::Ssa(SsaId(id)) = s {
+                if let Some(d) = def_local[id as usize] {
+                    let prod = &instrs[d];
+                    let lat = if matches!(prod.op, Op::Split { .. } | Op::Collect { .. })
+                        || matches!(ins.op, Op::Split { .. } | Op::Collect { .. })
+                    {
+                        0
+                    } else if prod.is_sy_producer() {
+                        28
+                    } else if prod.is_ss_producer() {
+                        10
+                    } else if is_non_alu_consumer(&ins.op) {
+                        6
+                    } else {
+                        let is_src3_only = matches!(
+                            ins.op,
+                            Op::Cat3 {
+                                op: Cat3Op::MadF32 | Cat3Op::MadF16,
+                                src1,
+                                src2,
+                                src3,
+                                ..
+                            } if src3 == s && src1 != s && src2 != s
+                        );
+                        if is_src3_only { 2 } else { 4 }
+                    };
+                    add_edge(d, i, lat);
+                }
+            }
+        });
+        let mw = is_mem_write(&ins.op);
+        let mr = is_mem_read_aliasing(&ins.op);
+        if mw {
+            if let Some(pw) = last_mem_w {
+                add_edge(pw, i, 1);
+            }
+            for &r in &mem_reads {
+                add_edge(r, i, 1);
+            }
+            mem_reads.clear();
+            last_mem_w = Some(i);
+        } else if mr {
+            if let Some(pw) = last_mem_w {
+                add_edge(pw, i, 1);
+            }
+            mem_reads.push(i);
+        }
+    }
+
+    // Critical-path height (bottom-up).
+    let mut height = vec![0u32; n];
+    for i in (0..n).rev() {
+        let mut h = 0u32;
+        for &(v, lat) in &succs[i] {
+            h = h.max(height[v] + lat);
+        }
+        height[i] = h;
+    }
+
+    // Track live scalar pressure cleanly.
+    let mut rem_uses = local_uses.clone();
+    let mut live_scalars: i32 = 0;
+    for (id, &lu) in local_uses.iter().enumerate() {
+        if lu > 0 && def_local[id].is_none() {
+            live_scalars += ssa_info[id].comps as i32;
+        }
+    }
+
+    const SFU_PRESSURE_BUDGET: i32 = 24;
+
+    let mut ready: Vec<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
+    let mut earliest = vec![0u32; n];
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    let mut cur_cycle: u32 = 0;
+    let mut prev_bary_inloc: Option<u16> = None;
+    // Preserve consecutive original-order vector groups (e.g. 4-wide MVP `(rpt3)mad.f32`
+    // or 3-wide RGB `(rpt2)mul.f`) so we NEVER shatter `(rptN)` vectors while batching SFUs!
+    let mut prev_vec_group: Option<(u16, usize, usize)> = None; // (rpt_key, last_orig_idx, run_len)
+
+    while !ready.is_empty() {
+        let high_pressure = live_scalars >= SFU_PRESSURE_BUDGET;
+
+        let best_pos = ready
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &idx)| {
+                let op = &instrs[idx].op;
+                if matches!(op, Op::Split { .. }) {
+                    return (0u8, 0u32, 0u8, std::cmp::Reverse(height[idx]), idx);
+                }
+                // Keep consecutive `bary.f` inlocs glued so `(rptN)bary.f` packs cleanly!
+                if let (Some(prev_loc), Op::BaryF { inloc, .. }) = (prev_bary_inloc, op) {
+                    if *inloc == prev_loc + 1 {
+                        return (0u8, 0u32, 1u8, std::cmp::Reverse(height[idx]), idx);
+                    }
+                }
+                let stall = earliest[idx].saturating_sub(cur_cycle);
+                // Keep contiguous original-order vector siblings (same op, nearby idx,
+                // ready now, `run_len < 4`, no intra-group RAW) glued for `(rpt1..rpt3)`!
+                if stall == 0 {
+                    if let Some((pk, last_i, run_len)) = prev_vec_group {
+                        if run_len < 4
+                            && idx > last_i
+                            && idx <= last_i + 4
+                            && alu_rpt_key(op) == pk
+                            && !preds[idx].contains(&last_i)
+                        {
+                            return (0u8, 0u32, 2u8, std::cmp::Reverse(height[idx]), idx);
+                        }
+                    }
+                }
+                let is_late_const_mov = preds[idx].is_empty()
+                    && matches!(
+                        op,
+                        Op::Mov {
+                            src: Src::ImmU(_) | Src::ImmI(_) | Src::Const(_) | Src::Flut(_),
+                            ..
+                        }
+                    );
+                if is_late_const_mov {
+                    return (4u8, 0u32, 2u8, std::cmp::Reverse(height[idx]), idx);
+                }
+
+                let is_sfu = matches!(op, Op::Cat4 { .. });
+                let is_bary = matches!(op, Op::BaryF { .. });
+                if high_pressure {
+                    // Estimate net live-scalar delta (`< 0` kills inputs and relieves pressure).
+                    let mut kills: i32 = 0;
+                    instrs[idx].for_each_src(|s| {
+                        if let Src::Ssa(SsaId(id)) = s {
+                            if rem_uses[id as usize] == 1
+                                && local_uses[id as usize] == global_uses[id as usize]
+                            {
+                                kills += ssa_info[id as usize].comps as i32;
+                            }
+                        }
+                    });
+                    let def_sz = match instrs[idx].dst {
+                        Dst::Ssa(SsaId(d)) => ssa_info[d as usize].comps as i32,
+                        _ => 0,
+                    };
+                    let delta_prio: u8 = if def_sz <= kills { 1 } else { 2 };
+                    return (delta_prio, stall, if is_sfu { 0 } else { 1 }, std::cmp::Reverse(height[idx]), idx);
+                }
+
+                let kind_prio: u8 = if is_bary {
+                    0
+                } else if is_sfu {
+                    1
+                } else {
+                    2
+                };
+                (1u8, stall, kind_prio, std::cmp::Reverse(height[idx]), idx)
+            })
+            .map(|(pos, _)| pos)
+            .unwrap();
+
+        let u = ready.swap_remove(best_pos);
+        cur_cycle = cur_cycle.max(earliest[u]);
+        order.push(u);
+
+        prev_bary_inloc = match instrs[u].op {
+            Op::BaryF { inloc, .. } => Some(inloc),
+            _ => None,
+        };
+        let uk = alu_rpt_key(&instrs[u].op);
+        if uk != 0 {
+            if let Some((pk, last_i, run_len)) = prev_vec_group {
+                if pk == uk && u > last_i && u <= last_i + 4 && run_len < 4 {
+                    prev_vec_group = Some((uk, u, run_len + 1));
+                } else {
+                    prev_vec_group = Some((uk, u, 1));
+                }
+            } else {
+                prev_vec_group = Some((uk, u, 1));
+            }
+        } else {
+            prev_vec_group = None;
+        }
+
+        let ins_u = &instrs[u];
+        let is_meta = matches!(ins_u.op, Op::Split { .. } | Op::Collect { .. });
+        if !is_meta {
+            if let Dst::Ssa(SsaId(did)) = ins_u.dst {
+                live_scalars += ssa_info[did as usize].comps as i32;
+            }
+            ins_u.for_each_src(|s| {
+                if let Src::Ssa(SsaId(id)) = s {
+                    if rem_uses[id as usize] > 0 {
+                        rem_uses[id as usize] -= 1;
+                        if rem_uses[id as usize] == 0
+                            && local_uses[id as usize] == global_uses[id as usize]
+                        {
+                            live_scalars = (live_scalars - ssa_info[id as usize].comps as i32).max(0);
+                        }
+                    }
+                }
+            });
+            cur_cycle += 1;
+        }
+
+        for &(v, lat) in &succs[u] {
+            let ready_at = cur_cycle.saturating_sub(if is_meta { 0 } else { 1 }) + lat;
+            if ready_at > earliest[v] {
+                earliest[v] = ready_at;
+            }
             in_deg[v] -= 1;
             if in_deg[v] == 0 {
                 ready.push(v);

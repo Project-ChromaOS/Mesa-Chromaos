@@ -1727,12 +1727,16 @@ fn mark_last_uses(out: &mut [Instr], blk_instr_start: &[usize], shader: &Shader)
 
     let mut stage_out_mask = RfHalfMask::default();
     for so in &shader.stage_outputs {
+        if !so.has_gpr {
+            continue;
+        }
         let r = if so.half {
             Reg::half(so.regid as u16)
         } else {
             Reg::full(so.regid as u16)
         };
-        stage_out_mask.mark_reg(r, 1, true);
+        let comps = shader.ssa[so.ssa.0 as usize].comps.max(1) as u16;
+        stage_out_mask.mark_reg(r, comps, true);
     }
 
     let mut blk_live_in = vec![RfHalfMask::default(); n_blk];

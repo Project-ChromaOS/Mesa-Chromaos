@@ -727,12 +727,14 @@ fn try_allocate_regs(
         }
     }
 
-    // Keep every stage output SSA live until program end (`pos`) so all VS/FS
-    // outputs occupy distinct, non-overlapping physical registers at `end`!
+    // Keep every non-fully-aliased stage output SSA live until program end (`pos`)
+    // so all VS/FS outputs occupy distinct, non-overlapping physical registers at `end`!
     let mut is_stage_output = vec![false; n_ssa];
     for out in &shader.stage_outputs {
-        is_stage_output[out.ssa.0 as usize] = true;
-        extend(&mut start_pt, &mut end_pt, out.ssa.0, pos);
+        if out.has_gpr {
+            is_stage_output[out.ssa.0 as usize] = true;
+            extend(&mut start_pt, &mut end_pt, out.ssa.0, pos);
+        }
     }
 
     // 2b. Coalesce tied operands (e.g., `atomic.b.*` ties `dst` to `data` src1)
@@ -1269,7 +1271,9 @@ fn try_allocate_regs(
 
     // Record allocated physical register IDs for all VS/FS stage outputs.
     for out in &mut shader.stage_outputs {
-        if let Some(r) = assign[out.ssa.0 as usize] {
+        if !out.has_gpr {
+            out.regid = 0xfc; // INVALID_REG (all 4 RT components aliased via alias.rt)
+        } else if let Some(r) = assign[out.ssa.0 as usize] {
             out.regid = r.idx as u8;
             out.half = r.file.is_half();
         }

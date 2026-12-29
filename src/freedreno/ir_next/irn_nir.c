@@ -535,7 +535,8 @@ irn_variant_add_stage_output(struct ir3_shader_variant *v,
                              uint8_t slot,
                              uint8_t regid,
                              bool half,
-                             uint8_t view)
+                             uint8_t view,
+                             uint8_t aliased_components)
 {
    if (v->outputs_count >= ARRAY_SIZE(v->outputs))
       return -1;
@@ -546,6 +547,7 @@ irn_variant_add_stage_output(struct ir3_shader_variant *v,
    v->outputs[idx].regid = regid;
    v->outputs[idx].half = half;
    v->outputs[idx].view = view;
+   v->outputs[idx].aliased_components = aliased_components;
    return (int)idx;
 }
 

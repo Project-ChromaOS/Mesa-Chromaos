@@ -1372,6 +1372,8 @@ impl<'a> LowerCtx<'a> {
                 regid: 0,
                 half: file.is_half(),
                 view,
+                aliased_components: 0,
+                has_gpr: true,
             });
         }
 

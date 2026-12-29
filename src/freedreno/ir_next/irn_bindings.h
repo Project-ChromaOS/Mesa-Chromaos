@@ -55,7 +55,8 @@ int irn_variant_add_stage_output(struct ir3_shader_variant *v,
                                  uint8_t slot,
                                  uint8_t regid,
                                  bool half,
-                                 uint8_t view);
+                                 uint8_t view,
+                                 uint8_t aliased_components);
 
 /* Record a hardware FS initial texture prefetch (`SP_PS_INITIAL_TEX_LOAD_CMD`). */
 int irn_variant_add_tex_prefetch(struct ir3_shader_variant *v,
