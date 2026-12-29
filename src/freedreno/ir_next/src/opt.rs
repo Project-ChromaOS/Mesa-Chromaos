@@ -899,3 +899,204 @@ pub fn lower_fs_tex_prefetch(shader: &mut Shader) {
     //  2. Leading dummy `bary.f (ei)r63.x, 0, r0.x` has a valid `ij_persp_pixel` register!
     dce(shader);
 }
+
+/// Shrink `wrmask` and allocated vector width on `Cat5` texture ops and `TexPrefetch`
+/// to only the channels actually consumed by `Op::Split` (e.g. `xyzw` -> `xyz`),
+/// saving 25–75% of texture writeback bandwidth and register pressure.
+pub fn trim_dead_tex_channels(shader: &mut Shader) {
+    let n = shader.ssa.len();
+    let mut non_split_use = vec![false; n];
+    let mut split_mask = vec![0u8; n];
+
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            if let Op::Split {
+                src: Src::Ssa(SsaId(sid)),
+                comp,
+            } = ins.op
+            {
+                if comp < 4 {
+                    split_mask[sid as usize] |= 1u8 << comp;
+                } else {
+                    non_split_use[sid as usize] = true;
+                }
+            } else {
+                ins.for_each_src(|s| {
+                    if let Src::Ssa(SsaId(sid)) = s {
+                        non_split_use[sid as usize] = true;
+                    }
+                });
+            }
+        }
+    }
+    for out in &shader.stage_outputs {
+        non_split_use[out.ssa.0 as usize] = true;
+    }
+
+    // Track which SSA IDs were trimmed so we can compact their `Split.comp` indices.
+    let mut remap: Vec<Option<[u8; 4]>> = vec![None; n];
+
+    for b in &mut shader.blocks {
+        for ins in &mut b.instrs {
+            let Dst::Ssa(SsaId(did)) = ins.dst else { continue };
+            let di = did as usize;
+            if non_split_use[di] || shader.ssa[di].fixed_reg.is_some() {
+                continue;
+            }
+            let used_slots = split_mask[di];
+            if used_slots == 0 {
+                continue;
+            }
+
+            let wrmask_ref: Option<&mut u8> = match &mut ins.op {
+                Op::Cat5 { op, wrmask, .. }
+                    if !matches!(
+                        op,
+                        Cat5Op::Dsx | Cat5Op::Dsy | Cat5Op::Dsxpp1 | Cat5Op::Dsypp1
+                    ) && *wrmask > 0
+                        && *wrmask <= 0xf =>
+                {
+                    Some(wrmask)
+                }
+                Op::TexPrefetch { wrmask, .. } if *wrmask > 0 && *wrmask <= 0xf => Some(wrmask),
+                _ => None,
+            };
+
+            let Some(wm) = wrmask_ref else { continue };
+            let orig_wm = *wm;
+            let orig_comps = orig_wm.count_ones() as u8;
+            if orig_comps <= 1 || ins.dst_comps != orig_comps {
+                continue;
+            }
+
+            // Map each enabled bit of `orig_wm` (logical slot 0..orig_comps) to new mask.
+            let mut new_wm = 0u8;
+            let mut slot_to_new = [0u8; 4];
+            let mut logical = 0u8;
+            let mut compacted = 0u8;
+            for hw_bit in 0..4u8 {
+                if (orig_wm & (1u8 << hw_bit)) != 0 {
+                    if (used_slots & (1u8 << logical)) != 0 {
+                        new_wm |= 1u8 << hw_bit;
+                        slot_to_new[logical as usize] = compacted;
+                        compacted += 1;
+                    }
+                    logical += 1;
+                }
+            }
+
+            if new_wm != 0 && new_wm != orig_wm && compacted < orig_comps {
+                *wm = new_wm;
+                ins.dst_comps = compacted;
+                shader.ssa[di].comps = compacted;
+                remap[di] = Some(slot_to_new);
+            }
+        }
+    }
+
+    if remap.iter().any(|r| r.is_some()) {
+        for b in &mut shader.blocks {
+            for ins in &mut b.instrs {
+                if let Op::Split {
+                    src: Src::Ssa(SsaId(sid)),
+                    comp,
+                } = &mut ins.op
+                {
+                    if let Some(map) = remap[*sid as usize] {
+                        if (*comp as usize) < 4 {
+                            *comp = map[*comp as usize];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Replace `Op::Collect` coordinate vectors feeding Adreno Gen7/Gen8 `Cat5` texture
+/// instructions with direct scalar `src1_alias` operands (lowered post-legalize to
+/// zero-cycle `alias.tex` instructions!), eliminating coordinate `mov`s and `nop` delays.
+pub fn lower_cat5_alias_tex(shader: &mut Shader) {
+    if shader.gpu_gen < 7 {
+        return;
+    }
+    let n = shader.ssa.len();
+    let mut collect_defs: Vec<Option<Vec<Src>>> = vec![None; n];
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            if let Dst::Ssa(SsaId(did)) = ins.dst {
+                if let Op::Collect { srcs, .. } = &ins.op {
+                    if (2..=4).contains(&srcs.len()) {
+                        collect_defs[did as usize] = Some(srcs.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut changed = false;
+    for b in &mut shader.blocks {
+        for ins in &mut b.instrs {
+            if let Op::Cat5 {
+                op,
+                full_src,
+                has_offset,
+                src1,
+                src1_comps,
+                src1_alias,
+                ..
+            } = &mut ins.op
+            {
+                if src1_alias.is_some() {
+                    continue;
+                }
+                let supports_alias = matches!(
+                    op,
+                    Cat5Op::Sam
+                        | Cat5Op::Saml
+                        | Cat5Op::Samb
+                        | Cat5Op::Samgq
+                        | Cat5Op::Gather4R
+                        | Cat5Op::Gather4G
+                        | Cat5Op::Gather4B
+                        | Cat5Op::Gather4A
+                ) || (*op == Cat5Op::Isam && !*has_offset);
+                if !supports_alias {
+                    continue;
+                }
+                let Some(Src::Ssa(SsaId(cid))) = *src1 else {
+                    continue;
+                };
+                let Some(ref elems) = collect_defs[cid as usize] else {
+                    continue;
+                };
+                if elems.len() != *src1_comps as usize {
+                    continue;
+                }
+                let expected_file = if *full_src {
+                    crate::ir::RegFile::Full
+                } else {
+                    crate::ir::RegFile::Half
+                };
+                let all_scalar_gpr = elems.iter().all(|s| {
+                    matches!(
+                        *s,
+                        Src::Ssa(SsaId(sid))
+                            if shader.ssa[sid as usize].comps == 1
+                                && shader.ssa[sid as usize].file == expected_file
+                    )
+                });
+                if !all_scalar_gpr {
+                    continue;
+                }
+                *src1_alias = Some(elems.clone());
+                *src1 = None;
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
+        dce(shader);
+    }
+}

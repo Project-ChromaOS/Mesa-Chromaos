@@ -16,10 +16,43 @@
 
 use ir_next_bindings::ir3_compiler;
 
-use crate::ir::{Cat3Op, Cat5Desc, Dst, Instr, Op, Reg, RegFile, Shader, Src};
+use crate::ir::{Cat3Op, Cat5Desc, Cat5Op, Dst, Instr, Op, Reg, RegFile, Shader, Src, SsaId};
 
 const RF_SLOTS: usize = 256;
 const MAX_REGION_LEN: usize = 512;
+
+fn alu_rpt_key(op: &Op) -> u16 {
+    match op {
+        Op::Cat2 { op, full, dst_conv, .. } => {
+            1 + ((*op as u16) * 4) + (u16::from(*full) * 2) + u16::from(*dst_conv)
+        }
+        Op::Cat3 { op, .. } => 300 + (*op as u16),
+        Op::Mov { src_ty, dst_ty, round, .. } => {
+            400 + ((*src_ty as u16) * 32) + ((*dst_ty as u16) * 4) + (*round as u16)
+        }
+        Op::BaryF { .. } => 700,
+        Op::FlatB { .. } => 701,
+        _ => 0,
+    }
+}
+
+fn is_batchable_tex(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Cat5 {
+            op: Cat5Op::Sam
+                | Cat5Op::Saml
+                | Cat5Op::Samb
+                | Cat5Op::Samgq
+                | Cat5Op::Isam
+                | Cat5Op::Gather4R
+                | Cat5Op::Gather4G
+                | Cat5Op::Gather4B
+                | Cat5Op::Gather4A,
+            ..
+        }
+    )
+}
 
 #[inline(always)]
 fn reg_slot(r: Reg) -> usize {
@@ -334,17 +367,14 @@ fn schedule_region(instrs: &mut [Instr], compiler: &ir3_compiler) {
         height[i] = h;
     }
 
-    // Priority list scheduling.
+    // Priority list scheduling with post-RA `(rptN)` vector continuity affinity.
     let mut ready: Vec<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
     let mut earliest = vec![0u32; n];
     let mut order: Vec<usize> = Vec::with_capacity(n);
     let mut cur_cycle: u32 = 0;
+    let mut prev_rpt_alu: Option<(u16, Reg)> = None;
 
     while !ready.is_empty() {
-        // Choose best ready instruction:
-        //  - Prefer zero-stall (`earliest[i] <= cur_cycle`) over stalled.
-        //  - Among zero-stall: prioritize `sy` loads (MLP), then `ss` loads, then max critical height.
-        //  - Among stalled: pick minimum `earliest[i]`, then max critical height.
         let best_pos = ready
             .iter()
             .enumerate()
@@ -358,10 +388,54 @@ fn schedule_region(instrs: &mut [Instr], compiler: &ir3_compiler) {
                 } else {
                     2
                 };
-                if is_ready_now {
-                    (0u32, load_prio, std::cmp::Reverse(height[idx]), idx)
+                // Keep contiguous same-op vector elements (`rX.x, rX.y, rX.z`) glued
+                // together so `pack_repeats()` packs them into `(rpt1..rpt3)`!
+                let k = alu_rpt_key(&instrs[idx].op);
+                let rpt_cont: u8 = if is_ready_now {
+                    if let (Some((pk, pr)), Dst::Reg(dr)) = (prev_rpt_alu, instrs[idx].dst) {
+                        if k != 0 && k == pk && dr == pr.offset(1) {
+                            0
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    }
                 } else {
-                    (stall, load_prio, std::cmp::Reverse(height[idx]), idx)
+                    1
+                };
+                // Avoid starting in the middle of a contiguous `(rptN)` vector (`G,B` before `R`)
+                // when the vector head (`dr.idx - 1..3`) is already in `ready` within <= 2 cycles!
+                let mut eff_stall = stall;
+                if rpt_cont == 1 && k != 0 {
+                    if let Dst::Reg(dr) = instrs[idx].dst {
+                        if matches!(dr.file, RegFile::Full | RegFile::Half) {
+                            for &other in &ready {
+                                if other == idx {
+                                    continue;
+                                }
+                                if alu_rpt_key(&instrs[other].op) == k {
+                                    if let Dst::Reg(odr) = instrs[other].dst {
+                                        if odr.file == dr.file
+                                            && odr.idx < dr.idx
+                                            && dr.idx - odr.idx <= 3
+                                        {
+                                            let head_stall =
+                                                earliest[other].saturating_sub(cur_cycle);
+                                            if head_stall <= 2 {
+                                                eff_stall = eff_stall.max(head_stall + 1);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if eff_stall == 0 {
+                    (0u32, rpt_cont, load_prio, std::cmp::Reverse(height[idx]), idx)
+                } else {
+                    (eff_stall, 1u8, load_prio, std::cmp::Reverse(height[idx]), idx)
                 }
             })
             .map(|(pos, _)| pos)
@@ -370,6 +444,21 @@ fn schedule_region(instrs: &mut [Instr], compiler: &ir3_compiler) {
         let u = ready.swap_remove(best_pos);
         cur_cycle = cur_cycle.max(earliest[u]);
         order.push(u);
+
+        let k = alu_rpt_key(&instrs[u].op);
+        if k != 0 {
+            if let Dst::Reg(dr) = instrs[u].dst {
+                if matches!(dr.file, RegFile::Full | RegFile::Half) {
+                    prev_rpt_alu = Some((k, dr));
+                } else {
+                    prev_rpt_alu = None;
+                }
+            } else {
+                prev_rpt_alu = None;
+            }
+        } else {
+            prev_rpt_alu = None;
+        }
 
         for &(v, lat) in &succs[u] {
             let ready_at = cur_cycle + lat;
@@ -414,6 +503,349 @@ pub fn schedule_post_ra(shader: &mut Shader, compiler: &ir3_compiler) {
                 schedule_region(&mut b.instrs[start..end], compiler);
             }
             start = end;
+        }
+    }
+}
+
+/// Pre-RA Pure-SSA Texture-Batching & Vector-Grouping Scheduler.
+///
+/// Runs BEFORE register allocation (where zero false WAR/WAW edges exist) on
+/// multi-texture regions (`>= 2` `Cat5` texture ops). Hoists UV coordinate setup
+/// and batches independent `sam` fetches together under a register-pressure budget
+/// (keeping high Adreno A7xx/A8xx wave occupancy with zero spills), reducing
+/// serialized `(sy)` stalls while preserving sibling RGB/RGBA channel ordering for
+/// contiguous RA and `(rptN)` packing!
+pub fn schedule_pre_ra(shader: &mut Shader) {
+    let n_ssa = shader.ssa.len();
+    if n_ssa == 0 {
+        return;
+    }
+
+    // Count global SSA uses so we know whether an SSA value dies inside a region.
+    let mut global_uses = vec![0u32; n_ssa];
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            ins.for_each_src(|s| {
+                if let Src::Ssa(SsaId(id)) = s {
+                    global_uses[id as usize] += 1;
+                }
+            });
+        }
+    }
+    for out in &shader.stage_outputs {
+        global_uses[out.ssa.0 as usize] += 1;
+    }
+
+    for b in &mut shader.blocks {
+        let len = b.instrs.len();
+        let mut start = 0usize;
+        while start < len {
+            let is_bar = |op: &Op| {
+                is_region_barrier(op) || matches!(op, Op::TexPrefetch { .. } | Op::Undef)
+            };
+            if is_bar(&b.instrs[start].op) {
+                start += 1;
+                continue;
+            }
+            let mut end = start + 1;
+            while end < len && (end - start) < MAX_REGION_LEN && !is_bar(&b.instrs[end].op) {
+                end += 1;
+            }
+            let slice = &mut b.instrs[start..end];
+            let tex_cnt = slice.iter().filter(|ins| is_batchable_tex(&ins.op)).count();
+            if tex_cnt >= 2 && slice.len() > 4 {
+                schedule_pre_ra_region(slice, &shader.ssa, &global_uses);
+            }
+            start = end;
+        }
+        // Sink pure single-use intra-block `Mov(Imm/Const)` right before its sole user
+        // so constant alpha/pad lanes (`1.0`, `0`) never bloat `Collect` live ranges!
+        sink_pure_const_movs(&mut b.instrs, &global_uses);
+    }
+}
+
+fn sink_pure_const_movs(instrs: &mut Vec<Instr>, global_uses: &[u32]) {
+    let n = instrs.len();
+    if n < 3 {
+        return;
+    }
+    // Find pure `Mov(Imm/Const/Flut)` defs with exactly 1 global use inside this block.
+    let mut moved = vec![false; n];
+    let mut attach_before: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        let Dst::Ssa(SsaId(did)) = instrs[i].dst else { continue };
+        if global_uses[did as usize] != 1 {
+            continue;
+        }
+        let is_pure_const = matches!(
+            instrs[i].op,
+            Op::Mov {
+                src: Src::ImmU(_) | Src::ImmI(_) | Src::Const(_) | Src::Flut(_),
+                ..
+            }
+        );
+        if !is_pure_const {
+            continue;
+        }
+        // Locate sole use after `i` in the same block (don't cross terminators/barriers).
+        let mut use_idx = None;
+        for j in (i + 1)..n {
+            let mut hit = false;
+            instrs[j].for_each_src(|s| {
+                if s == Src::Ssa(SsaId(did)) {
+                    hit = true;
+                }
+            });
+            if hit {
+                use_idx = Some(j);
+                break;
+            }
+        }
+        if let Some(u) = use_idx {
+            if u > i + 1 {
+                moved[i] = true;
+                attach_before[u].push(i);
+            }
+        }
+    }
+    if !moved.iter().any(|&m| m) {
+        return;
+    }
+    let mut orig: Vec<Option<Instr>> = instrs.drain(..).map(Some).collect();
+    for i in 0..n {
+        for &m in &attach_before[i] {
+            if let Some(ins) = orig[m].take() {
+                instrs.push(ins);
+            }
+        }
+        if !moved[i] {
+            if let Some(ins) = orig[i].take() {
+                instrs.push(ins);
+            }
+        }
+    }
+}
+
+fn schedule_pre_ra_region(
+    instrs: &mut [Instr],
+    ssa_info: &[crate::ir::SsaInfo],
+    global_uses: &[u32],
+) {
+    let n = instrs.len();
+    let n_ssa = ssa_info.len();
+
+    // Map region-defined SSA IDs to local instruction index 0..n.
+    let mut def_local: Vec<Option<usize>> = vec![None; n_ssa];
+    let mut local_uses: Vec<u32> = vec![0; n_ssa];
+    for (i, ins) in instrs.iter().enumerate() {
+        if let Dst::Ssa(SsaId(id)) = ins.dst {
+            def_local[id as usize] = Some(i);
+        }
+        ins.for_each_src(|s| {
+            if let Src::Ssa(SsaId(id)) = s {
+                local_uses[id as usize] += 1;
+            }
+        });
+    }
+
+    // Build Pure-SSA + conservative memory ordering DAG.
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_deg: Vec<u32> = vec![0; n];
+
+    let mut add_edge = |u: usize, v: usize| {
+        if u == v || succs[u].contains(&v) {
+            return;
+        }
+        succs[u].push(v);
+        preds[v].push(u);
+        in_deg[v] += 1;
+    };
+
+    let mut last_mem_w: Option<usize> = None;
+    let mut mem_reads: Vec<usize> = Vec::new();
+    for (i, ins) in instrs.iter().enumerate() {
+        ins.for_each_src(|s| {
+            if let Src::Ssa(SsaId(id)) = s {
+                if let Some(d) = def_local[id as usize] {
+                    add_edge(d, i);
+                }
+            }
+        });
+        let mw = is_mem_write(&ins.op);
+        let mr = is_mem_read_aliasing(&ins.op);
+        if mw {
+            if let Some(pw) = last_mem_w {
+                add_edge(pw, i);
+            }
+            for &r in &mem_reads {
+                add_edge(r, i);
+            }
+            mem_reads.clear();
+            last_mem_w = Some(i);
+        } else if mr {
+            if let Some(pw) = last_mem_w {
+                add_edge(pw, i);
+            }
+            mem_reads.push(i);
+        }
+    }
+
+    // Mark every instruction that feeds (directly or transitively) a batchable texture op.
+    let mut feeds_tex = vec![false; n];
+    for i in (0..n).rev() {
+        if is_batchable_tex(&instrs[i].op) {
+            feeds_tex[i] = true;
+        } else if succs[i].iter().any(|&v| feeds_tex[v]) {
+            feeds_tex[i] = true;
+        }
+    }
+
+    // Track remaining uses inside this region to estimate live scalar pressure cleanly.
+    // Ignore `Op::Split` since it aliases its parent vector at zero register cost.
+    let mut rem_uses = local_uses.clone();
+    let mut is_split_ssa = vec![false; n_ssa];
+    let mut split_parent: Vec<Option<usize>> = vec![None; n_ssa];
+    for ins in instrs.iter() {
+        if let (Dst::Ssa(SsaId(did)), Op::Split { src: Src::Ssa(SsaId(pid)), .. }) =
+            (ins.dst, &ins.op)
+        {
+            is_split_ssa[did as usize] = true;
+            split_parent[did as usize] = Some(*pid as usize);
+        }
+    }
+    // Count how many non-Split uses keep each vector parent live.
+    let mut parent_live_uses = vec![0u32; n_ssa];
+    for ins in instrs.iter() {
+        if matches!(ins.op, Op::Split { .. }) {
+            continue;
+        }
+        ins.for_each_src(|s| {
+            if let Src::Ssa(SsaId(id)) = s {
+                if let Some(p) = split_parent[id as usize] {
+                    parent_live_uses[p] += 1;
+                } else {
+                    parent_live_uses[id as usize] += 1;
+                }
+            }
+        });
+    }
+
+    // Initial live scalars = externally-defined values used inside this region.
+    let mut live_scalars: i32 = 0;
+    for (id, &lu) in local_uses.iter().enumerate() {
+        if lu > 0 && def_local[id].is_none() && !is_split_ssa[id] {
+            live_scalars += ssa_info[id].comps as i32;
+        }
+    }
+
+    // Keep live register pressure strictly inside 9 full vec4s (36 scalars -> 20 max_waves on Adreno 830!)
+    // while allowing up to 8 simultaneous 3-comp `sam` fetches in flight per batch (with
+    // RA in-place dying-input reuse absorbing the first consumer vector at 0 extra regs)!
+    const PRESSURE_BUDGET: i32 = 32;
+
+    let mut ready: Vec<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    let mut in_flight_tex: u32 = 0;
+
+    while !ready.is_empty() {
+        let under_budget = live_scalars < PRESSURE_BUDGET && in_flight_tex < 8;
+
+        let best_pos = ready
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &idx)| {
+                let op = &instrs[idx].op;
+                if matches!(op, Op::Split { .. }) {
+                    return (0u8, idx);
+                }
+                // Defer zero-input pure immediate/const `Mov`s that don't feed any
+                // texture op so they never pin output `Collect` registers early!
+                let is_late_const_mov = !feeds_tex[idx]
+                    && preds[idx].is_empty()
+                    && matches!(
+                        op,
+                        Op::Mov {
+                            src: Src::ImmU(_) | Src::ImmI(_) | Src::Const(_) | Src::Flut(_),
+                            ..
+                        }
+                    );
+                if is_late_const_mov {
+                    return (4u8, idx);
+                }
+                let is_tex = is_batchable_tex(op);
+                if under_budget {
+                    // Compute UV / coordinate setup (`feeds_tex`) contiguously BEFORE
+                    // issuing the `sam` batch so long-lived UV scalars pack together at
+                    // the bottom of the RF without fragmenting 3-comp `sam` slots!
+                    if feeds_tex[idx] && !is_tex {
+                        (1u8, idx)
+                    } else if is_tex {
+                        (2u8, idx)
+                    } else {
+                        (3u8, idx)
+                    }
+                } else {
+                    // Pressure high: drain non-tex consumers in original RGB order first!
+                    if !is_tex && !feeds_tex[idx] {
+                        (1u8, idx)
+                    } else if !is_tex {
+                        (2u8, idx)
+                    } else {
+                        (3u8, idx)
+                    }
+                }
+            })
+            .map(|(pos, _)| pos)
+            .unwrap();
+
+        let u = ready.swap_remove(best_pos);
+        order.push(u);
+
+        let ins_u = &instrs[u];
+        if is_batchable_tex(&ins_u.op) {
+            in_flight_tex += 1;
+        }
+        // Update live scalar pressure estimate.
+        if !matches!(ins_u.op, Op::Split { .. }) {
+            if let Dst::Ssa(SsaId(did)) = ins_u.dst {
+                live_scalars += ssa_info[did as usize].comps as i32;
+            }
+            ins_u.for_each_src(|s| {
+                if let Src::Ssa(SsaId(id)) = s {
+                    let root = split_parent[id as usize].unwrap_or(id as usize);
+                    if parent_live_uses[root] > 0 {
+                        parent_live_uses[root] -= 1;
+                        if parent_live_uses[root] == 0
+                            && local_uses[id as usize] == global_uses[id as usize]
+                        {
+                            live_scalars =
+                                (live_scalars - ssa_info[root].comps as i32).max(0);
+                            if let Some(didx) = def_local[root] {
+                                if is_batchable_tex(&instrs[didx].op) && in_flight_tex > 0 {
+                                    in_flight_tex -= 1;
+                                }
+                            }
+                        }
+                    }
+                    rem_uses[id as usize] = rem_uses[id as usize].saturating_sub(1);
+                }
+            });
+        }
+
+        for &v in &succs[u] {
+            in_deg[v] -= 1;
+            if in_deg[v] == 0 {
+                ready.push(v);
+            }
+        }
+    }
+
+    debug_assert_eq!(order.len(), n);
+    if order.len() == n {
+        let mut orig: Vec<Option<Instr>> = instrs.iter().cloned().map(Some).collect();
+        for (dst_idx, &src_idx) in order.iter().enumerate() {
+            instrs[dst_idx] = orig[src_idx].take().unwrap();
         }
     }
 }

@@ -54,6 +54,8 @@ pub struct IrnConfig {
     pub disable_sched: bool,
     pub disable_rpt: bool,
     pub disable_prefetch: bool,
+    pub disable_alias: bool,
+    pub disable_last: bool,
     pub spill_test: bool,
     pub dump_ir: bool,
     pub dump_disasm: bool,
@@ -85,6 +87,8 @@ pub fn config() -> IrnConfig {
                     "nosched" => cfg.disable_sched = true,
                     "norpt" => cfg.disable_rpt = true,
                     "noprefetch" => cfg.disable_prefetch = true,
+                    "noalias" => cfg.disable_alias = true,
+                    "nolast" => cfg.disable_last = true,
                     "spilltest" => cfg.spill_test = true,
                     "ir" => cfg.dump_ir = true,
                     "disasm" => cfg.dump_disasm = true,
@@ -202,14 +206,24 @@ pub extern "C" fn irn_compile_shader(
         preamble::hoist_to_early_preamble(&mut shader, unsafe { &*v });
     }
 
-    // 4. Pure-SSA Mid-End Optimization + FS Hardware Initial Texture Prefetch.
+    // 4. Pure-SSA Mid-End Optimization + FS Hardware Initial Texture Prefetch +
+    //    Dead Texture Channel Trimming + Gen7/Gen8 `alias.tex` Zero-Copy Coords.
     opt::optimize(&mut shader);
     if !cfg.disable_prefetch {
         opt::lower_fs_tex_prefetch(&mut shader);
     }
+    opt::trim_dead_tex_channels(&mut shader);
+    if !cfg.disable_alias {
+        opt::lower_cat5_alias_tex(&mut shader);
+    }
 
     if cfg.dump_ir {
         log_info(&format!("[IR-Next] === After opt ===\n{}", shader.dump()));
+    }
+
+    // 4.5. Pre-RA Pure-SSA Texture-Batching & Vector-Grouping Scheduler.
+    if !cfg.disable_sched {
+        sched::schedule_pre_ra(&mut shader);
     }
 
     // 5. SSA Register Allocation + Spill/Reload (`ldp`/`stp`) + CSSA/ParCopy Lowering.
@@ -229,8 +243,14 @@ pub extern "C" fn irn_compile_shader(
         sched::schedule_post_ra(&mut shader, unsafe { &*compiler });
     }
 
-    // 7. A7xx/A8xx Legalization, Scoreboard `(ss)/(sy)/(nopN)`, `(ei)`, Branch Offsets.
-    let linear = match legalize::legalize_and_schedule(&mut shader, unsafe { &*compiler }) {
+    // 7. A7xx/A8xx Legalization, Scoreboard `(ss)/(sy)/(nopN)`, `(ei)`, `(last)`,
+    //    `alias.tex` lowering + icache alignment, and Branch Offsets.
+    let preamble_len = encode::preamble_instr_count(&shader, unsafe { &*v });
+    let linear = match legalize::legalize_and_schedule(
+        &mut shader,
+        unsafe { &*compiler },
+        preamble_len,
+    ) {
         Ok(l) => l,
         Err(reason) => {
             if cfg.log_fallback {

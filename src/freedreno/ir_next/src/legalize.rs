@@ -175,6 +175,7 @@ fn src_comps_for_op(op: &Op, s: Src) -> u16 {
 pub fn legalize_and_schedule(
     shader: &mut Shader,
     compiler: &ir3_compiler,
+    preamble_len: usize,
 ) -> Result<LinearProgram, String> {
     let n_blk = shader.blocks.len();
     if n_blk == 0 {
@@ -1167,6 +1168,55 @@ pub fn legalize_and_schedule(
         pack_repeats(&mut out, &mut blk_instr_start);
     }
 
+    // 2.6. Adreno A7xx/A8xx `(last)` Register-Kill Liveness Analysis (runs before
+    //      `insert_alias_tex` so `Cat5.src1_alias` still holds exact physical regs).
+    if shader.gpu_gen >= 7 && !crate::config().disable_last {
+        mark_last_uses(&mut out, &blk_instr_start, shader);
+    }
+
+    // 2.7. Lower Gen7/Gen8 `Cat5` scalar coordinate lists (`src1_alias`) into
+    //      zero-cycle `alias.tex` instructions with 16-instr icache line alignment.
+    insert_alias_tex(&mut out, &mut blk_instr_start, preamble_len)?;
+
+    // 2.8. Adreno Gen8 `(eogm)` End-of-Global-Memory hint on the first existing
+    //      `nop` after the shader's final Cat5/Cat6 op (when no branches/loops
+    //      jump back past it — zero extra instructions!).
+    if unsafe { (*compiler.info).props.has_eolm_eogm } && !has_any_branch {
+        let last_gm = out.iter().rposition(|i| {
+            matches!(
+                i.op,
+                Op::Cat5 { .. }
+                    | Op::QuadShuffle { .. }
+                    | Op::Ldg { .. }
+                    | Op::Stg { .. }
+                    | Op::Ldl { .. }
+                    | Op::Stl { .. }
+                    | Op::Ldp { .. }
+                    | Op::Stp { .. }
+                    | Op::LdibB { .. }
+                    | Op::StibB { .. }
+                    | Op::AtomicB { .. }
+                    | Op::AtomicL { .. }
+                    | Op::AtomicG { .. }
+                    | Op::Ldc { .. }
+                    | Op::LdcK { .. }
+                    | Op::Stc { .. }
+                    | Op::ResinfoB { .. }
+                    | Op::Shfl { .. }
+            )
+        });
+        if let Some(gm_idx) = last_gm {
+            if let Some(end_idx) = out.iter().position(|i| matches!(i.op, Op::End)) {
+                if let Some(nop_ins) = out[(gm_idx + 1)..end_idx]
+                    .iter_mut()
+                    .find(|i| matches!(i.op, Op::Nop))
+                {
+                    nop_ins.flags.eogm = true;
+                }
+            }
+        }
+    }
+
     // 3. Patch exact relative signed branch offsets (in 64-bit instruction units).
     let mut branch_offsets = vec![0i32; out.len()];
     for (idx, ins) in out.iter().enumerate() {
@@ -1364,6 +1414,7 @@ fn pack_repeats(out: &mut Vec<Instr>, blk_instr_start: &mut [usize]) {
         let mut s3_r: Option<bool> = None;
         let mut best_k = 0usize;
         let mut trailing_nop = 0u8;
+        let mut end_with_ei = false;
 
         for k in 1..=3usize {
             if i + k >= n || protected[i + k] {
@@ -1426,11 +1477,14 @@ fn pack_repeats(out: &mut Vec<Instr>, blk_instr_start: &mut [usize]) {
                     Op::BaryF {
                         inloc: inm,
                         ij: ijm,
-                        ei: false,
+                        ei: ei_m,
                     },
                 ) if *inm == *in0 + m && ij0 == ijm => {
                     s1_r = Some(true);
                     s2_r = Some(false);
+                    if *ei_m {
+                        end_with_ei = true;
+                    }
                     true
                 }
                 (
@@ -1534,6 +1588,9 @@ fn pack_repeats(out: &mut Vec<Instr>, blk_instr_start: &mut [usize]) {
                 trailing_nop = cand.flags.nop;
                 break;
             }
+            if end_with_ei {
+                break;
+            }
         }
 
         let new_idx = packed.len();
@@ -1546,6 +1603,11 @@ fn pack_repeats(out: &mut Vec<Instr>, blk_instr_start: &mut [usize]) {
             head.flags.src1_r = s1_r.unwrap_or(false);
             head.flags.src2_r = s2_r.unwrap_or(false);
             head.flags.src3_r = s3_r.unwrap_or(false);
+            if end_with_ei {
+                if let Op::BaryF { ref mut ei, .. } = head.op {
+                    *ei = true;
+                }
+            }
         }
         packed.push(head);
         if trailing_nop > 0 {
@@ -1564,4 +1626,473 @@ fn pack_repeats(out: &mut Vec<Instr>, blk_instr_start: &mut [usize]) {
         }
     }
     *out = packed;
+}
+
+/// Exact 384-bit merged-RF half-unit mask (`r0.x..r47.w` = half-units 0..384,
+/// `hr0.x..hr47.w` = half-units 0..192) for Adreno A7xx/A8xx `(last)` liveness.
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+struct RfHalfMask([u64; 6]);
+
+impl RfHalfMask {
+    #[inline(always)]
+    fn or_with(&mut self, other: &Self) {
+        for i in 0..6 {
+            self.0[i] |= other.0[i];
+        }
+    }
+
+    #[inline(always)]
+    fn set_unit(&mut self, u: usize, val: bool) {
+        if u < 384 {
+            let w = u >> 6;
+            let b = 1u64 << (u & 63);
+            if val {
+                self.0[w] |= b;
+            } else {
+                self.0[w] &= !b;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn get_unit(&self, u: usize) -> bool {
+        if u < 384 {
+            (self.0[u >> 6] & (1u64 << (u & 63))) != 0
+        } else {
+            true
+        }
+    }
+
+    fn mark_reg(&mut self, r: Reg, comps: u16, live: bool) {
+        match r.file {
+            RegFile::Full => {
+                for c in 0..comps {
+                    let f = (r.idx + c) as usize;
+                    if f < 192 {
+                        self.set_unit(f * 2, live);
+                        self.set_unit(f * 2 + 1, live);
+                    }
+                }
+            }
+            RegFile::Half => {
+                for c in 0..comps {
+                    let h = (r.idx + c) as usize;
+                    if h < 192 {
+                        self.set_unit(h, live);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn any_live(&self, r: Reg, comps: u16) -> bool {
+        match r.file {
+            RegFile::Full => (0..comps).any(|c| {
+                let f = (r.idx + c) as usize;
+                f >= 192 || self.get_unit(f * 2) || self.get_unit(f * 2 + 1)
+            }),
+            RegFile::Half => (0..comps).any(|c| {
+                let h = (r.idx + c) as usize;
+                h >= 192 || self.get_unit(h)
+            }),
+            _ => true,
+        }
+    }
+}
+
+fn reg_spans_overlap(a: Reg, a_comps: u16, b: Reg, b_comps: u16) -> bool {
+    let span = |r: Reg, comps: u16| -> Option<(u16, u16)> {
+        match r.file {
+            RegFile::Full => Some((r.idx * 2, (r.idx + comps) * 2)),
+            RegFile::Half => Some((r.idx, r.idx + comps)),
+            _ => None,
+        }
+    };
+    if let (Some((a0, a1)), Some((b0, b1))) = (span(a, a_comps), span(b, b_comps)) {
+        a0 < b1 && b0 < a1
+    } else {
+        false
+    }
+}
+
+/// Backward fixed-point physical-RF liveness analysis to annotate final per-fiber
+/// GPR reads with Adreno A7xx/A8xx `(last)` kill hints on `Mov`, `BaryF`, `Cat2`,
+/// `Cat3`, and `Cat4`.
+fn mark_last_uses(out: &mut [Instr], blk_instr_start: &[usize], shader: &Shader) {
+    let n_blk = shader.blocks.len();
+    if n_blk == 0 || out.is_empty() {
+        return;
+    }
+
+    let mut stage_out_mask = RfHalfMask::default();
+    for so in &shader.stage_outputs {
+        let r = if so.half {
+            Reg::half(so.regid as u16)
+        } else {
+            Reg::full(so.regid as u16)
+        };
+        stage_out_mask.mark_reg(r, 1, true);
+    }
+
+    let mut blk_live_in = vec![RfHalfMask::default(); n_blk];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..n_blk).rev() {
+            let start = blk_instr_start[bi];
+            let end = if bi + 1 < n_blk {
+                blk_instr_start[bi + 1]
+            } else {
+                out.len()
+            };
+
+            let mut will_read = RfHalfMask::default();
+            for &succ in &shader.blocks[bi].succs {
+                will_read.or_with(&blk_live_in[succ.0 as usize]);
+            }
+
+            for idx in (start..end).rev() {
+                let ins = &mut out[idx];
+                if matches!(ins.op, Op::End) {
+                    will_read.or_with(&stage_out_mask);
+                    continue;
+                }
+
+                // 1. Clear physical registers overwritten by this instruction.
+                if let Dst::Reg(dr) = ins.dst {
+                    match &ins.op {
+                        Op::Cat5 { wrmask, .. } => {
+                            for c in 0..4u16 {
+                                if (*wrmask & (1u8 << c)) != 0 {
+                                    will_read.mark_reg(dr.offset(c), 1, false);
+                                }
+                            }
+                        }
+                        Op::Mov { .. }
+                        | Op::BaryF { .. }
+                        | Op::FlatB { .. }
+                        | Op::Cat2 { .. }
+                        | Op::Cat3 { .. } => {
+                            will_read.mark_reg(dr, (ins.flags.repeat as u16) + 1, false);
+                        }
+                        _ => {
+                            will_read.mark_reg(dr, ins.dst_comps.max(1) as u16, false);
+                        }
+                    }
+                }
+
+                // 2. Mark reads and annotate `(last)` on eligible ALU/Mov/BaryF sources.
+                ins.flags.src1_last = false;
+                ins.flags.src2_last = false;
+                ins.flags.src3_last = false;
+                let rpt = ins.flags.repeat as u16;
+
+                match &ins.op {
+                    Op::Mov { src: Src::Reg(r), .. }
+                        if matches!(r.file, RegFile::Full | RegFile::Half) =>
+                    {
+                        let r = *r;
+                        let inc = rpt > 0 && ins.flags.src1_r;
+                        let comps = if inc { rpt + 1 } else { 1 };
+                        let eligible = rpt == 0 || inc;
+                        if eligible && !will_read.any_live(r, comps) {
+                            ins.flags.src1_last = true;
+                        }
+                        will_read.mark_reg(r, comps, true);
+                    }
+                    Op::BaryF { ij: Src::Reg(r), .. }
+                        if matches!(r.file, RegFile::Full | RegFile::Half) =>
+                    {
+                        let r = *r;
+                        if rpt == 0 && !will_read.any_live(r, 2) {
+                            ins.flags.src2_last = true;
+                        }
+                        will_read.mark_reg(r, 2, true);
+                    }
+                    Op::Cat2 { op, src1, src2, .. } => {
+                        let unary = op.is_unary();
+                        let s1_reg = match *src1 {
+                            Src::Reg(r) if matches!(r.file, RegFile::Full | RegFile::Half) => {
+                                Some((r, if rpt > 0 && ins.flags.src1_r { rpt + 1 } else { 1 }, rpt == 0 || ins.flags.src1_r))
+                            }
+                            _ => None,
+                        };
+                        let s2_reg = if unary {
+                            None
+                        } else {
+                            match *src2 {
+                                Src::Reg(r) if matches!(r.file, RegFile::Full | RegFile::Half) => {
+                                    Some((r, if rpt > 0 && ins.flags.src2_r { rpt + 1 } else { 1 }, rpt == 0 || ins.flags.src2_r))
+                                }
+                                _ => None,
+                            }
+                        };
+                        let rpt_overlap = if rpt > 0 {
+                            match (s1_reg, s2_reg) {
+                                (Some((r1, c1, _)), Some((r2, c2, _))) => {
+                                    reg_spans_overlap(r1, c1, r2, c2)
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
+                        if let Some((r1, c1, elig1)) = s1_reg {
+                            if elig1 && !rpt_overlap && !will_read.any_live(r1, c1) {
+                                ins.flags.src1_last = true;
+                            }
+                            will_read.mark_reg(r1, c1, true);
+                        }
+                        if let Some((r2, c2, elig2)) = s2_reg {
+                            if elig2 && !rpt_overlap && !will_read.any_live(r2, c2) {
+                                ins.flags.src2_last = true;
+                            }
+                            will_read.mark_reg(r2, c2, true);
+                        }
+                    }
+                    Op::Cat3 { src1, src2, src3, .. } => {
+                        let s1_reg = match *src1 {
+                            Src::Reg(r) if matches!(r.file, RegFile::Full | RegFile::Half) => {
+                                Some((r, if rpt > 0 && ins.flags.src1_r { rpt + 1 } else { 1 }, rpt == 0 || ins.flags.src1_r))
+                            }
+                            _ => None,
+                        };
+                        let s2_reg = match *src2 {
+                            Src::Reg(r) if matches!(r.file, RegFile::Full | RegFile::Half) => {
+                                Some((r, if rpt > 0 && ins.flags.src2_r { rpt + 1 } else { 1 }))
+                            }
+                            _ => None,
+                        };
+                        let s3_reg = match *src3 {
+                            Src::Reg(r) if matches!(r.file, RegFile::Full | RegFile::Half) => {
+                                Some((r, if rpt > 0 && ins.flags.src3_r { rpt + 1 } else { 1 }, rpt == 0 || ins.flags.src3_r))
+                            }
+                            _ => None,
+                        };
+                        let ov12 = matches!((s1_reg, s2_reg), (Some((a, ac, _)), Some((b, bc))) if reg_spans_overlap(a, ac, b, bc));
+                        let ov13 = matches!((s1_reg, s3_reg), (Some((a, ac, _)), Some((b, bc, _))) if reg_spans_overlap(a, ac, b, bc));
+                        let ov23 = matches!((s2_reg, s3_reg), (Some((a, ac)), Some((b, bc, _))) if reg_spans_overlap(a, ac, b, bc));
+                        if let Some((r1, c1, elig1)) = s1_reg {
+                            if elig1 && !(rpt > 0 && (ov12 || ov13)) && !will_read.any_live(r1, c1) {
+                                ins.flags.src1_last = true;
+                            }
+                            will_read.mark_reg(r1, c1, true);
+                        }
+                        if let Some((r2, c2)) = s2_reg {
+                            // Cat3 src2 has no hardware `(last)` bit; still mark live!
+                            will_read.mark_reg(r2, c2, true);
+                        }
+                        if let Some((r3, c3, elig3)) = s3_reg {
+                            if elig3 && !(rpt > 0 && (ov13 || ov23)) && !will_read.any_live(r3, c3) {
+                                ins.flags.src3_last = true;
+                            }
+                            will_read.mark_reg(r3, c3, true);
+                        }
+                    }
+                    Op::Cat4 { src: Src::Reg(r), .. }
+                        if matches!(r.file, RegFile::Full | RegFile::Half) =>
+                    {
+                        let r = *r;
+                        if !will_read.any_live(r, 1) {
+                            ins.flags.src1_last = true;
+                        }
+                        will_read.mark_reg(r, 1, true);
+                    }
+                    _ => {
+                        ins.for_each_src(|s| {
+                            if let Src::Reg(r) = s {
+                                let comps = src_comps_for_op(&ins.op, s);
+                                will_read.mark_reg(r, comps, true);
+                            }
+                        });
+                    }
+                }
+            }
+
+            if blk_live_in[bi] != will_read {
+                blk_live_in[bi] = will_read;
+                changed = true;
+            }
+        }
+    }
+}
+
+/// Lower post-legalize `Op::Cat5` `src1_alias` scalar coordinate operands into
+/// Gen7/Gen8 zero-cycle `Op::AliasTex` instructions right before each `Cat5` op,
+/// padding with `nop`s if an `alias.tex..sam` sequence would cross a 16-instr
+/// icache line boundary (Adreno hardware erratum workaround).
+fn insert_alias_tex(
+    out: &mut Vec<Instr>,
+    blk_instr_start: &mut [usize],
+    preamble_len: usize,
+) -> Result<(), String> {
+    let any = out
+        .iter()
+        .any(|ins| matches!(ins.op, Op::Cat5 { src1_alias: Some(_), .. }));
+    if !any {
+        return Ok(());
+    }
+
+    let n = out.len();
+    let mut expanded: Vec<Instr> = Vec::with_capacity(n + 32);
+    let mut old_to_new: Vec<usize> = vec![0; n];
+
+    for (idx, mut ins) in std::mem::take(out).into_iter().enumerate() {
+        old_to_new[idx] = expanded.len();
+
+        let alias_info = if let Op::Cat5 {
+            ref mut src1,
+            ref mut src1_alias,
+            src2,
+            src2_comps,
+            ref desc,
+            full_src,
+            ..
+        } = ins.op
+        {
+            if let Some(elems) = src1_alias.take() {
+                let mut regs: Vec<Reg> = Vec::with_capacity(elems.len());
+                for e in elems {
+                    let r = e
+                        .as_reg()
+                        .ok_or_else(|| format!("alias.tex coord must be Reg: {e:?}"))?;
+                    regs.push(r);
+                }
+                let len = regs.len() as u16;
+                let file = regs[0].file;
+                let is_half = !full_src || file.is_half();
+
+                // Collect register indices read by `src2` or `BindlessIndirect` so
+                // virtual alias targets NEVER collide with other sources of the same `sam`!
+                let mut forbidden = [false; 192];
+                if let Some(Src::Reg(s2r)) = src2 {
+                    if s2r.file == file {
+                        for c in 0..(src2_comps.max(1) as u16) {
+                            let i = (s2r.idx + c) as usize;
+                            if i < 192 {
+                                forbidden[i] = true;
+                            }
+                        }
+                    }
+                }
+                if let Cat5Desc::BindlessIndirect {
+                    samp_tex: Src::Reg(str_r),
+                    ..
+                } = desc
+                {
+                    if str_r.file == file {
+                        for c in 0..2u16 {
+                            let i = (str_r.idx + c) as usize;
+                            if i < 192 {
+                                forbidden[i] = true;
+                            }
+                        }
+                    }
+                }
+
+                // Prefer `base = regs[0]` (saves 1 alias instruction!) if contiguous
+                // slots `base..base+len` stay inside GPR range and don't collide with `forbidden`.
+                let can_use_r0 = ((regs[0].idx as usize) + (len as usize) <= 192)
+                    && (1..len).all(|k| {
+                        let slot = (regs[0].idx + k) as usize;
+                        regs[k as usize].idx == regs[0].idx + k || !forbidden[slot]
+                    });
+
+                let base = if can_use_r0 {
+                    regs[0]
+                } else {
+                    // Pick a collision-free virtual alias window starting at r40.x (idx 160).
+                    let mut chosen = None;
+                    for start in (160..=(192 - len as usize)).chain(0..160) {
+                        if (0..len as usize).all(|k| !forbidden[start + k]) {
+                            chosen = Some(Reg {
+                                file,
+                                idx: start as u16,
+                            });
+                            break;
+                        }
+                    }
+                    chosen.ok_or("no free alias.tex virtual register window")?
+                };
+
+                let mut entries: Vec<(Reg, Reg)> = Vec::new();
+                for k in 0..len {
+                    let target = base.offset(k);
+                    if regs[k as usize] != target {
+                        entries.push((target, regs[k as usize]));
+                    }
+                }
+                *src1 = Some(Src::Reg(base));
+                Some((entries, is_half))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((entries, is_half)) = alias_info {
+            let cnt = entries.len();
+            if cnt > 0 {
+                // Move `(jp)/(sy)/(ss)` from `Cat5` onto the first emitted instruction
+                // (either alignment pad `nop` or first `alias.tex`).
+                let mut move_jp = ins.flags.jp;
+                let mut move_sy = ins.flags.sy;
+                let mut move_ss = ins.flags.ss;
+                ins.flags.jp = false;
+                ins.flags.sy = false;
+                ins.flags.ss = false;
+
+                // Adreno HW erratum: an `alias.tex..sam` group (`cnt + 1` words)
+                // must never cross a 16-instruction icache line boundary!
+                let ip = preamble_len + expanded.len();
+                if (ip / 16) != ((ip + cnt) / 16) {
+                    let pad = 16 - (ip % 16);
+                    for pi in 0..pad {
+                        let mut nop = Instr::new(Dst::None, Op::Nop);
+                        if pi == 0 {
+                            nop.flags.jp = move_jp;
+                            nop.flags.sy = move_sy;
+                            nop.flags.ss = move_ss;
+                            move_jp = false;
+                            move_sy = false;
+                            move_ss = false;
+                        }
+                        expanded.push(nop);
+                    }
+                }
+
+                for (ai, (dst_r, src_r)) in entries.into_iter().enumerate() {
+                    let mut ains = Instr::new(
+                        Dst::None,
+                        Op::AliasTex {
+                            dst: dst_r,
+                            src: Src::Reg(src_r),
+                            table_size_minus_one: if ai == 0 { (cnt - 1) as u8 } else { 0 },
+                            is_half,
+                        },
+                    );
+                    if ai == 0 {
+                        ains.flags.jp = move_jp;
+                        ains.flags.sy = move_sy;
+                        ains.flags.ss = move_ss;
+                    }
+                    expanded.push(ains);
+                }
+            }
+        }
+
+        expanded.push(ins);
+    }
+
+    for bs in blk_instr_start.iter_mut() {
+        if *bs < old_to_new.len() {
+            *bs = old_to_new[*bs];
+        } else {
+            *bs = expanded.len();
+        }
+    }
+    *out = expanded;
+    Ok(())
 }

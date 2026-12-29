@@ -31,9 +31,9 @@ pub struct EncodeStats {
     pub constlen: u32,
 }
 
-fn enc_multisrc(s: Src, full: bool, m: SrcMod) -> Result<u32, String> {
+fn enc_multisrc(s: Src, full: bool, m: SrcMod, last: bool) -> Result<u32, String> {
     match s {
-        Src::Reg(r) => Ok(enc_multisrc_gpr(r, false, m)),
+        Src::Reg(r) => Ok(enc_multisrc_gpr(r, last, m)),
         Src::ImmI(i) => Ok(enc_multisrc_imm(i, m)),
         Src::ImmU(u) if u <= 1023 => Ok(enc_multisrc_imm(u as i32, m)),
         Src::Flut(idx) => Ok(enc_multisrc_flut(idx, full, m)),
@@ -42,13 +42,30 @@ fn enc_multisrc(s: Src, full: bool, m: SrcMod) -> Result<u32, String> {
     }
 }
 
-fn enc_cat3_src(s: Src, half: bool, gpu_gen: u32) -> Result<u32, String> {
+fn enc_cat3_src(s: Src, half: bool, gpu_gen: u32, last: bool) -> Result<u32, String> {
     match s {
-        Src::Reg(r) => Ok(enc_cat3_gpr(r, false)),
+        Src::Reg(r) => Ok(enc_cat3_gpr(r, last)),
         Src::Const(c) => Ok(enc_cat3_const(c)),
         Src::Flut(idx) if gpu_gen >= 8 => Ok(enc_cat3_flut(idx, half)),
         other => Err(format!("invalid cat3 src operand: {other:?}")),
     }
+}
+
+/// Exact number of 64-bit hardware preamble instructions emitted before `program.instrs[0]`.
+pub fn preamble_instr_count(shader: &Shader, v: &ir3_shader_variant) -> usize {
+    let cs_ptr = unsafe { irn_variant_const_state(v) };
+    let emit_stsc = shader.gpu_gen >= 7
+        && v.shader_options.push_consts_type == IR3_PUSH_CONSTS_SHARED_PREAMBLE
+        && v.shader_options.push_consts_dwords > 0
+        && !cs_ptr.is_null();
+    let emit_general_preamble = shader.gpu_gen >= 7 && !shader.preamble_instrs.is_empty();
+    if !(emit_stsc || emit_general_preamble) {
+        return 0;
+    }
+    let body = usize::from(emit_stsc)
+        + shader.preamble_instrs.len()
+        + usize::from(emit_general_preamble);
+    body + 3
 }
 
 fn dst_reg(ins: &Instr) -> Result<Reg, String> {
@@ -65,6 +82,7 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             ss: f.ss,
             sy: f.sy,
             jp: f.jp,
+            eogm: f.eogm,
             ..Default::default()
         }
         .encode()),
@@ -340,7 +358,7 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             };
             Ok(isa::EncBaryF {
                 src1: enc_multisrc_imm(*inloc as i32, SrcMod::None),
-                src2: enc_multisrc_gpr(ijr, false, SrcMod::None),
+                src2: enc_multisrc_gpr(ijr, f.src2_last, SrcMod::None),
                 dst: d,
                 repeat: f.repeat as u32,
                 sat: false,
@@ -405,6 +423,7 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                     dst_type: dt,
                     round: *round as u32,
                     dm: f.sat,
+                    last: f.src1_last,
                     src_r: mov_src_r,
                     ss: f.ss,
                     sy: f.sy,
@@ -477,8 +496,8 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             mod2,
         } => {
             let d = enc_dst_cat2(dst_reg(ins)?);
-            let s1 = enc_multisrc(*src1, *full, *mod1)?;
-            let s2 = if op.is_unary() { 0 } else { enc_multisrc(*src2, *full, *mod2)? };
+            let s1 = enc_multisrc(*src1, *full, *mod1, f.src1_last)?;
+            let s2 = if op.is_unary() { 0 } else { enc_multisrc(*src2, *full, *mod2, f.src2_last)? };
             // When repeat == 0, SRC1_R/SRC2_R encode inline (nopN) 0..3;
             // when repeat > 0, they encode `(r)` source auto-increment flags!
             let (src1_r, src2_r) = if f.repeat > 0 {
@@ -605,12 +624,12 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             let dr = dst_reg(ins)?;
             let d = enc_reg_gpr(dr);
             let is_half = dr.file.is_half();
-            let s1 = enc_cat3_src(*src1, is_half, gpu_gen)?;
+            let s1 = enc_cat3_src(*src1, is_half, gpu_gen, f.src1_last)?;
             let s2r = src2
                 .as_reg()
                 .ok_or_else(|| format!("cat3 src2 must be GPR: {src2:?}"))?;
             let s2 = enc_reg_gpr(s2r);
-            let s3 = enc_cat3_src(*src3, is_half, gpu_gen)?;
+            let s3 = enc_cat3_src(*src3, is_half, gpu_gen, f.src3_last)?;
             let (src1_r, src2_r, src3_r) = if f.repeat > 0 {
                 (f.src1_r, f.src2_r, f.src3_r)
             } else {
@@ -695,7 +714,7 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             src_mod,
         } => {
             let d = enc_reg_gpr(dst_reg(ins)?);
-            let s = enc_multisrc(*src, *full, *src_mod)?;
+            let s = enc_multisrc(*src, *full, *src_mod, f.src1_last)?;
             macro_rules! enc4 {
                 ($enc:ident) => {
                     Ok(isa::$enc {
@@ -1492,6 +1511,35 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             sy: f.sy,
         }
         .encode()),
+
+        Op::AliasTex {
+            dst,
+            src,
+            table_size_minus_one,
+            is_half,
+        } => {
+            let (src_bits, src_reg_type) = match *src {
+                Src::Reg(r) => (enc_reg_gpr(r), 0u32),
+                Src::Const(c) => (enc_reg_const(c), 1u32),
+                Src::ImmU(u) => (u, 2u32),
+                Src::ImmI(i) => (i as u32, 2u32),
+                other => return Err(format!("unsupported alias.tex src: {other:?}")),
+            };
+            Ok(isa::EncAlias {
+                src: src_bits,
+                dst: enc_reg_gpr(*dst),
+                table_size_minus_one: *table_size_minus_one as u32,
+                ss: f.ss,
+                scope_lo: 0,
+                ty: 1, // `.b`
+                scope_hi: 0,
+                type_size: if *is_half { 0 } else { 1 },
+                src_reg_type,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
 
         other => Err(format!("unlowered pseudo op at encode stage: {other:?}")),
     }

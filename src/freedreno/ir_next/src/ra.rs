@@ -129,6 +129,85 @@ impl RegPools {
         }
     }
 
+    /// Try to allocate a single scalar at exact physical register `r` if completely free.
+    fn try_alloc_at(&mut self, r: Reg, full_limit: usize) -> Option<Reg> {
+        match r.file {
+            RegFile::Full => {
+                let f = r.idx as usize;
+                if f >= full_limit {
+                    return None;
+                }
+                if !self.rf_units[f * 2] && !self.rf_units[f * 2 + 1] {
+                    self.mark(r, 1, true);
+                    if self.rr_full_window > 0 && f < self.rr_full_window {
+                        self.rr_full = (f + 1) % self.rr_full_window;
+                    }
+                    Some(r)
+                } else {
+                    None
+                }
+            }
+            RegFile::Half => {
+                let h = r.idx as usize;
+                let max_h = (full_limit * 2).min(MAX_HALF_SCALARS);
+                if h >= max_h {
+                    return None;
+                }
+                if !self.rf_units[h] {
+                    self.mark(r, 1, true);
+                    let win = (self.rr_full_window * 2).min(max_h);
+                    if win > 0 && h < win {
+                        self.rr_half = (h + 1) % win;
+                    }
+                    Some(r)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Find the first free contiguous run of `run_len` scalars (`2..=4`) without
+    /// allocating all of them, returning its starting register (used to align
+    /// consecutive same-op scalar ALU vectors for Adreno `(rptN)` packing).
+    fn find_free_run_start(&self, file: RegFile, run_len: usize, full_limit: usize) -> Option<Reg> {
+        if run_len < 2 || run_len > 4 {
+            return None;
+        }
+        match file {
+            RegFile::Full => {
+                if full_limit < run_len {
+                    return None;
+                }
+                let limit_start = full_limit - run_len;
+                // Search lowest-first so vector runs fill dead low holes (e.g. `r0.x..r0.y`
+                // freed right after `bary.f`) instead of pushing `max_full_reg` upward!
+                for f in 0..=limit_start {
+                    if (0..run_len)
+                        .all(|k| !self.rf_units[(f + k) * 2] && !self.rf_units[(f + k) * 2 + 1])
+                    {
+                        return Some(Reg::full(f as u16));
+                    }
+                }
+                None
+            }
+            RegFile::Half => {
+                let max_h = (full_limit * 2).min(MAX_HALF_SCALARS);
+                if max_h < run_len {
+                    return None;
+                }
+                for h in 0..=(max_h - run_len) {
+                    if (0..run_len).all(|k| !self.rf_units[h + k]) {
+                        return Some(Reg::half(h as u16));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn mark(&mut self, r: Reg, comps: u8, busy: bool) {
         let c = comps as usize;
         match r.file {
@@ -884,7 +963,9 @@ fn try_allocate_regs(
         let hw_max = unsafe { (*compiler.info).max_waves }.max(1);
         let wave_gran = unsafe { (*compiler.info).wave_granularity }.max(1) as u32;
         let max_pairs = (hw_max / wave_gran).max(1);
+        let supports_double = unsafe { (*compiler.info).props.supports_double_threadsize };
         let is_wave128_cand = shader.stage != MESA_SHADER_VERTEX
+            && supports_double
             && options.real_wavesize != IR3_SINGLE_ONLY;
         let denom = max_pairs * if is_wave128_cand { 2 } else { 1 };
         let free_vec4s = (compiler.reg_size_vec4 / denom).clamp(3, 12) as usize;
@@ -894,13 +975,73 @@ fn try_allocate_regs(
     let mut active: Vec<(u32, u32, Reg, u8, bool)> = Vec::new(); // (end, ssa, reg, comps, fixed)
     let mut assign: Vec<Option<Reg>> = vec![None; n_ssa];
 
-    let mut spill_victims: Vec<u32> = Vec::new();
+    // Classify scalar ALU ops by `(block, op_key)` and record their SSA inputs so
+    // consecutive independent sibling RGB/RGBA operations get contiguous registers
+    // (for `(rpt1..rpt3)` packing) without letting RAW-dependent reduction chains
+    // climb monotonically into higher registers!
+    let mut alu_op_key: Vec<u16> = vec![0; n_ssa];
+    let mut def_src_ssas: Vec<[u32; 3]> = vec![[u32::MAX; 3]; n_ssa];
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            let Dst::Ssa(SsaId(id)) = ins.dst else { continue };
+            let key: u16 = match &ins.op {
+                Op::Cat2 { op, full, dst_conv, .. } => {
+                    1 + ((*op as u16) * 4) + (u16::from(*full) * 2) + u16::from(*dst_conv)
+                }
+                Op::Cat3 { op, .. } => 300 + (*op as u16),
+                Op::Mov { src_ty, dst_ty, round, .. } => {
+                    400 + ((*src_ty as u16) * 32) + ((*dst_ty as u16) * 4) + (*round as u16)
+                }
+                Op::BaryF { .. } => 700,
+                Op::FlatB { .. } => 701,
+                _ => 0,
+            };
+            alu_op_key[id as usize] = key;
+            if key != 0 {
+                let mut si = 0usize;
+                ins.for_each_src(|s| {
+                    if let Src::Ssa(SsaId(sid)) = s {
+                        if si < 3 {
+                            def_src_ssas[id as usize][si] = sid;
+                            si += 1;
+                        }
+                    }
+                });
+            }
+        }
+    }
 
-    for iv in &intervals {
-        // Expire finished intervals (`end < iv.start`).
+    let reads_any_in = |ssa: u32, group: &[u32; 4], len: usize| -> bool {
+        let srcs = def_src_ssas[ssa as usize];
+        srcs.iter()
+            .any(|&s| s != u32::MAX && group[..len].contains(&s))
+    };
+
+    let mut spill_victims: Vec<u32> = Vec::new();
+    // `(blk, op_key, last_reg, run_len, group_ssas)` capped at 4 and broken on RAW!
+    let mut prev_alu: Option<(Option<usize>, u16, Reg, usize, [u32; 4])> = None;
+
+    for (iv_idx, iv) in intervals.iter().enumerate() {
+        let op_k = alu_op_key[iv.ssa as usize];
+        let blk_k = def_blk[iv.ssa as usize];
+        // Pure scalar Cat2/Cat3 instructions read inputs before writing dst, so a
+        // same-file single-scalar operand dying right at `iv.start` (`end == iv.start`)
+        // can be safely reused in-place (`add.f r3.x, (last)r3.x, (last)r4.w`)!
+        let allow_inplace = iv.fixed.is_none()
+            && iv.comps == 1
+            && (1..400).contains(&op_k)
+            && matches!(iv.file, RegFile::Full | RegFile::Half);
+
+        // Expire finished intervals (`end < iv.start`, or `end <= iv.start` for in-place scalar ALU).
         let mut i = 0;
         while i < active.len() {
-            if active[i].0 < iv.start {
+            let expired = active[i].0 < iv.start
+                || (allow_inplace
+                    && active[i].0 == iv.start
+                    && active[i].3 == 1
+                    && !active[i].4
+                    && active[i].2.file == iv.file);
+            if expired {
                 let (_, _, reg, comps, _) = active.swap_remove(i);
                 pools.mark(reg, comps, false);
             } else {
@@ -908,9 +1049,113 @@ fn try_allocate_regs(
             }
         }
 
+        let mut hint_alloc: Option<Reg> = None;
+        let mut continued_group: Option<(usize, [u32; 4])> = None;
+        if iv.fixed.is_none()
+            && iv.comps == 1
+            && op_k != 0
+            && matches!(iv.file, RegFile::Full | RegFile::Half)
+        {
+            if let Some((pb, pk, pr, plen, pgroup)) = prev_alu {
+                if pb == blk_k
+                    && pk == op_k
+                    && pr.file == iv.file
+                    && plen < 4
+                    && !reads_any_in(iv.ssa, &pgroup, plen)
+                {
+                    if let Some(hr) = pools.try_alloc_at(pr.offset(1), ra_full_limit) {
+                        hint_alloc = Some(hr);
+                        let mut ng = pgroup;
+                        ng[plen] = iv.ssa;
+                        continued_group = Some((plen + 1, ng));
+                    }
+                }
+            }
+            if hint_alloc.is_none() {
+                let mut run = 1usize;
+                let mut look_group = [u32::MAX; 4];
+                look_group[0] = iv.ssa;
+                let mut prev_start = iv.start;
+                while run < 4 && iv_idx + run < intervals.len() {
+                    let nxt = &intervals[iv_idx + run];
+                    if nxt.comps == 1
+                        && nxt.fixed.is_none()
+                        && nxt.file == iv.file
+                        && def_blk[nxt.ssa as usize] == blk_k
+                        && alu_op_key[nxt.ssa as usize] == op_k
+                        && nxt.start <= prev_start + 2
+                        && !reads_any_in(nxt.ssa, &look_group, run)
+                    {
+                        look_group[run] = nxt.ssa;
+                        prev_start = nxt.start;
+                        run += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if run >= 2 {
+                    // For scalar Cat2/Cat3 vector groups, first check if one of `iv`'s own
+                    // just-expired input regs starts a contiguous `run` where every beat `k`
+                    // is either already free or dying right at `intervals[iv_idx + k].start`!
+                    if allow_inplace {
+                        let max_slot = if iv.file == RegFile::Full {
+                            ra_full_limit
+                        } else {
+                            (ra_full_limit * 2).min(MAX_HALF_SCALARS)
+                        };
+                        for &src_ssa in &def_src_ssas[iv.ssa as usize] {
+                            if src_ssa == u32::MAX {
+                                continue;
+                            }
+                            let src_reg = if let Some((parent, comp)) = vec_alias[src_ssa as usize] {
+                                assign[parent as usize].map(|pr| pr.offset(comp as u16))
+                            } else {
+                                assign[src_ssa as usize]
+                            };
+                            let Some(base_r) = src_reg else { continue };
+                            if base_r.file != iv.file || (base_r.idx as usize) + run > max_slot {
+                                continue;
+                            }
+                            let all_ok = (1..run).all(|k| {
+                                let target = base_r.offset(k as u16);
+                                let k_start = intervals[iv_idx + k].start;
+                                let mut blockers = active.iter().filter(|&&(_, _, ar, ac, _)| {
+                                    (0..(ac as u16)).any(|c| regs_overlap(ar.offset(c), target))
+                                });
+                                match blockers.next() {
+                                    None => true,
+                                    Some(&(end, _, ar, ac, fixed)) => {
+                                        blockers.next().is_none()
+                                            && !fixed
+                                            && ac == 1
+                                            && ar == target
+                                            && end <= k_start
+                                    }
+                                }
+                            });
+                            if all_ok {
+                                if let Some(hr) = pools.try_alloc_at(base_r, ra_full_limit) {
+                                    hint_alloc = Some(hr);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if hint_alloc.is_none() {
+                        if let Some(start_r) = pools.find_free_run_start(iv.file, run, ra_full_limit)
+                        {
+                            hint_alloc = pools.try_alloc_at(start_r, ra_full_limit);
+                        }
+                    }
+                }
+            }
+        }
+
         let reg = if let Some(fixed) = iv.fixed {
             pools.mark(fixed, iv.comps, true);
             fixed
+        } else if let Some(hr) = hint_alloc {
+            hr
         } else if let Some(r) = pools.alloc(iv.file, iv.comps, ra_full_limit) {
             r
         } else {
@@ -977,6 +1222,17 @@ fn try_allocate_regs(
         };
 
         assign[iv.ssa as usize] = Some(reg);
+        if iv.comps == 1 && op_k != 0 && matches!(reg.file, RegFile::Full | RegFile::Half) {
+            if let Some((nlen, ng)) = continued_group {
+                prev_alu = Some((blk_k, op_k, reg, nlen, ng));
+            } else {
+                let mut ng = [u32::MAX; 4];
+                ng[0] = iv.ssa;
+                prev_alu = Some((blk_k, op_k, reg, 1, ng));
+            }
+        } else {
+            prev_alu = None;
+        }
         // Push per-component expiry entries for split-aliased vectors so unused
         // components expire immediately while used splits hold only their lane!
         if split_aliased_parent[iv.ssa as usize] && iv.comps > 1 && iv.comps <= 4 {

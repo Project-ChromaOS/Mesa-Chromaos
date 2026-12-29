@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ir_next_bindings::{ir3_shader_variant, irn_variant_const_state};
 
-use crate::ir::{Cat2Op, Cat3Op, Dst, Instr, Op, Reg, RegFile, Shader, Src, SsaId};
-use crate::isa::HwType;
+use crate::ir::{Cat2Op, Cat3Op, Dst, Instr, Op, Reg, RegFile, Shader, Src, SrcMod, SsaId};
+use crate::isa::{HwCond, HwType};
 
 /// Shared scratch vec4 (`r49.x..r49.w`) for transient `ldc.u` / immediate packing.
 /// Never aliases per-fiber GPRs (`r0..r47`) or Compute `workgroup_id` (`r48.x..r48.z`).
@@ -102,9 +102,28 @@ struct UboLoadKey {
     comps: u8,
 }
 
+/// Convert an Adreno `#flut` index (`0..=11`) to its exact 32-bit IEEE float bits.
+fn flut_f32_bits(idx: u8) -> Option<u32> {
+    match idx {
+        0 => Some(0x0000_0000),  // 0.0
+        1 => Some(0x3f00_0000),  // 0.5
+        2 => Some(0x3f80_0000),  // 1.0
+        3 => Some(0x4000_0000),  // 2.0
+        4 => Some(0x402d_f854),  // e
+        5 => Some(0x4049_0fdb),  // pi
+        6 => Some(0x3ea2_f983),  // 1/pi
+        7 => Some(0x3f31_7218),  // 1/log2(e)
+        8 => Some(0x3fb8_aa3b),  // log2(e)
+        9 => Some(0x3e9a_209b),  // 1/log2(10)
+        10 => Some(0x4054_9a78), // log2(10)
+        11 => Some(0x4080_0000), // 4.0
+        _ => None,
+    }
+}
+
 /// A value available INSIDE the preamble without ever reading back a `c[N]` slot
 /// written by `stc.u32` in this same preamble!
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 enum PreVal {
     /// Live in a dedicated preamble shared register (`r50.x..r60.w`), already synced.
     Shared(Reg),
@@ -216,6 +235,8 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
     let mut next_live_shared: u16 = PREAMBLE_LIVE_START;
     let mut hoisted_ldc_ssa: HashMap<u32, (u16, u8)> = HashMap::new();
     let mut hoisted_scalar_const: HashMap<u32, u16> = HashMap::new();
+    let mut hoisted_mad_prods: HashMap<(PreVal, bool, PreVal, bool), u16> = HashMap::new();
+    let mut hoisted_mad_to_add: HashMap<usize, u16> = HashMap::new();
     let mut hoisted_indices: HashSet<usize> = HashSet::new();
     let mut pre_vals: HashMap<u32, PreVal> = HashMap::new();
 
@@ -323,6 +344,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
             Src::Const(c) if c < start_const_comp => Some((PreVal::StaticConst(c), true)),
             Src::ImmU(u) => Some((PreVal::ImmU(u), false)),
             Src::ImmI(i) => Some((PreVal::ImmI(i), false)),
+            Src::Flut(k) => flut_f32_bits(k).map(|u| (PreVal::ImmU(u), false)),
             Src::Ssa(SsaId(id)) => pmap.get(&id).copied().map(|v| {
                 let is_dyn = matches!(v, PreVal::Shared(_) | PreVal::StaticConst(_));
                 (v, is_dyn)
@@ -554,7 +576,9 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                 hoisted_indices.insert(idx);
             }
 
-            // Hoist verified uniform 32-bit Scalar ALU Cat3 ops (`mad.f32`, `sel.b32`, `sel.s32`).
+            // Hoist verified uniform 32-bit Scalar ALU Cat3 ops (`mad.f32`, `sel.b32`, `sel.s32`),
+            // OR hoist the wave-uniform product `u1 * u2` inside `mad.f32(u1, u2, div_s3)`
+            // so the main shader collapses `mov + mad.f32` into a single `add.f(div_s3, cN)`!
             Op::Cat3 {
                 op,
                 src1,
@@ -563,80 +587,145 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                 mod2,
                 src3,
                 mod3,
-            } if is_safe_scalar_cat3(*op)
-                && ssa_info.comps == 1
-                && hoisted_alu_count < 24
-                && next_const_comp < MAX_DIRECT_STC_COMP
-                && next_live_shared < PREAMBLE_LIVE_END =>
-            {
-                let (Some((v1, d1)), Some((v2, d2)), Some((v3, d3))) = (
+            } if is_safe_scalar_cat3(*op) && ssa_info.comps == 1 => {
+                if let (Some((v1, d1)), Some((v2, d2)), Some((v3, d3))) = (
                     resolve_pre(*src1, &pre_vals),
                     resolve_pre(*src2, &pre_vals),
                     resolve_pre(*src3, &pre_vals),
-                ) else {
-                    continue;
-                };
-                if !(d1 || d2 || d3) {
-                    continue;
+                ) {
+                    if !(d1 || d2 || d3)
+                        || hoisted_alu_count >= 24
+                        || next_const_comp >= MAX_DIRECT_STC_COMP
+                        || next_live_shared >= PREAMBLE_LIVE_END
+                    {
+                        continue;
+                    }
+
+                    let dst_c = next_const_comp;
+                    next_const_comp += 1;
+                    let r_dst = Reg::shared_full(next_live_shared);
+                    next_live_shared += 1;
+                    hoisted_alu_count += 1;
+
+                    if !new_preamble.is_empty() {
+                        emit_ss_nop(&mut new_preamble);
+                    }
+                    let before_load = new_preamble.len();
+                    let r_s0 = load_pre_val_to_shared(
+                        &mut new_preamble,
+                        Reg::shared_full(PREAMBLE_SCRATCH_BASE),
+                        v1,
+                    );
+                    let r_s1 = load_pre_val_to_shared(
+                        &mut new_preamble,
+                        Reg::shared_full(PREAMBLE_SCRATCH_BASE + 1),
+                        v2,
+                    );
+                    let r_s2 = load_pre_val_to_shared(
+                        &mut new_preamble,
+                        Reg::shared_full(PREAMBLE_SCRATCH_BASE + 2),
+                        v3,
+                    );
+                    if new_preamble.len() > before_load {
+                        emit_nop_cycles(&mut new_preamble, 3, true);
+                    }
+
+                    let mut alu = Instr::new(
+                        Dst::Reg(r_dst),
+                        Op::Cat3 {
+                            op: *op,
+                            src1: Src::Reg(r_s0),
+                            mod1: *mod1,
+                            src2: Src::Reg(r_s1),
+                            mod2: *mod2,
+                            src3: Src::Reg(r_s2),
+                            mod3: *mod3,
+                        },
+                    );
+                    alu.flags.sat = ins.flags.sat;
+                    new_preamble.push(alu);
+                    emit_nop_cycles(&mut new_preamble, 6, true);
+                    new_preamble.push(Instr::new(
+                        Dst::None,
+                        Op::Stc {
+                            ty: HwType::U32,
+                            size: 1,
+                            dst_const: dst_c,
+                            src: Src::Reg(r_dst),
+                        },
+                    ));
+
+                    hoisted_scalar_const.insert(dst_id, dst_c);
+                    pre_vals.insert(dst_id, PreVal::Shared(r_dst));
+                    hoisted_indices.insert(idx);
+                } else if *op == Cat3Op::MadF32 && matches!(*src3, Src::Ssa(_)) {
+                    let (Some((v1, d1)), Some((v2, d2))) = (
+                        resolve_pre(*src1, &pre_vals),
+                        resolve_pre(*src2, &pre_vals),
+                    ) else {
+                        continue;
+                    };
+                    if !(d1 || d2) {
+                        continue;
+                    }
+                    let key = (v1, *mod1, v2, *mod2);
+                    let dst_c = if let Some(&existing_c) = hoisted_mad_prods.get(&key) {
+                        existing_c
+                    } else {
+                        if hoisted_alu_count >= 32 || next_const_comp >= MAX_DIRECT_STC_COMP {
+                            continue;
+                        }
+                        let c = next_const_comp;
+                        next_const_comp += 1;
+                        hoisted_alu_count += 1;
+
+                        if !new_preamble.is_empty() {
+                            emit_ss_nop(&mut new_preamble);
+                        }
+                        let before_load = new_preamble.len();
+                        let r_s0 = load_pre_val_to_shared(
+                            &mut new_preamble,
+                            Reg::shared_full(PREAMBLE_SCRATCH_BASE),
+                            v1,
+                        );
+                        let r_s1 = load_pre_val_to_shared(
+                            &mut new_preamble,
+                            Reg::shared_full(PREAMBLE_SCRATCH_BASE + 1),
+                            v2,
+                        );
+                        if new_preamble.len() > before_load {
+                            emit_nop_cycles(&mut new_preamble, 3, true);
+                        }
+
+                        let r_prod = Reg::shared_full(PREAMBLE_SCRATCH_BASE + 3);
+                        new_preamble.push(Instr::new(
+                            Dst::Reg(r_prod),
+                            Op::Cat2 {
+                                op: Cat2Op::MulF,
+                                full: true,
+                                dst_conv: false,
+                                cond: HwCond::Lt,
+                                src1: Src::Reg(r_s0),
+                                mod1: if *mod1 { SrcMod::Neg } else { SrcMod::None },
+                                src2: Src::Reg(r_s1),
+                                mod2: if *mod2 { SrcMod::Neg } else { SrcMod::None },
+                            },
+                        ));
+                        emit_nop_cycles(&mut new_preamble, 6, true);
+                        new_preamble.push(Instr::new(
+                            Dst::None,
+                            Op::Stc {
+                                ty: HwType::U32,
+                                size: 1,
+                                dst_const: c,
+                                src: Src::Reg(r_prod),
+                            },
+                        ));
+                        hoisted_mad_prods.insert(key, c);
+                        c
+                    };
+                    hoisted_mad_to_add.insert(idx, dst_c);
                 }
-
-                let dst_c = next_const_comp;
-                next_const_comp += 1;
-                let r_dst = Reg::shared_full(next_live_shared);
-                next_live_shared += 1;
-                hoisted_alu_count += 1;
-
-                if !new_preamble.is_empty() {
-                    emit_ss_nop(&mut new_preamble);
-                }
-                let before_load = new_preamble.len();
-                let r_s0 = load_pre_val_to_shared(
-                    &mut new_preamble,
-                    Reg::shared_full(PREAMBLE_SCRATCH_BASE),
-                    v1,
-                );
-                let r_s1 = load_pre_val_to_shared(
-                    &mut new_preamble,
-                    Reg::shared_full(PREAMBLE_SCRATCH_BASE + 1),
-                    v2,
-                );
-                let r_s2 = load_pre_val_to_shared(
-                    &mut new_preamble,
-                    Reg::shared_full(PREAMBLE_SCRATCH_BASE + 2),
-                    v3,
-                );
-                if new_preamble.len() > before_load {
-                    emit_nop_cycles(&mut new_preamble, 3, true);
-                }
-
-                let mut alu = Instr::new(
-                    Dst::Reg(r_dst),
-                    Op::Cat3 {
-                        op: *op,
-                        src1: Src::Reg(r_s0),
-                        mod1: *mod1,
-                        src2: Src::Reg(r_s1),
-                        mod2: *mod2,
-                        src3: Src::Reg(r_s2),
-                        mod3: *mod3,
-                    },
-                );
-                alu.flags.sat = ins.flags.sat;
-                new_preamble.push(alu);
-                emit_nop_cycles(&mut new_preamble, 6, true);
-                new_preamble.push(Instr::new(
-                    Dst::None,
-                    Op::Stc {
-                        ty: HwType::U32,
-                        size: 1,
-                        dst_const: dst_c,
-                        src: Src::Reg(r_dst),
-                    },
-                ));
-
-                hoisted_scalar_const.insert(dst_id, dst_c);
-                pre_vals.insert(dst_id, PreVal::Shared(r_dst));
-                hoisted_indices.insert(idx);
             }
 
             _ => {}
@@ -747,7 +836,11 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
         imm_to_const.clear();
     }
 
-    if hoisted_ldc_ssa.is_empty() && hoisted_scalar_const.is_empty() && imm_to_const.is_empty() {
+    if hoisted_ldc_ssa.is_empty()
+        && hoisted_scalar_const.is_empty()
+        && hoisted_mad_to_add.is_empty()
+        && imm_to_const.is_empty()
+    {
         return;
     }
 
@@ -755,9 +848,33 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
     shader.preamble_instrs.extend(new_preamble);
     shader.has_early_preamble = true;
 
-    // Final Pass: Rewrite hoisted instructions, their Splits, and pooled Imms into `Mov(Const)`.
+    // Final Pass: Rewrite hoisted instructions, their Splits, partial MadF32->AddF,
+    // and pooled Imms into `Const` operands.
     for (bi, b) in shader.blocks.iter_mut().enumerate() {
         for (ii, ins) in b.instrs.iter_mut().enumerate() {
+            if bi == 0 {
+                if let Some(&dst_c) = hoisted_mad_to_add.get(&ii) {
+                    if let Op::Cat3 {
+                        op: Cat3Op::MadF32,
+                        src3,
+                        mod3,
+                        ..
+                    } = ins.op
+                    {
+                        ins.op = Op::Cat2 {
+                            op: Cat2Op::AddF,
+                            full: true,
+                            dst_conv: false,
+                            cond: HwCond::Lt,
+                            src1: src3,
+                            mod1: if mod3 { SrcMod::Neg } else { SrcMod::None },
+                            src2: Src::Const(dst_c),
+                            mod2: SrcMod::None,
+                        };
+                        continue;
+                    }
+                }
+            }
             if bi == 0 && hoisted_indices.contains(&ii) {
                 if let Dst::Ssa(SsaId(dst_id)) = ins.dst {
                     if let Some(&dst_c) = hoisted_scalar_const.get(&dst_id) {

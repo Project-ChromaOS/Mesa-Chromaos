@@ -236,6 +236,12 @@ pub struct InstrFlags {
     pub src1_r: bool,
     pub src2_r: bool,
     pub src3_r: bool,
+    /// Adreno `(last)` register-kill hints for final GPR reads.
+    pub src1_last: bool,
+    pub src2_last: bool,
+    pub src3_last: bool,
+    /// Adreno A8xx `(eogm)` end-of-global-memory hint on `nop`.
+    pub eogm: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -589,6 +595,8 @@ pub enum Op {
         desc: Cat5Desc,
         src1: Option<Src>,
         src1_comps: u8,
+        /// Optional scalar coordinate sources lowered post-legalize to Gen7/Gen8 `alias.tex`.
+        src1_alias: Option<Vec<Src>>,
         src2: Option<Src>,
         src2_comps: u8,
     },
@@ -756,9 +764,16 @@ pub enum Op {
         lane: Src,
     },
 
-    // ---- Cat7 (Synchronization) ----
+    // ---- Cat7 (Synchronization & Gen7/Gen8 Register Aliasing) ----
     Bar { g: bool, l: bool, r: bool, w: bool },
     Fence { g: bool, l: bool, r: bool, w: bool },
+    /// Gen7/Gen8 zero-cycle texture source alias (`alias.tex.b{16,32}.{N-1} dst, src`).
+    AliasTex {
+        dst: Reg,
+        src: Src,
+        table_size_minus_one: u8,
+        is_half: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -870,17 +885,23 @@ impl Instr {
                 f(*src3);
             }
             Op::Cat4 { src, .. } => f(*src),
-            Op::Cat5 { desc, src1, src2, .. } => {
+            Op::Cat5 { desc, src1, src1_alias, src2, .. } => {
                 if let Cat5Desc::BindlessIndirect { samp_tex, .. } = desc {
                     f(*samp_tex);
                 }
                 if let Some(s1) = src1 {
                     f(*s1);
                 }
+                if let Some(elems) = src1_alias {
+                    for &e in elems {
+                        f(e);
+                    }
+                }
                 if let Some(s2) = src2 {
                     f(*s2);
                 }
             }
+            Op::AliasTex { src, .. } => f(*src),
             Op::Ldg { addr, .. } | Op::Ldl { addr, .. } | Op::Ldp { addr, .. } => f(*addr),
             Op::Stg { addr, data, .. }
             | Op::Stl { addr, data, .. }
@@ -985,17 +1006,23 @@ impl Instr {
                 f(src3);
             }
             Op::Cat4 { src, .. } => f(src),
-            Op::Cat5 { desc, src1, src2, .. } => {
+            Op::Cat5 { desc, src1, src1_alias, src2, .. } => {
                 if let Cat5Desc::BindlessIndirect { samp_tex, .. } = desc {
                     f(samp_tex);
                 }
                 if let Some(s1) = src1 {
                     f(s1);
                 }
+                if let Some(elems) = src1_alias {
+                    for e in elems {
+                        f(e);
+                    }
+                }
                 if let Some(s2) = src2 {
                     f(s2);
                 }
             }
+            Op::AliasTex { src, .. } => f(src),
             Op::Ldg { addr, .. } | Op::Ldl { addr, .. } | Op::Ldp { addr, .. } => f(addr),
             Op::Stg { addr, data, .. }
             | Op::Stl { addr, data, .. }
@@ -1055,6 +1082,7 @@ impl Instr {
                 | Op::Stsc { .. }
                 | Op::Bar { .. }
                 | Op::Fence { .. }
+                | Op::AliasTex { .. }
         )
     }
 
