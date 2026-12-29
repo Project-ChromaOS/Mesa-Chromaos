@@ -94,6 +94,7 @@ fn is_region_barrier(op: &Op) -> bool {
             | Op::VoteAll { .. }
             | Op::Elect
             | Op::ReadFirst { .. }
+            | Op::Movs { .. }
             | Op::Kill { .. }
             | Op::Shps { .. }
             | Op::Getone { .. }

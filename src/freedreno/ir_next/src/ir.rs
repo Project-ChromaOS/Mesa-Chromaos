@@ -232,6 +232,10 @@ pub struct InstrFlags {
     pub repeat: u8,
     /// Inline Cat2/Cat3 delay slots (`0..=3`, encoded via SRC1_R/SRC2_R when repeat==0).
     pub nop: u8,
+    /// Vector repeat `(r)` source auto-increment flags (used ONLY when `repeat > 0`).
+    pub src1_r: bool,
+    pub src2_r: bool,
+    pub src3_r: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -447,6 +451,17 @@ pub enum Op {
     // ---- SSA / Meta ----
     /// Pre-colored shader hardware input (sysval register loaded by HW at launch).
     Input { slot: u8, compmask: u8 },
+    /// Hardware FS initial texture prefetch (`SP_PS_INITIAL_TEX_LOAD_CMD`, zero code words).
+    TexPrefetch {
+        src_inloc: u8,
+        wrmask: u8,
+        half: bool,
+        bindless: bool,
+        tex_id: u8,
+        samp_id: u8,
+        tex_bindless_id: u16,
+        samp_bindless_id: u16,
+    },
     /// SSA Phi node at start of basic block: `(pred_block, incoming_src)`.
     Phi(Vec<(BlockId, Src)>),
     /// Scalar copy (eliminated by copy-prop or lowered to Cat1 `mov`).
@@ -486,8 +501,18 @@ pub enum Op {
     VoteAll { pred: Src },
     /// `elect()` -> writes 1 on first active fiber, 0 on others.
     Elect,
-    /// `read_first_invocation(src)` -> mov into Shared GPR (reads first active lane).
-    ReadFirst { src: Src, ty: HwType },
+    /// `read_first_invocation(src)` -> mov into SharedFull GPR (reads first active lane).
+    ReadFirst {
+        src: Src,
+        src_ty: HwType,
+        dst_ty: HwType,
+    },
+    /// `read_invocation(src, lane)` -> Cat1 `movs` into SharedFull GPR (`EncMovsImmed` or `mova a0.x + EncMovsA0`).
+    Movs {
+        src: Src,
+        src_ty: HwType,
+        lane: Src,
+    },
     /// Quad-level Cat5 shuffle (`quad_shuffle.{horiz,vert,diag,brcst}`).
     QuadShuffle {
         mode: QuadMode,
@@ -776,6 +801,7 @@ impl Instr {
     pub fn for_each_src(&self, mut f: impl FnMut(Src)) {
         match &self.op {
             Op::Input { .. }
+            | Op::TexPrefetch { .. }
             | Op::Undef
             | Op::Nop
             | Op::End
@@ -801,6 +827,10 @@ impl Instr {
             | Op::Split { src, .. }
             | Op::Mov { src, .. }
             | Op::ReadFirst { src, .. } => f(*src),
+            Op::Movs { src, lane, .. } => {
+                f(*src);
+                f(*lane);
+            }
             Op::ParCopy(pairs) => {
                 for &(_, s, _) in pairs {
                     f(s);
@@ -886,6 +916,7 @@ impl Instr {
     pub fn for_each_src_mut(&mut self, mut f: impl FnMut(&mut Src)) {
         match &mut self.op {
             Op::Input { .. }
+            | Op::TexPrefetch { .. }
             | Op::Undef
             | Op::Nop
             | Op::End
@@ -911,6 +942,10 @@ impl Instr {
             | Op::Split { src, .. }
             | Op::Mov { src, .. }
             | Op::ReadFirst { src, .. } => f(src),
+            Op::Movs { src, lane, .. } => {
+                f(src);
+                f(lane);
+            }
             Op::ParCopy(pairs) => {
                 for (_, s, _) in pairs {
                     f(s);
@@ -996,6 +1031,7 @@ impl Instr {
         matches!(
             self.op,
             Op::Input { .. }
+                | Op::TexPrefetch { .. }
                 | Op::Nop
                 | Op::End
                 | Op::Jump { .. }
@@ -1051,6 +1087,7 @@ impl Instr {
                 | Op::MovMsk { .. }
                 | Op::Ballot { .. }
                 | Op::ReadFirst { .. }
+                | Op::Movs { .. }
         ) {
             return true;
         }
@@ -1093,6 +1130,20 @@ pub struct ShaderOutputDesc {
     pub regid: u8,
     pub half: bool,
     pub view: u8,
+}
+
+/// Hardware FS initial texture prefetch entry (`SP_PS_INITIAL_TEX_LOAD_CMD`).
+#[derive(Copy, Clone, Debug)]
+pub struct TexPrefetchDesc {
+    pub src_inloc: u8,
+    pub dst_regid: u8,
+    pub wrmask: u8,
+    pub half: bool,
+    pub bindless: bool,
+    pub tex_id: u8,
+    pub samp_id: u8,
+    pub tex_bindless_id: u16,
+    pub samp_bindless_id: u16,
 }
 
 /// Complete IR-Next shader compilation unit.
@@ -1153,6 +1204,9 @@ pub struct Shader {
     // Recorded graphics (VS/FS) non-sysval inputs & outputs.
     pub stage_inputs: Vec<ShaderInputDesc>,
     pub stage_outputs: Vec<ShaderOutputDesc>,
+    // Recorded FS hardware initial texture prefetches (`SP_PS_INITIAL_TEX_LOAD_CMD`).
+    pub tex_prefetches: Vec<TexPrefetchDesc>,
+    pub prefetch_end_of_quad: bool,
 }
 
 impl Shader {
@@ -1201,6 +1255,8 @@ impl Shader {
             sysval_inputs: Vec::new(),
             stage_inputs: Vec::new(),
             stage_outputs: Vec::new(),
+            tex_prefetches: Vec::new(),
+            prefetch_end_of_quad: false,
         }
     }
 

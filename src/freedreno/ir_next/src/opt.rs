@@ -9,7 +9,12 @@
 // - Small 11-bit immediate folding into Cat2 `#multisrc`
 // - Reverse-liveness Dead Code Elimination (DCE)
 
-use crate::ir::{Cat2Op, Cat3Op, Dst, Op, Shader, Src, SrcMod, SsaId};
+use compiler::bindings::{MESA_SHADER_FRAGMENT, SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL};
+
+use crate::ir::{
+    Cat2Op, Cat3Op, Cat5Desc, Cat5Op, Dst, Instr, Op, Reg, Shader, Src, SrcMod, SsaId,
+};
+use crate::isa::HwType;
 
 pub fn optimize(shader: &mut Shader) {
     // Run two clean passes: split/collect simplify + copy-prop + fold + mad-fuse + dce.
@@ -508,7 +513,34 @@ fn fold_modifiers_and_imms(shader: &mut Shader) {
 
                     // 2. Fold Const directly into BOTH `src1` AND `src3`!
                     //    (Adreno Cat3 supports independent `#cat3-src` Const on both src1 and src3;
-                    //    only src2 must stay a GPR! Note: `#flut` is only valid on Cat2, not Cat3.)
+                    //    only src2 must stay a GPR! For commutative `mad.*`, swap src1/src2
+                    //    when src2 is a Const and src1 is a GPR so zero `mov`s are needed!)
+                    let is_comm_12 = matches!(
+                        op,
+                        Cat3Op::MadF32
+                            | Cat3Op::MadF16
+                            | Cat3Op::MadU24
+                            | Cat3Op::MadS24
+                            | Cat3Op::MadU16
+                            | Cat3Op::MadS16
+                    );
+                    if is_comm_12 {
+                        let s1_is_const = matches!(
+                            *src1,
+                            Src::Const(_)
+                        ) || matches!(
+                            *src1,
+                            Src::Ssa(id) if matches!(const_def[id.0 as usize], Some((_, cf)) if cf == is_full)
+                        );
+                        if !s1_is_const {
+                            if let Src::Ssa(id2) = *src2 {
+                                if matches!(const_def[id2.0 as usize], Some((_, cf)) if cf == is_full) {
+                                    std::mem::swap(src1, src2);
+                                    std::mem::swap(mod1, mod2);
+                                }
+                            }
+                        }
+                    }
                     if let Src::Ssa(id) = *src1 {
                         if let Some((c, c_full)) = const_def[id.0 as usize] {
                             if c_full == is_full {
@@ -705,4 +737,165 @@ pub fn dce(shader: &mut Shader) {
                 || matches!(ins.dst, Dst::Reg(_))
         });
     }
+}
+
+/// Promote eligible entry-block FS 2D `sam` instructions (sampling directly from
+/// `PERSP_PIXEL` interpolated UVs with constant descriptors) into Adreno A7xx/A8xx
+/// hardware initial texture prefetches (`SP_PS_INITIAL_TEX_LOAD_CMD`, up to 4).
+pub fn lower_fs_tex_prefetch(shader: &mut Shader) {
+    if shader.stage != MESA_SHADER_FRAGMENT || shader.blocks.is_empty() {
+        return;
+    }
+
+    // Hardware initial tex prefetch reads IJ_PERSP_PIXEL from r0.x (or disables IJ write
+    // if no other bary.f needs it). Verify PERSP_PIXEL is at r0.x if present.
+    let persp_slot = SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL as u8;
+    let mut persp_ssa: Option<SsaId> = None;
+    for ins in &shader.blocks[0].instrs {
+        if let Op::Input { slot, .. } = ins.op {
+            if slot == persp_slot {
+                if let Dst::Ssa(id) = ins.dst {
+                    if shader.ssa[id.0 as usize].fixed_reg == Some(Reg::full(0)) {
+                        persp_ssa = Some(id);
+                    }
+                }
+            }
+        }
+    }
+    let Some(ij_id) = persp_ssa else {
+        return;
+    };
+
+    // Map SSA defs in block 0 for `BaryF` and 2-component `Collect`.
+    let n_ssa = shader.ssa.len();
+    let mut bary_inloc: Vec<Option<u16>> = vec![None; n_ssa];
+    let mut collect2: Vec<Option<(SsaId, SsaId)>> = vec![None; n_ssa];
+    for ins in &shader.blocks[0].instrs {
+        let Dst::Ssa(SsaId(did)) = ins.dst else { continue };
+        match &ins.op {
+            Op::BaryF { inloc, ij, .. } if *ij == Src::Ssa(ij_id) => {
+                bary_inloc[did as usize] = Some(*inloc);
+            }
+            Op::Collect { srcs, .. } if srcs.len() == 2 => {
+                if let (Src::Ssa(s0), Src::Ssa(s1)) = (srcs[0], srcs[1]) {
+                    collect2[did as usize] = Some((s0, s1));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Scan entry block before any side-effecting barrier/kill/branch/store.
+    let mut promoted: Vec<(usize, Instr)> = Vec::new();
+    for (idx, ins) in shader.blocks[0].instrs.iter().enumerate() {
+        if promoted.len() >= 4 {
+            break;
+        }
+        match &ins.op {
+            Op::Kill { .. }
+            | Op::Jump { .. }
+            | Op::Br { .. }
+            | Op::Ball { .. }
+            | Op::Bany { .. }
+            | Op::Bar { .. }
+            | Op::Fence { .. }
+            | Op::End => break,
+            Op::Cat5 {
+                op: Cat5Op::Sam,
+                ty,
+                wrmask,
+                full_src: true,
+                is_3d: false,
+                is_array: false,
+                is_shadow: false,
+                has_offset: false,
+                is_proj: false,
+                has_clp: false,
+                desc,
+                src1: Some(Src::Ssa(SsaId(cvec))),
+                src1_comps: 2,
+                src2: None,
+                ..
+            } => {
+                let half = match ty {
+                    HwType::F32 => false,
+                    HwType::F16 => true,
+                    _ => continue,
+                };
+                if *wrmask == 0 || *wrmask > 0xf {
+                    continue;
+                }
+                let Some((SsaId(b0), SsaId(b1))) = collect2[*cvec as usize] else {
+                    continue;
+                };
+                let (Some(in0), Some(in1)) =
+                    (bary_inloc[b0 as usize], bary_inloc[b1 as usize])
+                else {
+                    continue;
+                };
+                if in1 != in0 + 1 || in0 > 250 {
+                    continue;
+                }
+                let (bindless, tex_id, samp_id, tex_bindless_id, samp_bindless_id) = match *desc {
+                    Cat5Desc::Bindful { tex, samp } if tex <= 0x1f && samp <= 0xf => {
+                        (false, tex, samp, 0u16, 0u16)
+                    }
+                    Cat5Desc::BindlessImm { base, tex, samp } if base <= 0xf => {
+                        (true, base, base, tex as u16, samp as u16)
+                    }
+                    Cat5Desc::BindlessA1Imm { base, a1_val, tex }
+                        if base <= 0x1f && (a1_val & 7) <= 0xf =>
+                    {
+                        let samp_base = (a1_val & 7) as u8;
+                        let samp_idx = (a1_val >> 3) as u16;
+                        (true, base, samp_base, tex as u16, samp_idx)
+                    }
+                    _ => continue,
+                };
+
+                promoted.push((
+                    idx,
+                    Instr::with_comps(
+                        ins.dst,
+                        ins.dst_comps,
+                        Op::TexPrefetch {
+                            src_inloc: in0 as u8,
+                            wrmask: *wrmask,
+                            half,
+                            bindless,
+                            tex_id,
+                            samp_id,
+                            tex_bindless_id,
+                            samp_bindless_id,
+                        },
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if promoted.is_empty() {
+        return;
+    }
+
+    // Remove promoted `Cat5` instructions from their original positions (reverse order)
+    // and place the `Op::TexPrefetch` pseudo-inputs right after `Op::Input`s at block 0 front!
+    for &(orig_idx, _) in promoted.iter().rev() {
+        shader.blocks[0].instrs.remove(orig_idx);
+    }
+    let insert_pos = shader.blocks[0]
+        .instrs
+        .iter()
+        .position(|ins| !matches!(ins.op, Op::Input { .. }))
+        .unwrap_or(shader.blocks[0].instrs.len());
+    for (k, (_, pf_ins)) in promoted.into_iter().enumerate() {
+        shader.blocks[0].instrs.insert(insert_pos + k, pf_ins);
+    }
+
+    // Dead-code-eliminate any now-unused UV `bary.f` and `collect` instructions!
+    // NOTE: Keep `PERSP_PIXEL` (`r0.x`) in `sysval_inputs` and `blocks[0]` so:
+    //  1. `Op::TexPrefetch` allocates cleanly at `r0.z..` without clobbering `r0.x`, and
+    //  2. Leading dummy `bary.f (ei)r63.x, 0, r0.x` has a valid `ij_persp_pixel` register!
+    dce(shader);
 }

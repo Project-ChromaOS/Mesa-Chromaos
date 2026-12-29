@@ -39,24 +39,16 @@ fn reg_slot(r: Reg) -> usize {
     }
 }
 
-/// Required ALU RAW cycle gap between producer and consumer on Adreno A7xx/A8xx.
+/// Required ALU RAW cycle gap between an ALU producer and consumer on Adreno A7xx/A8xx.
 /// Returns `delay_cycles + 1` because `elapsed = cycle - last_write_cycle == 1`
 /// corresponds to 0 intervening cycles (adjacent instructions).
 fn required_alu_gap(
     compiler: &ir3_compiler,
-    prod: &Op,
     prod_half: bool,
     cons: &Op,
     cons_half: bool,
     is_cat3_src3_only: bool,
 ) -> u32 {
-    let prod_is_alu = matches!(
-        prod,
-        Op::Mov { .. } | Op::Cat2 { .. } | Op::Cat3 { .. } | Op::BaryF { .. } | Op::FlatB { .. }
-    );
-    if !prod_is_alu {
-        return 0;
-    }
     let non_alu = compiler.delay_slots.non_alu.max(5);
     let alu_to_alu = compiler.delay_slots.alu_to_alu.max(2);
     let delay = match cons {
@@ -88,7 +80,8 @@ fn required_alu_gap(
         | Op::LdcK { .. }
         | Op::Stc { .. }
         | Op::ResinfoB { .. }
-        | Op::Shfl { .. } => non_alu,
+        | Op::Shfl { .. }
+        | Op::Movs { .. } => non_alu,
         Op::Cat3 { op, .. }
             if is_cat3_src3_only
                 && matches!(
@@ -235,11 +228,30 @@ pub fn legalize_and_schedule(
     let mut any_sy_inflight = false;
     let mut any_ss_inflight = false;
 
-    // Last ALU write cycle, producer op, and half-reg flag per physical slot.
-    let mut last_write_cycle = [0u32; RF_SLOTS];
-    let mut last_write_op: Vec<Option<Op>> = vec![None; RF_SLOTS];
-    let mut last_write_half = [false; RF_SLOTS];
-    let mut cycle: u32 = 16; // start > max delay so initial reads see 0 delay
+    // Hardware FS initial texture prefetches (`SP_PS_INITIAL_TEX_LOAD_CMD`) run
+    // asynchronously on the texture pipe (`sy`) at wave launch — the first shader
+    // instruction reading any prefetched register MUST carry `(sy)`!
+    for pf in &shader.tex_prefetches {
+        let base_reg = if pf.half {
+            Reg::half(pf.dst_regid as u16)
+        } else {
+            Reg::full(pf.dst_regid as u16)
+        };
+        for c in 0..4u16 {
+            if (pf.wrmask & (1u8 << c)) != 0 {
+                pending_sy[reg_slot(base_reg.offset(c))] = true;
+                any_sy_inflight = true;
+            }
+        }
+    }
+
+    // Last ALU write cycle per physical slot, split by full-width vs half-width producer,
+    // plus per-block exit age snapshots so inter-block & join-point ALU delays are exact!
+    let mut last_write_full = [0u32; RF_SLOTS];
+    let mut last_write_half = [0u32; RF_SLOTS];
+    let mut exit_age_full: Vec<[u8; RF_SLOTS]> = vec![[8u8; RF_SLOTS]; n_blk];
+    let mut exit_age_half: Vec<[u8; RF_SLOTS]> = vec![[8u8; RF_SLOTS]; n_blk];
+    let mut cycle: u32;
 
     let sync_all_pending = |ins: &mut Instr,
                             pending_sy: &mut [bool; RF_SLOTS],
@@ -268,10 +280,31 @@ pub fn legalize_and_schedule(
         let is_jp = is_jp_block[bi];
         let mut need_jp = is_jp;
 
-        // At any join point, conservatively clear ALU cycle tracking (after draining
-        // at predecessors) so no cross-edge hazard can slip past.
-        if is_jp {
-            cycle += 6;
+        // Propagate exact minimum ALU-write age across all already-emitted predecessors
+        // (meet semilattice: min age = worst-case remaining latency across incoming paths).
+        cycle = 16;
+        last_write_full.fill(0);
+        last_write_half.fill(0);
+        if !shader.blocks[bi].preds.is_empty() {
+            let mut min_age_full = [8u8; RF_SLOTS];
+            let mut min_age_half = [8u8; RF_SLOTS];
+            for &p in &shader.blocks[bi].preds {
+                let pi = p.0 as usize;
+                if pi < bi {
+                    for s in 0..RF_SLOTS {
+                        min_age_full[s] = min_age_full[s].min(exit_age_full[pi][s]);
+                        min_age_half[s] = min_age_half[s].min(exit_age_half[pi][s]);
+                    }
+                }
+            }
+            for s in 0..RF_SLOTS {
+                if min_age_full[s] < 8 {
+                    last_write_full[s] = cycle - min_age_full[s] as u32;
+                }
+                if min_age_half[s] < 8 {
+                    last_write_half[s] = cycle - min_age_half[s] as u32;
+                }
+            }
         }
 
         let block_instrs = std::mem::take(&mut shader.blocks[bi].instrs);
@@ -330,7 +363,8 @@ pub fn legalize_and_schedule(
                             let slot = reg_slot(dr.offset(c));
                             pending_ss[slot] = true;
                             any_ss_inflight = true;
-                            last_write_op[slot] = None;
+                            last_write_full[slot] = 0;
+                            last_write_half[slot] = 0;
                             cycle += 1;
                         }
                     }
@@ -351,16 +385,17 @@ pub fn legalize_and_schedule(
                 ins.for_each_src(|s| {
                     if let Src::Reg(r) = s {
                         let slot = reg_slot(r);
-                        if let Some(ref prod_op) = last_write_op[slot] {
-                            let req = required_alu_gap(
-                                compiler,
-                                prod_op,
-                                last_write_half[slot],
-                                &ins.op,
-                                r.file.is_half(),
-                                false,
-                            );
-                            let elapsed = cycle.saturating_sub(last_write_cycle[slot]);
+                        let cons_half = r.file.is_half();
+                        if last_write_full[slot] > 0 {
+                            let req = required_alu_gap(compiler, false, &ins.op, cons_half, false);
+                            let elapsed = cycle.saturating_sub(last_write_full[slot]);
+                            if req > elapsed {
+                                max_wait = max_wait.max(req - elapsed);
+                            }
+                        }
+                        if last_write_half[slot] > 0 {
+                            let req = required_alu_gap(compiler, true, &ins.op, cons_half, false);
+                            let elapsed = cycle.saturating_sub(last_write_half[slot]);
                             if req > elapsed {
                                 max_wait = max_wait.max(req - elapsed);
                             }
@@ -449,7 +484,8 @@ pub fn legalize_and_schedule(
                         cycle += 3;
                         for c in 0..(comps as u16) {
                             let slot = reg_slot(dr.offset(c));
-                            last_write_op[slot] = None;
+                            last_write_full[slot] = 0;
+                            last_write_half[slot] = 0;
                         }
                     }
                     Op::VoteAny { pred } => {
@@ -490,14 +526,8 @@ pub fn legalize_and_schedule(
                         out.push(join);
                         cycle += 4;
                         let slot = reg_slot(dr);
-                        last_write_cycle[slot] = cycle - 1;
-                        last_write_op[slot] = Some(Op::Mov {
-                            src_ty: HwType::U32,
-                            dst_ty: HwType::U32,
-                            src: Src::ImmU(1),
-                            round: 0,
-                        });
-                        last_write_half[slot] = false;
+                        last_write_full[slot] = cycle - 1;
+                        last_write_half[slot] = 0;
                     }
                     Op::VoteAll { pred } => {
                         let mut init = Instr::new(
@@ -537,14 +567,8 @@ pub fn legalize_and_schedule(
                         out.push(join);
                         cycle += 4;
                         let slot = reg_slot(dr);
-                        last_write_cycle[slot] = cycle - 1;
-                        last_write_op[slot] = Some(Op::Mov {
-                            src_ty: HwType::U32,
-                            dst_ty: HwType::U32,
-                            src: Src::ImmU(1),
-                            round: 0,
-                        });
-                        last_write_half[slot] = false;
+                        last_write_full[slot] = cycle - 1;
+                        last_write_half[slot] = 0;
                     }
                     Op::Elect => {
                         let mut init = Instr::new(
@@ -576,14 +600,8 @@ pub fn legalize_and_schedule(
                         out.push(join);
                         cycle += 4;
                         let slot = reg_slot(dr);
-                        last_write_cycle[slot] = cycle - 1;
-                        last_write_op[slot] = Some(Op::Mov {
-                            src_ty: HwType::U32,
-                            dst_ty: HwType::U32,
-                            src: Src::ImmU(1),
-                            round: 0,
-                        });
-                        last_write_half[slot] = false;
+                        last_write_full[slot] = cycle - 1;
+                        last_write_half[slot] = 0;
                     }
                     _ => unreachable!(),
                 }
@@ -637,14 +655,7 @@ pub fn legalize_and_schedule(
                 }
                 out.push(mova1);
                 let a1_slot = reg_slot(Reg { file: RegFile::Addr, idx: 1 });
-                last_write_cycle[a1_slot] = cycle;
-                last_write_op[a1_slot] = Some(Op::Mov {
-                    src_ty: HwType::U16,
-                    dst_ty: HwType::U16,
-                    src: Src::ImmU(a1_val),
-                    round: 0,
-                });
-                last_write_half[a1_slot] = true;
+                last_write_half[a1_slot] = cycle;
                 cycle += 1;
                 // Wait non_alu cycles before Cat5/Cat6 reads a1.x!
                 let wait = compiler.delay_slots.non_alu.max(5);
@@ -699,16 +710,28 @@ pub fn legalize_and_schedule(
                     );
                     for c in 0..comps {
                         let slot = reg_slot(r.offset(c));
-                        if let Some(ref prod_op) = last_write_op[slot] {
+                        if last_write_full[slot] > 0 {
                             let req = required_alu_gap(
                                 compiler,
-                                prod_op,
-                                last_write_half[slot],
+                                false,
                                 &ins.op,
                                 cons_half,
                                 is_src3_only,
                             );
-                            let elapsed = cycle.saturating_sub(last_write_cycle[slot]);
+                            let elapsed = cycle.saturating_sub(last_write_full[slot]);
+                            if req > elapsed {
+                                max_wait = max_wait.max(req - elapsed);
+                            }
+                        }
+                        if last_write_half[slot] > 0 {
+                            let req = required_alu_gap(
+                                compiler,
+                                true,
+                                &ins.op,
+                                cons_half,
+                                is_src3_only,
+                            );
+                            let elapsed = cycle.saturating_sub(last_write_half[slot]);
                             if req > elapsed {
                                 max_wait = max_wait.max(req - elapsed);
                             }
@@ -716,6 +739,80 @@ pub fn legalize_and_schedule(
                     }
                 }
             });
+
+            // For loop back-edges (`target <= bi`), verify that no ALU write in this
+            // block reaches the first 6 cycles of `target` before its RAW delay expires!
+            let backedge_target = match ins.op {
+                Op::Jump { target }
+                | Op::Br { target, .. }
+                | Op::Ball { target, .. }
+                | Op::Bany { target, .. }
+                    if (target.0 as usize) <= bi =>
+                {
+                    Some(target.0 as usize)
+                }
+                _ => None,
+            };
+            if let Some(tbi) = backedge_target {
+                let mut t_off: u32 = 1; // branch/jump itself occupies 1 cycle
+                let mut tidx = blk_instr_start[tbi];
+                while tidx < out.len() && t_off < 7 {
+                    let tins = &out[tidx];
+                    if matches!(tins.op, Op::Jump { .. } | Op::End) {
+                        break;
+                    }
+                    tins.for_each_src(|s| {
+                        if let Src::Reg(r) = s {
+                            let comps = src_comps_for_op(&tins.op, s);
+                            let cons_half = r.file.is_half();
+                            let is_src3_only = matches!(
+                                tins.op,
+                                Op::Cat3 { src1, src2, src3, .. }
+                                    if src3 == s && src1 != s && src2 != s
+                            );
+                            for c in 0..comps {
+                                let slot = reg_slot(r.offset(c));
+                                if last_write_full[slot] > 0 {
+                                    let req = required_alu_gap(
+                                        compiler,
+                                        false,
+                                        &tins.op,
+                                        cons_half,
+                                        is_src3_only,
+                                    );
+                                    let elapsed =
+                                        (cycle + t_off).saturating_sub(last_write_full[slot]);
+                                    if req > elapsed {
+                                        max_wait = max_wait.max(req - elapsed);
+                                    }
+                                }
+                                if last_write_half[slot] > 0 {
+                                    let req = required_alu_gap(
+                                        compiler,
+                                        true,
+                                        &tins.op,
+                                        cons_half,
+                                        is_src3_only,
+                                    );
+                                    let elapsed =
+                                        (cycle + t_off).saturating_sub(last_write_half[slot]);
+                                    if req > elapsed {
+                                        max_wait = max_wait.max(req - elapsed);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    if matches!(
+                        tins.op,
+                        Op::Br { .. } | Op::Ball { .. } | Op::Bany { .. }
+                    ) {
+                        break;
+                    }
+                    t_off += 1 + tins.flags.repeat as u32 + tins.flags.nop as u32;
+                    tidx += 1;
+                }
+            }
 
             // Wait ALU delay slots via inline `(nopN)` on previous Cat2/Cat3 or explicit `nop`.
             if max_wait > 0 {
@@ -861,21 +958,34 @@ pub fn legalize_and_schedule(
                 let comps = ins.dst_comps.max(1) as u16;
                 let is_sy = ins.is_sy_producer();
                 let is_ss = ins.is_ss_producer();
+                let is_alu = matches!(
+                    ins.op,
+                    Op::Mov { .. }
+                        | Op::Cat2 { .. }
+                        | Op::Cat3 { .. }
+                        | Op::BaryF { .. }
+                        | Op::FlatB { .. }
+                );
                 let prod_half = dr.file.is_half();
                 for c in 0..comps {
                     let slot = reg_slot(dr.offset(c));
                     if is_sy {
                         pending_sy[slot] = true;
                         any_sy_inflight = true;
-                        last_write_op[slot] = None;
+                        last_write_full[slot] = 0;
+                        last_write_half[slot] = 0;
                     } else if is_ss {
                         pending_ss[slot] = true;
                         any_ss_inflight = true;
-                        last_write_op[slot] = None;
-                    } else {
-                        last_write_cycle[slot] = cycle;
-                        last_write_op[slot] = Some(ins.op.clone());
-                        last_write_half[slot] = prod_half;
+                        last_write_full[slot] = 0;
+                        last_write_half[slot] = 0;
+                    } else if is_alu {
+                        if prod_half {
+                            last_write_half[slot] = cycle;
+                        } else {
+                            last_write_full[slot] = cycle;
+                            last_write_half[slot] = 0;
+                        }
                     }
                 }
             }
@@ -897,6 +1007,39 @@ pub fn legalize_and_schedule(
                     any_ss_inflight = true;
                 }
                 _ => {}
+            }
+
+            // Dynamic `Op::Movs` with a register lane requires loading `a0.x` via
+            // `mov.s16s16 a0.x, hr_lane` + `non_alu` delay right before `EncMovsA0`.
+            // All RAW/(sy)/(ss)/(jp) waits on `src` and `lane` are already satisfied above!
+            if let Op::Movs {
+                lane: Src::Reg(lr), ..
+            } = ins.op
+            {
+                let mut mova = Instr::new(
+                    Dst::Reg(Reg {
+                        file: RegFile::Addr,
+                        idx: 0,
+                    }),
+                    Op::Mov {
+                        src_ty: HwType::S16,
+                        dst_ty: HwType::S16,
+                        src: Src::Reg(lr),
+                        round: 0,
+                    },
+                );
+                mova.flags.jp = ins.flags.jp;
+                mova.flags.ss = ins.flags.ss;
+                mova.flags.sy = ins.flags.sy;
+                ins.flags.jp = false;
+                ins.flags.ss = false;
+                ins.flags.sy = false;
+                out.push(mova);
+                let wait = compiler.delay_slots.non_alu.max(5);
+                let mut nop = Instr::new(Dst::None, Op::Nop);
+                nop.flags.repeat = (wait.min(6) - 1) as u8;
+                out.push(nop);
+                cycle += 1 + wait.min(6);
             }
 
             // Expand Adreno fine derivatives (`dsxpp.1` / `dsypp.1`):
@@ -934,11 +1077,27 @@ pub fn legalize_and_schedule(
             out.push(nop);
             cycle += 1;
         }
+
+        // Snapshot exact exit ALU write ages for downstream successors.
+        for s in 0..RF_SLOTS {
+            exit_age_full[bi][s] = if last_write_full[s] > 0 {
+                cycle.saturating_sub(last_write_full[s]).min(8) as u8
+            } else {
+                8
+            };
+            exit_age_half[bi][s] = if last_write_half[s] > 0 {
+                cycle.saturating_sub(last_write_half[s]).min(8) as u8
+            } else {
+                8
+            };
+        }
     }
 
     // Ensure Fragment Shader releases varying local memory via `(ei)` on its
     // last varying fetch (`bary.f`, or trailing dummy `bary.f (ei)r63.x, 0, r0.x`
-    // if last varying fetch is `flat.b`/`ldlv` to avoid A7xx/A8xx QCTDD10204462).
+    // if last varying fetch is `flat.b`/`ldlv` to avoid A7xx/A8xx QCTDD10204462,
+    // or leading dummy `bary.f (ei)r63.x, 0, r0.x` when all varyings were moved
+    // into hardware `tex_prefetches`!).
     let last_varying_idx = out
         .iter()
         .rposition(|i| matches!(i.op, Op::BaryF { .. } | Op::FlatB { .. } | Op::Ldlv { .. }));
@@ -969,6 +1128,22 @@ pub fn legalize_and_schedule(
             }
             _ => {}
         }
+    } else if !shader.tex_prefetches.is_empty() {
+        // Hardware initial tex prefetch without any remaining body bary.f requires
+        // a leading dummy `bary.f (ei)r63.x, 0, r0.x` to unblock varying storage!
+        let mut dummy_bary = Instr::new(
+            Dst::Reg(Reg::shared_full(63 * 4)),
+            Op::BaryF {
+                inloc: 0,
+                ij: Src::Reg(Reg::full(0)),
+                ei: true,
+            },
+        );
+        dummy_bary.flags.ss = true;
+        out.insert(0, dummy_bary);
+        for bs in blk_instr_start.iter_mut().skip(1) {
+            *bs += 1;
+        }
     }
 
     // Ensure shader ends with `end` + 4 trailing `nop`s (required by Adreno HW prefetch).
@@ -984,6 +1159,12 @@ pub fn legalize_and_schedule(
     }
     for _ in 0..4 {
         out.push(Instr::new(Dst::None, Op::Nop));
+    }
+
+    // 2.5. Adreno `(rpt1..rpt3)` Vector Instruction Packing (shrinks code size &
+    //      instruction fetch bandwidth while preserving exact per-cycle timing!).
+    if !crate::config().disable_rpt {
+        pack_repeats(&mut out, &mut blk_instr_start);
     }
 
     // 3. Patch exact relative signed branch offsets (in 64-bit instruction units).
@@ -1008,4 +1189,379 @@ pub fn legalize_and_schedule(
         instrs: out,
         branch_offsets,
     })
+}
+
+/// Check if source `sm` at repeat offset `m` (`1..=3`) is compatible with base
+/// source `s0` under Adreno `(rptN)` rules, returning the required `(r)` flag.
+fn check_src_rpt(
+    s0: Src,
+    sm: Src,
+    m: u16,
+    allow_imm_r: bool,
+    cur_r: Option<bool>,
+) -> Option<bool> {
+    match (s0, sm) {
+        (Src::Reg(r0), Src::Reg(rm)) => {
+            if r0.file != rm.file {
+                return None;
+            }
+            if rm.idx == r0.idx {
+                if cur_r != Some(true) {
+                    Some(false)
+                } else {
+                    None
+                }
+            } else if matches!(r0.file, RegFile::Full | RegFile::Half)
+                && rm.idx == r0.idx + m
+                && (r0.idx as usize) + (m as usize) < 48 * 4
+            {
+                if cur_r != Some(false) {
+                    Some(true)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        (Src::Const(c0), Src::Const(cm)) => {
+            if cm == c0 {
+                if cur_r != Some(true) {
+                    Some(false)
+                } else {
+                    None
+                }
+            } else if cm == c0 + m {
+                if cur_r != Some(false) {
+                    Some(true)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        (Src::ImmI(a), Src::ImmI(b)) => {
+            if a == b {
+                if cur_r != Some(true) {
+                    Some(false)
+                } else {
+                    None
+                }
+            } else if allow_imm_r && b == a + (m as i32) {
+                if cur_r != Some(false) {
+                    Some(true)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        (Src::ImmU(a), Src::ImmU(b)) if a == b => {
+            if cur_r != Some(true) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        (Src::Flut(a), Src::Flut(b)) if a == b => {
+            if cur_r != Some(true) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        (Src::Undef, Src::Undef) => Some(false),
+        _ => None,
+    }
+}
+
+/// Check if `cand` reads any RF slot already written by `dr0.offset(0..k)`.
+fn has_intra_rpt_raw(dr0: Reg, k: u16, cand: &Instr) -> bool {
+    let mut hit = false;
+    cand.for_each_src(|s| {
+        if let Src::Reg(r) = s {
+            let comps = src_comps_for_op(&cand.op, s);
+            for c in 0..comps {
+                let rslot = reg_slot(r.offset(c));
+                for m in 0..k {
+                    if reg_slot(dr0.offset(m)) == rslot {
+                        hit = true;
+                    }
+                }
+            }
+        }
+    });
+    hit
+}
+
+/// Pack consecutive vector-compatible `Mov`, `BaryF`, `FlatB`, `Cat2`, and `Cat3`
+/// instructions into Adreno `(rpt1..rpt3)` instructions while preserving exact
+/// cycle timing, intra-group RAW hazards, relative subgroup branches, and block targets.
+fn pack_repeats(out: &mut Vec<Instr>, blk_instr_start: &mut [usize]) {
+    let n = out.len();
+    if n < 2 {
+        return;
+    }
+
+    // Never merge across block entry points or inside hardcoded `*Rel` branch spans.
+    let mut protected = vec![false; n];
+    for &start in blk_instr_start.iter() {
+        if start < n {
+            protected[start] = true;
+        }
+    }
+    for (idx, ins) in out.iter().enumerate() {
+        let rel = match ins.op {
+            Op::BrRel { rel, .. }
+            | Op::BallRel { rel, .. }
+            | Op::BanyRel { rel, .. }
+            | Op::GetoneRel { rel } => Some(rel),
+            _ => None,
+        };
+        if let Some(r) = rel {
+            if r > 0 {
+                let end = (idx + r as usize).min(n - 1);
+                for p in &mut protected[idx..=end] {
+                    *p = true;
+                }
+            }
+        }
+    }
+
+    let mut packed: Vec<Instr> = Vec::with_capacity(n);
+    let mut old_to_new: Vec<usize> = vec![0; n];
+    let mut i = 0usize;
+
+    while i < n {
+        let base = &out[i];
+        let base_ok = base.flags.repeat == 0
+            && base.flags.nop == 0
+            && matches!(
+                base.dst,
+                Dst::Reg(r) if matches!(r.file, RegFile::Full | RegFile::Half)
+            )
+            && matches!(
+                base.op,
+                Op::Mov { .. }
+                    | Op::BaryF { ei: false, .. }
+                    | Op::FlatB { ei: false, .. }
+                    | Op::Cat2 { .. }
+                    | Op::Cat3 { .. }
+            );
+
+        if !base_ok {
+            old_to_new[i] = packed.len();
+            packed.push(out[i].clone());
+            i += 1;
+            continue;
+        }
+
+        let Dst::Reg(dr0) = base.dst else { unreachable!() };
+        let mut s1_r: Option<bool> = None;
+        let mut s2_r: Option<bool> = None;
+        let mut s3_r: Option<bool> = None;
+        let mut best_k = 0usize;
+        let mut trailing_nop = 0u8;
+
+        for k in 1..=3usize {
+            if i + k >= n || protected[i + k] {
+                break;
+            }
+            let cand = &out[i + k];
+            if cand.flags.jp
+                || cand.flags.ss
+                || cand.flags.sy
+                || cand.flags.repeat != 0
+                || cand.flags.sat != base.flags.sat
+                || cand.flags.ul != base.flags.ul
+            {
+                break;
+            }
+            // Only allow inline `(nopN)` on the final merged element when `k >= 2`
+            // (so splitting out 1 explicit `nop` still reduces total instructions!).
+            if cand.flags.nop != 0 && k < 2 {
+                break;
+            }
+            if (dr0.idx as usize) + k >= 48 * 4 {
+                break;
+            }
+            if cand.dst != Dst::Reg(dr0.offset(k as u16)) {
+                break;
+            }
+            if has_intra_rpt_raw(dr0, k as u16, cand) {
+                break;
+            }
+
+            let m = k as u16;
+            let matched = match (&base.op, &cand.op) {
+                (
+                    Op::Mov {
+                        src_ty: st0,
+                        dst_ty: dt0,
+                        src: src0,
+                        round: r0,
+                    },
+                    Op::Mov {
+                        src_ty: stm,
+                        dst_ty: dtm,
+                        src: srcm,
+                        round: rm,
+                    },
+                ) if st0 == stm && dt0 == dtm && r0 == rm => {
+                    if let Some(f1) = check_src_rpt(*src0, *srcm, m, false, s1_r) {
+                        s1_r = Some(f1);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                (
+                    Op::BaryF {
+                        inloc: in0,
+                        ij: ij0,
+                        ei: false,
+                    },
+                    Op::BaryF {
+                        inloc: inm,
+                        ij: ijm,
+                        ei: false,
+                    },
+                ) if *inm == *in0 + m && ij0 == ijm => {
+                    s1_r = Some(true);
+                    s2_r = Some(false);
+                    true
+                }
+                (
+                    Op::FlatB {
+                        inloc: in0,
+                        ei: false,
+                    },
+                    Op::FlatB {
+                        inloc: inm,
+                        ei: false,
+                    },
+                ) if *inm == *in0 + m => {
+                    s1_r = Some(true);
+                    s2_r = Some(true);
+                    true
+                }
+                (
+                    Op::Cat2 {
+                        op: op0,
+                        full: f0,
+                        dst_conv: dc0,
+                        cond: c0,
+                        src1: a0,
+                        mod1: m10,
+                        src2: b0,
+                        mod2: m20,
+                    },
+                    Op::Cat2 {
+                        op: opm,
+                        full: fm,
+                        dst_conv: dcm,
+                        cond: cm,
+                        src1: am,
+                        mod1: m1m,
+                        src2: bm,
+                        mod2: m2m,
+                    },
+                ) if op0 == opm
+                    && f0 == fm
+                    && dc0 == dcm
+                    && c0 == cm
+                    && m10 == m1m
+                    && m20 == m2m =>
+                {
+                    if let Some(f1) = check_src_rpt(*a0, *am, m, false, s1_r) {
+                        if op0.is_unary() {
+                            s1_r = Some(f1);
+                            true
+                        } else if let Some(f2) = check_src_rpt(*b0, *bm, m, false, s2_r) {
+                            s1_r = Some(f1);
+                            s2_r = Some(f2);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                (
+                    Op::Cat3 {
+                        op: op0,
+                        src1: a0,
+                        mod1: m10,
+                        src2: b0,
+                        mod2: m20,
+                        src3: c0,
+                        mod3: m30,
+                    },
+                    Op::Cat3 {
+                        op: opm,
+                        src1: am,
+                        mod1: m1m,
+                        src2: bm,
+                        mod2: m2m,
+                        src3: cm,
+                        mod3: m3m,
+                    },
+                ) if op0 == opm && m10 == m1m && m20 == m2m && m30 == m3m => {
+                    if let (Some(f1), Some(f2), Some(f3)) = (
+                        check_src_rpt(*a0, *am, m, false, s1_r),
+                        check_src_rpt(*b0, *bm, m, false, s2_r),
+                        check_src_rpt(*c0, *cm, m, false, s3_r),
+                    ) {
+                        s1_r = Some(f1);
+                        s2_r = Some(f2);
+                        s3_r = Some(f3);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+
+            if !matched {
+                break;
+            }
+            best_k = k;
+            if cand.flags.nop != 0 {
+                trailing_nop = cand.flags.nop;
+                break;
+            }
+        }
+
+        let new_idx = packed.len();
+        for j in i..=(i + best_k) {
+            old_to_new[j] = new_idx;
+        }
+        let mut head = out[i].clone();
+        if best_k > 0 {
+            head.flags.repeat = best_k as u8;
+            head.flags.src1_r = s1_r.unwrap_or(false);
+            head.flags.src2_r = s2_r.unwrap_or(false);
+            head.flags.src3_r = s3_r.unwrap_or(false);
+        }
+        packed.push(head);
+        if trailing_nop > 0 {
+            let mut nop = Instr::new(Dst::None, Op::Nop);
+            nop.flags.repeat = trailing_nop - 1;
+            packed.push(nop);
+        }
+        i += best_k + 1;
+    }
+
+    for bs in blk_instr_start.iter_mut() {
+        if *bs < old_to_new.len() {
+            *bs = old_to_new[*bs];
+        } else {
+            *bs = packed.len();
+        }
+    }
+    *out = packed;
 }

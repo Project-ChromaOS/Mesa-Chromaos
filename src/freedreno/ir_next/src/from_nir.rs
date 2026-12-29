@@ -140,7 +140,7 @@ impl<'a> LowerCtx<'a> {
     fn reg_file_for_bits(bit_size: u8) -> Result<RegFile, String> {
         match bit_size {
             1 | 32 => Ok(RegFile::Full),
-            16 => Ok(RegFile::Half),
+            8 | 16 => Ok(RegFile::Half),
             other => Err(format!("unsupported scalar bit_size {other}")),
         }
     }
@@ -1527,6 +1527,246 @@ impl<'a> LowerCtx<'a> {
         )
     }
 
+    /// Mask an 8-bit value stored in a `Half` GPR to clean unsigned 0..255.
+    fn emit_zext8_to_u16(&mut self, s: SsaId) -> SsaId {
+        self.emit_cat2(
+            Cat2Op::AndB,
+            false,
+            RegFile::Half,
+            HwCond::Lt,
+            Src::Ssa(s),
+            SrcMod::None,
+            Src::ImmI(0xff),
+            SrcMod::None,
+        )
+    }
+
+    /// Sign-extend an 8-bit value stored in a `Half` GPR to 16-bit signed (`Half`).
+    fn emit_sext8_to_s16(&mut self, s: SsaId) -> SsaId {
+        let shl = self.emit_cat2(
+            Cat2Op::ShlB,
+            false,
+            RegFile::Half,
+            HwCond::Lt,
+            Src::Ssa(s),
+            SrcMod::None,
+            Src::ImmI(8),
+            SrcMod::None,
+        );
+        self.emit_cat2(
+            Cat2Op::AshrB,
+            false,
+            RegFile::Half,
+            HwCond::Lt,
+            Src::Ssa(shl),
+            SrcMod::None,
+            Src::ImmI(8),
+            SrcMod::None,
+        )
+    }
+
+    /// Pack two 16-bit `Half` scalars `(lo16, hi16)` into one 32-bit `Full` scalar.
+    fn emit_pack_2x16(&mut self, lo16: SsaId, hi16: SsaId) -> SsaId {
+        let lo32 = self.shader.new_ssa(RegFile::Full, 1);
+        self.emit(Instr::new(
+            Dst::Ssa(lo32),
+            Op::Mov {
+                src_ty: HwType::U16,
+                dst_ty: HwType::U32,
+                src: Src::Ssa(lo16),
+                round: 0,
+            },
+        ));
+        let hi32 = self.shader.new_ssa(RegFile::Full, 1);
+        self.emit(Instr::new(
+            Dst::Ssa(hi32),
+            Op::Mov {
+                src_ty: HwType::U16,
+                dst_ty: HwType::U32,
+                src: Src::Ssa(hi16),
+                round: 0,
+            },
+        ));
+        let hi_shl = self.emit_cat2(
+            Cat2Op::ShlB,
+            true,
+            RegFile::Full,
+            HwCond::Lt,
+            Src::Ssa(hi32),
+            SrcMod::None,
+            Src::ImmI(16),
+            SrcMod::None,
+        );
+        self.emit_cat2(
+            Cat2Op::OrB,
+            true,
+            RegFile::Full,
+            HwCond::Lt,
+            Src::Ssa(lo32),
+            SrcMod::None,
+            Src::Ssa(hi_shl),
+            SrcMod::None,
+        )
+    }
+
+    /// Unpack one 32-bit `Full` scalar into two 16-bit `Half` scalars `(lo16, hi16)`.
+    fn emit_unpack_2x16(&mut self, v32: SsaId) -> (SsaId, SsaId) {
+        let lo16 = self.shader.new_ssa(RegFile::Half, 1);
+        self.emit(Instr::new(
+            Dst::Ssa(lo16),
+            Op::Mov {
+                src_ty: HwType::U32,
+                dst_ty: HwType::U16,
+                src: Src::Ssa(v32),
+                round: 0,
+            },
+        ));
+        let hi32 = self.emit_cat2(
+            Cat2Op::ShrB,
+            true,
+            RegFile::Full,
+            HwCond::Lt,
+            Src::Ssa(v32),
+            SrcMod::None,
+            Src::ImmI(16),
+            SrcMod::None,
+        );
+        let hi16 = self.shader.new_ssa(RegFile::Half, 1);
+        self.emit(Instr::new(
+            Dst::Ssa(hi16),
+            Op::Mov {
+                src_ty: HwType::U32,
+                dst_ty: HwType::U16,
+                src: Src::Ssa(hi32),
+                round: 0,
+            },
+        ));
+        (lo16, hi16)
+    }
+
+    /// Pack four 8-bit values (in `Half` GPRs) into one 32-bit `Full` scalar.
+    fn emit_pack_4x8(&mut self, bytes: [SsaId; 4]) -> SsaId {
+        let mut acc: Option<SsaId> = None;
+        for (i, b) in bytes.into_iter().enumerate() {
+            let masked = self.emit_zext8_to_u16(b);
+            let b32 = self.shader.new_ssa(RegFile::Full, 1);
+            self.emit(Instr::new(
+                Dst::Ssa(b32),
+                Op::Mov {
+                    src_ty: HwType::U16,
+                    dst_ty: HwType::U32,
+                    src: Src::Ssa(masked),
+                    round: 0,
+                },
+            ));
+            let shifted = if i == 0 {
+                b32
+            } else {
+                self.emit_cat2(
+                    Cat2Op::ShlB,
+                    true,
+                    RegFile::Full,
+                    HwCond::Lt,
+                    Src::Ssa(b32),
+                    SrcMod::None,
+                    Src::ImmI((i * 8) as i32),
+                    SrcMod::None,
+                )
+            };
+            acc = Some(match acc {
+                None => shifted,
+                Some(prev) => self.emit_cat2(
+                    Cat2Op::OrB,
+                    true,
+                    RegFile::Full,
+                    HwCond::Lt,
+                    Src::Ssa(prev),
+                    SrcMod::None,
+                    Src::Ssa(shifted),
+                    SrcMod::None,
+                ),
+            });
+        }
+        acc.unwrap()
+    }
+
+    /// Unpack one 32-bit `Full` scalar into four 8-bit values (stored in `Half` GPRs).
+    fn emit_unpack_4x8(&mut self, v32: SsaId) -> [SsaId; 4] {
+        let mut out = [v32; 4];
+        for i in 0..4 {
+            let shifted = if i == 0 {
+                v32
+            } else {
+                self.emit_cat2(
+                    Cat2Op::ShrB,
+                    true,
+                    RegFile::Full,
+                    HwCond::Lt,
+                    Src::Ssa(v32),
+                    SrcMod::None,
+                    Src::ImmI((i * 8) as i32),
+                    SrcMod::None,
+                )
+            };
+            let h = self.shader.new_ssa(RegFile::Half, 1);
+            self.emit(Instr::new(
+                Dst::Ssa(h),
+                Op::Mov {
+                    src_ty: HwType::U32,
+                    dst_ty: HwType::U16,
+                    src: Src::Ssa(shifted),
+                    round: 0,
+                },
+            ));
+            out[i] = self.emit_zext8_to_u16(h);
+        }
+        out
+    }
+
+    /// High 32 bits of 32x32 unsigned (`signed=false`) or signed (`signed=true`) multiply.
+    fn emit_mul_high32(&mut self, a: SsaId, b: SsaId, signed: bool) -> SsaId {
+        let mask16 = self.emit_imm_u32(0xffff);
+        let a_lo = self.emit_cat2(Cat2Op::AndB, true, RegFile::Full, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::Ssa(mask16), SrcMod::None);
+        let b_lo = self.emit_cat2(Cat2Op::AndB, true, RegFile::Full, HwCond::Lt, Src::Ssa(b), SrcMod::None, Src::Ssa(mask16), SrcMod::None);
+        let a_hi = self.emit_cat2(Cat2Op::ShrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::ImmI(16), SrcMod::None);
+        let b_hi = self.emit_cat2(Cat2Op::ShrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(b), SrcMod::None, Src::ImmI(16), SrcMod::None);
+
+        let ll = self.emit_cat2(Cat2Op::MullU, true, RegFile::Full, HwCond::Lt, Src::Ssa(a_lo), SrcMod::None, Src::Ssa(b_lo), SrcMod::None);
+        let lh = self.emit_cat2(Cat2Op::MullU, true, RegFile::Full, HwCond::Lt, Src::Ssa(a_lo), SrcMod::None, Src::Ssa(b_hi), SrcMod::None);
+        let hl = self.emit_cat2(Cat2Op::MullU, true, RegFile::Full, HwCond::Lt, Src::Ssa(a_hi), SrcMod::None, Src::Ssa(b_lo), SrcMod::None);
+        let hh = self.emit_cat2(Cat2Op::MullU, true, RegFile::Full, HwCond::Lt, Src::Ssa(a_hi), SrcMod::None, Src::Ssa(b_hi), SrcMod::None);
+
+        let ll_hi = self.emit_cat2(Cat2Op::ShrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(ll), SrcMod::None, Src::ImmI(16), SrcMod::None);
+        let t1 = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(ll_hi), SrcMod::None, Src::Ssa(lh), SrcMod::None);
+        let t1_lo = self.emit_cat2(Cat2Op::AndB, true, RegFile::Full, HwCond::Lt, Src::Ssa(t1), SrcMod::None, Src::Ssa(mask16), SrcMod::None);
+        let t1_hi = self.emit_cat2(Cat2Op::ShrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(t1), SrcMod::None, Src::ImmI(16), SrcMod::None);
+
+        let t2 = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(t1_lo), SrcMod::None, Src::Ssa(hl), SrcMod::None);
+        let t2_hi = self.emit_cat2(Cat2Op::ShrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(t2), SrcMod::None, Src::ImmI(16), SrcMod::None);
+
+        let hi0 = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(hh), SrcMod::None, Src::Ssa(t1_hi), SrcMod::None);
+        let uhi = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(hi0), SrcMod::None, Src::Ssa(t2_hi), SrcMod::None);
+        if !signed {
+            return uhi;
+        }
+        // Signed adjustment: floor(a*b / 2^32) == umul_high(a,b) - (a<0 ? b : 0) - (b<0 ? a : 0) (mod 2^32).
+        let zero = self.emit_imm_u32(0);
+        let a_neg = self.emit_cat2(Cat2Op::AshrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::ImmI(31), SrcMod::None);
+        let b_neg = self.emit_cat2(Cat2Op::AshrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(b), SrcMod::None, Src::ImmI(31), SrcMod::None);
+        let sub_a = self.emit_cat3(Cat3Op::SelB32, RegFile::Full, Src::Ssa(b), false, Src::Ssa(a_neg), false, Src::Ssa(zero), false);
+        let sub_b = self.emit_cat3(Cat3Op::SelB32, RegFile::Full, Src::Ssa(a), false, Src::Ssa(b_neg), false, Src::Ssa(zero), false);
+        let adj = self.emit_cat2(Cat2Op::SubU, true, RegFile::Full, HwCond::Lt, Src::Ssa(uhi), SrcMod::None, Src::Ssa(sub_a), SrcMod::None);
+        self.emit_cat2(Cat2Op::SubU, true, RegFile::Full, HwCond::Lt, Src::Ssa(adj), SrcMod::None, Src::Ssa(sub_b), SrcMod::None)
+    }
+
+    fn emit_ufind_msb32(&mut self, a: SsaId) -> SsaId {
+        let lz = self.emit_cat2(Cat2Op::ClzB, true, RegFile::Full, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::Undef, SrcMod::None);
+        let inv = self.emit_cat2(Cat2Op::SubS, true, RegFile::Full, HwCond::Lt, Src::ImmI(31), SrcMod::None, Src::Ssa(lz), SrcMod::None);
+        let is_nz = self.emit_cat2(Cat2Op::CmpSU, true, RegFile::Full, HwCond::Ne, Src::Ssa(a), SrcMod::None, Src::ImmI(0), SrcMod::None);
+        let neg1 = self.emit_imm_u32(u32::MAX);
+        self.emit_cat3(Cat3Op::SelB32, RegFile::Full, Src::Ssa(inv), false, Src::Ssa(is_nz), false, Src::Ssa(neg1), false)
+    }
+
     fn alu_src_ssa(&self, alu: &nir_alu_instr, idx: usize) -> Result<SsaId, String> {
         let asrc = alu.get_src(idx);
         let def = asrc.src.as_def();
@@ -1578,6 +1818,124 @@ impl<'a> LowerCtx<'a> {
                 self.set_def(dst_def, NirVal::Scalars(vec![lo, hi]));
                 return Ok(());
             }
+            nir_op_pack_32_2x16 => {
+                let asrc = alu.get_src(0);
+                let val = self.get_def(asrc.src.as_def())?;
+                let lo = val.comp(asrc.swizzle[0] as usize)?;
+                let hi = val.comp(asrc.swizzle[1] as usize)?;
+                let packed = self.emit_pack_2x16(lo, hi);
+                self.set_def(dst_def, NirVal::Scalars(vec![packed]));
+                return Ok(());
+            }
+            nir_op_pack_32_2x16_split => {
+                let lo = self.alu_src_ssa(alu, 0)?;
+                let hi = self.alu_src_ssa(alu, 1)?;
+                let packed = self.emit_pack_2x16(lo, hi);
+                self.set_def(dst_def, NirVal::Scalars(vec![packed]));
+                return Ok(());
+            }
+            nir_op_unpack_32_2x16 => {
+                let v = self.alu_src_ssa(alu, 0)?;
+                let (lo, hi) = self.emit_unpack_2x16(v);
+                self.set_def(dst_def, NirVal::Scalars(vec![lo, hi]));
+                return Ok(());
+            }
+            nir_op_unpack_32_2x16_split_x => {
+                let v = self.alu_src_ssa(alu, 0)?;
+                let (lo, _) = self.emit_unpack_2x16(v);
+                self.set_def(dst_def, NirVal::Scalars(vec![lo]));
+                return Ok(());
+            }
+            nir_op_unpack_32_2x16_split_y => {
+                let v = self.alu_src_ssa(alu, 0)?;
+                let (_, hi) = self.emit_unpack_2x16(v);
+                self.set_def(dst_def, NirVal::Scalars(vec![hi]));
+                return Ok(());
+            }
+            nir_op_pack_half_2x16 => {
+                let asrc = alu.get_src(0);
+                let val = self.get_def(asrc.src.as_def())?;
+                let fx = val.comp(asrc.swizzle[0] as usize)?;
+                let fy = val.comp(asrc.swizzle[1] as usize)?;
+                let hx = self.shader.new_ssa(RegFile::Half, 1);
+                let hy = self.shader.new_ssa(RegFile::Half, 1);
+                self.emit(Instr::new(Dst::Ssa(hx), Op::Mov { src_ty: HwType::F32, dst_ty: HwType::F16, src: Src::Ssa(fx), round: 1 }));
+                self.emit(Instr::new(Dst::Ssa(hy), Op::Mov { src_ty: HwType::F32, dst_ty: HwType::F16, src: Src::Ssa(fy), round: 1 }));
+                let packed = self.emit_pack_2x16(hx, hy);
+                self.set_def(dst_def, NirVal::Scalars(vec![packed]));
+                return Ok(());
+            }
+            nir_op_pack_half_2x16_split | nir_op_pack_half_2x16_rtz_split => {
+                let fx = self.alu_src_ssa(alu, 0)?;
+                let fy = self.alu_src_ssa(alu, 1)?;
+                let round = if alu.op == nir_op_pack_half_2x16_rtz_split { 0 } else { 1 };
+                let hx = self.shader.new_ssa(RegFile::Half, 1);
+                let hy = self.shader.new_ssa(RegFile::Half, 1);
+                self.emit(Instr::new(Dst::Ssa(hx), Op::Mov { src_ty: HwType::F32, dst_ty: HwType::F16, src: Src::Ssa(fx), round }));
+                self.emit(Instr::new(Dst::Ssa(hy), Op::Mov { src_ty: HwType::F32, dst_ty: HwType::F16, src: Src::Ssa(fy), round }));
+                let packed = self.emit_pack_2x16(hx, hy);
+                self.set_def(dst_def, NirVal::Scalars(vec![packed]));
+                return Ok(());
+            }
+            nir_op_unpack_half_2x16 => {
+                let v = self.alu_src_ssa(alu, 0)?;
+                let (hx, hy) = self.emit_unpack_2x16(v);
+                let fx = self.shader.new_ssa(RegFile::Full, 1);
+                let fy = self.shader.new_ssa(RegFile::Full, 1);
+                self.emit(Instr::new(Dst::Ssa(fx), Op::Mov { src_ty: HwType::F16, dst_ty: HwType::F32, src: Src::Ssa(hx), round: 0 }));
+                self.emit(Instr::new(Dst::Ssa(fy), Op::Mov { src_ty: HwType::F16, dst_ty: HwType::F32, src: Src::Ssa(hy), round: 0 }));
+                self.set_def(dst_def, NirVal::Scalars(vec![fx, fy]));
+                return Ok(());
+            }
+            nir_op_pack_32_4x8 => {
+                let asrc = alu.get_src(0);
+                let val = self.get_def(asrc.src.as_def())?;
+                let bytes = [
+                    val.comp(asrc.swizzle[0] as usize)?,
+                    val.comp(asrc.swizzle[1] as usize)?,
+                    val.comp(asrc.swizzle[2] as usize)?,
+                    val.comp(asrc.swizzle[3] as usize)?,
+                ];
+                let packed = self.emit_pack_4x8(bytes);
+                self.set_def(dst_def, NirVal::Scalars(vec![packed]));
+                return Ok(());
+            }
+            nir_op_pack_32_4x8_split => {
+                let bytes = [
+                    self.alu_src_ssa(alu, 0)?,
+                    self.alu_src_ssa(alu, 1)?,
+                    self.alu_src_ssa(alu, 2)?,
+                    self.alu_src_ssa(alu, 3)?,
+                ];
+                let packed = self.emit_pack_4x8(bytes);
+                self.set_def(dst_def, NirVal::Scalars(vec![packed]));
+                return Ok(());
+            }
+            nir_op_unpack_32_4x8 => {
+                let v = self.alu_src_ssa(alu, 0)?;
+                let b = self.emit_unpack_4x8(v);
+                self.set_def(dst_def, NirVal::Scalars(b.to_vec()));
+                return Ok(());
+            }
+            nir_op_pack_64_4x16 => {
+                let asrc = alu.get_src(0);
+                let val = self.get_def(asrc.src.as_def())?;
+                let c0 = val.comp(asrc.swizzle[0] as usize)?;
+                let c1 = val.comp(asrc.swizzle[1] as usize)?;
+                let c2 = val.comp(asrc.swizzle[2] as usize)?;
+                let c3 = val.comp(asrc.swizzle[3] as usize)?;
+                let lo = self.emit_pack_2x16(c0, c1);
+                let hi = self.emit_pack_2x16(c2, c3);
+                self.set_def(dst_def, NirVal::U64(lo, hi));
+                return Ok(());
+            }
+            nir_op_unpack_64_4x16 => {
+                let (lo, hi) = self.get_def(alu.get_src(0).src.as_def())?.as_u64()?;
+                let (c0, c1) = self.emit_unpack_2x16(lo);
+                let (c2, c3) = self.emit_unpack_2x16(hi);
+                self.set_def(dst_def, NirVal::Scalars(vec![c0, c1, c2, c3]));
+                return Ok(());
+            }
             _ => {}
         }
 
@@ -1627,7 +1985,7 @@ impl<'a> LowerCtx<'a> {
         }
 
         let dst_file = Self::reg_file_for_bits(bits)?;
-        let full = bits != 16;
+        let full = bits == 32 || bits == 1;
 
         let res: SsaId = match alu.op {
             nir_op_mov => self.alu_src_ssa(alu, 0)?,
@@ -1821,72 +2179,75 @@ impl<'a> LowerCtx<'a> {
                     self.emit_cat2(Cat2Op::MullU, false, RegFile::Half, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::Ssa(b), SrcMod::None)
                 }
             }
-            nir_op_umul_high => {
+            nir_op_umul_high | nir_op_imul_high => {
                 if !full {
-                    return Err("16-bit umul_high should be lowered to 32-bit".to_string());
+                    return Err("16-bit mul_high should be lowered to 32-bit".to_string());
                 }
                 let a = self.alu_src_ssa(alu, 0)?;
                 let b = self.alu_src_ssa(alu, 1)?;
-                let mask16 = self.emit_imm_u32(0xffff);
-                let a_lo = self.emit_cat2(Cat2Op::AndB, true, RegFile::Full, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::Ssa(mask16), SrcMod::None);
-                let b_lo = self.emit_cat2(Cat2Op::AndB, true, RegFile::Full, HwCond::Lt, Src::Ssa(b), SrcMod::None, Src::Ssa(mask16), SrcMod::None);
-                let a_hi = self.emit_cat2(Cat2Op::ShrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::ImmI(16), SrcMod::None);
-                let b_hi = self.emit_cat2(Cat2Op::ShrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(b), SrcMod::None, Src::ImmI(16), SrcMod::None);
-
-                let ll = self.emit_cat2(Cat2Op::MullU, true, RegFile::Full, HwCond::Lt, Src::Ssa(a_lo), SrcMod::None, Src::Ssa(b_lo), SrcMod::None);
-                let lh = self.emit_cat2(Cat2Op::MullU, true, RegFile::Full, HwCond::Lt, Src::Ssa(a_lo), SrcMod::None, Src::Ssa(b_hi), SrcMod::None);
-                let hl = self.emit_cat2(Cat2Op::MullU, true, RegFile::Full, HwCond::Lt, Src::Ssa(a_hi), SrcMod::None, Src::Ssa(b_lo), SrcMod::None);
-                let hh = self.emit_cat2(Cat2Op::MullU, true, RegFile::Full, HwCond::Lt, Src::Ssa(a_hi), SrcMod::None, Src::Ssa(b_hi), SrcMod::None);
-
-                let ll_hi = self.emit_cat2(Cat2Op::ShrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(ll), SrcMod::None, Src::ImmI(16), SrcMod::None);
-                let t1 = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(ll_hi), SrcMod::None, Src::Ssa(lh), SrcMod::None);
-                let t1_lo = self.emit_cat2(Cat2Op::AndB, true, RegFile::Full, HwCond::Lt, Src::Ssa(t1), SrcMod::None, Src::Ssa(mask16), SrcMod::None);
-                let t1_hi = self.emit_cat2(Cat2Op::ShrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(t1), SrcMod::None, Src::ImmI(16), SrcMod::None);
-
-                let t2 = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(t1_lo), SrcMod::None, Src::Ssa(hl), SrcMod::None);
-                let t2_hi = self.emit_cat2(Cat2Op::ShrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(t2), SrcMod::None, Src::ImmI(16), SrcMod::None);
-
-                let hi0 = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(hh), SrcMod::None, Src::Ssa(t1_hi), SrcMod::None);
-                self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(hi0), SrcMod::None, Src::Ssa(t2_hi), SrcMod::None)
+                self.emit_mul_high32(a, b, alu.op == nir_op_imul_high)
+            }
+            nir_op_isign => {
+                let a = self.alu_src_ssa(alu, 0)?;
+                let gt0 = self.emit_cat2(Cat2Op::CmpSS, full, dst_file, HwCond::Gt, Src::Ssa(a), SrcMod::None, Src::ImmI(0), SrcMod::None);
+                let lt0 = self.emit_cat2(Cat2Op::CmpSS, full, dst_file, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::ImmI(0), SrcMod::None);
+                self.emit_cat2(Cat2Op::SubS, full, dst_file, HwCond::Lt, Src::Ssa(gt0), SrcMod::None, Src::Ssa(lt0), SrcMod::None)
+            }
+            nir_op_fquantize2f16 => {
+                let a = self.alu_src_ssa(alu, 0)?;
+                let h = self.shader.new_ssa(RegFile::Half, 1);
+                self.emit(Instr::new(Dst::Ssa(h), Op::Mov { src_ty: HwType::F32, dst_ty: HwType::F16, src: Src::Ssa(a), round: 1 }));
+                let f = self.shader.new_ssa(RegFile::Full, 1);
+                self.emit(Instr::new(Dst::Ssa(f), Op::Mov { src_ty: HwType::F16, dst_ty: HwType::F32, src: Src::Ssa(h), round: 0 }));
+                f
             }
             nir_op_bitnz | nir_op_bitz => {
                 let sbits = alu.get_src(0).bit_size();
                 let sfull = sbits == 32 || sbits == 1;
-                let a = self.alu_src_ssa(alu, 0)?;
-                let cond = if alu.op == nir_op_bitnz { HwCond::Ne } else { HwCond::Eq };
-                if sfull {
-                    self.emit_cat2(
-                        Cat2Op::CmpSU,
-                        true,
-                        RegFile::Full,
-                        cond,
-                        Src::Ssa(a),
-                        SrcMod::None,
-                        Src::ImmI(0),
-                        SrcMod::None,
-                    )
+                let mut a = self.alu_src_ssa(alu, 0)?;
+                if sbits == 8 {
+                    a = self.emit_zext8_to_u16(a);
+                }
+                let bit_asrc = alu.get_src(1);
+                let bit_src = if let Some(u) = (bit_asrc.src.bit_size() >= 8)
+                    .then(|| bit_asrc.src.comp_as_uint(bit_asrc.swizzle[0]))
+                    .flatten()
+                {
+                    if u <= 1023 {
+                        Src::ImmI(u as i32)
+                    } else {
+                        let b = self.alu_src_ssa(alu, 1)?;
+                        if !sfull && bit_asrc.bit_size() != 16 {
+                            let bh = self.shader.new_ssa(RegFile::Half, 1);
+                            self.emit(Instr::new(Dst::Ssa(bh), Op::Mov { src_ty: HwType::U32, dst_ty: HwType::U16, src: Src::Ssa(b), round: 0 }));
+                            Src::Ssa(bh)
+                        } else {
+                            Src::Ssa(b)
+                        }
+                    }
                 } else {
-                    let cmp_h = self.emit_cat2(
-                        Cat2Op::CmpSU,
-                        false,
-                        RegFile::Half,
-                        cond,
-                        Src::Ssa(a),
-                        SrcMod::None,
-                        Src::ImmI(0),
-                        SrcMod::None,
-                    );
+                    let b = self.alu_src_ssa(alu, 1)?;
+                    if !sfull && bit_asrc.bit_size() != 16 {
+                        let bh = self.shader.new_ssa(RegFile::Half, 1);
+                        self.emit(Instr::new(Dst::Ssa(bh), Op::Mov { src_ty: HwType::U32, dst_ty: HwType::U16, src: Src::Ssa(b), round: 0 }));
+                        Src::Ssa(bh)
+                    } else {
+                        Src::Ssa(b)
+                    }
+                };
+                let sfile = if sfull { RegFile::Full } else { RegFile::Half };
+                let bit = self.emit_cat2(Cat2Op::GetbitB, sfull, sfile, HwCond::Lt, Src::Ssa(a), SrcMod::None, bit_src, SrcMod::None);
+                let b32 = if sfull {
+                    bit
+                } else {
                     let res = self.shader.new_ssa(RegFile::Full, 1);
-                    self.emit(Instr::new(
-                        Dst::Ssa(res),
-                        Op::Mov {
-                            src_ty: HwType::U16,
-                            dst_ty: HwType::U32,
-                            src: Src::Ssa(cmp_h),
-                            round: 0,
-                        },
-                    ));
+                    self.emit(Instr::new(Dst::Ssa(res), Op::Mov { src_ty: HwType::U16, dst_ty: HwType::U32, src: Src::Ssa(bit), round: 0 }));
                     res
+                };
+                if alu.op == nir_op_bitz {
+                    self.emit_cat2(Cat2Op::XorB, true, RegFile::Full, HwCond::Lt, Src::Ssa(b32), SrcMod::None, Src::ImmI(1), SrcMod::None)
+                } else {
+                    b32
                 }
             }
             nir_op_umul24 => {
@@ -1934,7 +2295,10 @@ impl<'a> LowerCtx<'a> {
                     _ => unreachable!(),
                 };
                 let b_asrc = alu.get_src(1);
-                let b_src = if let Some(u) = b_asrc.src.as_uint() {
+                let b_src = if let Some(u) = (b_asrc.src.bit_size() >= 8)
+                    .then(|| b_asrc.src.comp_as_uint(b_asrc.swizzle[0]))
+                    .flatten()
+                {
                     if u <= 1023 {
                         Src::ImmI(u as i32)
                     } else {
@@ -1979,8 +2343,80 @@ impl<'a> LowerCtx<'a> {
                 self.emit_cat2(shift_op, full, dst_file, HwCond::Lt, Src::Ssa(a), SrcMod::None, b_src, SrcMod::None)
             }
             nir_op_bit_count => {
-                let a = self.alu_src_ssa(alu, 0)?;
-                self.emit_cat2(Cat2Op::CbitsB, true, RegFile::Full, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::Undef, SrcMod::None)
+                // On Adreno A5xx-A8xx, hardware `cbits.b` only counts 16-bit half
+                // registers! Split 32-bit inputs into (lo16, hi16), count each
+                // half with `cbits.b`, sum in Half, and widen to u32.
+                let sbits = alu.get_src(0).bit_size();
+                let mut a = self.alu_src_ssa(alu, 0)?;
+                if sbits == 32 {
+                    let (lo16, hi16) = self.emit_unpack_2x16(a);
+                    let c_lo = self.emit_cat2(
+                        Cat2Op::CbitsB,
+                        false,
+                        RegFile::Half,
+                        HwCond::Lt,
+                        Src::Ssa(lo16),
+                        SrcMod::None,
+                        Src::Undef,
+                        SrcMod::None,
+                    );
+                    let c_hi = self.emit_cat2(
+                        Cat2Op::CbitsB,
+                        false,
+                        RegFile::Half,
+                        HwCond::Lt,
+                        Src::Ssa(hi16),
+                        SrcMod::None,
+                        Src::Undef,
+                        SrcMod::None,
+                    );
+                    let sum16 = self.emit_cat2(
+                        Cat2Op::AddU,
+                        false,
+                        RegFile::Half,
+                        HwCond::Lt,
+                        Src::Ssa(c_lo),
+                        SrcMod::None,
+                        Src::Ssa(c_hi),
+                        SrcMod::None,
+                    );
+                    let sum32 = self.shader.new_ssa(RegFile::Full, 1);
+                    self.emit(Instr::new(
+                        Dst::Ssa(sum32),
+                        Op::Mov {
+                            src_ty: HwType::U16,
+                            dst_ty: HwType::U32,
+                            src: Src::Ssa(sum16),
+                            round: 0,
+                        },
+                    ));
+                    sum32
+                } else {
+                    if sbits == 8 {
+                        a = self.emit_zext8_to_u16(a);
+                    }
+                    let c16 = self.emit_cat2(
+                        Cat2Op::CbitsB,
+                        false,
+                        RegFile::Half,
+                        HwCond::Lt,
+                        Src::Ssa(a),
+                        SrcMod::None,
+                        Src::Undef,
+                        SrcMod::None,
+                    );
+                    let c32 = self.shader.new_ssa(RegFile::Full, 1);
+                    self.emit(Instr::new(
+                        Dst::Ssa(c32),
+                        Op::Mov {
+                            src_ty: HwType::U16,
+                            dst_ty: HwType::U32,
+                            src: Src::Ssa(c16),
+                            round: 0,
+                        },
+                    ));
+                    c32
+                }
             }
             nir_op_bitfield_reverse => {
                 let a = self.alu_src_ssa(alu, 0)?;
@@ -1998,12 +2434,70 @@ impl<'a> LowerCtx<'a> {
             }
             nir_op_ufind_msb => {
                 let a = self.alu_src_ssa(alu, 0)?;
-                let lz = self.emit_cat2(Cat2Op::ClzB, true, RegFile::Full, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::Undef, SrcMod::None);
-                // If a == 0, lz == -1; else 31 - lz.
-                let inv = self.emit_cat2(Cat2Op::SubS, true, RegFile::Full, HwCond::Lt, Src::ImmI(31), SrcMod::None, Src::Ssa(lz), SrcMod::None);
-                let is_nz = self.emit_cat2(Cat2Op::CmpSU, true, RegFile::Full, HwCond::Ne, Src::Ssa(a), SrcMod::None, Src::ImmI(0), SrcMod::None);
-                let neg1 = self.emit_imm_u32(u32::MAX);
-                self.emit_cat3(Cat3Op::SelB32, RegFile::Full, Src::Ssa(inv), false, Src::Ssa(is_nz), false, Src::Ssa(neg1), false)
+                self.emit_ufind_msb32(a)
+            }
+            nir_op_ifind_msb_rev => {
+                let a = self.alu_src_ssa(alu, 0)?;
+                self.emit_cat2(Cat2Op::ClzS, true, RegFile::Full, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::Undef, SrcMod::None)
+            }
+            nir_op_ifind_msb => {
+                let a = self.alu_src_ssa(alu, 0)?;
+                let sign = self.emit_cat2(Cat2Op::AshrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::ImmI(31), SrcMod::None);
+                let norm = self.emit_cat2(Cat2Op::XorB, true, RegFile::Full, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::Ssa(sign), SrcMod::None);
+                self.emit_ufind_msb32(norm)
+            }
+            nir_op_bfm => {
+                let count = self.alu_src_ssa(alu, 0)?;
+                let offset = self.alu_src_ssa(alu, 1)?;
+                let one = self.emit_imm_u32(1);
+                let sh = self.emit_cat2(Cat2Op::ShlB, true, RegFile::Full, HwCond::Lt, Src::Ssa(one), SrcMod::None, Src::Ssa(count), SrcMod::None);
+                let mask0 = self.emit_cat2(Cat2Op::SubU, true, RegFile::Full, HwCond::Lt, Src::Ssa(sh), SrcMod::None, Src::ImmI(1), SrcMod::None);
+                self.emit_cat2(Cat2Op::ShlB, true, RegFile::Full, HwCond::Lt, Src::Ssa(mask0), SrcMod::None, Src::Ssa(offset), SrcMod::None)
+            }
+            nir_op_bfi => {
+                let mask = self.alu_src_ssa(alu, 0)?;
+                let insert = self.alu_src_ssa(alu, 1)?;
+                let base = self.alu_src_ssa(alu, 2)?;
+                let nmask = self.emit_cat2(Cat2Op::NotB, true, RegFile::Full, HwCond::Lt, Src::Ssa(mask), SrcMod::None, Src::Undef, SrcMod::None);
+                let p1 = self.emit_cat2(Cat2Op::AndB, true, RegFile::Full, HwCond::Lt, Src::Ssa(mask), SrcMod::None, Src::Ssa(insert), SrcMod::None);
+                let p2 = self.emit_cat2(Cat2Op::AndB, true, RegFile::Full, HwCond::Lt, Src::Ssa(nmask), SrcMod::None, Src::Ssa(base), SrcMod::None);
+                self.emit_cat2(Cat2Op::OrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(p1), SrcMod::None, Src::Ssa(p2), SrcMod::None)
+            }
+            nir_op_ubfe | nir_op_ibfe => {
+                let base = self.alu_src_ssa(alu, 0)?;
+                let offset = self.alu_src_ssa(alu, 1)?;
+                let count = self.alu_src_ssa(alu, 2)?;
+                let sh_right = self.emit_cat2(Cat2Op::SubU, true, RegFile::Full, HwCond::Lt, Src::ImmI(32), SrcMod::None, Src::Ssa(count), SrcMod::None);
+                let sh_left = self.emit_cat2(Cat2Op::SubU, true, RegFile::Full, HwCond::Lt, Src::Ssa(sh_right), SrcMod::None, Src::Ssa(offset), SrcMod::None);
+                let shifted_l = self.emit_cat2(Cat2Op::ShlB, true, RegFile::Full, HwCond::Lt, Src::Ssa(base), SrcMod::None, Src::Ssa(sh_left), SrcMod::None);
+                let shr_op = if alu.op == nir_op_ibfe { Cat2Op::AshrB } else { Cat2Op::ShrB };
+                let ext = self.emit_cat2(shr_op, true, RegFile::Full, HwCond::Lt, Src::Ssa(shifted_l), SrcMod::None, Src::Ssa(sh_right), SrcMod::None);
+                let ge32 = self.emit_cat2(Cat2Op::CmpSU, true, RegFile::Full, HwCond::Ge, Src::Ssa(count), SrcMod::None, Src::ImmI(32), SrcMod::None);
+                let is_zero = self.emit_cat2(Cat2Op::CmpSU, true, RegFile::Full, HwCond::Eq, Src::Ssa(count), SrcMod::None, Src::ImmI(0), SrcMod::None);
+                let r1 = self.emit_cat3(Cat3Op::SelB32, RegFile::Full, Src::Ssa(base), false, Src::Ssa(ge32), false, Src::Ssa(ext), false);
+                let zero = self.emit_imm_u32(0);
+                self.emit_cat3(Cat3Op::SelB32, RegFile::Full, Src::Ssa(zero), false, Src::Ssa(is_zero), false, Src::Ssa(r1), false)
+            }
+            nir_op_bitfield_insert => {
+                let base = self.alu_src_ssa(alu, 0)?;
+                let insert = self.alu_src_ssa(alu, 1)?;
+                let offset = self.alu_src_ssa(alu, 2)?;
+                let count = self.alu_src_ssa(alu, 3)?;
+                let one = self.emit_imm_u32(1);
+                let all_ones = self.emit_imm_u32(u32::MAX);
+                let zero = self.emit_imm_u32(0);
+                let sh1 = self.emit_cat2(Cat2Op::ShlB, true, RegFile::Full, HwCond::Lt, Src::Ssa(one), SrcMod::None, Src::Ssa(count), SrcMod::None);
+                let raw_mask = self.emit_cat2(Cat2Op::SubU, true, RegFile::Full, HwCond::Lt, Src::Ssa(sh1), SrcMod::None, Src::ImmI(1), SrcMod::None);
+                let ge32 = self.emit_cat2(Cat2Op::CmpSU, true, RegFile::Full, HwCond::Ge, Src::Ssa(count), SrcMod::None, Src::ImmI(32), SrcMod::None);
+                let is_zero = self.emit_cat2(Cat2Op::CmpSU, true, RegFile::Full, HwCond::Eq, Src::Ssa(count), SrcMod::None, Src::ImmI(0), SrcMod::None);
+                let m0 = self.emit_cat3(Cat3Op::SelB32, RegFile::Full, Src::Ssa(all_ones), false, Src::Ssa(ge32), false, Src::Ssa(raw_mask), false);
+                let m1 = self.emit_cat2(Cat2Op::ShlB, true, RegFile::Full, HwCond::Lt, Src::Ssa(m0), SrcMod::None, Src::Ssa(offset), SrcMod::None);
+                let mask = self.emit_cat3(Cat3Op::SelB32, RegFile::Full, Src::Ssa(zero), false, Src::Ssa(is_zero), false, Src::Ssa(m1), false);
+                let nmask = self.emit_cat2(Cat2Op::NotB, true, RegFile::Full, HwCond::Lt, Src::Ssa(mask), SrcMod::None, Src::Undef, SrcMod::None);
+                let ins_sh = self.emit_cat2(Cat2Op::ShlB, true, RegFile::Full, HwCond::Lt, Src::Ssa(insert), SrcMod::None, Src::Ssa(offset), SrcMod::None);
+                let p1 = self.emit_cat2(Cat2Op::AndB, true, RegFile::Full, HwCond::Lt, Src::Ssa(ins_sh), SrcMod::None, Src::Ssa(mask), SrcMod::None);
+                let p2 = self.emit_cat2(Cat2Op::AndB, true, RegFile::Full, HwCond::Lt, Src::Ssa(base), SrcMod::None, Src::Ssa(nmask), SrcMod::None);
+                self.emit_cat2(Cat2Op::OrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(p1), SrcMod::None, Src::Ssa(p2), SrcMod::None)
             }
 
             // ---- Comparisons (produce 0/1 in Full GPR) ----
@@ -2013,9 +2507,18 @@ impl<'a> LowerCtx<'a> {
                 if src_bits == 64 {
                     return Err("64-bit comparison not yet implemented".to_string());
                 }
-                let src_full = src_bits != 16;
-                let a = self.alu_src_ssa(alu, 0)?;
-                let b = self.alu_src_ssa(alu, 1)?;
+                let src_full = src_bits == 32 || src_bits == 1;
+                let mut a = self.alu_src_ssa(alu, 0)?;
+                let mut b = self.alu_src_ssa(alu, 1)?;
+                if src_bits == 8 {
+                    if matches!(alu.op, nir_op_ilt | nir_op_ige) {
+                        a = self.emit_sext8_to_s16(a);
+                        b = self.emit_sext8_to_s16(b);
+                    } else {
+                        a = self.emit_zext8_to_u16(a);
+                        b = self.emit_zext8_to_u16(b);
+                    }
+                }
                 let (op, cond) = match alu.op {
                     nir_op_ieq => (Cat2Op::CmpSS, HwCond::Eq),
                     nir_op_ine => (Cat2Op::CmpSS, HwCond::Ne),
@@ -2134,33 +2637,48 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
-            // ---- Type Conversions (Cat1 `cov.*`) ----
+            // ---- Type Conversions (Cat1 `cov.*`, including 8-bit zext/sext) ----
             nir_op_f2i32 | nir_op_f2u32 | nir_op_f2i16 | nir_op_f2u16
+            | nir_op_f2i8 | nir_op_f2u8
             | nir_op_i2f32 | nir_op_u2f32 | nir_op_i2f16 | nir_op_u2f16
             | nir_op_f2f16 | nir_op_f2f16_rtne | nir_op_f2f16_rtz | nir_op_f2f32
-            | nir_op_i2i32 | nir_op_i2i16 | nir_op_u2u32 | nir_op_u2u16 => {
+            | nir_op_i2i32 | nir_op_i2i16 | nir_op_i2i8
+            | nir_op_u2u32 | nir_op_u2u16 | nir_op_u2u8 => {
                 let src_bits = alu.get_src(0).bit_size();
-                if src_bits == 64 || src_bits == 8 {
+                if src_bits == 64 {
                     return Err(format!("unsupported conv src bit_size {src_bits}"));
                 }
-                let s = self.alu_src_ssa(alu, 0)?;
+                let mut s = self.alu_src_ssa(alu, 0)?;
+                let is_signed_src = matches!(
+                    alu.op,
+                    nir_op_i2f32 | nir_op_i2f16 | nir_op_i2i32 | nir_op_i2i16 | nir_op_i2i8
+                );
+                if src_bits == 8 {
+                    s = if is_signed_src {
+                        self.emit_sext8_to_s16(s)
+                    } else {
+                        self.emit_zext8_to_u16(s)
+                    };
+                }
+                let src_is_half = src_bits == 16 || src_bits == 8;
                 let src_ty = match alu.op {
                     nir_op_f2i32 | nir_op_f2u32 | nir_op_f2i16 | nir_op_f2u16
+                    | nir_op_f2i8 | nir_op_f2u8
                     | nir_op_f2f16 | nir_op_f2f16_rtne | nir_op_f2f16_rtz | nir_op_f2f32 => {
-                        if src_bits == 16 { HwType::F16 } else { HwType::F32 }
+                        if src_is_half { HwType::F16 } else { HwType::F32 }
                     }
-                    nir_op_i2f32 | nir_op_i2f16 | nir_op_i2i32 | nir_op_i2i16 => {
-                        if src_bits == 16 { HwType::S16 } else { HwType::S32 }
+                    nir_op_i2f32 | nir_op_i2f16 | nir_op_i2i32 | nir_op_i2i16 | nir_op_i2i8 => {
+                        if src_is_half { HwType::S16 } else { HwType::S32 }
                     }
                     _ => {
-                        if src_bits == 16 { HwType::U16 } else { HwType::U32 }
+                        if src_is_half { HwType::U16 } else { HwType::U32 }
                     }
                 };
                 let dst_ty = match alu.op {
                     nir_op_f2i32 | nir_op_i2i32 => HwType::S32,
                     nir_op_f2u32 | nir_op_u2u32 => HwType::U32,
-                    nir_op_f2i16 | nir_op_i2i16 => HwType::S16,
-                    nir_op_f2u16 | nir_op_u2u16 => HwType::U16,
+                    nir_op_f2i16 | nir_op_i2i16 | nir_op_f2i8 | nir_op_i2i8 => HwType::S16,
+                    nir_op_f2u16 | nir_op_u2u16 | nir_op_f2u8 | nir_op_u2u8 => HwType::U16,
                     nir_op_i2f32 | nir_op_u2f32 | nir_op_f2f32 => HwType::F32,
                     nir_op_i2f16 | nir_op_u2f16 | nir_op_f2f16 | nir_op_f2f16_rtne | nir_op_f2f16_rtz => HwType::F16,
                     _ => unreachable!(),
@@ -2182,10 +2700,14 @@ impl<'a> LowerCtx<'a> {
                         round,
                     },
                 ));
-                dst
+                if matches!(alu.op, nir_op_u2u8 | nir_op_f2u8) {
+                    self.emit_zext8_to_u16(dst)
+                } else {
+                    dst
+                }
             }
 
-            nir_op_b2i32 | nir_op_b2i16 => {
+            nir_op_b2i32 | nir_op_b2i16 | nir_op_b2i8 => {
                 let s = self.alu_src_ssa(alu, 0)?;
                 if bits == 32 {
                     s // Already 0 or 1 in Full GPR!
@@ -2202,6 +2724,10 @@ impl<'a> LowerCtx<'a> {
                     ));
                     dst
                 }
+            }
+            nir_op_b2b32 => {
+                let s = self.alu_src_ssa(alu, 0)?;
+                self.emit_cat2(Cat2Op::AbsNegS, true, RegFile::Full, HwCond::Lt, Src::Ssa(s), SrcMod::Neg, Src::Undef, SrcMod::None)
             }
             nir_op_b2f32 | nir_op_b2f16 => {
                 let s = self.alu_src_ssa(alu, 0)?;
@@ -2305,12 +2831,14 @@ impl<'a> LowerCtx<'a> {
             nir_intrinsic_load_num_workgroups
             | nir_intrinsic_load_base_workgroup_id
             | nir_intrinsic_load_subgroup_size
-            | nir_intrinsic_load_workgroup_size => {
+            | nir_intrinsic_load_workgroup_size
+            | nir_intrinsic_load_subgroup_id_shift_ir3 => {
                 let dp_off = match intr.intrinsic {
                     nir_intrinsic_load_num_workgroups => 0u16,
                     nir_intrinsic_load_base_workgroup_id => 4u16,
                     nir_intrinsic_load_subgroup_size => 7u16,
                     nir_intrinsic_load_workgroup_size => 8u16,
+                    nir_intrinsic_load_subgroup_id_shift_ir3 => 11u16,
                     _ => unreachable!(),
                 };
                 let vals = self.emit_driver_param(dp_off, intr.def.num_components)?;
@@ -2886,45 +3414,200 @@ impl<'a> LowerCtx<'a> {
             nir_intrinsic_read_first_invocation => {
                 let bits = intr.def.bit_size;
                 let n = intr.def.num_components as usize;
-                if bits != 32 && bits != 16 && bits != 1 {
-                    return Err(format!("read_first_invocation bits={bits}"));
-                }
-                let src_nv = self.get_def(intr.get_src(0).as_def())?;
-                let mut srcs = Vec::with_capacity(n);
-                for c in 0..n {
-                    srcs.push(src_nv.comp(c)?);
-                }
-                let is_half = bits == 16;
-                let sh_file = if is_half {
-                    RegFile::SharedHalf
+                if bits == 64 && n == 1 {
+                    let (lo, hi) = self.get_def(intr.get_src(0).as_def())?.as_u64()?;
+                    let mut out = [lo, hi];
+                    for s in &mut out {
+                        let sh = self.shader.new_ssa(RegFile::SharedFull, 1);
+                        self.emit(Instr::new(
+                            Dst::Ssa(sh),
+                            Op::ReadFirst {
+                                src: Src::Ssa(*s),
+                                src_ty: HwType::U32,
+                                dst_ty: HwType::U32,
+                            },
+                        ));
+                        let f = self.shader.new_ssa(RegFile::Full, 1);
+                        self.emit(Instr::new(
+                            Dst::Ssa(f),
+                            Op::Mov {
+                                src_ty: HwType::U32,
+                                dst_ty: HwType::U32,
+                                src: Src::Ssa(sh),
+                                round: 0,
+                            },
+                        ));
+                        *s = f;
+                    }
+                    self.set_def(&intr.def, NirVal::U64(out[0], out[1]));
                 } else {
-                    RegFile::SharedFull
-                };
-                let dst_file = if is_half { RegFile::Half } else { RegFile::Full };
-                let ty = if is_half { HwType::U16 } else { HwType::U32 };
-                let mut out = Vec::with_capacity(n);
-                for s in srcs {
-                    let sh = self.shader.new_ssa(sh_file, 1);
+                    if bits != 32 && bits != 16 && bits != 8 && bits != 1 {
+                        return Err(format!("read_first_invocation bits={bits}"));
+                    }
+                    let src_nv = self.get_def(intr.get_src(0).as_def())?;
+                    let mut srcs = Vec::with_capacity(n);
+                    for c in 0..n {
+                        srcs.push(src_nv.comp(c)?);
+                    }
+                    let is_half = bits == 16 || bits == 8;
+                    let dst_file = if is_half { RegFile::Half } else { RegFile::Full };
+                    let src_ty = if is_half { HwType::U16 } else { HwType::U32 };
+                    let mut out = Vec::with_capacity(n);
+                    for s in srcs {
+                        // Always write SharedFull (`U32`) to avoid QCTDD06363318 half-shared quirk!
+                        let sh = self.shader.new_ssa(RegFile::SharedFull, 1);
+                        self.emit(Instr::new(
+                            Dst::Ssa(sh),
+                            Op::ReadFirst {
+                                src: Src::Ssa(s),
+                                src_ty,
+                                dst_ty: HwType::U32,
+                            },
+                        ));
+                        let f = self.shader.new_ssa(dst_file, 1);
+                        self.emit(Instr::new(
+                            Dst::Ssa(f),
+                            Op::Mov {
+                                src_ty: HwType::U32,
+                                dst_ty: src_ty,
+                                src: Src::Ssa(sh),
+                                round: 0,
+                            },
+                        ));
+                        let val = if bits == 1 {
+                            self.emit_cat2(
+                                Cat2Op::AndB,
+                                true,
+                                RegFile::Full,
+                                HwCond::Lt,
+                                Src::Ssa(f),
+                                SrcMod::None,
+                                Src::ImmI(1),
+                                SrcMod::None,
+                            )
+                        } else {
+                            f
+                        };
+                        out.push(val);
+                    }
+                    self.set_def(&intr.def, NirVal::Scalars(out));
+                }
+            }
+
+            nir_intrinsic_read_invocation => {
+                let bits = intr.def.bit_size;
+                let n = intr.def.num_components as usize;
+                let lane_src = intr.get_src(1);
+                let lane = if let Some(u) = lane_src.as_uint() {
+                    if u < 128 {
+                        Src::ImmU(u as u32)
+                    } else {
+                        let l32 = self.get_def(lane_src.as_def())?.comp(0)?;
+                        let lh = self.shader.new_ssa(RegFile::Half, 1);
+                        self.emit(Instr::new(
+                            Dst::Ssa(lh),
+                            Op::Mov {
+                                src_ty: HwType::U32,
+                                dst_ty: HwType::U16,
+                                src: Src::Ssa(l32),
+                                round: 0,
+                            },
+                        ));
+                        Src::Ssa(lh)
+                    }
+                } else {
+                    let l32 = self.get_def(lane_src.as_def())?.comp(0)?;
+                    let lh = self.shader.new_ssa(RegFile::Half, 1);
                     self.emit(Instr::new(
-                        Dst::Ssa(sh),
-                        Op::ReadFirst {
-                            src: Src::Ssa(s),
-                            ty,
-                        },
-                    ));
-                    let f = self.shader.new_ssa(dst_file, 1);
-                    self.emit(Instr::new(
-                        Dst::Ssa(f),
+                        Dst::Ssa(lh),
                         Op::Mov {
-                            src_ty: ty,
-                            dst_ty: ty,
-                            src: Src::Ssa(sh),
+                            src_ty: HwType::U32,
+                            dst_ty: HwType::U16,
+                            src: Src::Ssa(l32),
                             round: 0,
                         },
                     ));
-                    out.push(f);
+                    Src::Ssa(lh)
+                };
+
+                if bits == 64 && n == 1 {
+                    let (lo, hi) = self.get_def(intr.get_src(0).as_def())?.as_u64()?;
+                    let mut out = [lo, hi];
+                    for s in &mut out {
+                        let sh = self.shader.new_ssa(RegFile::SharedFull, 1);
+                        self.emit(Instr::new(
+                            Dst::Ssa(sh),
+                            Op::Movs {
+                                src: Src::Ssa(*s),
+                                src_ty: HwType::U32,
+                                lane,
+                            },
+                        ));
+                        let f = self.shader.new_ssa(RegFile::Full, 1);
+                        self.emit(Instr::new(
+                            Dst::Ssa(f),
+                            Op::Mov {
+                                src_ty: HwType::U32,
+                                dst_ty: HwType::U32,
+                                src: Src::Ssa(sh),
+                                round: 0,
+                            },
+                        ));
+                        *s = f;
+                    }
+                    self.set_def(&intr.def, NirVal::U64(out[0], out[1]));
+                } else {
+                    if bits != 32 && bits != 16 && bits != 8 && bits != 1 {
+                        return Err(format!("read_invocation bits={bits}"));
+                    }
+                    let src_nv = self.get_def(intr.get_src(0).as_def())?;
+                    let mut srcs = Vec::with_capacity(n);
+                    for c in 0..n {
+                        srcs.push(src_nv.comp(c)?);
+                    }
+                    let is_half = bits == 16 || bits == 8;
+                    let dst_file = if is_half { RegFile::Half } else { RegFile::Full };
+                    let src_ty = if is_half { HwType::U16 } else { HwType::U32 };
+                    let mut out = Vec::with_capacity(n);
+                    for s in srcs {
+                        // Always write SharedFull (`U32`) to avoid QCTDD06363318_movs_half!
+                        let sh = self.shader.new_ssa(RegFile::SharedFull, 1);
+                        self.emit(Instr::new(
+                            Dst::Ssa(sh),
+                            Op::Movs {
+                                src: Src::Ssa(s),
+                                src_ty,
+                                lane,
+                            },
+                        ));
+                        let f = self.shader.new_ssa(dst_file, 1);
+                        self.emit(Instr::new(
+                            Dst::Ssa(f),
+                            Op::Mov {
+                                src_ty: HwType::U32,
+                                dst_ty: src_ty,
+                                src: Src::Ssa(sh),
+                                round: 0,
+                            },
+                        ));
+                        let val = if bits == 1 {
+                            self.emit_cat2(
+                                Cat2Op::AndB,
+                                true,
+                                RegFile::Full,
+                                HwCond::Lt,
+                                Src::Ssa(f),
+                                SrcMod::None,
+                                Src::ImmI(1),
+                                SrcMod::None,
+                            )
+                        } else {
+                            f
+                        };
+                        out.push(val);
+                    }
+                    self.set_def(&intr.def, NirVal::Scalars(out));
                 }
-                self.set_def(&intr.def, NirVal::Scalars(out));
             }
 
             nir_intrinsic_quad_swap_horizontal
@@ -2933,12 +3616,6 @@ impl<'a> LowerCtx<'a> {
             | nir_intrinsic_quad_broadcast => {
                 let bits = intr.def.bit_size;
                 let n = intr.def.num_components as usize;
-                if bits != 32 && bits != 16 && bits != 1 {
-                    return Err(format!("quad_shuffle bits={bits}"));
-                }
-                let is_half = bits == 16;
-                let file = if is_half { RegFile::Half } else { RegFile::Full };
-                let ty = if is_half { HwType::U16 } else { HwType::U32 };
                 let mode = match intr.intrinsic {
                     nir_intrinsic_quad_swap_horizontal => QuadMode::Horiz,
                     nir_intrinsic_quad_swap_vertical => QuadMode::Vert,
@@ -2946,45 +3623,75 @@ impl<'a> LowerCtx<'a> {
                     nir_intrinsic_quad_broadcast => QuadMode::Brcst,
                     _ => unreachable!(),
                 };
-                let lane_opt = if mode == QuadMode::Brcst {
-                    let mut l = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
-                    if is_half {
-                        let lh = self.shader.new_ssa(RegFile::Half, 1);
+                if bits == 64 && n == 1 {
+                    let lane_opt = if mode == QuadMode::Brcst {
+                        Some(Src::Ssa(self.get_def(intr.get_src(1).as_def())?.comp(0)?))
+                    } else {
+                        None
+                    };
+                    let (lo, hi) = self.get_def(intr.get_src(0).as_def())?.as_u64()?;
+                    let mut out = [lo, hi];
+                    for s in &mut out {
+                        let dst = self.shader.new_ssa(RegFile::Full, 1);
                         self.emit(Instr::new(
-                            Dst::Ssa(lh),
-                            Op::Mov {
-                                src_ty: HwType::U32,
-                                dst_ty: HwType::U16,
-                                src: Src::Ssa(l),
-                                round: 0,
+                            Dst::Ssa(dst),
+                            Op::QuadShuffle {
+                                mode,
+                                ty: HwType::U32,
+                                src: Src::Ssa(*s),
+                                lane: lane_opt,
                             },
                         ));
-                        l = lh;
+                        *s = dst;
                     }
-                    Some(Src::Ssa(l))
+                    self.set_def(&intr.def, NirVal::U64(out[0], out[1]));
                 } else {
-                    None
-                };
-                let src_nv = self.get_def(intr.get_src(0).as_def())?;
-                let mut srcs = Vec::with_capacity(n);
-                for c in 0..n {
-                    srcs.push(src_nv.comp(c)?);
+                    if bits != 32 && bits != 16 && bits != 8 && bits != 1 {
+                        return Err(format!("quad_shuffle bits={bits}"));
+                    }
+                    let is_half = bits == 16 || bits == 8;
+                    let file = if is_half { RegFile::Half } else { RegFile::Full };
+                    let ty = if is_half { HwType::U16 } else { HwType::U32 };
+                    let lane_opt = if mode == QuadMode::Brcst {
+                        let mut l = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
+                        if is_half {
+                            let lh = self.shader.new_ssa(RegFile::Half, 1);
+                            self.emit(Instr::new(
+                                Dst::Ssa(lh),
+                                Op::Mov {
+                                    src_ty: HwType::U32,
+                                    dst_ty: HwType::U16,
+                                    src: Src::Ssa(l),
+                                    round: 0,
+                                },
+                            ));
+                            l = lh;
+                        }
+                        Some(Src::Ssa(l))
+                    } else {
+                        None
+                    };
+                    let src_nv = self.get_def(intr.get_src(0).as_def())?;
+                    let mut srcs = Vec::with_capacity(n);
+                    for c in 0..n {
+                        srcs.push(src_nv.comp(c)?);
+                    }
+                    let mut out = Vec::with_capacity(n);
+                    for s in srcs {
+                        let dst = self.shader.new_ssa(file, 1);
+                        self.emit(Instr::new(
+                            Dst::Ssa(dst),
+                            Op::QuadShuffle {
+                                mode,
+                                ty,
+                                src: Src::Ssa(s),
+                                lane: lane_opt,
+                            },
+                        ));
+                        out.push(dst);
+                    }
+                    self.set_def(&intr.def, NirVal::Scalars(out));
                 }
-                let mut out = Vec::with_capacity(n);
-                for s in srcs {
-                    let dst = self.shader.new_ssa(file, 1);
-                    self.emit(Instr::new(
-                        Dst::Ssa(dst),
-                        Op::QuadShuffle {
-                            mode,
-                            ty,
-                            src: Src::Ssa(s),
-                            lane: lane_opt,
-                        },
-                    ));
-                    out.push(dst);
-                }
-                self.set_def(&intr.def, NirVal::Scalars(out));
             }
 
             nir_intrinsic_load_const_ir3 => {
@@ -3076,7 +3783,8 @@ impl<'a> LowerCtx<'a> {
                             (true, desc.base, desc.idx, desc.uniform)
                         }
                         Err(_) => {
-                            let Some(idx) = intr.get_src(0).as_uint() else {
+                            let s0 = intr.get_src(0);
+                            let Some(idx) = (s0.num_components() == 1).then(|| s0.as_uint()).flatten() else {
                                 return Err("dynamic bindful load_ubo_vec4".to_string());
                             };
                             (false, 0u8, Src::ImmU(idx as u32), true)
@@ -3133,7 +3841,8 @@ impl<'a> LowerCtx<'a> {
                             (true, desc.base, desc.idx, desc.uniform)
                         }
                         Err(_) => {
-                            let Some(idx) = intr.get_src(0).as_uint() else {
+                            let s0 = intr.get_src(0);
+                            let Some(idx) = (s0.num_components() == 1).then(|| s0.as_uint()).flatten() else {
                                 return Err("dynamic bindful load_ubo".to_string());
                             };
                             (false, 0u8, Src::ImmU(idx as u32), true)
@@ -3190,12 +3899,17 @@ impl<'a> LowerCtx<'a> {
                 let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
                 let bits = intr.def.bit_size;
                 let n = intr.def.num_components;
-                let (file, ty, hw_comps, target_shift, is_u64) = if bits == 64 && n == 1 {
-                    (RegFile::Full, HwType::U32, 2u8, 2i32, true)
+                let (file, ty, typed, hw_comps, target_shift, is_u64) = if bits == 64 && n == 1 {
+                    (RegFile::Full, HwType::U32, false, 2u8, 2i32, true)
+                } else if bits == 8 && n == 1 {
+                    // Turnip binds 8-bit SSBOs to the dedicated R8_UINT (+1) descriptor
+                    // (typed 1D u16.1 load with byte-element offset).
+                    (RegFile::Half, HwType::U16, true, 1u8, 0i32, false)
                 } else if (bits == 32 || bits == 16) && n <= 4 {
                     (
                         if bits == 32 { RegFile::Full } else { RegFile::Half },
                         if bits == 32 { HwType::U32 } else { HwType::U16 },
+                        false,
                         n,
                         if bits == 32 { 2i32 } else { 1i32 },
                         false,
@@ -3215,7 +3929,7 @@ impl<'a> LowerCtx<'a> {
                     Op::LdibB {
                         ty,
                         base: desc.base,
-                        typed: false,
+                        typed,
                         dim: 1,
                         comps: hw_comps,
                         uav: desc.idx,
@@ -3258,6 +3972,27 @@ impl<'a> LowerCtx<'a> {
                             uav_uniform: desc.uniform,
                             coord: Src::Ssa(base_elem),
                             data: Src::Ssa(data_vec),
+                            imm_offset: 0,
+                        },
+                    ));
+                } else if bits == 8 && n == 1 && wrmask == 1 {
+                    // Hardware 8-bit SSBO store: mask upper bits to 0xff, then emit
+                    // `stib.b.typed.1d.u16.4` on the R8_UINT (+1) descriptor with byte offset!
+                    let base_elem = self.lower_scaled_elem_offset(intr.get_src(2), 0, cur_shift)?;
+                    let raw = self.get_def(val_def)?.comp(0)?;
+                    let masked = self.emit_zext8_to_u16(raw);
+                    self.emit(Instr::new(
+                        Dst::None,
+                        Op::StibB {
+                            ty: HwType::U16,
+                            base: desc.base,
+                            typed: true,
+                            dim: 1,
+                            comps: 4,
+                            uav: desc.idx,
+                            uav_uniform: desc.uniform,
+                            coord: Src::Ssa(base_elem),
+                            data: Src::Ssa(masked),
                             imm_offset: 0,
                         },
                     ));
@@ -3374,10 +4109,14 @@ impl<'a> LowerCtx<'a> {
                 let n = intr.def.num_components;
                 let (file, ty, sz, is_u64) = if bits == 64 && n == 1 {
                     (RegFile::Full, HwType::U32, 2u8, true)
-                } else if (bits == 32 || bits == 16) && n <= 4 {
+                } else if (bits == 32 || bits == 16 || bits == 8) && n <= 4 {
                     (
                         if bits == 32 { RegFile::Full } else { RegFile::Half },
-                        if bits == 32 { HwType::U32 } else { HwType::U16 },
+                        match bits {
+                            32 => HwType::U32,
+                            16 => HwType::U16,
+                            _ => HwType::U8,
+                        },
                         n,
                         false,
                     )
@@ -3435,36 +4174,66 @@ impl<'a> LowerCtx<'a> {
                         alo = sum_lo;
                     }
                 }
-                let (vals, file, ty, sz) = if bits == 64 && n == 1 && wrmask == 1 {
+                let addr_vec = self.emit_collect(vec![alo, ahi], RegFile::Full, HwType::U32);
+                if bits == 64 && n == 1 && wrmask == 1 {
                     let (lo, hi) = self.get_def(val_def)?.as_u64()?;
-                    (vec![lo, hi], RegFile::Full, HwType::U32, 2u8)
-                } else if (bits == 32 || bits == 16) && n <= 4 && wrmask == ((1u32 << n) - 1) {
+                    let data_vec = self.emit_collect(vec![lo, hi], RegFile::Full, HwType::U32);
+                    self.emit(Instr::new(
+                        Dst::None,
+                        Op::Stg {
+                            ty: HwType::U32,
+                            size: 2,
+                            addr: Src::Ssa(addr_vec),
+                            data: Src::Ssa(data_vec),
+                            offset: imm_off,
+                        },
+                    ));
+                } else if (bits == 32 || bits == 16 || bits == 8) && n <= 4 && wrmask != 0 {
                     let nv = self.get_def(val_def)?;
-                    let mut v = Vec::with_capacity(n as usize);
+                    let mut vals = Vec::with_capacity(n as usize);
                     for i in 0..(n as usize) {
-                        v.push(nv.comp(i)?);
+                        vals.push(nv.comp(i)?);
                     }
-                    (
-                        v,
-                        if bits == 32 { RegFile::Full } else { RegFile::Half },
-                        if bits == 32 { HwType::U32 } else { HwType::U16 },
-                        n,
-                    )
+                    let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
+                    let ty = match bits {
+                        32 => HwType::U32,
+                        16 => HwType::U16,
+                        _ => HwType::U8,
+                    };
+                    let elem_bytes = (bits / 8) as i32;
+                    let full_mask = (1u32 << n) - 1;
+                    if wrmask == full_mask {
+                        let data_vec = self.emit_collect(vals, file, ty);
+                        self.emit(Instr::new(
+                            Dst::None,
+                            Op::Stg {
+                                ty,
+                                size: n,
+                                addr: Src::Ssa(addr_vec),
+                                data: Src::Ssa(data_vec),
+                                offset: imm_off,
+                            },
+                        ));
+                    } else {
+                        for c in 0..(n as usize) {
+                            if (wrmask & (1u32 << c)) == 0 {
+                                continue;
+                            }
+                            self.emit(Instr::new(
+                                Dst::None,
+                                Op::Stg {
+                                    ty,
+                                    size: 1,
+                                    addr: Src::Ssa(addr_vec),
+                                    data: Src::Ssa(vals[c]),
+                                    offset: imm_off + (c as i32) * elem_bytes,
+                                },
+                            ));
+                        }
+                    }
                 } else {
                     return Err(format!("store_global bits={bits} n={n} mask={wrmask:#x}"));
-                };
-                let addr_vec = self.emit_collect(vec![alo, ahi], RegFile::Full, HwType::U32);
-                let data_vec = self.emit_collect(vals, file, ty);
-                self.emit(Instr::new(
-                    Dst::None,
-                    Op::Stg {
-                        ty,
-                        size: sz,
-                        addr: Src::Ssa(addr_vec),
-                        data: Src::Ssa(data_vec),
-                        offset: imm_off,
-                    },
-                ));
+                }
             }
 
             nir_intrinsic_load_shared => {
@@ -3472,10 +4241,14 @@ impl<'a> LowerCtx<'a> {
                 let n = intr.def.num_components;
                 let (file, ty, sz, is_u64) = if bits == 64 && n == 1 {
                     (RegFile::Full, HwType::U32, 2u8, true)
-                } else if (bits == 32 || bits == 16) && n <= 4 {
+                } else if (bits == 32 || bits == 16 || bits == 8) && n <= 4 {
                     (
                         if bits == 32 { RegFile::Full } else { RegFile::Half },
-                        if bits == 32 { HwType::U32 } else { HwType::U16 },
+                        match bits {
+                            32 => HwType::U32,
+                            16 => HwType::U16,
+                            _ => HwType::U8,
+                        },
                         n,
                         false,
                     )
@@ -3508,42 +4281,75 @@ impl<'a> LowerCtx<'a> {
                 let bits = val_def.bit_size;
                 let n = val_def.num_components;
                 let wrmask = intr.write_mask();
-                let (vals, file, ty, sz) = if bits == 64 && n == 1 && wrmask == 1 {
-                    let (lo, hi) = self.get_def(val_def)?.as_u64()?;
-                    (vec![lo, hi], RegFile::Full, HwType::U32, 2u8)
-                } else if (bits == 32 || bits == 16) && n <= 4 && wrmask == ((1u32 << n) - 1) {
-                    let nv = self.get_def(val_def)?;
-                    let mut v = Vec::with_capacity(n as usize);
-                    for i in 0..(n as usize) {
-                        v.push(nv.comp(i)?);
-                    }
-                    (
-                        v,
-                        if bits == 32 { RegFile::Full } else { RegFile::Half },
-                        if bits == 32 { HwType::U32 } else { HwType::U16 },
-                        n,
-                    )
-                } else {
-                    return Err(format!("store_shared bits={bits} n={n} mask={wrmask:#x}"));
-                };
                 let addr = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
                 let base_off = intr.base();
-                let data_vec = self.emit_collect(vals, file, ty);
-                self.emit(Instr::new(
-                    Dst::None,
-                    Op::Stl {
-                        ty,
-                        size: sz,
-                        addr: Src::Ssa(addr),
-                        data: Src::Ssa(data_vec),
-                        offset: base_off,
-                    },
-                ));
+                if bits == 64 && n == 1 && wrmask == 1 {
+                    let (lo, hi) = self.get_def(val_def)?.as_u64()?;
+                    let data_vec = self.emit_collect(vec![lo, hi], RegFile::Full, HwType::U32);
+                    self.emit(Instr::new(
+                        Dst::None,
+                        Op::Stl {
+                            ty: HwType::U32,
+                            size: 2,
+                            addr: Src::Ssa(addr),
+                            data: Src::Ssa(data_vec),
+                            offset: base_off,
+                        },
+                    ));
+                } else if (bits == 32 || bits == 16 || bits == 8) && n <= 4 && wrmask != 0 {
+                    let nv = self.get_def(val_def)?;
+                    let mut vals = Vec::with_capacity(n as usize);
+                    for i in 0..(n as usize) {
+                        vals.push(nv.comp(i)?);
+                    }
+                    let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
+                    let ty = match bits {
+                        32 => HwType::U32,
+                        16 => HwType::U16,
+                        _ => HwType::U8,
+                    };
+                    let elem_bytes = (bits / 8) as i32;
+                    let full_mask = (1u32 << n) - 1;
+                    if wrmask == full_mask {
+                        let data_vec = self.emit_collect(vals, file, ty);
+                        self.emit(Instr::new(
+                            Dst::None,
+                            Op::Stl {
+                                ty,
+                                size: n,
+                                addr: Src::Ssa(addr),
+                                data: Src::Ssa(data_vec),
+                                offset: base_off,
+                            },
+                        ));
+                    } else {
+                        for c in 0..(n as usize) {
+                            if (wrmask & (1u32 << c)) == 0 {
+                                continue;
+                            }
+                            self.emit(Instr::new(
+                                Dst::None,
+                                Op::Stl {
+                                    ty,
+                                    size: 1,
+                                    addr: Src::Ssa(addr),
+                                    data: Src::Ssa(vals[c]),
+                                    offset: base_off + (c as i32) * elem_bytes,
+                                },
+                            ));
+                        }
+                    }
+                } else {
+                    return Err(format!("store_shared bits={bits} n={n} mask={wrmask:#x}"));
+                }
             }
 
-            nir_intrinsic_shuffle_xor | nir_intrinsic_shuffle_up | nir_intrinsic_shuffle_down => {
+            nir_intrinsic_shuffle_xor
+            | nir_intrinsic_shuffle_up
+            | nir_intrinsic_shuffle_down
+            | nir_intrinsic_rotate => {
                 let bits = intr.def.bit_size;
-                if (bits != 32 && bits != 16) || intr.def.num_components != 1 {
+                if (bits != 32 && bits != 16 && bits != 1) || intr.def.num_components != 1 {
                     return Err(format!("shfl bits={bits} comps={}", intr.def.num_components));
                 }
                 let src = self.get_def(intr.get_src(0).as_def())?.comp(0)?;
@@ -3557,17 +4363,20 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     Src::Ssa(self.get_def(lane_src.as_def())?.comp(0)?)
                 };
+                // Adreno `shfl.rup`/`shfl.rdown` rotate across the full wave, matching
+                // NIR `shuffle_up` / `shuffle_down` / `rotate` semantics on A7xx/A8xx!
                 let mode = match intr.intrinsic {
                     nir_intrinsic_shuffle_xor => ShflMode::Xor,
-                    nir_intrinsic_shuffle_up => ShflMode::Up,
-                    nir_intrinsic_shuffle_down => ShflMode::Down,
+                    nir_intrinsic_shuffle_up => ShflMode::Rup,
+                    nir_intrinsic_shuffle_down | nir_intrinsic_rotate => ShflMode::Rdown,
                     _ => unreachable!(),
                 };
-                let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
-                let ty = if bits == 32 { HwType::U32 } else { HwType::U16 };
-                let dst = self.shader.new_ssa(file, 1);
+                let is_half = bits == 16;
+                let file = if is_half { RegFile::Half } else { RegFile::Full };
+                let ty = if is_half { HwType::U16 } else { HwType::U32 };
+                let raw = self.shader.new_ssa(file, 1);
                 self.emit(Instr::new(
-                    Dst::Ssa(dst),
+                    Dst::Ssa(raw),
                     Op::Shfl {
                         mode,
                         ty,
@@ -3575,6 +4384,21 @@ impl<'a> LowerCtx<'a> {
                         lane,
                     },
                 ));
+                let dst = if bits == 1 {
+                    // Guard against inactive source lane leaving non-0/1 bits.
+                    self.emit_cat2(
+                        Cat2Op::AndB,
+                        true,
+                        RegFile::Full,
+                        HwCond::Lt,
+                        Src::Ssa(raw),
+                        SrcMod::None,
+                        Src::ImmI(1),
+                        SrcMod::None,
+                    )
+                } else {
+                    raw
+                };
                 self.set_def(&intr.def, NirVal::Scalars(vec![dst]));
             }
 
@@ -3990,25 +4814,40 @@ impl<'a> LowerCtx<'a> {
             nir_intrinsic_load_scratch => {
                 let bits = intr.def.bit_size;
                 let n = intr.def.num_components;
-                if (bits != 32 && bits != 16) || n > 4 {
+                let (file, ty, sz, is_u64) = if bits == 64 && n == 1 {
+                    (RegFile::Full, HwType::U32, 2u8, true)
+                } else if (bits == 32 || bits == 16 || bits == 8) && n <= 4 {
+                    (
+                        if bits == 32 { RegFile::Full } else { RegFile::Half },
+                        match bits {
+                            32 => HwType::U32,
+                            16 => HwType::U16,
+                            _ => HwType::U8,
+                        },
+                        n,
+                        false,
+                    )
+                } else {
                     return Err(format!("load_scratch bits={bits} n={n}"));
-                }
+                };
                 let addr = self.get_def(intr.get_src(0).as_def())?.comp(0)?;
-                let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
-                let ty = if bits == 32 { HwType::U32 } else { HwType::U16 };
-                let dst_vec = self.shader.new_ssa(file, n);
+                let dst_vec = self.shader.new_ssa(file, sz);
                 self.emit(Instr::with_comps(
                     Dst::Ssa(dst_vec),
-                    n,
+                    sz,
                     Op::Ldp {
                         ty,
-                        size: n,
+                        size: sz,
                         addr: Src::Ssa(addr),
                         offset: 0,
                     },
                 ));
-                let splits = self.emit_splits(dst_vec, file, n);
-                self.set_def(&intr.def, NirVal::Scalars(splits));
+                let splits = self.emit_splits(dst_vec, file, sz);
+                if is_u64 {
+                    self.set_def(&intr.def, NirVal::U64(splits[0], splits[1]));
+                } else {
+                    self.set_def(&intr.def, NirVal::Scalars(splits));
+                }
             }
 
             nir_intrinsic_store_scratch => {
@@ -4016,31 +4855,69 @@ impl<'a> LowerCtx<'a> {
                 let bits = val_def.bit_size;
                 let n = val_def.num_components;
                 let wrmask = intr.write_mask();
-                if (bits != 32 && bits != 16) || n > 4 || wrmask != ((1u32 << n) - 1) {
+                let addr = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
+                if bits == 64 && n == 1 && wrmask == 1 {
+                    let (lo, hi) = self.get_def(val_def)?.as_u64()?;
+                    let data_vec = self.emit_collect(vec![lo, hi], RegFile::Full, HwType::U32);
+                    self.emit(Instr::new(
+                        Dst::None,
+                        Op::Stp {
+                            ty: HwType::U32,
+                            size: 2,
+                            addr: Src::Ssa(addr),
+                            data: Src::Ssa(data_vec),
+                            offset: 0,
+                        },
+                    ));
+                } else if (bits == 32 || bits == 16 || bits == 8) && n <= 4 && wrmask != 0 {
+                    let vals: Vec<SsaId> = {
+                        let nv = self.get_def(val_def)?;
+                        let mut v = Vec::with_capacity(n as usize);
+                        for c in 0..(n as usize) {
+                            v.push(nv.comp(c)?);
+                        }
+                        v
+                    };
+                    let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
+                    let ty = match bits {
+                        32 => HwType::U32,
+                        16 => HwType::U16,
+                        _ => HwType::U8,
+                    };
+                    let elem_bytes = (bits / 8) as i32;
+                    let full_mask = (1u32 << n) - 1;
+                    if wrmask == full_mask {
+                        let data_vec = self.emit_collect(vals, file, ty);
+                        self.emit(Instr::new(
+                            Dst::None,
+                            Op::Stp {
+                                ty,
+                                size: n,
+                                addr: Src::Ssa(addr),
+                                data: Src::Ssa(data_vec),
+                                offset: 0,
+                            },
+                        ));
+                    } else {
+                        for c in 0..(n as usize) {
+                            if (wrmask & (1u32 << c)) == 0 {
+                                continue;
+                            }
+                            self.emit(Instr::new(
+                                Dst::None,
+                                Op::Stp {
+                                    ty,
+                                    size: 1,
+                                    addr: Src::Ssa(addr),
+                                    data: Src::Ssa(vals[c]),
+                                    offset: (c as i32) * elem_bytes,
+                                },
+                            ));
+                        }
+                    }
+                } else {
                     return Err(format!("store_scratch bits={bits} n={n} mask={wrmask:#x}"));
                 }
-                let addr = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
-                let vals: Vec<SsaId> = {
-                    let nv = self.get_def(val_def)?;
-                    let mut v = Vec::with_capacity(n as usize);
-                    for c in 0..(n as usize) {
-                        v.push(nv.comp(c)?);
-                    }
-                    v
-                };
-                let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
-                let ty = if bits == 32 { HwType::U32 } else { HwType::U16 };
-                let data_vec = self.emit_collect(vals, file, ty);
-                self.emit(Instr::new(
-                    Dst::None,
-                    Op::Stp {
-                        ty,
-                        size: n,
-                        addr: Src::Ssa(addr),
-                        data: Src::Ssa(data_vec),
-                        offset: 0,
-                    },
-                ));
             }
 
             nir_intrinsic_get_ssbo_size => {
@@ -4112,6 +4989,7 @@ impl<'a> LowerCtx<'a> {
                     for c in 0..comps {
                         let ssa = match bits {
                             1 => self.emit_imm_u32(u32::from(unsafe { vals[c].b })),
+                            8 => self.emit_imm_u16(unsafe { vals[c].u8_ } as u16),
                             16 => self.emit_imm_u16(unsafe { vals[c].u16_ }),
                             32 => self.emit_imm_u32(unsafe { vals[c].u32_ }),
                             other => return Err(format!("unsupported load_const bits {other}")),
@@ -4130,7 +5008,7 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     let mut out = Vec::with_capacity(comps);
                     for _ in 0..comps {
-                        let ssa = if bits == 16 {
+                        let ssa = if bits == 16 || bits == 8 {
                             self.emit_imm_u16(0)
                         } else {
                             self.emit_imm_u32(0)

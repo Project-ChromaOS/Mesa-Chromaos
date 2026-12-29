@@ -46,9 +46,26 @@ irn_lower_bit_size_cb(const nir_instr *instr, void *data)
    unsigned bs = alu->def.bit_size;
 
    /* Adreno A7xx/A8xx ALU operates natively on 16-bit and 32-bit; promote
-    * 8-bit ALU ops cleanly to 16-bit (or 32-bit for shifts/bitops). */
-   if (bs == 8)
-      return 16;
+    * 8-bit arithmetic/logic ALU ops cleanly to 16-bit, while keeping explicit
+    * 8-bit conversions/moves/selects/packs intact for native 8-bit I/O. */
+   if (bs == 8) {
+      switch (alu->op) {
+      case nir_op_mov:
+      case nir_op_bcsel:
+      case nir_op_vec2:
+      case nir_op_vec3:
+      case nir_op_vec4:
+      case nir_op_u2u8:
+      case nir_op_i2i8:
+      case nir_op_f2i8:
+      case nir_op_f2u8:
+      case nir_op_b2i8:
+      case nir_op_unpack_32_4x8:
+         return 0;
+      default:
+         return 16;
+      }
+   }
 
    /* Bitfield/shift/integer-compare helpers that need 32-bit on A7xx/A8xx. */
    if (bs == 16) {
@@ -67,6 +84,151 @@ irn_lower_bit_size_cb(const nir_instr *instr, void *data)
    }
 
    return 0;
+}
+
+static bool
+irn_has_function_temp_vars(nir_shader *nir)
+{
+   nir_function_impl *entry = nir_shader_get_entrypoint(nir);
+   return !exec_list_is_empty(&entry->locals);
+}
+
+static nir_mem_access_size_align
+irn_mem_access_size_align(nir_intrinsic_op intrin,
+                          uint8_t bytes,
+                          uint8_t bit_size,
+                          uint32_t align,
+                          uint32_t align_offset,
+                          bool offset_is_const,
+                          enum gl_access_qualifier access,
+                          const void *cb_data)
+{
+   align = nir_combined_align(align, align_offset);
+   assert(util_is_power_of_two_nonzero(align));
+
+   /* Turnip binds 8-bit SSBOs to a dedicated R8_UINT (+1) descriptor with
+    * byte-element stride and scalar-only access; non-8-bit SSBOs bind to the
+    * raw untyped descriptor. Never cross between the two descriptor formats! */
+   if (intrin == nir_intrinsic_load_ssbo || intrin == nir_intrinsic_store_ssbo) {
+      if (bit_size == 8) {
+         return (nir_mem_access_size_align){
+            .num_components = 1,
+            .bit_size = 8,
+            .align = 1,
+            .shift = nir_mem_access_shift_method_scalar,
+         };
+      }
+      if ((bytes & 2) || (align <= 2) || bit_size == 16)
+         bit_size = 16;
+      else
+         bit_size = 32;
+      return (nir_mem_access_size_align){
+         .num_components = MAX2(1, MIN2(bytes / (bit_size / 8), 4)),
+         .bit_size = bit_size,
+         .align = bit_size / 8,
+         .shift = nir_mem_access_shift_method_scalar,
+      };
+   }
+
+   if ((bytes & 1) || (align == 1))
+      bit_size = 8;
+   else if ((bytes & 2) || (align == 2))
+      bit_size = 16;
+   else if (bit_size >= 32)
+      bit_size = 32;
+
+   if (intrin == nir_intrinsic_load_ubo ||
+       intrin == nir_intrinsic_load_push_constant)
+      bit_size = 32;
+
+   return (nir_mem_access_size_align){
+      .num_components = MAX2(1, MIN2(bytes / (bit_size / 8), 4)),
+      .bit_size = bit_size,
+      .align = bit_size / 8,
+      .shift = nir_mem_access_shift_method_scalar,
+   };
+}
+
+static bool
+irn_lower_subgroup_id_filter(const nir_instr *instr, const void *unused)
+{
+   (void)unused;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+   return op == nir_intrinsic_load_subgroup_id ||
+          op == nir_intrinsic_load_num_subgroups;
+}
+
+static nir_def *
+irn_lower_subgroup_id_cb(nir_builder *b, nir_instr *instr, void *data)
+{
+   struct ir3_shader_variant *v = data;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+   if (intr->intrinsic == nir_intrinsic_load_subgroup_id) {
+      if (b->shader->info.derivative_group == DERIVATIVE_GROUP_QUADS) {
+         nir_def *local_size = nir_load_workgroup_size(b);
+         nir_def *local_size_x = nir_channel(b, local_size, 0);
+         nir_def *local_size_y = nir_channel(b, local_size, 1);
+         nir_def *x_shift = nir_bcsel(
+            b, nir_ieq_imm(b, nir_iand_imm(b, local_size_x, 3), 0),
+            nir_imm_int(b, 2), nir_imm_int(b, 1));
+         nir_def *y_shift = nir_bcsel(
+            b, nir_ieq_imm(b, nir_iand_imm(b, local_size_y, 3), 0),
+            nir_imm_int(b, 2), nir_imm_int(b, 1));
+         nir_def *id = nir_load_local_invocation_id(b);
+         nir_def *id_x = nir_channel(b, id, 0);
+         nir_def *id_y = nir_channel(b, id, 1);
+         nir_def *tile_id = nir_iadd(
+            b,
+            nir_imul24(b, nir_ushr(b, id_y, y_shift),
+                       nir_ushr(b, local_size_x, x_shift)),
+            nir_ushr(b, id_x, x_shift));
+         return nir_ushr(
+            b, tile_id,
+            nir_isub(b, nir_load_subgroup_id_shift_ir3(b),
+                     nir_iadd(b, x_shift, y_shift)));
+      }
+      v->cs.force_linear_dispatch = true;
+      return nir_ushr(b, nir_load_local_invocation_index(b),
+                      nir_load_subgroup_id_shift_ir3(b));
+   }
+
+   /* nir_intrinsic_load_num_subgroups */
+   nir_def *local_size = nir_load_workgroup_size(b);
+   nir_def *size = nir_imul24(
+      b, nir_channel(b, local_size, 0),
+      nir_imul24(b, nir_channel(b, local_size, 1),
+                 nir_channel(b, local_size, 2)));
+   nir_def *one = nir_imm_int(b, 1);
+   return nir_iadd(
+      b, one,
+      nir_ushr(b, nir_isub(b, size, one), nir_load_subgroup_id_shift_ir3(b)));
+}
+
+/* Pass 2 subgroup filter: keep uniform 1/16/32-bit scalar shfl.{xor,up,down,rdown}
+ * as native 1-instruction Adreno `shfl`, and lower divergent/8-bit/64-bit ones
+ * to `shuffle` -> waterfall loop using `read_first_invocation` + `movs`. */
+static bool
+irn_subgroups_pass2_filter(const nir_intrinsic_instr *intrin, const void *data)
+{
+   (void)data;
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_shuffle_xor:
+   case nir_intrinsic_shuffle_up:
+   case nir_intrinsic_shuffle_down:
+   case nir_intrinsic_rotate:
+      if (intrin->def.num_components == 1 &&
+          (intrin->def.bit_size == 1 || intrin->def.bit_size == 16 ||
+           intrin->def.bit_size == 32) &&
+          !intrin->src[1].ssa->divergent) {
+         return false;
+      }
+      return true;
+   default:
+      return true;
+   }
 }
 
 /* Scan shader for subgroup intrinsics that require linear workgroup wave
@@ -150,10 +312,30 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+
+   /* Eliminate local temporary arrays: small dynamic arrays become SSA if/else
+    * trees; larger dynamic arrays spill cleanly to private scratch (`ldp`/`stp`). */
+   if (irn_has_function_temp_vars(nir)) {
+      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+               nir_var_function_temp, 16);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+   }
+   if (irn_has_function_temp_vars(nir)) {
+      NIR_PASS(_, nir, nir_lower_vars_to_scratch, 0,
+               glsl_get_natural_size_align_bytes,
+               glsl_get_natural_size_align_bytes);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+   }
 
    NIR_PASS(_, nir, nir_lower_system_values);
 
    if (stage == MESA_SHADER_COMPUTE) {
+      NIR_PASS(_, nir, nir_shader_lower_instructions,
+               irn_lower_subgroup_id_filter, irn_lower_subgroup_id_cb, v);
+
       const nir_lower_compute_system_values_options csv_opts = {
          .has_base_workgroup_id = true,
          .lower_local_invocation_index = true,
@@ -175,30 +357,92 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
       }
    }
 
+   const nir_lower_mem_access_bit_sizes_options mem_bs_opts = {
+      .modes = nir_var_mem_constant | nir_var_mem_ubo | nir_var_mem_global |
+               nir_var_mem_shared | nir_var_function_temp | nir_var_mem_ssbo,
+      .callback = irn_mem_access_size_align,
+   };
+   NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &mem_bs_opts);
+
    NIR_PASS(_, nir, nir_lower_flrp, 16 | 32, false);
    NIR_PASS(_, nir, nir_lower_ubo_vec4);
 
    const nir_lower_idiv_options idiv_opts = {
       .allow_fp16 = false,
+      .fp32_udiv_correction = true,
    };
    NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
 
-   const nir_lower_subgroups_options subg_opts = {
-      .subgroup_size = 0,
+   /* Match Turnip's exact subgroup width so `nir_extract_bits` never reads
+    * past the end of a Wave64 ballot (e.g. after `tu_nir_lower_softfloat64`)! */
+   unsigned max_sg = nir->info.max_subgroup_size
+      ? nir->info.max_subgroup_size
+      : (compiler->info->threadsize_base *
+         (compiler->info->props.supports_double_threadsize ? 2 : 1));
+   uint8_t ballot_comps = (uint8_t)MAX2(1u, DIV_ROUND_UP(max_sg, 32));
+   uint8_t api_sg = nir->info.api_subgroup_size;
+
+   /* Stage 1 subgroups: lower reductions/scans, vote_eq, quad_vote, ballot
+    * helpers, subgroup masks, inverse_ballot, clustered rotate, scalarize &
+    * split 64-bit shuffles. Note: keep lower_boolean_shuffle=false since
+    * ballot_components > 1! */
+   const nir_lower_subgroups_options subg_opts_1 = {
+      .subgroup_size = api_sg,
       .ballot_bit_size = 32,
-      .ballot_components = 4,
+      .ballot_components = ballot_comps,
       .lower_to_scalar = true,
       .lower_vote_feq = true,
       .lower_vote_ieq = true,
       .lower_vote_bool_eq = true,
       .lower_subgroup_masks = true,
       .lower_inverse_ballot = true,
-      .lower_boolean_shuffle = true,
+      .lower_quad_vote = true,
+      .lower_reduce = true,
+      .lower_partitioned = true,
+      .lower_boolean_reduce = true,
+      .lower_shuffle_to_32bit = true,
+      .lower_rotate_clustered_to_shuffle = true,
    };
-   NIR_PASS(_, nir, nir_lower_subgroups, &subg_opts);
+   NIR_PASS(_, nir, nir_lower_subgroups, &subg_opts_1);
+
+   /* Stage 2 subgroups: run divergence analysis so uniform relative shuffles
+    * & rotates stay native 1-instr Adreno `shfl`, while divergent relative
+    * shuffles/rotates and general `shuffle` lower to waterfall loops. */
+   nir_divergence_analysis(nir);
+   const nir_lower_subgroups_options subg_opts_2 = {
+      .filter = irn_subgroups_pass2_filter,
+      .subgroup_size = api_sg,
+      .ballot_bit_size = 32,
+      .ballot_components = ballot_comps,
+      .lower_to_scalar = true,
+      .lower_subgroup_masks = true,
+      .lower_inverse_ballot = true,
+      .lower_shuffle_to_32bit = true,
+      .lower_relative_shuffle = true,
+      .lower_rotate_to_shuffle = true,
+      .lower_shuffle = true,
+   };
+   NIR_PASS(_, nir, nir_lower_subgroups, &subg_opts_2);
+
+   /* Stage 3 subgroups: lower any `shuffle` / `ballot_bit_count_reduce` emitted
+    * during Stage 2, then promote `lower_shuffle`'s temp vars back to SSA! */
+   const nir_lower_subgroups_options subg_opts_3 = {
+      .subgroup_size = api_sg,
+      .ballot_bit_size = 32,
+      .ballot_components = ballot_comps,
+      .lower_to_scalar = true,
+      .lower_subgroup_masks = true,
+      .lower_inverse_ballot = true,
+      .lower_shuffle_to_32bit = true,
+      .lower_shuffle = true,
+   };
+   NIR_PASS(_, nir, nir_lower_subgroups, &subg_opts_3);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
 
    NIR_PASS(_, nir, nir_lower_atomics, irn_atomic_supported);
    NIR_PASS(_, nir, nir_lower_int64);
+   NIR_PASS(_, nir, nir_lower_alu);
    NIR_PASS(_, nir, nir_lower_64bit_phis);
    NIR_PASS(_, nir, nir_lower_bit_size, irn_lower_bit_size_cb, NULL);
 
@@ -229,7 +473,9 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
    } while (progress && iter < 8);
 
    NIR_PASS(_, nir, nir_opt_algebraic_late);
+   NIR_PASS(_, nir, nir_lower_bit_size, irn_lower_bit_size_cb, NULL);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+   NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -237,6 +483,7 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
 
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    if (stage == MESA_SHADER_COMPUTE) {
+      v->cs.force_linear_dispatch |= irn_scan_cs_needs_linear_dispatch(nir);
       v->shared_size = nir->info.shared_size;
    } else {
       v->clip_mask = MASK(nir->info.clip_distance_array_size);
@@ -299,6 +546,39 @@ irn_variant_add_stage_output(struct ir3_shader_variant *v,
    v->outputs[idx].regid = regid;
    v->outputs[idx].half = half;
    v->outputs[idx].view = view;
+   return (int)idx;
+}
+
+int
+irn_variant_add_tex_prefetch(struct ir3_shader_variant *v,
+                             uint8_t src_inloc,
+                             uint8_t dst_regid,
+                             uint8_t wrmask,
+                             bool half_precision,
+                             bool bindless,
+                             uint8_t tex_id,
+                             uint8_t samp_id,
+                             uint16_t tex_bindless_id,
+                             uint16_t samp_bindless_id)
+{
+   if (v->num_sampler_prefetch >= ARRAY_SIZE(v->sampler_prefetch))
+      return -1;
+
+   unsigned idx = v->num_sampler_prefetch++;
+   struct ir3_sampler_prefetch *f = &v->sampler_prefetch[idx];
+   memset(f, 0, sizeof(*f));
+   f->src = src_inloc;
+   f->dst = dst_regid;
+   f->wrmask = wrmask;
+   f->half_precision = half_precision;
+   f->bindless = bindless;
+   f->tex_id = tex_id;
+   f->samp_id = samp_id;
+   f->tex_bindless_id = tex_bindless_id;
+   f->samp_bindless_id = samp_bindless_id;
+   f->tex_opc = OPC_SAM;
+   v->prefetch_bary_type = IJ_PERSP_PIXEL;
+   v->total_in = MAX2(v->total_in, (unsigned)src_inloc + 2);
    return (int)idx;
 }
 

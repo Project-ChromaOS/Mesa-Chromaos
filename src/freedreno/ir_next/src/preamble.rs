@@ -24,9 +24,11 @@ use crate::isa::HwType;
 /// Shared scratch vec4 (`r49.x..r49.w`) for transient `ldc.u` / immediate packing.
 /// Never aliases per-fiber GPRs (`r0..r47`) or Compute `workgroup_id` (`r48.x..r48.z`).
 const PREAMBLE_SCRATCH_BASE: u16 = 49 * 4;
-/// Dedicated live shared GPR allocator range (`r50.x..r60.w` = 44 scalar shared GPRs).
+/// Dedicated live shared GPR allocator range (`r50.x..r55.w` = 24 scalar shared GPRs).
+/// Hardware shared RF on Adreno A7xx/A8xx is strictly `r48.x..r55.w` (8 vec4s);
+/// `r56..r63` are non-GPR / special registers (a0/a1/p0/discard)!
 const PREAMBLE_LIVE_START: u16 = 50 * 4;
-const PREAMBLE_LIVE_END: u16 = 61 * 4; // exclusive (a0.x starts at 61*4)
+const PREAMBLE_LIVE_END: u16 = 56 * 4; // exclusive (`r55.w` is the last hardware shared GPR!)
 
 /// Maximum scalar constant-file index reachable by direct `#const-dst-imm` `stc`
 /// without needing `a1.x` (`0..255` = 64 vec4s).
@@ -115,6 +117,17 @@ enum PreVal {
 fn emit_ss_nop(out: &mut Vec<Instr>) {
     let mut nop = Instr::new(Dst::None, Op::Nop);
     nop.flags.ss = true;
+    out.push(nop);
+}
+
+/// Emit an explicit delay `nop` (`1..=6` cycles) with optional `(ss)` sync.
+/// On Adreno A7xx/A8xx (`has_scalar_alu = true`), Scalar ALU ops execute on a
+/// pipelined scalar ALU requiring explicit cycle delays (3 cycles ALU->ALU,
+/// 6 cycles ALU->`stc`) rather than relying on `(ss)` alone!
+fn emit_nop_cycles(out: &mut Vec<Instr>, cycles: u8, ss: bool) {
+    let mut nop = Instr::new(Dst::None, Op::Nop);
+    nop.flags.repeat = cycles.saturating_sub(1).min(5);
+    nop.flags.ss = ss;
     out.push(nop);
 }
 
@@ -488,18 +501,26 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                 if !new_preamble.is_empty() {
                     emit_ss_nop(&mut new_preamble);
                 }
+                let before_load = new_preamble.len();
                 let r_s0 = load_pre_val_to_shared(
                     &mut new_preamble,
                     Reg::shared_full(PREAMBLE_SCRATCH_BASE),
                     v1,
                 );
-                let r_s1 = v2_opt.map(|v2| {
-                    load_pre_val_to_shared(
+                let s2_src = match v2_opt {
+                    None => Src::Undef,
+                    Some(PreVal::ImmI(i)) if (-1024..=1023).contains(&i) => Src::ImmI(i),
+                    Some(PreVal::ImmU(u)) if u <= 1023 => Src::ImmI(u as i32),
+                    Some(v2) => Src::Reg(load_pre_val_to_shared(
                         &mut new_preamble,
                         Reg::shared_full(PREAMBLE_SCRATCH_BASE + 1),
                         v2,
-                    )
-                });
+                    )),
+                };
+                if new_preamble.len() > before_load {
+                    // Scalar ALU `mov r49.*` -> Cat2 requires 3-cycle ALU->ALU delay!
+                    emit_nop_cycles(&mut new_preamble, 3, true);
+                }
 
                 let mut alu = Instr::new(
                     Dst::Reg(r_dst),
@@ -510,13 +531,14 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                         cond: *cond,
                         src1: Src::Reg(r_s0),
                         mod1: *mod1,
-                        src2: r_s1.map(Src::Reg).unwrap_or(Src::Undef),
+                        src2: s2_src,
                         mod2: *mod2,
                     },
                 );
                 alu.flags.sat = ins.flags.sat;
                 new_preamble.push(alu);
-                emit_ss_nop(&mut new_preamble);
+                // Scalar ALU -> Cat6 `stc.u32` requires 6-cycle `non_alu` delay!
+                emit_nop_cycles(&mut new_preamble, 6, true);
                 new_preamble.push(Instr::new(
                     Dst::None,
                     Op::Stc {
@@ -567,6 +589,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                 if !new_preamble.is_empty() {
                     emit_ss_nop(&mut new_preamble);
                 }
+                let before_load = new_preamble.len();
                 let r_s0 = load_pre_val_to_shared(
                     &mut new_preamble,
                     Reg::shared_full(PREAMBLE_SCRATCH_BASE),
@@ -582,6 +605,9 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                     Reg::shared_full(PREAMBLE_SCRATCH_BASE + 2),
                     v3,
                 );
+                if new_preamble.len() > before_load {
+                    emit_nop_cycles(&mut new_preamble, 3, true);
+                }
 
                 let mut alu = Instr::new(
                     Dst::Reg(r_dst),
@@ -597,7 +623,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                 );
                 alu.flags.sat = ins.flags.sat;
                 new_preamble.push(alu);
-                emit_ss_nop(&mut new_preamble);
+                emit_nop_cycles(&mut new_preamble, 6, true);
                 new_preamble.push(Instr::new(
                     Dst::None,
                     Op::Stc {
@@ -705,7 +731,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                     },
                 ));
             }
-            emit_ss_nop(&mut new_preamble);
+            emit_nop_cycles(&mut new_preamble, 6, true);
             new_preamble.push(Instr::new(
                 Dst::None,
                 Op::Stc {

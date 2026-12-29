@@ -16,13 +16,15 @@ use std::collections::HashMap;
 use compiler::bindings::MESA_SHADER_VERTEX;
 use ir_next_bindings::{ir3_compiler, ir3_shader_options, IR3_SINGLE_ONLY};
 
-use crate::ir::{BlockId, Dst, Instr, Op, Reg, RegFile, Shader, Src, SsaId};
+use crate::ir::{
+    BlockId, Cat5Op, Dst, Instr, Op, Reg, RegFile, Shader, Src, SsaId, TexPrefetchDesc,
+};
 use crate::isa::HwType;
 
 const MAX_FULL_SCALARS: usize = 48 * 4; // 192 full scalars (r0.x..r47.w)
 const MAX_HALF_UNITS: usize = MAX_FULL_SCALARS * 2; // 384 half-units
 const MAX_HALF_SCALARS: usize = 48 * 4; // hr0.x..hr47.w (half-units 0..191)
-const MAX_SHARED_SCALARS: usize = 16 * 4; // r48.x..r63.w (64 scalars)
+const MAX_SHARED_SCALARS: usize = 8 * 4; // r48.x..r55.w (32 hardware shared scalars)
 const MAX_PRED_SCALARS: usize = 4; // p0.x..p0.w
 
 /// Compact bitset over SSA IDs for fast iterative backward liveness dataflow.
@@ -263,16 +265,17 @@ pub fn allocate_regs(
     compiler: &ir3_compiler,
     options: &ir3_shader_options,
 ) -> Result<(), String> {
-    // Allow up to 6 spill/rewrite passes so high-register-pressure shaders
-    // spill cleanly to private memory (`stp`/`ldp`) instead of failing RA.
-    for spill_iter in 0..6 {
+    // Allow up to 6 spill/rewrite passes (3 for very large >3500-SSA shaders to keep
+    // compile time and memory bounded) so high-pressure shaders spill cleanly via stp/ldp.
+    let max_passes = if shader.ssa.len() > 3500 { 3 } else { 6 };
+    for spill_iter in 0..max_passes {
         match try_allocate_regs(shader, compiler, options) {
             Ok(()) => return Ok(()),
-            Err(RaError::NeedSpill(victims)) if spill_iter < 5 => {
+            Err(RaError::NeedSpill(victims)) if spill_iter + 1 < max_passes => {
                 spill_ssa_values(shader, &victims);
             }
             Err(RaError::NeedSpill(_)) => {
-                return Err("register spill did not converge within 6 passes".to_string());
+                return Err(format!("register spill did not converge within {max_passes} passes"));
             }
             Err(RaError::Fatal(msg)) => return Err(msg),
         }
@@ -753,12 +756,32 @@ fn try_allocate_regs(
     // First locate which block defines each SSA so we only coalesce intra-block producers.
     let mut def_blk: Vec<Option<usize>> = vec![None; n_ssa];
     let mut def_is_phi_or_input = vec![false; n_ssa];
+    let mut is_tex_prefetch = vec![false; n_ssa];
+    let mut has_any_tex_prefetch = false;
     for (bi, b) in shader.blocks.iter().enumerate() {
         for ins in &b.instrs {
             if let Dst::Ssa(SsaId(id)) = ins.dst {
                 def_blk[id as usize] = Some(bi);
-                if matches!(ins.op, Op::Phi(_) | Op::Input { .. }) {
+                if matches!(ins.op, Op::Phi(_) | Op::Input { .. } | Op::TexPrefetch { .. }) {
                     def_is_phi_or_input[id as usize] = true;
+                }
+                if matches!(ins.op, Op::TexPrefetch { .. }) {
+                    is_tex_prefetch[id as usize] = true;
+                    has_any_tex_prefetch = true;
+                    // Hardware pre-loads texels BEFORE shader instruction 0!
+                    start_pt[id as usize] = 0;
+                }
+            }
+        }
+    }
+    // Keep fixed hardware inputs (e.g. `PERSP_PIXEL` at `r0.x..r0.y`) live through
+    // point 1 when `TexPrefetch` is active so prefetched texels never clobber `r0.x`!
+    if has_any_tex_prefetch {
+        for ins in &shader.blocks[0].instrs {
+            if matches!(ins.op, Op::Input { .. }) {
+                if let Dst::Ssa(SsaId(id)) = ins.dst {
+                    start_pt[id as usize] = 0;
+                    end_pt[id as usize] = end_pt[id as usize].max(1);
                 }
             }
         }
@@ -901,6 +924,7 @@ fn try_allocate_regs(
                         !fixed
                             && !is_tied_root[sid as usize]
                             && !is_stage_output[sid as usize]
+                            && !is_tex_prefetch[sid as usize]
                             && !split_aliased_parent[sid as usize]
                             && !is_collect_coalesced[sid as usize]
                             && matches!(r.file, RegFile::Full | RegFile::Half)
@@ -918,6 +942,7 @@ fn try_allocate_regs(
                             !fixed
                                 && !is_tied_root[sid as usize]
                                 && !is_stage_output[sid as usize]
+                                && !is_tex_prefetch[sid as usize]
                                 && matches!(r.file, RegFile::Full | RegFile::Half)
                                 && !spill_victims.contains(&sid)
                         })
@@ -1067,14 +1092,48 @@ fn try_allocate_regs(
 
     // 5. Rewrite every instruction's SSA defs/uses to physical registers, lower
     //    `Collect`, `Split`, `Copy`, and emit lowered `ParCopy`s at block exits.
+    let mut collected_prefetches: Vec<TexPrefetchDesc> = Vec::new();
     for (bi, b) in shader.blocks.iter_mut().enumerate() {
         let old_instrs = std::mem::take(&mut b.instrs);
         let mut new_instrs = Vec::with_capacity(old_instrs.len() + 8);
 
         for mut ins in old_instrs {
             // Drop pure SSA meta instructions that are handled separately.
-            match &ins.op {
+            match ins.op {
                 Op::Phi(_) | Op::Input { .. } | Op::Undef => continue,
+                Op::TexPrefetch {
+                    src_inloc,
+                    wrmask,
+                    half,
+                    bindless,
+                    tex_id,
+                    samp_id,
+                    tex_bindless_id,
+                    samp_bindless_id,
+                } => {
+                    if let Dst::Ssa(SsaId(id)) = ins.dst {
+                        if let Some(dr) = assign[id as usize] {
+                            if dr.idx > 0x3f {
+                                return Err(RaError::Fatal(format!(
+                                    "tex_prefetch dst {} exceeds hardware 0x3f limit",
+                                    dr
+                                )));
+                            }
+                            collected_prefetches.push(TexPrefetchDesc {
+                                src_inloc,
+                                dst_regid: dr.idx as u8,
+                                wrmask,
+                                half,
+                                bindless,
+                                tex_id,
+                                samp_id,
+                                tex_bindless_id,
+                                samp_bindless_id,
+                            });
+                        }
+                    }
+                    continue;
+                }
                 _ => {}
             }
 
@@ -1187,6 +1246,33 @@ fn try_allocate_regs(
         }
 
         b.instrs = new_instrs;
+    }
+
+    shader.tex_prefetches = collected_prefetches;
+    if !shader.tex_prefetches.is_empty() {
+        let mut body_uses_helpers = false;
+        for b in &shader.blocks {
+            for ins in &b.instrs {
+                if matches!(
+                    ins.op,
+                    Op::Cat5 {
+                        op: Cat5Op::Sam
+                            | Cat5Op::Samb
+                            | Cat5Op::Getlod
+                            | Cat5Op::Dsx
+                            | Cat5Op::Dsy
+                            | Cat5Op::Dsxpp1
+                            | Cat5Op::Dsypp1,
+                        ..
+                    } | Op::QuadShuffle { .. }
+                ) {
+                    body_uses_helpers = true;
+                }
+            }
+        }
+        shader.prefetch_end_of_quad = !body_uses_helpers;
+    } else {
+        shader.prefetch_end_of_quad = false;
     }
 
     if used_scratch {

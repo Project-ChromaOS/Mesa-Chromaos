@@ -57,6 +57,18 @@ int irn_variant_add_stage_output(struct ir3_shader_variant *v,
                                  bool half,
                                  uint8_t view);
 
+/* Record a hardware FS initial texture prefetch (`SP_PS_INITIAL_TEX_LOAD_CMD`). */
+int irn_variant_add_tex_prefetch(struct ir3_shader_variant *v,
+                                 uint8_t src_inloc,
+                                 uint8_t dst_regid,
+                                 uint8_t wrmask,
+                                 bool half_precision,
+                                 bool bindless,
+                                 uint8_t tex_id,
+                                 uint8_t samp_id,
+                                 uint16_t tex_bindless_id,
+                                 uint16_t samp_bindless_id);
+
 /* Ensure driver-param const allocation exists and return base offset (dwords). */
 int32_t irn_const_state_driver_params_dwords(struct ir3_shader_variant *v);
 

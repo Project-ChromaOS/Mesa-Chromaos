@@ -9,8 +9,8 @@
 
 use ir_next_bindings::{
     ir3_compiler, ir3_shader_variant, irn_variant_add_stage_input, irn_variant_add_stage_output,
-    irn_variant_add_sysval_input, irn_variant_const_state, irn_variant_set_bin,
-    IR3_CONST_ALLOC_PUSH_CONSTS, IR3_PUSH_CONSTS_SHARED_PREAMBLE,
+    irn_variant_add_sysval_input, irn_variant_add_tex_prefetch, irn_variant_const_state,
+    irn_variant_set_bin, IR3_CONST_ALLOC_PUSH_CONSTS, IR3_PUSH_CONSTS_SHARED_PREAMBLE,
 };
 
 use crate::ir::{
@@ -185,15 +185,14 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
         }
         .encode()),
 
-        Op::ReadFirst { src, ty } => {
+        Op::ReadFirst { src, src_ty, dst_ty } => {
             let d = enc_reg_gpr(dst_reg(ins)?);
             let sr = src.as_reg().ok_or("read_first src must be reg")?;
-            let t = *ty as u32;
             Ok(isa::EncMovGpr {
                 src: enc_reg_gpr(sr),
                 dst: d,
-                src_type: t,
-                dst_type: t,
+                src_type: *src_ty as u32,
+                dst_type: *dst_ty as u32,
                 ss: f.ss,
                 sy: f.sy,
                 jp: f.jp,
@@ -201,6 +200,39 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                 ..Default::default()
             }
             .encode())
+        }
+
+        Op::Movs { src, src_ty, lane } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            let sr = src.as_reg().ok_or("movs src must be reg")?;
+            match *lane {
+                Src::ImmU(inv) => Ok(isa::EncMovsImmed {
+                    src: enc_reg_gpr(sr),
+                    invocation: inv & 0x7f,
+                    dst: d,
+                    src_type: *src_ty as u32,
+                    dst_type: HwType::U32 as u32,
+                    ss: f.ss,
+                    sy: f.sy,
+                    jp: f.jp,
+                    ul: f.ul,
+                    ..Default::default()
+                }
+                .encode()),
+                Src::Reg(_) => Ok(isa::EncMovsA0 {
+                    src: enc_reg_gpr(sr),
+                    dst: d,
+                    src_type: *src_ty as u32,
+                    dst_type: HwType::U32 as u32,
+                    ss: f.ss,
+                    sy: f.sy,
+                    jp: f.jp,
+                    ul: f.ul,
+                    ..Default::default()
+                }
+                .encode()),
+                other => Err(format!("movs lane must be imm or reg: {other:?}")),
+            }
         }
 
         Op::QuadShuffle {
@@ -301,13 +333,16 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
         Op::BaryF { inloc, ij, ei } => {
             let d = enc_dst_cat2(dst_reg(ins)?);
             let ijr = ij.as_reg().ok_or("bary.f ij must be reg")?;
-            let src1_r = (f.nop & 1) != 0;
-            let src2_r = (f.nop & 2) != 0;
+            let (src1_r, src2_r) = if f.repeat > 0 {
+                (f.src1_r, f.src2_r)
+            } else {
+                ((f.nop & 1) != 0, (f.nop & 2) != 0)
+            };
             Ok(isa::EncBaryF {
                 src1: enc_multisrc_imm(*inloc as i32, SrcMod::None),
                 src2: enc_multisrc_gpr(ijr, false, SrcMod::None),
                 dst: d,
-                repeat: 0,
+                repeat: f.repeat as u32,
                 sat: false,
                 src1_r,
                 src2_r,
@@ -325,13 +360,16 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
         Op::FlatB { inloc, ei } => {
             let d = enc_dst_cat2(dst_reg(ins)?);
             let imm = enc_multisrc_imm(*inloc as i32, SrcMod::None);
-            let src1_r = (f.nop & 1) != 0;
-            let src2_r = (f.nop & 2) != 0;
+            let (src1_r, src2_r) = if f.repeat > 0 {
+                (f.src1_r, f.src2_r)
+            } else {
+                ((f.nop & 1) != 0, (f.nop & 2) != 0)
+            };
             Ok(isa::EncFlatB {
                 src1: imm,
                 src2: imm,
                 dst: d,
-                repeat: 0,
+                repeat: f.repeat as u32,
                 sat: false,
                 src1_r,
                 src2_r,
@@ -358,6 +396,7 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             let dt = *dst_ty as u32;
             // `src_r` on `mova1` (dst = a1.x) encodes `.u` (uniform/scalar ALU mova1.u).
             let mova_u = dr.file == crate::ir::RegFile::Addr && dr.idx == 1 && f.ul;
+            let mov_src_r = if mova_u { true } else { f.repeat > 0 && f.src1_r };
             match *src {
                 Src::Reg(r) => Ok(isa::EncMovGpr {
                     src: enc_reg_gpr(r),
@@ -366,7 +405,7 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                     dst_type: dt,
                     round: *round as u32,
                     dm: f.sat,
-                    src_r: mova_u,
+                    src_r: mov_src_r,
                     ss: f.ss,
                     sy: f.sy,
                     jp: f.jp,
@@ -414,6 +453,7 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                     dst_type: dt,
                     round: *round as u32,
                     dm: f.sat,
+                    src_r: mov_src_r,
                     ss: f.ss,
                     sy: f.sy,
                     jp: f.jp,
@@ -439,9 +479,13 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             let d = enc_dst_cat2(dst_reg(ins)?);
             let s1 = enc_multisrc(*src1, *full, *mod1)?;
             let s2 = if op.is_unary() { 0 } else { enc_multisrc(*src2, *full, *mod2)? };
-            // When repeat == 0, SRC1_R/SRC2_R encode inline (nopN) 0..3.
-            let src1_r = (f.nop & 1) != 0;
-            let src2_r = (f.nop & 2) != 0;
+            // When repeat == 0, SRC1_R/SRC2_R encode inline (nopN) 0..3;
+            // when repeat > 0, they encode `(r)` source auto-increment flags!
+            let (src1_r, src2_r) = if f.repeat > 0 {
+                (f.src1_r, f.src2_r)
+            } else {
+                ((f.nop & 1) != 0, (f.nop & 2) != 0)
+            };
 
             macro_rules! enc2 {
                 ($enc:ident) => {
@@ -449,7 +493,7 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                         src1: s1,
                         src2: s2,
                         dst: d,
-                        repeat: 0,
+                        repeat: f.repeat as u32,
                         sat: f.sat,
                         src1_r,
                         src2_r,
@@ -469,7 +513,7 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                     Ok(isa::$enc {
                         src1: s1,
                         dst: d,
-                        repeat: 0,
+                        repeat: f.repeat as u32,
                         sat: f.sat,
                         src1_r,
                         src2_r,
@@ -490,7 +534,7 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                         src1: s1,
                         src2: s2,
                         dst: d,
-                        repeat: 0,
+                        repeat: f.repeat as u32,
                         sat: f.sat,
                         src1_r,
                         src2_r,
@@ -567,8 +611,11 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                 .ok_or_else(|| format!("cat3 src2 must be GPR: {src2:?}"))?;
             let s2 = enc_reg_gpr(s2r);
             let s3 = enc_cat3_src(*src3, is_half, gpu_gen)?;
-            let src1_r = (f.nop & 1) != 0;
-            let src2_r = (f.nop & 2) != 0;
+            let (src1_r, src2_r, src3_r) = if f.repeat > 0 {
+                (f.src1_r, f.src2_r, f.src3_r)
+            } else {
+                ((f.nop & 1) != 0, (f.nop & 2) != 0, false)
+            };
 
             macro_rules! enc3 {
                 ($enc:ident) => {
@@ -577,11 +624,11 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                         src1_mod: *mod1,
                         src2_r,
                         src3: s3,
-                        src3_r: false,
+                        src3_r,
                         src2_mod: *mod2,
                         src3_mod: *mod3,
                         dst: d,
-                        repeat: 0,
+                        repeat: f.repeat as u32,
                         sat: f.sat,
                         src1_r,
                         ss: f.ss,
@@ -602,11 +649,11 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                         src1_mod: *mod1,
                         src2_r,
                         src3: s3,
-                        src3_r: false,
+                        src3_r,
                         src2_mod: *mod2,
                         src3_mod: *mod3,
                         dst: d,
-                        repeat: 0,
+                        repeat: f.repeat as u32,
                         full: dr_full,
                         src1_r,
                         ss: f.ss,
@@ -1679,6 +1726,28 @@ pub fn encode_variant(
             return Err("exceeded v->outputs capacity".to_string());
         }
     }
+
+    // Register FS hardware initial texture prefetches (`SP_PS_INITIAL_TEX_LOAD_CMD`).
+    for pf in &shader.tex_prefetches {
+        let rc = unsafe {
+            irn_variant_add_tex_prefetch(
+                v,
+                pf.src_inloc,
+                pf.dst_regid,
+                pf.wrmask,
+                pf.half,
+                pf.bindless,
+                pf.tex_id,
+                pf.samp_id,
+                pf.tex_bindless_id,
+                pf.samp_bindless_id,
+            )
+        };
+        if rc < 0 {
+            return Err("exceeded v->sampler_prefetch capacity".to_string());
+        }
+    }
+    v.prefetch_end_of_quad = shader.prefetch_end_of_quad;
 
     Ok(EncodeStats {
         instr_count,
