@@ -108,14 +108,22 @@ struct RegPools {
     shared_used: [bool; MAX_SHARED_SCALARS],
     /// Predicate RF (`p0.x..p0.w`, indexed `0..4`).
     pred_used: [bool; MAX_PRED_SCALARS],
+    /// Round-robin cursors inside the zero-occupancy-cost max-waves window so
+    /// independent ALU chains receive distinct registers for post-RA ILP scheduling!
+    rr_full: usize,
+    rr_half: usize,
+    rr_full_window: usize,
 }
 
 impl RegPools {
-    fn new() -> Self {
+    fn new(rr_full_window: usize) -> Self {
         Self {
             rf_units: [false; MAX_HALF_UNITS],
             shared_used: [false; MAX_SHARED_SCALARS],
             pred_used: [false; MAX_PRED_SCALARS],
+            rr_full: 0,
+            rr_half: 0,
+            rr_full_window,
         }
     }
 
@@ -162,6 +170,25 @@ impl RegPools {
                 // Full scalar `f` uses half-units `[2*f .. 2*(f+c)]`.
                 // Reserve the top 2 full scalars (190..191) for cycle-breaking scratch.
                 let limit = max_full_limit.min(MAX_FULL_SCALARS - 2);
+                // First try round-robin inside the free max-occupancy window (zero occupancy cost!).
+                let win = self.rr_full_window.min(limit);
+                if win >= c {
+                    let span = win - c + 1;
+                    let start = self.rr_full % span;
+                    for step in 0..span {
+                        let f = (start + step) % span;
+                        let u0 = f * 2;
+                        let u1 = (f + c) * 2;
+                        if self.rf_units[u0..u1].iter().all(|&b| !b) {
+                            for u in u0..u1 {
+                                self.rf_units[u] = true;
+                            }
+                            self.rr_full = (f + c) % win.max(1);
+                            return Some(Reg::full(f as u16));
+                        }
+                    }
+                }
+                // Overflow beyond max-occupancy window: pack tightly from lowest free reg.
                 for f in 0..=limit.saturating_sub(c) {
                     let u0 = f * 2;
                     let u1 = (f + c) * 2;
@@ -176,6 +203,21 @@ impl RegPools {
             }
             RegFile::Half => {
                 let limit = MAX_HALF_SCALARS.min(max_full_limit * 2);
+                let win = (self.rr_full_window * 2).min(limit);
+                if win >= c {
+                    let span = win - c + 1;
+                    let start = self.rr_half % span;
+                    for step in 0..span {
+                        let h = (start + step) % span;
+                        if self.rf_units[h..(h + c)].iter().all(|&b| !b) {
+                            for u in h..(h + c) {
+                                self.rf_units[u] = true;
+                            }
+                            self.rr_half = (h + c) % win.max(1);
+                            return Some(Reg::half(h as u16));
+                        }
+                    }
+                }
                 for h in 0..=limit.saturating_sub(c) {
                     if self.rf_units[h..(h + c)].iter().all(|&b| !b) {
                         for u in h..(h + c) {
@@ -636,16 +678,169 @@ fn try_allocate_regs(
         }
     }
 
+    // 2c. Zero-Copy Split Aliasing & Collect Pre-Allocation!
+    //     - `s = Split(vec_id, comp)` aliases directly onto `(vec_id, comp)` with
+    //       per-component lifetime tracking -> emits ZERO `mov` instructions!
+    //     - `col = Collect([s0..sk-1])` pre-allocates `col` covering its scalar
+    //       producers -> producers write DIRECTLY into `rC.0..rC.(k-1)` -> ZERO `mov`s!
+    let mut comp_end: Vec<[u32; 4]> = vec![[0u32; 4]; n_ssa];
+    for id in 0..n_ssa {
+        if start_pt[id] != u32::MAX {
+            let e = end_pt[id].max(start_pt[id]);
+            for c in 0..(shader.ssa[id].comps.min(4) as usize) {
+                comp_end[id][c] = e;
+            }
+        }
+    }
+
+    let mut is_tied_root = vec![false; n_ssa];
+    for &t in &tied_to {
+        if let Some(r) = t {
+            is_tied_root[r as usize] = true;
+        }
+    }
+
+    // Track `(parent_vec_ssa, comp_offset)` for any SSA aliased into a vector.
+    let mut vec_alias: Vec<Option<(u32, u8)>> = vec![None; n_ssa];
+    let mut split_aliased_parent = vec![false; n_ssa];
+
+    // Pass A: Alias `Op::Split` scalars onto their parent vector's exact component!
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            let Dst::Ssa(SsaId(dst_id)) = ins.dst else { continue };
+            if start_pt[dst_id as usize] == u32::MAX
+                || shader.ssa[dst_id as usize].fixed_reg.is_some()
+                || tied_to[dst_id as usize].is_some()
+                || is_tied_root[dst_id as usize]
+                || is_stage_output[dst_id as usize]
+            {
+                continue;
+            }
+            if let Op::Split {
+                src: Src::Ssa(SsaId(vec_id)),
+                comp,
+            } = ins.op
+            {
+                // Resolve chained ties (e.g., Split(AtomicB_res, 0) -> AtomicB data_vec!).
+                let mut parent = vec_id;
+                while let Some(r) = tied_to[parent as usize] {
+                    parent = r;
+                }
+                if start_pt[parent as usize] == u32::MAX || vec_alias[parent as usize].is_some() {
+                    continue;
+                }
+                let pinfo = shader.ssa[parent as usize];
+                let dinfo = shader.ssa[dst_id as usize];
+                if pinfo.file == dinfo.file
+                    && dinfo.comps == 1
+                    && (comp as u8) < pinfo.comps
+                    && pinfo.comps <= 4
+                {
+                    let de = end_pt[dst_id as usize].max(start_pt[dst_id as usize]);
+                    if de > comp_end[parent as usize][comp as usize] {
+                        comp_end[parent as usize][comp as usize] = de;
+                    }
+                    vec_alias[dst_id as usize] = Some((parent, comp));
+                    split_aliased_parent[parent as usize] = true;
+                    start_pt[dst_id as usize] = u32::MAX;
+                }
+            }
+        }
+    }
+
+    // Pass B: Pre-allocate `Op::Collect` around its scalar producers so producers
+    // write directly into the contiguous vector registers (eliminates output/sam/stib movs!).
+    // First locate which block defines each SSA so we only coalesce intra-block producers.
+    let mut def_blk: Vec<Option<usize>> = vec![None; n_ssa];
+    let mut def_is_phi_or_input = vec![false; n_ssa];
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        for ins in &b.instrs {
+            if let Dst::Ssa(SsaId(id)) = ins.dst {
+                def_blk[id as usize] = Some(bi);
+                if matches!(ins.op, Op::Phi(_) | Op::Input { .. }) {
+                    def_is_phi_or_input[id as usize] = true;
+                }
+            }
+        }
+    }
+
+    let mut is_collect_coalesced = vec![false; n_ssa];
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        for ins in &b.instrs {
+            let Dst::Ssa(SsaId(cid)) = ins.dst else { continue };
+            if start_pt[cid as usize] == u32::MAX
+                || shader.ssa[cid as usize].fixed_reg.is_some()
+                || is_tied_root[cid as usize]
+                || tied_to[cid as usize].is_some()
+                || split_aliased_parent[cid as usize]
+            {
+                continue;
+            }
+            let Op::Collect { srcs, .. } = &ins.op else { continue };
+            let cinfo = shader.ssa[cid as usize];
+            if srcs.len() < 2 || srcs.len() > 4 || srcs.len() as u8 != cinfo.comps {
+                continue;
+            }
+            let ce = end_pt[cid as usize].max(start_pt[cid as usize]);
+            let mut elem_ids: Vec<u32> = Vec::with_capacity(srcs.len());
+            let mut ok = true;
+            let mut min_start = start_pt[cid as usize];
+
+            for s in srcs {
+                let Src::Ssa(SsaId(sid)) = *s else {
+                    ok = false;
+                    break;
+                };
+                if elem_ids.contains(&sid)
+                    || start_pt[sid as usize] == u32::MAX
+                    || shader.ssa[sid as usize].fixed_reg.is_some()
+                    || shader.ssa[sid as usize].file != cinfo.file
+                    || shader.ssa[sid as usize].comps != 1
+                    || def_blk[sid as usize] != Some(bi)
+                    || def_is_phi_or_input[sid as usize]
+                    || tied_to[sid as usize].is_some()
+                    || is_tied_root[sid as usize]
+                    || is_stage_output[sid as usize]
+                    || vec_alias[sid as usize].is_some()
+                    || split_aliased_parent[sid as usize]
+                    || is_collect_coalesced[sid as usize]
+                    || end_pt[sid as usize] > ce
+                {
+                    ok = false;
+                    break;
+                }
+                min_start = min_start.min(start_pt[sid as usize]);
+                elem_ids.push(sid);
+            }
+
+            if ok {
+                start_pt[cid as usize] = min_start;
+                for (comp, &sid) in elem_ids.iter().enumerate() {
+                    vec_alias[sid as usize] = Some((cid, comp as u8));
+                    start_pt[sid as usize] = u32::MAX;
+                    comp_end[cid as usize][comp] = ce;
+                }
+                is_collect_coalesced[cid as usize] = true;
+            }
+        }
+    }
+
     let mut intervals: Vec<Interval> = Vec::with_capacity(n_ssa);
     for id in 0..n_ssa {
         if start_pt[id] == u32::MAX {
             continue;
         }
         let info = shader.ssa[id];
+        let mut max_e = end_pt[id].max(start_pt[id]);
+        for c in 0..(info.comps.min(4) as usize) {
+            if comp_end[id][c] > max_e {
+                max_e = comp_end[id][c];
+            }
+        }
         intervals.push(Interval {
             ssa: id as u32,
             start: start_pt[id],
-            end: end_pt[id].max(start_pt[id]),
+            end: max_e,
             file: info.file,
             comps: info.comps,
             fixed: info.fixed_reg,
@@ -660,15 +855,21 @@ fn try_allocate_regs(
     } else {
         MAX_FULL_SCALARS
     };
-    let mut pools = RegPools::new();
+    let rr_window = if crate::config().spill_test {
+        0usize
+    } else {
+        let hw_max = unsafe { (*compiler.info).max_waves }.max(1);
+        let wave_gran = unsafe { (*compiler.info).wave_granularity }.max(1) as u32;
+        let max_pairs = (hw_max / wave_gran).max(1);
+        let is_wave128_cand = shader.stage != MESA_SHADER_VERTEX
+            && options.real_wavesize != IR3_SINGLE_ONLY;
+        let denom = max_pairs * if is_wave128_cand { 2 } else { 1 };
+        let free_vec4s = (compiler.reg_size_vec4 / denom).clamp(3, 12) as usize;
+        (free_vec4s * 4).min(ra_full_limit.saturating_sub(2))
+    };
+    let mut pools = RegPools::new(rr_window);
     let mut active: Vec<(u32, u32, Reg, u8, bool)> = Vec::new(); // (end, ssa, reg, comps, fixed)
     let mut assign: Vec<Option<Reg>> = vec![None; n_ssa];
-    let mut is_tied_root = vec![false; n_ssa];
-    for &t in &tied_to {
-        if let Some(r) = t {
-            is_tied_root[r as usize] = true;
-        }
-    }
 
     let mut spill_victims: Vec<u32> = Vec::new();
 
@@ -691,7 +892,7 @@ fn try_allocate_regs(
             r
         } else {
             // Register pressure exceeded: choose best spill victims (furthest end)
-            // among active non-fixed, non-tied GPR intervals!
+            // among active non-fixed, non-tied, non-aliased GPR intervals!
             if matches!(iv.file, RegFile::Full | RegFile::Half) {
                 let mut cands: Vec<(u32, u32, usize)> = active
                     .iter()
@@ -700,22 +901,37 @@ fn try_allocate_regs(
                         !fixed
                             && !is_tied_root[sid as usize]
                             && !is_stage_output[sid as usize]
+                            && !split_aliased_parent[sid as usize]
+                            && !is_collect_coalesced[sid as usize]
                             && matches!(r.file, RegFile::Full | RegFile::Half)
                             && (end_pt[sid as usize].saturating_sub(start_pt[sid as usize]) > 3)
                             && !spill_victims.contains(&sid)
                     })
                     .map(|(ai, &(end, sid, _, _, _))| (end, sid, ai))
                     .collect();
+                // Fallback: if all active intervals are coalesced vectors, allow spilling them too.
+                if cands.is_empty() {
+                    cands = active
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &(_, sid, r, _, fixed))| {
+                            !fixed
+                                && !is_tied_root[sid as usize]
+                                && !is_stage_output[sid as usize]
+                                && matches!(r.file, RegFile::Full | RegFile::Half)
+                                && !spill_victims.contains(&sid)
+                        })
+                        .map(|(ai, &(end, sid, _, _, _))| (end, sid, ai))
+                        .collect();
+                }
                 cands.sort_by(|a, b| b.0.cmp(&a.0));
                 if let Some(&(_, victim_ssa, ai)) = cands.first() {
                     spill_victims.push(victim_ssa);
-                    // Free victim optimistically to discover additional pressure hotspots in one pass.
                     let (_, _, vreg, vcomps, _) = active.swap_remove(ai);
                     pools.mark(vreg, vcomps, false);
                     if let Some(r2) = pools.alloc(iv.file, iv.comps, ra_full_limit) {
                         r2
                     } else {
-                        // Also spill a second furthest victim if vector needs more contiguous room.
                         if let Some(&(_, v2, _)) = cands.get(1) {
                             spill_victims.push(v2);
                         }
@@ -736,20 +952,37 @@ fn try_allocate_regs(
         };
 
         assign[iv.ssa as usize] = Some(reg);
-        active.push((iv.end, iv.ssa, reg, iv.comps, iv.fixed.is_some()));
+        // Push per-component expiry entries for split-aliased vectors so unused
+        // components expire immediately while used splits hold only their lane!
+        if split_aliased_parent[iv.ssa as usize] && iv.comps > 1 && iv.comps <= 4 {
+            for c in 0..(iv.comps as u16) {
+                let ce = comp_end[iv.ssa as usize][c as usize].max(iv.start);
+                active.push((ce, iv.ssa, reg.offset(c), 1, iv.fixed.is_some()));
+            }
+        } else {
+            active.push((iv.end, iv.ssa, reg, iv.comps, iv.fixed.is_some()));
+        }
     }
 
     if !spill_victims.is_empty() {
         return Err(RaError::NeedSpill(spill_victims));
     }
 
-    // Propagate physical register assignments to tied SSA destinations.
+    // Propagate physical register assignments to tied SSA destinations and
+    // zero-copy Split/Collect aliases.
     for id in 0..n_ssa {
         if let Some(mut root) = tied_to[id] {
             while let Some(r) = tied_to[root as usize] {
                 root = r;
             }
             assign[id] = assign[root as usize];
+        }
+    }
+    for id in 0..n_ssa {
+        if let Some((parent, comp)) = vec_alias[id] {
+            if let Some(pr) = assign[parent as usize] {
+                assign[id] = Some(pr.offset(comp as u16));
+            }
         }
     }
 
@@ -997,54 +1230,173 @@ fn try_allocate_regs(
     Ok(())
 }
 
-/// Classic cycle-breaking parallel copy lowering.
+/// Check whether two physical registers share any underlying merged-RF half-unit!
+/// On Adreno A7xx/A8xx (`mergedregs = true`), `Full(f)` occupies half-units
+/// `[2*f, 2*f + 2)` and `Half(h)` occupies half-unit `[h, h + 1)`.
+#[inline(always)]
+fn regs_overlap(a: Reg, b: Reg) -> bool {
+    let half_span = |r: Reg| -> Option<(u16, u16)> {
+        match r.file {
+            RegFile::Full => Some((r.idx * 2, r.idx * 2 + 2)),
+            RegFile::Half => Some((r.idx, r.idx + 1)),
+            _ => None,
+        }
+    };
+    if let (Some((a0, a1)), Some((b0, b1))) = (half_span(a), half_span(b)) {
+        return a0 < b1 && b0 < a1;
+    }
+    a == b
+}
+
+/// Classic cycle-breaking parallel copy lowering, fully aware of Adreno merged
+/// Full/Half register half-unit aliasing (`rN.c` overlaps `hr(2*idx)` & `hr(2*idx+1)`).
 /// Returns `true` if `scratch` was used to break a swap cycle.
 fn lower_par_copy(
     out: &mut Vec<Instr>,
-    mut pending: Vec<(Reg, Src, HwType)>,
+    pending_in: Vec<(Reg, Src, HwType)>,
     scratch: Reg,
 ) -> bool {
     let mut used_scratch = false;
-    pending.retain(|&(d, s, _)| s != Src::Reg(d));
+    // Track `(dst, src, src_ty, dst_ty)` so mixed Full/Half cycle breaking can
+    // spill a Half reg through a Full scratch reg above `r24` if ever needed.
+    let mut pending: Vec<(Reg, Src, HwType, HwType)> = pending_in
+        .into_iter()
+        .filter(|&(d, s, _)| s != Src::Reg(d))
+        .map(|(d, s, ty)| (d, s, ty, ty))
+        .collect();
 
     while !pending.is_empty() {
-        // Find a copy whose `dst` is not read as `src` by any remaining pending copy.
-        let ready_idx = pending.iter().position(|&(d, _, _)| {
-            !pending.iter().any(|&(_, s, _)| s == Src::Reg(d))
+        // A copy writing `d` is safe iff NO remaining pending copy reads any reg
+        // that physically overlaps `d` in the merged register file!
+        let ready_idx = pending.iter().position(|&(d, _, _, _)| {
+            !pending
+                .iter()
+                .any(|&(_, s, _, _)| matches!(s, Src::Reg(sr) if regs_overlap(d, sr)))
         });
 
         if let Some(idx) = ready_idx {
-            let (d, s, ty) = pending.swap_remove(idx);
+            let (d, s, sty, dty) = pending.swap_remove(idx);
             out.push(Instr::new(
                 Dst::Reg(d),
                 Op::Mov {
-                    src_ty: ty,
-                    dst_ty: ty,
+                    src_ty: sty,
+                    dst_ty: dty,
                     src: s,
                     round: 0,
                 },
             ));
         } else {
-            // Pure cycle: save `pending[0].dst` into `scratch`, rewrite uses of it to `scratch`.
-            let (cyc_dst, _, ty) = pending[0];
-            let tmp = if cyc_dst.file.is_half() {
-                Reg::half(scratch.idx)
-            } else {
-                scratch
-            };
+            // Pure cycle: save the source(s) conflicting with `pending[0].dst` into `scratch`.
+            let cyc_dst = pending[0].0;
             used_scratch = true;
-            out.push(Instr::new(
-                Dst::Reg(tmp),
-                Op::Mov {
-                    src_ty: ty,
-                    dst_ty: ty,
-                    src: Src::Reg(cyc_dst),
-                    round: 0,
-                },
-            ));
-            for (_, s, _) in &mut pending {
-                if *s == Src::Reg(cyc_dst) {
-                    *s = Src::Reg(tmp);
+            match cyc_dst.file {
+                RegFile::Full => {
+                    // Save full 32-bit reg `cyc_dst` into `scratch` (also saves both its halves!).
+                    out.push(Instr::new(
+                        Dst::Reg(scratch),
+                        Op::Mov {
+                            src_ty: HwType::U32,
+                            dst_ty: HwType::U32,
+                            src: Src::Reg(cyc_dst),
+                            round: 0,
+                        },
+                    ));
+                    let lo_h = Reg::half(cyc_dst.idx * 2);
+                    let hi_h = Reg::half(cyc_dst.idx * 2 + 1);
+                    for (_, s, sty, _) in &mut pending {
+                        if *s == Src::Reg(cyc_dst) {
+                            *s = Src::Reg(scratch);
+                        } else if *s == Src::Reg(lo_h) && (scratch.idx as usize) * 2 < MAX_HALF_SCALARS {
+                            *s = Src::Reg(Reg::half(scratch.idx * 2));
+                        } else if *s == Src::Reg(hi_h) && (scratch.idx as usize) * 2 + 1 < MAX_HALF_SCALARS {
+                            *s = Src::Reg(Reg::half(scratch.idx * 2 + 1));
+                        } else if *s == Src::Reg(lo_h) {
+                            // High-pressure shader (>= r24): copy lo_h via u16->u32 into scratch.
+                            *s = Src::Reg(scratch);
+                            *sty = HwType::U32;
+                        }
+                    }
+                }
+                RegFile::Half => {
+                    // Check if any pending copy reads the enclosing Full reg of `cyc_dst`.
+                    let parent_full = Reg::full(cyc_dst.idx >> 1);
+                    let reads_parent = pending
+                        .iter()
+                        .any(|&(_, s, _, _)| s == Src::Reg(parent_full));
+                    if reads_parent {
+                        out.push(Instr::new(
+                            Dst::Reg(scratch),
+                            Op::Mov {
+                                src_ty: HwType::U32,
+                                dst_ty: HwType::U32,
+                                src: Src::Reg(parent_full),
+                                round: 0,
+                            },
+                        ));
+                        let lo_h = Reg::half(parent_full.idx * 2);
+                        let hi_h = Reg::half(parent_full.idx * 2 + 1);
+                        for (_, s, sty, _) in &mut pending {
+                            if *s == Src::Reg(parent_full) {
+                                *s = Src::Reg(scratch);
+                            } else if *s == Src::Reg(lo_h) && (scratch.idx as usize) * 2 < MAX_HALF_SCALARS {
+                                *s = Src::Reg(Reg::half(scratch.idx * 2));
+                            } else if *s == Src::Reg(hi_h) && (scratch.idx as usize) * 2 + 1 < MAX_HALF_SCALARS {
+                                *s = Src::Reg(Reg::half(scratch.idx * 2 + 1));
+                            } else if *s == Src::Reg(lo_h) {
+                                *s = Src::Reg(scratch);
+                                *sty = HwType::U32;
+                            }
+                        }
+                    } else if (scratch.idx as usize) * 2 < MAX_HALF_SCALARS {
+                        let tmp = Reg::half(scratch.idx * 2);
+                        out.push(Instr::new(
+                            Dst::Reg(tmp),
+                            Op::Mov {
+                                src_ty: HwType::U16,
+                                dst_ty: HwType::U16,
+                                src: Src::Reg(cyc_dst),
+                                round: 0,
+                            },
+                        ));
+                        for (_, s, _, _) in &mut pending {
+                            if *s == Src::Reg(cyc_dst) {
+                                *s = Src::Reg(tmp);
+                            }
+                        }
+                    } else {
+                        out.push(Instr::new(
+                            Dst::Reg(scratch),
+                            Op::Mov {
+                                src_ty: HwType::U16,
+                                dst_ty: HwType::U32,
+                                src: Src::Reg(cyc_dst),
+                                round: 0,
+                            },
+                        ));
+                        for (_, s, sty, _) in &mut pending {
+                            if *s == Src::Reg(cyc_dst) {
+                                *s = Src::Reg(scratch);
+                                *sty = HwType::U32;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let ty = pending[0].2;
+                    out.push(Instr::new(
+                        Dst::Reg(scratch),
+                        Op::Mov {
+                            src_ty: ty,
+                            dst_ty: ty,
+                            src: Src::Reg(cyc_dst),
+                            round: 0,
+                        },
+                    ));
+                    for (_, s, _, _) in &mut pending {
+                        if *s == Src::Reg(cyc_dst) {
+                            *s = Src::Reg(scratch);
+                        }
+                    }
                 }
             }
         }

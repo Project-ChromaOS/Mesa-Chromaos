@@ -14,8 +14,9 @@ use ir_next_bindings::{
 };
 
 use crate::ir::{
-    AtomicOp, AtomicType, BlockId, Cat2Op, Cat3Op, Cat4Op, Cat5Desc, Cat5Op, Dst, Instr, Op, Reg,
-    RegFile, Shader, ShaderInputDesc, ShaderOutputDesc, ShflMode, Src, SrcMod, SsaId,
+    AtomicOp, AtomicType, BlockId, Cat2Op, Cat3Op, Cat4Op, Cat5Desc, Cat5Op, Dst, Instr, Op,
+    QuadMode, Reg, RegFile, Shader, ShaderInputDesc, ShaderOutputDesc, ShflMode, Src, SrcMod,
+    SsaId,
 };
 use crate::isa::{HwCond, HwType};
 
@@ -1238,17 +1239,31 @@ impl<'a> LowerCtx<'a> {
                 self.vs_inputs.insert(slot, (vec_ssa, comps));
             }
         } else if self.stage == MESA_SHADER_FRAGMENT {
-            // FS: gather all varyings (`load_interpolated_input` and `load_input`).
+            // FS: gather all varyings (`load_interpolated_input`, `load_input`,
+            // `load_primitive_id`, `load_layer_id`).
             let mut var_info: HashMap<u8, (u8, bool)> = HashMap::new(); // slot -> (mask, flat)
             for nb in entry.iter_blocks() {
                 for ins in nb.iter_instr_list() {
                     let Some(intr) = ins.as_intrinsic() else { continue };
+                    if intr.intrinsic == nir_intrinsic_load_primitive_id {
+                        let slot = VARYING_SLOT_PRIMITIVE_ID as u8;
+                        let entry = var_info.entry(slot).or_insert((0, true));
+                        entry.0 |= 0x1;
+                        self.shader.reads_primid = true;
+                        continue;
+                    }
+                    if intr.intrinsic == nir_intrinsic_load_layer_id {
+                        let slot = VARYING_SLOT_LAYER as u8;
+                        let entry = var_info.entry(slot).or_insert((0, true));
+                        entry.0 |= 0x1;
+                        continue;
+                    }
                     let (off_idx, is_flat) = match intr.intrinsic {
                         nir_intrinsic_load_interpolated_input => (1usize, false),
                         nir_intrinsic_load_input => (0usize, true),
                         _ => continue,
                     };
-                    if intr.def.bit_size != 32 {
+                    if intr.def.bit_size != 32 && intr.def.bit_size != 16 {
                         return Err(format!("FS varying bit_size {} not yet supported", intr.def.bit_size));
                     }
                     let off = intr
@@ -1910,20 +1925,58 @@ impl<'a> LowerCtx<'a> {
                     self.emit_cat2(Cat2Op::NotB, full, dst_file, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::Undef, SrcMod::None)
                 }
             }
-            nir_op_ishl => {
+            nir_op_ishl | nir_op_ushr | nir_op_ishr => {
                 let a = self.alu_src_ssa(alu, 0)?;
-                let b = self.alu_src_ssa(alu, 1)?;
-                self.emit_cat2(Cat2Op::ShlB, full, dst_file, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::Ssa(b), SrcMod::None)
-            }
-            nir_op_ushr => {
-                let a = self.alu_src_ssa(alu, 0)?;
-                let b = self.alu_src_ssa(alu, 1)?;
-                self.emit_cat2(Cat2Op::ShrB, full, dst_file, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::Ssa(b), SrcMod::None)
-            }
-            nir_op_ishr => {
-                let a = self.alu_src_ssa(alu, 0)?;
-                let b = self.alu_src_ssa(alu, 1)?;
-                self.emit_cat2(Cat2Op::AshrB, full, dst_file, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::Ssa(b), SrcMod::None)
+                let shift_op = match alu.op {
+                    nir_op_ishl => Cat2Op::ShlB,
+                    nir_op_ushr => Cat2Op::ShrB,
+                    nir_op_ishr => Cat2Op::AshrB,
+                    _ => unreachable!(),
+                };
+                let b_asrc = alu.get_src(1);
+                let b_src = if let Some(u) = b_asrc.src.as_uint() {
+                    if u <= 1023 {
+                        Src::ImmI(u as i32)
+                    } else {
+                        let b = self.alu_src_ssa(alu, 1)?;
+                        if !full && b_asrc.bit_size() != 16 {
+                            let bh = self.shader.new_ssa(RegFile::Half, 1);
+                            self.emit(Instr::new(
+                                Dst::Ssa(bh),
+                                Op::Mov {
+                                    src_ty: HwType::U32,
+                                    dst_ty: HwType::U16,
+                                    src: Src::Ssa(b),
+                                    round: 0,
+                                },
+                            ));
+                            Src::Ssa(bh)
+                        } else {
+                            Src::Ssa(b)
+                        }
+                    }
+                } else {
+                    let b = self.alu_src_ssa(alu, 1)?;
+                    // In NIR, shift count src[1] is ALWAYS 32-bit even when src[0]/dst are 16-bit!
+                    // Adreno 16-bit Cat2 shifts (`full=false`) read src2 as a Half reg (`hr*`),
+                    // so narrow 32-bit `Full` shift counts via `cov.u32u16`.
+                    if !full && b_asrc.bit_size() != 16 {
+                        let bh = self.shader.new_ssa(RegFile::Half, 1);
+                        self.emit(Instr::new(
+                            Dst::Ssa(bh),
+                            Op::Mov {
+                                src_ty: HwType::U32,
+                                dst_ty: HwType::U16,
+                                src: Src::Ssa(b),
+                                round: 0,
+                            },
+                        ));
+                        Src::Ssa(bh)
+                    } else {
+                        Src::Ssa(b)
+                    }
+                };
+                self.emit_cat2(shift_op, full, dst_file, HwCond::Lt, Src::Ssa(a), SrcMod::None, b_src, SrcMod::None)
             }
             nir_op_bit_count => {
                 let a = self.alu_src_ssa(alu, 0)?;
@@ -2375,6 +2428,7 @@ impl<'a> LowerCtx<'a> {
                         .fs_varyings
                         .get(&slot)
                         .ok_or_else(|| format!("missing prescanned FS flat input slot {slot}"))?;
+                    let is_half = intr.def.bit_size == 16;
                     let mut out = Vec::with_capacity(ncomp as usize);
                     for c in 0..ncomp {
                         let s = self.shader.new_ssa(RegFile::Full, 1);
@@ -2385,12 +2439,49 @@ impl<'a> LowerCtx<'a> {
                                 ei: false,
                             },
                         ));
-                        out.push(s);
+                        if is_half {
+                            let h = self.shader.new_ssa(RegFile::Half, 1);
+                            self.emit(Instr::new(
+                                Dst::Ssa(h),
+                                Op::Mov {
+                                    src_ty: HwType::U32,
+                                    dst_ty: HwType::U16,
+                                    src: Src::Ssa(s),
+                                    round: 0,
+                                },
+                            ));
+                            out.push(h);
+                        } else {
+                            out.push(s);
+                        }
                     }
                     self.set_def(&intr.def, NirVal::Scalars(out));
                 } else {
                     return Err("load_input in unsupported stage".to_string());
                 }
+            }
+            nir_intrinsic_load_primitive_id | nir_intrinsic_load_layer_id => {
+                if self.stage != MESA_SHADER_FRAGMENT {
+                    return Err("load_primitive_id/layer_id outside FS".to_string());
+                }
+                let slot = if intr.intrinsic == nir_intrinsic_load_primitive_id {
+                    VARYING_SLOT_PRIMITIVE_ID as u8
+                } else {
+                    VARYING_SLOT_LAYER as u8
+                };
+                let &(inloc, _, _) = self
+                    .fs_varyings
+                    .get(&slot)
+                    .ok_or("missing prescanned primid/layer slot")?;
+                let s = self.shader.new_ssa(RegFile::Full, 1);
+                self.emit(Instr::new(
+                    Dst::Ssa(s),
+                    Op::FlatB {
+                        inloc: inloc as u16,
+                        ei: false,
+                    },
+                ));
+                self.set_def(&intr.def, NirVal::Scalars(vec![s]));
             }
             nir_intrinsic_load_interpolated_input => {
                 if self.stage != MESA_SHADER_FRAGMENT {
@@ -2409,6 +2500,7 @@ impl<'a> LowerCtx<'a> {
                 let slot = (io.location() + off as u32) as u8;
                 let frac = intr.component() as u8;
                 let ncomp = intr.def.num_components;
+                let is_half = intr.def.bit_size == 16;
                 let &(base_inloc, _, _) = self
                     .fs_varyings
                     .get(&slot)
@@ -2424,7 +2516,21 @@ impl<'a> LowerCtx<'a> {
                             ei: false,
                         },
                     ));
-                    out.push(s);
+                    if is_half {
+                        let h = self.shader.new_ssa(RegFile::Half, 1);
+                        self.emit(Instr::new(
+                            Dst::Ssa(h),
+                            Op::Mov {
+                                src_ty: HwType::F32,
+                                dst_ty: HwType::F16,
+                                src: Src::Ssa(s),
+                                round: 1,
+                            },
+                        ));
+                        out.push(h);
+                    } else {
+                        out.push(s);
+                    }
                 }
                 self.set_def(&intr.def, NirVal::Scalars(out));
             }
@@ -2606,6 +2712,281 @@ impl<'a> LowerCtx<'a> {
                 self.set_def(&intr.def, NirVal::Scalars(vec![dst]));
             }
 
+            nir_intrinsic_ballot => {
+                let n = intr.def.num_components;
+                let bits = intr.def.bit_size;
+                if bits != 32 || n == 0 || n > 4 {
+                    return Err(format!("ballot bits={bits} comps={n}"));
+                }
+                let cond_src = intr.get_src(0);
+                let cond_is_true = if let Some(lc) = cond_src.as_load_const() {
+                    if lc.def.bit_size == 1 {
+                        unsafe { lc.values()[0].b }
+                    } else {
+                        cond_src.as_uint() == Some(1)
+                    }
+                } else {
+                    false
+                };
+                let shared_vec = self.shader.new_ssa(RegFile::SharedFull, n);
+                if cond_is_true {
+                    // `ballot(true)` compiles to a single `movmsk` instruction!
+                    self.emit(Instr::with_comps(
+                        Dst::Ssa(shared_vec),
+                        n,
+                        Op::MovMsk { comps: n },
+                    ));
+                } else {
+                    let cond = self.get_def(cond_src.as_def())?.comp(0)?;
+                    let pred = self.emit_cat2(
+                        Cat2Op::CmpSS,
+                        true,
+                        RegFile::Pred,
+                        HwCond::Ne,
+                        Src::Ssa(cond),
+                        SrcMod::None,
+                        Src::ImmI(0),
+                        SrcMod::None,
+                    );
+                    self.emit(Instr::with_comps(
+                        Dst::Ssa(shared_vec),
+                        n,
+                        Op::Ballot {
+                            pred: Src::Ssa(pred),
+                            comps: n,
+                        },
+                    ));
+                }
+                // Copy shared wave mask into per-fiber Full scalars.
+                let sh_splits = self.emit_splits(shared_vec, RegFile::SharedFull, n);
+                let mut out = Vec::with_capacity(n as usize);
+                for sh in sh_splits {
+                    let f = self.shader.new_ssa(RegFile::Full, 1);
+                    self.emit(Instr::new(
+                        Dst::Ssa(f),
+                        Op::Mov {
+                            src_ty: HwType::U32,
+                            dst_ty: HwType::U32,
+                            src: Src::Ssa(sh),
+                            round: 0,
+                        },
+                    ));
+                    out.push(f);
+                }
+                self.set_def(&intr.def, NirVal::Scalars(out));
+            }
+
+            nir_intrinsic_ballot_bitfield_extract => {
+                let bal_nv = self.get_def(intr.get_src(0).as_def())?;
+                let n = intr.get_src(0).as_def().num_components as usize;
+                let mut words = Vec::with_capacity(n);
+                for c in 0..n {
+                    words.push(bal_nv.comp(c)?);
+                }
+                let bit_idx = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
+                let sel_word = if n == 1 {
+                    words[0]
+                } else {
+                    let word_idx = self.emit_cat2(
+                        Cat2Op::ShrB,
+                        true,
+                        RegFile::Full,
+                        HwCond::Lt,
+                        Src::Ssa(bit_idx),
+                        SrcMod::None,
+                        Src::ImmI(5),
+                        SrcMod::None,
+                    );
+                    let mut cur = words[0];
+                    for (wi, &w) in words.iter().enumerate().skip(1) {
+                        let is_wi = self.emit_cat2(
+                            Cat2Op::CmpSS,
+                            true,
+                            RegFile::Full,
+                            HwCond::Eq,
+                            Src::Ssa(word_idx),
+                            SrcMod::None,
+                            Src::ImmI(wi as i32),
+                            SrcMod::None,
+                        );
+                        cur = self.emit_cat3(
+                            Cat3Op::SelB32,
+                            RegFile::Full,
+                            Src::Ssa(w),
+                            false,
+                            Src::Ssa(is_wi),
+                            false,
+                            Src::Ssa(cur),
+                            false,
+                        );
+                    }
+                    cur
+                };
+                let bit_off = self.emit_cat2(
+                    Cat2Op::AndB,
+                    true,
+                    RegFile::Full,
+                    HwCond::Lt,
+                    Src::Ssa(bit_idx),
+                    SrcMod::None,
+                    Src::ImmI(31),
+                    SrcMod::None,
+                );
+                let shifted = self.emit_cat2(
+                    Cat2Op::ShrB,
+                    true,
+                    RegFile::Full,
+                    HwCond::Lt,
+                    Src::Ssa(sel_word),
+                    SrcMod::None,
+                    Src::Ssa(bit_off),
+                    SrcMod::None,
+                );
+                let res = self.emit_cat2(
+                    Cat2Op::AndB,
+                    true,
+                    RegFile::Full,
+                    HwCond::Lt,
+                    Src::Ssa(shifted),
+                    SrcMod::None,
+                    Src::ImmI(1),
+                    SrcMod::None,
+                );
+                self.set_def(&intr.def, NirVal::Scalars(vec![res]));
+            }
+
+            nir_intrinsic_vote_any | nir_intrinsic_vote_all => {
+                let cond = self.get_def(intr.get_src(0).as_def())?.comp(0)?;
+                let pred = self.emit_cat2(
+                    Cat2Op::CmpSS,
+                    true,
+                    RegFile::Pred,
+                    HwCond::Ne,
+                    Src::Ssa(cond),
+                    SrcMod::None,
+                    Src::ImmI(0),
+                    SrcMod::None,
+                );
+                let dst = self.shader.new_ssa(RegFile::Full, 1);
+                let op = if intr.intrinsic == nir_intrinsic_vote_any {
+                    Op::VoteAny { pred: Src::Ssa(pred) }
+                } else {
+                    Op::VoteAll { pred: Src::Ssa(pred) }
+                };
+                self.emit(Instr::new(Dst::Ssa(dst), op));
+                self.set_def(&intr.def, NirVal::Scalars(vec![dst]));
+            }
+
+            nir_intrinsic_elect => {
+                let dst = self.shader.new_ssa(RegFile::Full, 1);
+                self.emit(Instr::new(Dst::Ssa(dst), Op::Elect));
+                self.set_def(&intr.def, NirVal::Scalars(vec![dst]));
+            }
+
+            nir_intrinsic_read_first_invocation => {
+                let bits = intr.def.bit_size;
+                let n = intr.def.num_components as usize;
+                if bits != 32 && bits != 16 && bits != 1 {
+                    return Err(format!("read_first_invocation bits={bits}"));
+                }
+                let src_nv = self.get_def(intr.get_src(0).as_def())?;
+                let mut srcs = Vec::with_capacity(n);
+                for c in 0..n {
+                    srcs.push(src_nv.comp(c)?);
+                }
+                let is_half = bits == 16;
+                let sh_file = if is_half {
+                    RegFile::SharedHalf
+                } else {
+                    RegFile::SharedFull
+                };
+                let dst_file = if is_half { RegFile::Half } else { RegFile::Full };
+                let ty = if is_half { HwType::U16 } else { HwType::U32 };
+                let mut out = Vec::with_capacity(n);
+                for s in srcs {
+                    let sh = self.shader.new_ssa(sh_file, 1);
+                    self.emit(Instr::new(
+                        Dst::Ssa(sh),
+                        Op::ReadFirst {
+                            src: Src::Ssa(s),
+                            ty,
+                        },
+                    ));
+                    let f = self.shader.new_ssa(dst_file, 1);
+                    self.emit(Instr::new(
+                        Dst::Ssa(f),
+                        Op::Mov {
+                            src_ty: ty,
+                            dst_ty: ty,
+                            src: Src::Ssa(sh),
+                            round: 0,
+                        },
+                    ));
+                    out.push(f);
+                }
+                self.set_def(&intr.def, NirVal::Scalars(out));
+            }
+
+            nir_intrinsic_quad_swap_horizontal
+            | nir_intrinsic_quad_swap_vertical
+            | nir_intrinsic_quad_swap_diagonal
+            | nir_intrinsic_quad_broadcast => {
+                let bits = intr.def.bit_size;
+                let n = intr.def.num_components as usize;
+                if bits != 32 && bits != 16 && bits != 1 {
+                    return Err(format!("quad_shuffle bits={bits}"));
+                }
+                let is_half = bits == 16;
+                let file = if is_half { RegFile::Half } else { RegFile::Full };
+                let ty = if is_half { HwType::U16 } else { HwType::U32 };
+                let mode = match intr.intrinsic {
+                    nir_intrinsic_quad_swap_horizontal => QuadMode::Horiz,
+                    nir_intrinsic_quad_swap_vertical => QuadMode::Vert,
+                    nir_intrinsic_quad_swap_diagonal => QuadMode::Diag,
+                    nir_intrinsic_quad_broadcast => QuadMode::Brcst,
+                    _ => unreachable!(),
+                };
+                let lane_opt = if mode == QuadMode::Brcst {
+                    let mut l = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
+                    if is_half {
+                        let lh = self.shader.new_ssa(RegFile::Half, 1);
+                        self.emit(Instr::new(
+                            Dst::Ssa(lh),
+                            Op::Mov {
+                                src_ty: HwType::U32,
+                                dst_ty: HwType::U16,
+                                src: Src::Ssa(l),
+                                round: 0,
+                            },
+                        ));
+                        l = lh;
+                    }
+                    Some(Src::Ssa(l))
+                } else {
+                    None
+                };
+                let src_nv = self.get_def(intr.get_src(0).as_def())?;
+                let mut srcs = Vec::with_capacity(n);
+                for c in 0..n {
+                    srcs.push(src_nv.comp(c)?);
+                }
+                let mut out = Vec::with_capacity(n);
+                for s in srcs {
+                    let dst = self.shader.new_ssa(file, 1);
+                    self.emit(Instr::new(
+                        Dst::Ssa(dst),
+                        Op::QuadShuffle {
+                            mode,
+                            ty,
+                            src: Src::Ssa(s),
+                            lane: lane_opt,
+                        },
+                    ));
+                    out.push(dst);
+                }
+                self.set_def(&intr.def, NirVal::Scalars(out));
+            }
+
             nir_intrinsic_load_const_ir3 => {
                 let off_src = intr.get_src(0);
                 let Some(off_u) = off_src.as_uint() else {
@@ -2688,13 +3069,29 @@ impl<'a> LowerCtx<'a> {
             }
 
             nir_intrinsic_load_ubo_vec4 => {
-                let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
+                let (bindless, base, ubo_src, ubo_uniform) =
+                    match self.resolve_bindless(intr.get_src(0), intr.access()) {
+                        Ok(desc) => {
+                            self.shader.bindless_ubo = true;
+                            (true, desc.base, desc.idx, desc.uniform)
+                        }
+                        Err(_) => {
+                            let Some(idx) = intr.get_src(0).as_uint() else {
+                                return Err("dynamic bindful load_ubo_vec4".to_string());
+                            };
+                            (false, 0u8, Src::ImmU(idx as u32), true)
+                        }
+                    };
                 let bits = intr.def.bit_size;
                 let n = intr.def.num_components;
-                if bits != 32 || n > 4 {
-                    return Err(format!("load_ubo_vec4 bits={bits} n={n} not yet implemented"));
-                }
                 let comp_off = intr.component() as u8;
+                let (hw_comps, is_u64) = if bits == 64 && n == 1 && comp_off <= 2 {
+                    (2u8, true)
+                } else if bits == 32 && n <= 4 {
+                    (n, false)
+                } else {
+                    return Err(format!("load_ubo_vec4 bits={bits} n={n} not yet implemented"));
+                };
                 let off_src = intr.get_src(1);
                 let offset = if let Some(v4) = off_src.as_uint() {
                     if v4 < 256 {
@@ -2705,38 +3102,57 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     Src::Ssa(self.get_def(off_src.as_def())?.comp(0)?)
                 };
-                self.shader.bindless_ubo = true;
-                let dst_vec = self.shader.new_ssa(RegFile::Full, n);
+                let dst_vec = self.shader.new_ssa(RegFile::Full, hw_comps);
                 self.emit(Instr::with_comps(
                     Dst::Ssa(dst_vec),
-                    n,
+                    hw_comps,
                     Op::Ldc {
-                        bindless: true,
-                        base: desc.base,
+                        bindless,
+                        base,
                         comp_offset: comp_off,
-                        comps: n,
-                        ubo: desc.idx,
-                        ubo_uniform: desc.uniform,
+                        comps: hw_comps,
+                        ubo: ubo_src,
+                        ubo_uniform,
                         offset,
                         u: false,
                     },
                 ));
-                let splits = self.emit_splits(dst_vec, RegFile::Full, n);
-                self.set_def(&intr.def, NirVal::Scalars(splits));
+                let splits = self.emit_splits(dst_vec, RegFile::Full, hw_comps);
+                if is_u64 {
+                    self.set_def(&intr.def, NirVal::U64(splits[0], splits[1]));
+                } else {
+                    self.set_def(&intr.def, NirVal::Scalars(splits));
+                }
             }
 
             nir_intrinsic_load_ubo => {
-                let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
+                let (bindless, base, ubo_src, ubo_uniform) =
+                    match self.resolve_bindless(intr.get_src(0), intr.access()) {
+                        Ok(desc) => {
+                            self.shader.bindless_ubo = true;
+                            (true, desc.base, desc.idx, desc.uniform)
+                        }
+                        Err(_) => {
+                            let Some(idx) = intr.get_src(0).as_uint() else {
+                                return Err("dynamic bindful load_ubo".to_string());
+                            };
+                            (false, 0u8, Src::ImmU(idx as u32), true)
+                        }
+                    };
                 let bits = intr.def.bit_size;
                 let n = intr.def.num_components;
-                if bits != 32 || n > 4 {
+                let (hw_comps, is_u64) = if bits == 64 && n == 1 {
+                    (2u8, true)
+                } else if bits == 32 && n <= 4 {
+                    (n, false)
+                } else {
                     return Err(format!("load_ubo bits={bits} n={n} not yet implemented"));
-                }
+                };
                 let off_src = intr.get_src(1);
                 let (vec4_off, comp_off) = if let Some(b) = off_src.as_uint() {
                     let v4 = b >> 4;
                     let c = ((b >> 2) & 3) as u8;
-                    if (b & 3) != 0 || (c + n) > 4 {
+                    if (b & 3) != 0 || (c + hw_comps) > 4 {
                         return Err("straddling load_ubo should be lowered by nir_lower_ubo_vec4".to_string());
                     }
                     if v4 < 256 {
@@ -2747,59 +3163,73 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     return Err("dynamic load_ubo should be lowered by nir_lower_ubo_vec4".to_string());
                 };
-                self.shader.bindless_ubo = true;
-                let dst_vec = self.shader.new_ssa(RegFile::Full, n);
+                let dst_vec = self.shader.new_ssa(RegFile::Full, hw_comps);
                 self.emit(Instr::with_comps(
                     Dst::Ssa(dst_vec),
-                    n,
+                    hw_comps,
                     Op::Ldc {
-                        bindless: true,
-                        base: desc.base,
+                        bindless,
+                        base,
                         comp_offset: comp_off,
-                        comps: n,
-                        ubo: desc.idx,
-                        ubo_uniform: desc.uniform,
+                        comps: hw_comps,
+                        ubo: ubo_src,
+                        ubo_uniform,
                         offset: vec4_off,
                         u: false,
                     },
                 ));
-                let splits = self.emit_splits(dst_vec, RegFile::Full, n);
-                self.set_def(&intr.def, NirVal::Scalars(splits));
+                let splits = self.emit_splits(dst_vec, RegFile::Full, hw_comps);
+                if is_u64 {
+                    self.set_def(&intr.def, NirVal::U64(splits[0], splits[1]));
+                } else {
+                    self.set_def(&intr.def, NirVal::Scalars(splits));
+                }
             }
 
             nir_intrinsic_load_ssbo => {
                 let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
                 let bits = intr.def.bit_size;
                 let n = intr.def.num_components;
-                if (bits != 32 && bits != 16) || n > 4 {
+                let (file, ty, hw_comps, target_shift, is_u64) = if bits == 64 && n == 1 {
+                    (RegFile::Full, HwType::U32, 2u8, 2i32, true)
+                } else if (bits == 32 || bits == 16) && n <= 4 {
+                    (
+                        if bits == 32 { RegFile::Full } else { RegFile::Half },
+                        if bits == 32 { HwType::U32 } else { HwType::U16 },
+                        n,
+                        if bits == 32 { 2i32 } else { 1i32 },
+                        false,
+                    )
+                } else {
                     return Err(format!("load_ssbo bits={bits} n={n} not yet implemented"));
-                }
-                let target_shift = if bits == 32 { 2i32 } else { 1i32 };
+                };
                 let cur_shift = intr.get_const_index(NIR_INTRINSIC_OFFSET_SHIFT) as i32;
                 let elem_off = self.lower_scaled_elem_offset(intr.get_src(1), target_shift, cur_shift)?;
-                let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
-                let ty = if bits == 32 { HwType::U32 } else { HwType::U16 };
                 self.shader.has_ssbo = true;
                 self.shader.bindless_ibo = true;
 
-                let dst_vec = self.shader.new_ssa(file, n);
+                let dst_vec = self.shader.new_ssa(file, hw_comps);
                 self.emit(Instr::with_comps(
                     Dst::Ssa(dst_vec),
-                    n,
+                    hw_comps,
                     Op::LdibB {
                         ty,
                         base: desc.base,
                         typed: false,
                         dim: 1,
-                        comps: n,
+                        comps: hw_comps,
                         uav: desc.idx,
                         uav_uniform: desc.uniform,
                         coord: Src::Ssa(elem_off),
                         imm_offset: 0,
                     },
                 ));
-                let splits = self.emit_splits(dst_vec, file, n);
-                self.set_def(&intr.def, NirVal::Scalars(splits));
+                let splits = self.emit_splits(dst_vec, file, hw_comps);
+                if is_u64 {
+                    self.set_def(&intr.def, NirVal::U64(splits[0], splits[1]));
+                } else {
+                    self.set_def(&intr.def, NirVal::Scalars(splits));
+                }
             }
 
             nir_intrinsic_store_ssbo => {
@@ -2807,39 +3237,23 @@ impl<'a> LowerCtx<'a> {
                 let bits = val_def.bit_size;
                 let wrmask = intr.write_mask();
                 let n = val_def.num_components;
-                if (bits != 32 && bits != 16) || n > 4 || wrmask == 0 {
-                    return Err(format!("store_ssbo bits={bits} n={n} mask={wrmask:#x}"));
-                }
                 let desc = self.resolve_bindless(intr.get_src(1), intr.access())?;
-                let target_shift = if bits == 32 { 2i32 } else { 1i32 };
                 let cur_shift = intr.get_const_index(NIR_INTRINSIC_OFFSET_SHIFT) as i32;
-                let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
-                let ty = if bits == 32 { HwType::U32 } else { HwType::U16 };
                 self.shader.has_ssbo = true;
                 self.shader.bindless_ibo = true;
 
-                let base_elem = self.lower_scaled_elem_offset(intr.get_src(2), target_shift, cur_shift)?;
-                let vals: Vec<SsaId> = {
-                    let nv = self.get_def(val_def)?;
-                    let mut v = Vec::with_capacity(n as usize);
-                    for i in 0..(n as usize) {
-                        v.push(nv.comp(i)?);
-                    }
-                    v
-                };
-
-                // Fast path: contiguous mask starting at bit 0 (e.g. 0x1, 0x3, 0x7, 0xf).
-                let full_mask = (1u32 << n) - 1;
-                if wrmask == full_mask {
-                    let data_vec = self.emit_collect(vals, file, ty);
+                if bits == 64 && n == 1 && wrmask == 1 {
+                    let base_elem = self.lower_scaled_elem_offset(intr.get_src(2), 2, cur_shift)?;
+                    let (lo, hi) = self.get_def(val_def)?.as_u64()?;
+                    let data_vec = self.emit_collect(vec![lo, hi], RegFile::Full, HwType::U32);
                     self.emit(Instr::new(
                         Dst::None,
                         Op::StibB {
-                            ty,
+                            ty: HwType::U32,
                             base: desc.base,
                             typed: false,
                             dim: 1,
-                            comps: n,
+                            comps: 2,
                             uav: desc.idx,
                             uav_uniform: desc.uniform,
                             coord: Src::Ssa(base_elem),
@@ -2848,24 +3262,27 @@ impl<'a> LowerCtx<'a> {
                         },
                     ));
                 } else {
-                    for c in 0..(n as usize) {
-                        if (wrmask & (1u32 << c)) == 0 {
-                            continue;
+                    if (bits != 32 && bits != 16) || n > 4 || wrmask == 0 {
+                        return Err(format!("store_ssbo bits={bits} n={n} mask={wrmask:#x}"));
+                    }
+                    let target_shift = if bits == 32 { 2i32 } else { 1i32 };
+                    let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
+                    let ty = if bits == 32 { HwType::U32 } else { HwType::U16 };
+
+                    let base_elem = self.lower_scaled_elem_offset(intr.get_src(2), target_shift, cur_shift)?;
+                    let vals: Vec<SsaId> = {
+                        let nv = self.get_def(val_def)?;
+                        let mut v = Vec::with_capacity(n as usize);
+                        for i in 0..(n as usize) {
+                            v.push(nv.comp(i)?);
                         }
-                        let coord = if c == 0 {
-                            base_elem
-                        } else {
-                            self.emit_cat2(
-                                Cat2Op::AddU,
-                                true,
-                                RegFile::Full,
-                                HwCond::Lt,
-                                Src::Ssa(base_elem),
-                                SrcMod::None,
-                                Src::ImmI(c as i32),
-                                SrcMod::None,
-                            )
-                        };
+                        v
+                    };
+
+                    // Fast path: contiguous mask starting at bit 0 (e.g. 0x1, 0x3, 0x7, 0xf).
+                    let full_mask = (1u32 << n) - 1;
+                    if wrmask == full_mask {
+                        let data_vec = self.emit_collect(vals, file, ty);
                         self.emit(Instr::new(
                             Dst::None,
                             Op::StibB {
@@ -2873,72 +3290,179 @@ impl<'a> LowerCtx<'a> {
                                 base: desc.base,
                                 typed: false,
                                 dim: 1,
-                                comps: 1,
+                                comps: n,
                                 uav: desc.idx,
                                 uav_uniform: desc.uniform,
-                                coord: Src::Ssa(coord),
-                                data: Src::Ssa(vals[c]),
+                                coord: Src::Ssa(base_elem),
+                                data: Src::Ssa(data_vec),
                                 imm_offset: 0,
                             },
                         ));
+                    } else {
+                        for c in 0..(n as usize) {
+                            if (wrmask & (1u32 << c)) == 0 {
+                                continue;
+                            }
+                            let coord = if c == 0 {
+                                base_elem
+                            } else {
+                                self.emit_cat2(
+                                    Cat2Op::AddU,
+                                    true,
+                                    RegFile::Full,
+                                    HwCond::Lt,
+                                    Src::Ssa(base_elem),
+                                    SrcMod::None,
+                                    Src::ImmI(c as i32),
+                                    SrcMod::None,
+                                )
+                            };
+                            self.emit(Instr::new(
+                                Dst::None,
+                                Op::StibB {
+                                    ty,
+                                    base: desc.base,
+                                    typed: false,
+                                    dim: 1,
+                                    comps: 1,
+                                    uav: desc.idx,
+                                    uav_uniform: desc.uniform,
+                                    coord: Src::Ssa(coord),
+                                    data: Src::Ssa(vals[c]),
+                                    imm_offset: 0,
+                                },
+                            ));
+                        }
                     }
                 }
             }
 
-            nir_intrinsic_load_global => {
-                let (alo, ahi) = self.get_def(intr.get_src(0).as_def())?.as_u64()?;
+            nir_intrinsic_load_global
+            | nir_intrinsic_load_global_constant
+            | nir_intrinsic_load_global_offset
+            | nir_intrinsic_load_global_constant_offset => {
+                let (mut alo, mut ahi) = self.get_def(intr.get_src(0).as_def())?.as_u64()?;
+                let mut imm_off: i32 = 0;
+                if matches!(
+                    intr.intrinsic,
+                    nir_intrinsic_load_global_offset | nir_intrinsic_load_global_constant_offset
+                ) {
+                    let off_src = intr.get_src(1);
+                    if let Some(oi) = off_src.as_int() {
+                        if (-4096..=4095).contains(&oi) {
+                            imm_off = oi as i32;
+                        } else {
+                            let off_lo = self.emit_imm_u32(oi as u32);
+                            let off_hi = self.emit_imm_u32((oi >> 32) as u32);
+                            let sum_lo = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(alo), SrcMod::None, Src::Ssa(off_lo), SrcMod::None);
+                            let carry = self.emit_cat2(Cat2Op::CmpSU, true, RegFile::Full, HwCond::Lt, Src::Ssa(sum_lo), SrcMod::None, Src::Ssa(alo), SrcMod::None);
+                            let hi1 = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(ahi), SrcMod::None, Src::Ssa(off_hi), SrcMod::None);
+                            ahi = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(hi1), SrcMod::None, Src::Ssa(carry), SrcMod::None);
+                            alo = sum_lo;
+                        }
+                    } else {
+                        let off_s = self.get_def(off_src.as_def())?.comp(0)?;
+                        let off_hi = self.emit_cat2(Cat2Op::AshrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(off_s), SrcMod::None, Src::ImmI(31), SrcMod::None);
+                        let sum_lo = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(alo), SrcMod::None, Src::Ssa(off_s), SrcMod::None);
+                        let carry = self.emit_cat2(Cat2Op::CmpSU, true, RegFile::Full, HwCond::Lt, Src::Ssa(sum_lo), SrcMod::None, Src::Ssa(alo), SrcMod::None);
+                        let hi1 = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(ahi), SrcMod::None, Src::Ssa(off_hi), SrcMod::None);
+                        ahi = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(hi1), SrcMod::None, Src::Ssa(carry), SrcMod::None);
+                        alo = sum_lo;
+                    }
+                }
                 let bits = intr.def.bit_size;
                 let n = intr.def.num_components;
-                if (bits != 32 && bits != 16) || n > 4 {
+                let (file, ty, sz, is_u64) = if bits == 64 && n == 1 {
+                    (RegFile::Full, HwType::U32, 2u8, true)
+                } else if (bits == 32 || bits == 16) && n <= 4 {
+                    (
+                        if bits == 32 { RegFile::Full } else { RegFile::Half },
+                        if bits == 32 { HwType::U32 } else { HwType::U16 },
+                        n,
+                        false,
+                    )
+                } else {
                     return Err(format!("load_global bits={bits} n={n}"));
-                }
+                };
                 let addr_vec = self.emit_collect(vec![alo, ahi], RegFile::Full, HwType::U32);
-                let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
-                let ty = if bits == 32 { HwType::U32 } else { HwType::U16 };
-                let dst_vec = self.shader.new_ssa(file, n);
+                let dst_vec = self.shader.new_ssa(file, sz);
                 self.emit(Instr::with_comps(
                     Dst::Ssa(dst_vec),
-                    n,
+                    sz,
                     Op::Ldg {
                         ty,
-                        size: n,
+                        size: sz,
                         addr: Src::Ssa(addr_vec),
-                        offset: 0,
+                        offset: imm_off,
                     },
                 ));
-                let splits = self.emit_splits(dst_vec, file, n);
-                self.set_def(&intr.def, NirVal::Scalars(splits));
+                let splits = self.emit_splits(dst_vec, file, sz);
+                if is_u64 {
+                    self.set_def(&intr.def, NirVal::U64(splits[0], splits[1]));
+                } else {
+                    self.set_def(&intr.def, NirVal::Scalars(splits));
+                }
             }
 
-            nir_intrinsic_store_global => {
+            nir_intrinsic_store_global | nir_intrinsic_store_global_offset => {
                 let val_def = intr.get_src(0).as_def();
                 let bits = val_def.bit_size;
                 let n = val_def.num_components;
                 let wrmask = intr.write_mask();
-                if (bits != 32 && bits != 16) || n > 4 || wrmask != ((1u32 << n) - 1) {
-                    return Err(format!("store_global bits={bits} n={n} mask={wrmask:#x}"));
+                let (mut alo, mut ahi) = self.get_def(intr.get_src(1).as_def())?.as_u64()?;
+                let mut imm_off: i32 = 0;
+                if intr.intrinsic == nir_intrinsic_store_global_offset {
+                    let off_src = intr.get_src(2);
+                    if let Some(oi) = off_src.as_int() {
+                        if (-4096..=4095).contains(&oi) {
+                            imm_off = oi as i32;
+                        } else {
+                            let off_lo = self.emit_imm_u32(oi as u32);
+                            let off_hi = self.emit_imm_u32((oi >> 32) as u32);
+                            let sum_lo = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(alo), SrcMod::None, Src::Ssa(off_lo), SrcMod::None);
+                            let carry = self.emit_cat2(Cat2Op::CmpSU, true, RegFile::Full, HwCond::Lt, Src::Ssa(sum_lo), SrcMod::None, Src::Ssa(alo), SrcMod::None);
+                            let hi1 = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(ahi), SrcMod::None, Src::Ssa(off_hi), SrcMod::None);
+                            ahi = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(hi1), SrcMod::None, Src::Ssa(carry), SrcMod::None);
+                            alo = sum_lo;
+                        }
+                    } else {
+                        let off_s = self.get_def(off_src.as_def())?.comp(0)?;
+                        let off_hi = self.emit_cat2(Cat2Op::AshrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(off_s), SrcMod::None, Src::ImmI(31), SrcMod::None);
+                        let sum_lo = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(alo), SrcMod::None, Src::Ssa(off_s), SrcMod::None);
+                        let carry = self.emit_cat2(Cat2Op::CmpSU, true, RegFile::Full, HwCond::Lt, Src::Ssa(sum_lo), SrcMod::None, Src::Ssa(alo), SrcMod::None);
+                        let hi1 = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(ahi), SrcMod::None, Src::Ssa(off_hi), SrcMod::None);
+                        ahi = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(hi1), SrcMod::None, Src::Ssa(carry), SrcMod::None);
+                        alo = sum_lo;
+                    }
                 }
-                let (alo, ahi) = self.get_def(intr.get_src(1).as_def())?.as_u64()?;
-                let vals: Vec<SsaId> = {
+                let (vals, file, ty, sz) = if bits == 64 && n == 1 && wrmask == 1 {
+                    let (lo, hi) = self.get_def(val_def)?.as_u64()?;
+                    (vec![lo, hi], RegFile::Full, HwType::U32, 2u8)
+                } else if (bits == 32 || bits == 16) && n <= 4 && wrmask == ((1u32 << n) - 1) {
                     let nv = self.get_def(val_def)?;
                     let mut v = Vec::with_capacity(n as usize);
                     for i in 0..(n as usize) {
                         v.push(nv.comp(i)?);
                     }
-                    v
+                    (
+                        v,
+                        if bits == 32 { RegFile::Full } else { RegFile::Half },
+                        if bits == 32 { HwType::U32 } else { HwType::U16 },
+                        n,
+                    )
+                } else {
+                    return Err(format!("store_global bits={bits} n={n} mask={wrmask:#x}"));
                 };
                 let addr_vec = self.emit_collect(vec![alo, ahi], RegFile::Full, HwType::U32);
-                let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
-                let ty = if bits == 32 { HwType::U32 } else { HwType::U16 };
                 let data_vec = self.emit_collect(vals, file, ty);
                 self.emit(Instr::new(
                     Dst::None,
                     Op::Stg {
                         ty,
-                        size: n,
+                        size: sz,
                         addr: Src::Ssa(addr_vec),
                         data: Src::Ssa(data_vec),
-                        offset: 0,
+                        offset: imm_off,
                     },
                 ));
             }
@@ -2946,26 +3470,37 @@ impl<'a> LowerCtx<'a> {
             nir_intrinsic_load_shared => {
                 let bits = intr.def.bit_size;
                 let n = intr.def.num_components;
-                if (bits != 32 && bits != 16) || n > 4 {
+                let (file, ty, sz, is_u64) = if bits == 64 && n == 1 {
+                    (RegFile::Full, HwType::U32, 2u8, true)
+                } else if (bits == 32 || bits == 16) && n <= 4 {
+                    (
+                        if bits == 32 { RegFile::Full } else { RegFile::Half },
+                        if bits == 32 { HwType::U32 } else { HwType::U16 },
+                        n,
+                        false,
+                    )
+                } else {
                     return Err(format!("load_shared bits={bits} n={n}"));
-                }
+                };
                 let addr = self.get_def(intr.get_src(0).as_def())?.comp(0)?;
                 let base_off = intr.base();
-                let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
-                let ty = if bits == 32 { HwType::U32 } else { HwType::U16 };
-                let dst_vec = self.shader.new_ssa(file, n);
+                let dst_vec = self.shader.new_ssa(file, sz);
                 self.emit(Instr::with_comps(
                     Dst::Ssa(dst_vec),
-                    n,
+                    sz,
                     Op::Ldl {
                         ty,
-                        size: n,
+                        size: sz,
                         addr: Src::Ssa(addr),
                         offset: base_off,
                     },
                 ));
-                let splits = self.emit_splits(dst_vec, file, n);
-                self.set_def(&intr.def, NirVal::Scalars(splits));
+                let splits = self.emit_splits(dst_vec, file, sz);
+                if is_u64 {
+                    self.set_def(&intr.def, NirVal::U64(splits[0], splits[1]));
+                } else {
+                    self.set_def(&intr.def, NirVal::Scalars(splits));
+                }
             }
 
             nir_intrinsic_store_shared => {
@@ -2973,27 +3508,32 @@ impl<'a> LowerCtx<'a> {
                 let bits = val_def.bit_size;
                 let n = val_def.num_components;
                 let wrmask = intr.write_mask();
-                if (bits != 32 && bits != 16) || n > 4 || wrmask != ((1u32 << n) - 1) {
-                    return Err(format!("store_shared bits={bits} n={n} mask={wrmask:#x}"));
-                }
-                let addr = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
-                let base_off = intr.base();
-                let vals: Vec<SsaId> = {
+                let (vals, file, ty, sz) = if bits == 64 && n == 1 && wrmask == 1 {
+                    let (lo, hi) = self.get_def(val_def)?.as_u64()?;
+                    (vec![lo, hi], RegFile::Full, HwType::U32, 2u8)
+                } else if (bits == 32 || bits == 16) && n <= 4 && wrmask == ((1u32 << n) - 1) {
                     let nv = self.get_def(val_def)?;
                     let mut v = Vec::with_capacity(n as usize);
                     for i in 0..(n as usize) {
                         v.push(nv.comp(i)?);
                     }
-                    v
+                    (
+                        v,
+                        if bits == 32 { RegFile::Full } else { RegFile::Half },
+                        if bits == 32 { HwType::U32 } else { HwType::U16 },
+                        n,
+                    )
+                } else {
+                    return Err(format!("store_shared bits={bits} n={n} mask={wrmask:#x}"));
                 };
-                let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
-                let ty = if bits == 32 { HwType::U32 } else { HwType::U16 };
+                let addr = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
+                let base_off = intr.base();
                 let data_vec = self.emit_collect(vals, file, ty);
                 self.emit(Instr::new(
                     Dst::None,
                     Op::Stl {
                         ty,
-                        size: n,
+                        size: sz,
                         addr: Src::Ssa(addr),
                         data: Src::Ssa(data_vec),
                         offset: base_off,
@@ -3074,10 +3614,13 @@ impl<'a> LowerCtx<'a> {
 
             nir_intrinsic_ssbo_atomic | nir_intrinsic_ssbo_atomic_swap => {
                 let bits = intr.def.bit_size;
-                if bits != 32 {
-                    return Err(format!("ssbo_atomic unsupported bit_size {bits}"));
-                }
                 let (aop, signed) = Self::map_atomic_op(intr.atomic_op())?;
+                // Adreno A7xx/A8xx hardware only supports 64-bit `cmpxchg` and `xchg`!
+                if bits != 32
+                    && !(bits == 64 && matches!(aop, AtomicOp::Cmpxchg | AtomicOp::Xchg))
+                {
+                    return Err(format!("ssbo_atomic unsupported bit_size {bits} op {aop:?}"));
+                }
                 let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
                 self.shader.has_ssbo = true;
                 self.shader.bindless_ibo = true;
@@ -3085,46 +3628,93 @@ impl<'a> LowerCtx<'a> {
 
                 let raw_off = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
                 let elem_off = self.scale_ssbo_offset(raw_off, intr.offset_shift(), 2);
-                let dummy = self.emit_imm_u32(0);
 
-                // Adreno `atomic.b.*`: src1 = (dummy/dst, data) or (dummy/dst, swap_val, compare).
-                let (data_vec, data_comps) = if aop == AtomicOp::Cmpxchg {
-                    let cmp = self.get_def(intr.get_src(2).as_def())?.comp(0)?;
-                    let val = self.get_def(intr.get_src(3).as_def())?.comp(0)?;
-                    (self.emit_collect(vec![dummy, val, cmp], RegFile::Full, HwType::U32), 3u8)
-                } else {
-                    let val = self.get_def(intr.get_src(2).as_def())?.comp(0)?;
-                    (self.emit_collect(vec![dummy, val], RegFile::Full, HwType::U32), 2u8)
-                };
-
-                let atom_res = self.shader.new_ssa(RegFile::Full, data_comps);
-                self.emit(Instr::with_comps(
-                    Dst::Ssa(atom_res),
-                    data_comps,
-                    Op::AtomicB {
-                        op: aop,
-                        ty: if signed { AtomicType::S32 } else { AtomicType::U32 },
-                        base: desc.base,
-                        typed: false,
-                        dim: 1,
-                        comps: 1,
-                        uav: desc.idx,
-                        uav_uniform: desc.uniform,
-                        coord: Src::Ssa(elem_off),
-                        coord_comps: 1,
-                        data: Src::Ssa(data_vec),
+                if bits == 64 {
+                    let d0 = self.emit_imm_u32(0);
+                    let d1 = self.emit_imm_u32(0);
+                    let (data_vec, data_comps) = if aop == AtomicOp::Cmpxchg {
+                        let (clo, chi) = self.get_def(intr.get_src(2).as_def())?.as_u64()?;
+                        let (vlo, vhi) = self.get_def(intr.get_src(3).as_def())?.as_u64()?;
+                        (
+                            self.emit_collect(
+                                vec![d0, d1, vlo, vhi, clo, chi],
+                                RegFile::Full,
+                                HwType::U32,
+                            ),
+                            6u8,
+                        )
+                    } else {
+                        let (vlo, vhi) = self.get_def(intr.get_src(2).as_def())?.as_u64()?;
+                        (
+                            self.emit_collect(vec![d0, d1, vlo, vhi], RegFile::Full, HwType::U32),
+                            4u8,
+                        )
+                    };
+                    let atom_res = self.shader.new_ssa(RegFile::Full, data_comps);
+                    self.emit(Instr::with_comps(
+                        Dst::Ssa(atom_res),
                         data_comps,
-                    },
-                ));
-                let out = self.shader.new_ssa(RegFile::Full, 1);
-                self.emit(Instr::new(
-                    Dst::Ssa(out),
-                    Op::Split {
-                        src: Src::Ssa(atom_res),
-                        comp: 0,
-                    },
-                ));
-                self.set_def(&intr.def, NirVal::Scalars(vec![out]));
+                        Op::AtomicB {
+                            op: aop,
+                            ty: AtomicType::U64,
+                            base: desc.base,
+                            typed: false,
+                            dim: 1,
+                            comps: 1,
+                            uav: desc.idx,
+                            uav_uniform: desc.uniform,
+                            coord: Src::Ssa(elem_off),
+                            coord_comps: 1,
+                            data: Src::Ssa(data_vec),
+                            data_comps,
+                        },
+                    ));
+                    let olo = self.shader.new_ssa(RegFile::Full, 1);
+                    let ohi = self.shader.new_ssa(RegFile::Full, 1);
+                    self.emit(Instr::new(Dst::Ssa(olo), Op::Split { src: Src::Ssa(atom_res), comp: 0 }));
+                    self.emit(Instr::new(Dst::Ssa(ohi), Op::Split { src: Src::Ssa(atom_res), comp: 1 }));
+                    self.set_def(&intr.def, NirVal::U64(olo, ohi));
+                } else {
+                    let dummy = self.emit_imm_u32(0);
+                    // Adreno `atomic.b.*`: src1 = (dummy/dst, data) or (dummy/dst, swap_val, compare).
+                    let (data_vec, data_comps) = if aop == AtomicOp::Cmpxchg {
+                        let cmp = self.get_def(intr.get_src(2).as_def())?.comp(0)?;
+                        let val = self.get_def(intr.get_src(3).as_def())?.comp(0)?;
+                        (self.emit_collect(vec![dummy, val, cmp], RegFile::Full, HwType::U32), 3u8)
+                    } else {
+                        let val = self.get_def(intr.get_src(2).as_def())?.comp(0)?;
+                        (self.emit_collect(vec![dummy, val], RegFile::Full, HwType::U32), 2u8)
+                    };
+
+                    let atom_res = self.shader.new_ssa(RegFile::Full, data_comps);
+                    self.emit(Instr::with_comps(
+                        Dst::Ssa(atom_res),
+                        data_comps,
+                        Op::AtomicB {
+                            op: aop,
+                            ty: if signed { AtomicType::S32 } else { AtomicType::U32 },
+                            base: desc.base,
+                            typed: false,
+                            dim: 1,
+                            comps: 1,
+                            uav: desc.idx,
+                            uav_uniform: desc.uniform,
+                            coord: Src::Ssa(elem_off),
+                            coord_comps: 1,
+                            data: Src::Ssa(data_vec),
+                            data_comps,
+                        },
+                    ));
+                    let out = self.shader.new_ssa(RegFile::Full, 1);
+                    self.emit(Instr::new(
+                        Dst::Ssa(out),
+                        Op::Split {
+                            src: Src::Ssa(atom_res),
+                            comp: 0,
+                        },
+                    ));
+                    self.set_def(&intr.def, NirVal::Scalars(vec![out]));
+                }
             }
 
             nir_intrinsic_shared_atomic | nir_intrinsic_shared_atomic_swap => {
@@ -3175,32 +3765,62 @@ impl<'a> LowerCtx<'a> {
 
             nir_intrinsic_global_atomic | nir_intrinsic_global_atomic_swap => {
                 let bits = intr.def.bit_size;
-                if bits != 32 {
-                    return Err(format!("global_atomic unsupported bit_size {bits}"));
-                }
                 let (aop, signed) = Self::map_atomic_op(intr.atomic_op())?;
+                if bits != 32
+                    && !(bits == 64 && matches!(aop, AtomicOp::Cmpxchg | AtomicOp::Xchg))
+                {
+                    return Err(format!("global_atomic unsupported bit_size {bits} op {aop:?}"));
+                }
                 self.shader.no_earlyz = true;
                 let (alo, ahi) = self.get_def(intr.get_src(0).as_def())?.as_u64()?;
                 let addr_vec = self.emit_collect(vec![alo, ahi], RegFile::Full, HwType::U32);
-                let (data, data_comps) = if aop == AtomicOp::Cmpxchg {
-                    let cmp = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
-                    let val = self.get_def(intr.get_src(2).as_def())?.comp(0)?;
-                    (self.emit_collect(vec![val, cmp], RegFile::Full, HwType::U32), 2u8)
+                if bits == 64 {
+                    let (data, data_comps) = if aop == AtomicOp::Cmpxchg {
+                        let (clo, chi) = self.get_def(intr.get_src(1).as_def())?.as_u64()?;
+                        let (vlo, vhi) = self.get_def(intr.get_src(2).as_def())?.as_u64()?;
+                        (
+                            self.emit_collect(vec![vlo, vhi, clo, chi], RegFile::Full, HwType::U32),
+                            4u8,
+                        )
+                    } else {
+                        let (vlo, vhi) = self.get_def(intr.get_src(1).as_def())?.as_u64()?;
+                        (self.emit_collect(vec![vlo, vhi], RegFile::Full, HwType::U32), 2u8)
+                    };
+                    let dst = self.shader.new_ssa(RegFile::Full, 2);
+                    self.emit(Instr::with_comps(
+                        Dst::Ssa(dst),
+                        2,
+                        Op::AtomicG {
+                            op: aop,
+                            ty: AtomicType::U64,
+                            addr: Src::Ssa(addr_vec),
+                            data: Src::Ssa(data),
+                            data_comps,
+                        },
+                    ));
+                    let splits = self.emit_splits(dst, RegFile::Full, 2);
+                    self.set_def(&intr.def, NirVal::U64(splits[0], splits[1]));
                 } else {
-                    (self.get_def(intr.get_src(1).as_def())?.comp(0)?, 1u8)
-                };
-                let dst = self.shader.new_ssa(RegFile::Full, 1);
-                self.emit(Instr::new(
-                    Dst::Ssa(dst),
-                    Op::AtomicG {
-                        op: aop,
-                        ty: if signed { AtomicType::S32 } else { AtomicType::U32 },
-                        addr: Src::Ssa(addr_vec),
-                        data: Src::Ssa(data),
-                        data_comps,
-                    },
-                ));
-                self.set_def(&intr.def, NirVal::Scalars(vec![dst]));
+                    let (data, data_comps) = if aop == AtomicOp::Cmpxchg {
+                        let cmp = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
+                        let val = self.get_def(intr.get_src(2).as_def())?.comp(0)?;
+                        (self.emit_collect(vec![val, cmp], RegFile::Full, HwType::U32), 2u8)
+                    } else {
+                        (self.get_def(intr.get_src(1).as_def())?.comp(0)?, 1u8)
+                    };
+                    let dst = self.shader.new_ssa(RegFile::Full, 1);
+                    self.emit(Instr::new(
+                        Dst::Ssa(dst),
+                        Op::AtomicG {
+                            op: aop,
+                            ty: if signed { AtomicType::S32 } else { AtomicType::U32 },
+                            addr: Src::Ssa(addr_vec),
+                            data: Src::Ssa(data),
+                            data_comps,
+                        },
+                    ));
+                    self.set_def(&intr.def, NirVal::Scalars(vec![dst]));
+                }
             }
 
             nir_intrinsic_bindless_image_load => {

@@ -16,7 +16,7 @@
 use ir_next_bindings::ir3_compiler;
 
 use crate::ir::{
-    BlockId, Cat5Desc, Cat5Op, Dst, Instr, Op, Reg, RegFile, Shader, Src,
+    BlockId, Cat3Op, Cat5Desc, Cat5Op, Dst, Instr, Op, Reg, RegFile, Shader, Src,
 };
 use crate::isa::HwType;
 
@@ -48,6 +48,7 @@ fn required_alu_gap(
     prod_half: bool,
     cons: &Op,
     cons_half: bool,
+    is_cat3_src3_only: bool,
 ) -> u32 {
     let prod_is_alu = matches!(
         prod,
@@ -62,9 +63,16 @@ fn required_alu_gap(
         Op::Br { .. }
         | Op::Ball { .. }
         | Op::Bany { .. }
+        | Op::BrRel { .. }
+        | Op::BallRel { .. }
+        | Op::BanyRel { .. }
+        | Op::Ballot { .. }
+        | Op::VoteAny { .. }
+        | Op::VoteAll { .. }
         | Op::Kill { .. }
         | Op::Cat4 { .. }
         | Op::Cat5 { .. }
+        | Op::QuadShuffle { .. }
         | Op::Ldg { .. }
         | Op::Stg { .. }
         | Op::Ldl { .. }
@@ -81,6 +89,23 @@ fn required_alu_gap(
         | Op::Stc { .. }
         | Op::ResinfoB { .. }
         | Op::Shfl { .. } => non_alu,
+        Op::Cat3 { op, .. }
+            if is_cat3_src3_only
+                && matches!(
+                    op,
+                    Cat3Op::MadF32
+                        | Cat3Op::MadF16
+                        | Cat3Op::MadU24
+                        | Cat3Op::MadS24
+                        | Cat3Op::MadU16
+                        | Cat3Op::MadS16
+                        | Cat3Op::MadshM16
+                        | Cat3Op::MadshU16
+                ) =>
+        {
+            let mismatch = if prod_half != cons_half { 3 } else { 0 };
+            (alu_to_alu + mismatch).saturating_sub(compiler.delay_slots.cat3_src2_read)
+        }
         Op::Cat2 { .. } | Op::Cat3 { .. } | Op::Mov { .. } | Op::BaryF { .. } | Op::FlatB { .. } => {
             let mismatch = if prod_half != cons_half { 3 } else { 0 };
             alu_to_alu + mismatch
@@ -180,6 +205,9 @@ pub fn legalize_and_schedule(
                     is_jp_block[target.0 as usize] = true;
                     has_any_branch = true;
                 }
+                Op::Ballot { .. } | Op::VoteAny { .. } | Op::VoteAll { .. } | Op::Elect => {
+                    has_any_branch = true;
+                }
                 Op::Jump { target } => {
                     // Redundant fallthrough jump will be dropped, only real jumps mark jp.
                     if target.0 as usize != bi + 1 {
@@ -276,6 +304,290 @@ pub fn legalize_and_schedule(
                         continue;
                     }
                 }
+            }
+
+            // Clamp standalone `Op::MovMsk` (`ballot(true)`) to actual hardware wave width
+            // (`w64` = 2 dwords in Wave64, `w128` = 4 dwords in Wave128) and zero upper lanes!
+            if let Op::MovMsk { comps } = ins.op {
+                let hw_comps = comps.min(if shader.double_threadsize { 4 } else { 2 });
+                if comps > hw_comps {
+                    if let Some(dr) = ins.dst.as_reg() {
+                        for c in (hw_comps as u16)..(comps as u16) {
+                            let mut z = Instr::new(
+                                Dst::Reg(dr.offset(c)),
+                                Op::Mov {
+                                    src_ty: HwType::U32,
+                                    dst_ty: HwType::U32,
+                                    src: Src::ImmU(0),
+                                    round: 0,
+                                },
+                            );
+                            if need_jp {
+                                z.flags.jp = true;
+                                need_jp = false;
+                            }
+                            out.push(z);
+                            let slot = reg_slot(dr.offset(c));
+                            pending_ss[slot] = true;
+                            any_ss_inflight = true;
+                            last_write_op[slot] = None;
+                            cycle += 1;
+                        }
+                    }
+                    ins.op = Op::MovMsk { comps: hw_comps };
+                    ins.dst_comps = hw_comps;
+                }
+            }
+
+            // Expand Adreno subgroup macros (`Ballot`, `VoteAny`, `VoteAll`, `Elect`)
+            // into exact hardware Cat0/Cat1 sequences with relative offsets!
+            let is_subgroup_macro = matches!(
+                ins.op,
+                Op::Ballot { .. } | Op::VoteAny { .. } | Op::VoteAll { .. } | Op::Elect
+            );
+            if is_subgroup_macro {
+                // First wait any ALU RAW delay on the predicate operand (`p0.x`).
+                let mut max_wait: u32 = 0;
+                ins.for_each_src(|s| {
+                    if let Src::Reg(r) = s {
+                        let slot = reg_slot(r);
+                        if let Some(ref prod_op) = last_write_op[slot] {
+                            let req = required_alu_gap(
+                                compiler,
+                                prod_op,
+                                last_write_half[slot],
+                                &ins.op,
+                                r.file.is_half(),
+                                false,
+                            );
+                            let elapsed = cycle.saturating_sub(last_write_cycle[slot]);
+                            if req > elapsed {
+                                max_wait = max_wait.max(req - elapsed);
+                            }
+                        }
+                    }
+                });
+                if max_wait > 0 {
+                    let mut rem = max_wait;
+                    while rem > 0 {
+                        let chunk = rem.min(6);
+                        let mut nop = Instr::new(Dst::None, Op::Nop);
+                        nop.flags.repeat = (chunk - 1) as u8;
+                        if need_jp {
+                            nop.flags.jp = true;
+                            need_jp = false;
+                        }
+                        out.push(nop);
+                        cycle += chunk;
+                        rem -= chunk;
+                    }
+                }
+                // Drain in-flight scoreboards conservatively before subgroup CF.
+                if any_sy_inflight || any_ss_inflight {
+                    let mut nop = Instr::new(Dst::None, Op::Nop);
+                    if need_jp {
+                        nop.flags.jp = true;
+                        need_jp = false;
+                    }
+                    sync_all_pending(
+                        &mut nop,
+                        &mut pending_sy,
+                        &mut pending_ss,
+                        &mut pending_ss_war,
+                        &mut pending_ss_or_sy_war,
+                        &mut any_sy_inflight,
+                        &mut any_ss_inflight,
+                    );
+                    out.push(nop);
+                    cycle += 1;
+                }
+
+                let dr = ins
+                    .dst
+                    .as_reg()
+                    .ok_or("subgroup macro requires allocated dst reg")?;
+                match ins.op {
+                    Op::Ballot { pred, comps } => {
+                        for c in 0..(comps as u16) {
+                            let mut init = Instr::new(
+                                Dst::Reg(dr.offset(c)),
+                                Op::Mov {
+                                    src_ty: HwType::U32,
+                                    dst_ty: HwType::U32,
+                                    src: Src::ImmU(0),
+                                    round: 0,
+                                },
+                            );
+                            if need_jp {
+                                init.flags.jp = true;
+                                need_jp = false;
+                            }
+                            out.push(init);
+                            cycle += 1;
+                        }
+                        let mut br = Instr::new(
+                            Dst::None,
+                            Op::BrRel {
+                                pred,
+                                inv: true,
+                                rel: 2,
+                            },
+                        );
+                        br.flags.ss = true;
+                        out.push(br);
+                        let hw_comps = comps.min(if shader.double_threadsize { 4 } else { 2 });
+                        let msk = Instr::with_comps(
+                            Dst::Reg(dr),
+                            hw_comps,
+                            Op::MovMsk { comps: hw_comps },
+                        );
+                        out.push(msk);
+                        let mut join = Instr::new(Dst::None, Op::Nop);
+                        join.flags.jp = true;
+                        join.flags.ss = true;
+                        out.push(join);
+                        cycle += 3;
+                        for c in 0..(comps as u16) {
+                            let slot = reg_slot(dr.offset(c));
+                            last_write_op[slot] = None;
+                        }
+                    }
+                    Op::VoteAny { pred } => {
+                        let mut init = Instr::new(
+                            Dst::Reg(dr),
+                            Op::Mov {
+                                src_ty: HwType::U32,
+                                dst_ty: HwType::U32,
+                                src: Src::ImmU(0),
+                                round: 0,
+                            },
+                        );
+                        if need_jp {
+                            init.flags.jp = true;
+                            need_jp = false;
+                        }
+                        out.push(init);
+                        // Skip `mov 1` if ALL lanes have `!pred` (De Morgan: !any(p) == all(!p)).
+                        out.push(Instr::new(
+                            Dst::None,
+                            Op::BallRel {
+                                pred,
+                                inv: true,
+                                rel: 2,
+                            },
+                        ));
+                        out.push(Instr::new(
+                            Dst::Reg(dr),
+                            Op::Mov {
+                                src_ty: HwType::U32,
+                                dst_ty: HwType::U32,
+                                src: Src::ImmU(1),
+                                round: 0,
+                            },
+                        ));
+                        let mut join = Instr::new(Dst::None, Op::Nop);
+                        join.flags.jp = true;
+                        out.push(join);
+                        cycle += 4;
+                        let slot = reg_slot(dr);
+                        last_write_cycle[slot] = cycle - 1;
+                        last_write_op[slot] = Some(Op::Mov {
+                            src_ty: HwType::U32,
+                            dst_ty: HwType::U32,
+                            src: Src::ImmU(1),
+                            round: 0,
+                        });
+                        last_write_half[slot] = false;
+                    }
+                    Op::VoteAll { pred } => {
+                        let mut init = Instr::new(
+                            Dst::Reg(dr),
+                            Op::Mov {
+                                src_ty: HwType::U32,
+                                dst_ty: HwType::U32,
+                                src: Src::ImmU(0),
+                                round: 0,
+                            },
+                        );
+                        if need_jp {
+                            init.flags.jp = true;
+                            need_jp = false;
+                        }
+                        out.push(init);
+                        // Skip `mov 1` if ANY lane has `!pred` (De Morgan: !all(p) == any(!p)).
+                        out.push(Instr::new(
+                            Dst::None,
+                            Op::BanyRel {
+                                pred,
+                                inv: true,
+                                rel: 2,
+                            },
+                        ));
+                        out.push(Instr::new(
+                            Dst::Reg(dr),
+                            Op::Mov {
+                                src_ty: HwType::U32,
+                                dst_ty: HwType::U32,
+                                src: Src::ImmU(1),
+                                round: 0,
+                            },
+                        ));
+                        let mut join = Instr::new(Dst::None, Op::Nop);
+                        join.flags.jp = true;
+                        out.push(join);
+                        cycle += 4;
+                        let slot = reg_slot(dr);
+                        last_write_cycle[slot] = cycle - 1;
+                        last_write_op[slot] = Some(Op::Mov {
+                            src_ty: HwType::U32,
+                            dst_ty: HwType::U32,
+                            src: Src::ImmU(1),
+                            round: 0,
+                        });
+                        last_write_half[slot] = false;
+                    }
+                    Op::Elect => {
+                        let mut init = Instr::new(
+                            Dst::Reg(dr),
+                            Op::Mov {
+                                src_ty: HwType::U32,
+                                dst_ty: HwType::U32,
+                                src: Src::ImmU(0),
+                                round: 0,
+                            },
+                        );
+                        if need_jp {
+                            init.flags.jp = true;
+                            need_jp = false;
+                        }
+                        out.push(init);
+                        out.push(Instr::new(Dst::None, Op::GetoneRel { rel: 2 }));
+                        out.push(Instr::new(
+                            Dst::Reg(dr),
+                            Op::Mov {
+                                src_ty: HwType::U32,
+                                dst_ty: HwType::U32,
+                                src: Src::ImmU(1),
+                                round: 0,
+                            },
+                        ));
+                        let mut join = Instr::new(Dst::None, Op::Nop);
+                        join.flags.jp = true;
+                        out.push(join);
+                        cycle += 4;
+                        let slot = reg_slot(dr);
+                        last_write_cycle[slot] = cycle - 1;
+                        last_write_op[slot] = Some(Op::Mov {
+                            src_ty: HwType::U32,
+                            dst_ty: HwType::U32,
+                            src: Src::ImmU(1),
+                            round: 0,
+                        });
+                        last_write_half[slot] = false;
+                    }
+                    _ => unreachable!(),
+                }
+                continue;
             }
 
             // Before control-flow / barrier / end instructions, drain all pending
@@ -380,6 +692,11 @@ pub fn legalize_and_schedule(
                 if let Src::Reg(r) = s {
                     let comps = src_comps_for_op(&ins.op, s);
                     let cons_half = r.file.is_half();
+                    let is_src3_only = matches!(
+                        ins.op,
+                        Op::Cat3 { src1, src2, src3, .. }
+                            if src3 == s && src1 != s && src2 != s
+                    );
                     for c in 0..comps {
                         let slot = reg_slot(r.offset(c));
                         if let Some(ref prod_op) = last_write_op[slot] {
@@ -389,6 +706,7 @@ pub fn legalize_and_schedule(
                                 last_write_half[slot],
                                 &ins.op,
                                 cons_half,
+                                is_src3_only,
                             );
                             let elapsed = cycle.saturating_sub(last_write_cycle[slot]);
                             if req > elapsed {
@@ -459,6 +777,7 @@ pub fn legalize_and_schedule(
             let no_ss_field = matches!(
                 ins.op,
                 Op::Cat5 { .. }
+                    | Op::QuadShuffle { .. }
                     | Op::Ldg { .. }
                     | Op::Stg { .. }
                     | Op::Ldl { .. }

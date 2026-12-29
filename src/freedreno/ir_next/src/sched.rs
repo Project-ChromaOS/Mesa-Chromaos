@@ -16,7 +16,7 @@
 
 use ir_next_bindings::ir3_compiler;
 
-use crate::ir::{Cat5Desc, Dst, Instr, Op, Reg, RegFile, Shader, Src};
+use crate::ir::{Cat3Op, Cat5Desc, Dst, Instr, Op, Reg, RegFile, Shader, Src};
 
 const RF_SLOTS: usize = 256;
 const MAX_REGION_LEN: usize = 512;
@@ -85,6 +85,15 @@ fn is_region_barrier(op: &Op) -> bool {
             | Op::Br { .. }
             | Op::Ball { .. }
             | Op::Bany { .. }
+            | Op::BrRel { .. }
+            | Op::BallRel { .. }
+            | Op::BanyRel { .. }
+            | Op::GetoneRel { .. }
+            | Op::Ballot { .. }
+            | Op::VoteAny { .. }
+            | Op::VoteAll { .. }
+            | Op::Elect
+            | Op::ReadFirst { .. }
             | Op::Kill { .. }
             | Op::Shps { .. }
             | Op::Getone { .. }
@@ -125,7 +134,14 @@ fn is_non_alu_consumer(op: &Op) -> bool {
     )
 }
 
-fn raw_latency(compiler: &ir3_compiler, prod: &Instr, prod_half: bool, cons: &Instr, cons_half: bool) -> u32 {
+fn raw_latency(
+    compiler: &ir3_compiler,
+    prod: &Instr,
+    prod_half: bool,
+    cons: &Instr,
+    cons_half: bool,
+    is_cat3_src3_only: bool,
+) -> u32 {
     if prod.is_sy_producer() {
         return 28;
     }
@@ -138,7 +154,26 @@ fn raw_latency(compiler: &ir3_compiler, prod: &Instr, prod_half: bool, cons: &In
         non_alu + 1
     } else {
         let mismatch = if prod_half != cons_half { 3 } else { 0 };
-        alu_to_alu + mismatch + 1
+        let mut delay = alu_to_alu + mismatch;
+        if is_cat3_src3_only
+            && matches!(
+                cons.op,
+                Op::Cat3 {
+                    op: Cat3Op::MadF32
+                        | Cat3Op::MadF16
+                        | Cat3Op::MadU24
+                        | Cat3Op::MadS24
+                        | Cat3Op::MadU16
+                        | Cat3Op::MadS16
+                        | Cat3Op::MadshM16
+                        | Cat3Op::MadshU16,
+                    ..
+                }
+            )
+        {
+            delay = delay.saturating_sub(compiler.delay_slots.cat3_src2_read);
+        }
+        delay + 1
     }
 }
 
@@ -185,10 +220,22 @@ fn schedule_region(instrs: &mut [Instr], compiler: &ir3_compiler) {
             if let Src::Reg(r) = s {
                 let comps = src_comps_for_op(&ins.op, s);
                 let cons_half = r.file.is_half();
+                let is_src3_only = matches!(
+                    ins.op,
+                    Op::Cat3 { src1, src2, src3, .. }
+                        if src3 == s && src1 != s && src2 != s
+                );
                 for c in 0..comps {
                     let slot = reg_slot(r.offset(c));
                     if let Some((def_idx, prod_half)) = last_def[slot] {
-                        let lat = raw_latency(compiler, &instrs[def_idx], prod_half, ins, cons_half);
+                        let lat = raw_latency(
+                            compiler,
+                            &instrs[def_idx],
+                            prod_half,
+                            ins,
+                            cons_half,
+                            is_src3_only,
+                        );
                         add_edge(def_idx, i, lat);
                     }
                 }

@@ -14,13 +14,13 @@ use ir_next_bindings::{
 };
 
 use crate::ir::{
-    AtomicOp, Cat2Op, Cat3Op, Cat4Op, Cat5Desc, Cat5Op, Instr, Op, Reg, Shader, ShflMode, Src,
-    SrcMod,
+    AtomicOp, Cat2Op, Cat3Op, Cat4Op, Cat5Desc, Cat5Op, Instr, Op, QuadMode, Reg, Shader,
+    ShflMode, Src, SrcMod,
 };
 use crate::isa::{
-    self, enc_cat3_const, enc_cat3_gpr, enc_dst_cat2, enc_multisrc_const, enc_multisrc_gpr,
-    enc_multisrc_imm, enc_reg_const, enc_reg_gpr, hw_reg_id, HwType,
-    IsaCat5S2enBindlessDescMode, IsaCat6ShflMode, IsaCat6SrcMode,
+    self, enc_cat3_const, enc_cat3_flut, enc_cat3_gpr, enc_dst_cat2, enc_multisrc_const,
+    enc_multisrc_flut, enc_multisrc_gpr, enc_multisrc_imm, enc_reg_const, enc_reg_gpr, hw_reg_id,
+    HwType, IsaCat5S2enBindlessDescMode, IsaCat6ShflMode, IsaCat6SrcMode,
 };
 use crate::legalize::LinearProgram;
 
@@ -31,20 +31,22 @@ pub struct EncodeStats {
     pub constlen: u32,
 }
 
-fn enc_multisrc(s: Src, m: SrcMod) -> Result<u32, String> {
+fn enc_multisrc(s: Src, full: bool, m: SrcMod) -> Result<u32, String> {
     match s {
         Src::Reg(r) => Ok(enc_multisrc_gpr(r, false, m)),
         Src::ImmI(i) => Ok(enc_multisrc_imm(i, m)),
         Src::ImmU(u) if u <= 1023 => Ok(enc_multisrc_imm(u as i32, m)),
+        Src::Flut(idx) => Ok(enc_multisrc_flut(idx, full, m)),
         Src::Const(c) => Ok(enc_multisrc_const(c, m)),
         other => Err(format!("invalid multisrc operand: {other:?}")),
     }
 }
 
-fn enc_cat3_src(s: Src) -> Result<u32, String> {
+fn enc_cat3_src(s: Src, half: bool, gpu_gen: u32) -> Result<u32, String> {
     match s {
         Src::Reg(r) => Ok(enc_cat3_gpr(r, false)),
         Src::Const(c) => Ok(enc_cat3_const(c)),
+        Src::Flut(idx) if gpu_gen >= 8 => Ok(enc_cat3_flut(idx, half)),
         other => Err(format!("invalid cat3 src operand: {other:?}")),
     }
 }
@@ -130,6 +132,118 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                 ..Default::default()
             }
             .encode())
+        }
+
+        Op::BrRel { pred, inv, rel } => {
+            let pr = pred.as_reg().ok_or("br.rel pred must be reg")?;
+            Ok(isa::EncBr {
+                immed: *rel,
+                comp1: (pr.idx & 3) as u32,
+                inv1: *inv,
+                ss: f.ss,
+                sy: f.sy,
+                jp: f.jp,
+                ..Default::default()
+            }
+            .encode())
+        }
+
+        Op::BallRel { pred, inv, rel } => {
+            let pr = pred.as_reg().ok_or("ball.rel pred must be reg")?;
+            Ok(isa::EncBall {
+                immed: *rel,
+                comp1: (pr.idx & 3) as u32,
+                inv1: *inv,
+                ss: f.ss,
+                sy: f.sy,
+                jp: f.jp,
+                ..Default::default()
+            }
+            .encode())
+        }
+
+        Op::BanyRel { pred, inv, rel } => {
+            let pr = pred.as_reg().ok_or("bany.rel pred must be reg")?;
+            Ok(isa::EncBany {
+                immed: *rel,
+                comp1: (pr.idx & 3) as u32,
+                inv1: *inv,
+                ss: f.ss,
+                sy: f.sy,
+                jp: f.jp,
+                ..Default::default()
+            }
+            .encode())
+        }
+
+        Op::GetoneRel { rel } => Ok(isa::EncGetone {
+            immed: *rel,
+            ss: f.ss,
+            sy: f.sy,
+            jp: f.jp,
+            ..Default::default()
+        }
+        .encode()),
+
+        Op::ReadFirst { src, ty } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            let sr = src.as_reg().ok_or("read_first src must be reg")?;
+            let t = *ty as u32;
+            Ok(isa::EncMovGpr {
+                src: enc_reg_gpr(sr),
+                dst: d,
+                src_type: t,
+                dst_type: t,
+                ss: f.ss,
+                sy: f.sy,
+                jp: f.jp,
+                ul: f.ul,
+                ..Default::default()
+            }
+            .encode())
+        }
+
+        Op::QuadShuffle {
+            mode,
+            ty,
+            src,
+            lane,
+        } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            let s1 = enc_reg_gpr(src.as_reg().ok_or("quad_shuffle src must be reg")?);
+            let s2 = match lane {
+                Some(Src::Reg(r)) => enc_reg_gpr(*r),
+                None => 0,
+                other => return Err(format!("quad_shuffle lane must be reg: {other:?}")),
+            };
+            let full = !ty.is_half();
+            macro_rules! enc_qs {
+                ($enc:ident) => {
+                    Ok(isa::$enc {
+                        full,
+                        src1: s1,
+                        src2: s2,
+                        samp: 0,
+                        tex: 0,
+                        dst: d,
+                        wrmask: 0b0001,
+                        ty: *ty as u32,
+                        f_3d: false,
+                        a: false,
+                        s2en_bindless: false,
+                        o: false,
+                        jp: f.jp,
+                        sy: f.sy,
+                    }
+                    .encode())
+                };
+            }
+            match mode {
+                QuadMode::Horiz => enc_qs!(EncQuadShuffleHoriz),
+                QuadMode::Vert => enc_qs!(EncQuadShuffleVert),
+                QuadMode::Diag => enc_qs!(EncQuadShuffleDiag),
+                QuadMode::Brcst => enc_qs!(EncQuadShuffleBrcst),
+            }
         }
 
         Op::Kill { pred, inv } => {
@@ -238,9 +352,12 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             src,
             round,
         } => {
-            let d = enc_reg_gpr(dst_reg(ins)?);
+            let dr = dst_reg(ins)?;
+            let d = enc_reg_gpr(dr);
             let st = *src_ty as u32;
             let dt = *dst_ty as u32;
+            // `src_r` on `mova1` (dst = a1.x) encodes `.u` (uniform/scalar ALU mova1.u).
+            let mova_u = dr.file == crate::ir::RegFile::Addr && dr.idx == 1 && f.ul;
             match *src {
                 Src::Reg(r) => Ok(isa::EncMovGpr {
                     src: enc_reg_gpr(r),
@@ -249,10 +366,11 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                     dst_type: dt,
                     round: *round as u32,
                     dm: f.sat,
+                    src_r: mova_u,
                     ss: f.ss,
                     sy: f.sy,
                     jp: f.jp,
-                    ul: f.ul,
+                    ul: if mova_u { false } else { f.ul },
                     repeat: f.repeat as u32,
                     ..Default::default()
                 }
@@ -264,10 +382,11 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                     dst_type: dt,
                     round: *round as u32,
                     dm: f.sat,
+                    src_r: mova_u,
                     ss: f.ss,
                     sy: f.sy,
                     jp: f.jp,
-                    ul: f.ul,
+                    ul: if mova_u { false } else { f.ul },
                     repeat: f.repeat as u32,
                     ..Default::default()
                 }
@@ -279,10 +398,11 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                     dst_type: dt,
                     round: *round as u32,
                     dm: f.sat,
+                    src_r: mova_u,
                     ss: f.ss,
                     sy: f.sy,
                     jp: f.jp,
-                    ul: f.ul,
+                    ul: if mova_u { false } else { f.ul },
                     repeat: f.repeat as u32,
                     ..Default::default()
                 }
@@ -317,8 +437,8 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             mod2,
         } => {
             let d = enc_dst_cat2(dst_reg(ins)?);
-            let s1 = enc_multisrc(*src1, *mod1)?;
-            let s2 = if op.is_unary() { 0 } else { enc_multisrc(*src2, *mod2)? };
+            let s1 = enc_multisrc(*src1, *full, *mod1)?;
+            let s2 = if op.is_unary() { 0 } else { enc_multisrc(*src2, *full, *mod2)? };
             // When repeat == 0, SRC1_R/SRC2_R encode inline (nopN) 0..3.
             let src1_r = (f.nop & 1) != 0;
             let src2_r = (f.nop & 2) != 0;
@@ -438,13 +558,15 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             src3,
             mod3,
         } => {
-            let d = enc_reg_gpr(dst_reg(ins)?);
-            let s1 = enc_cat3_src(*src1)?;
+            let dr = dst_reg(ins)?;
+            let d = enc_reg_gpr(dr);
+            let is_half = dr.file.is_half();
+            let s1 = enc_cat3_src(*src1, is_half, gpu_gen)?;
             let s2r = src2
                 .as_reg()
                 .ok_or_else(|| format!("cat3 src2 must be GPR: {src2:?}"))?;
             let s2 = enc_reg_gpr(s2r);
-            let s3 = enc_cat3_src(*src3)?;
+            let s3 = enc_cat3_src(*src3, is_half, gpu_gen)?;
             let src1_r = (f.nop & 1) != 0;
             let src2_r = (f.nop & 2) != 0;
 
@@ -526,7 +648,7 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             src_mod,
         } => {
             let d = enc_reg_gpr(dst_reg(ins)?);
-            let s = enc_multisrc(*src, *src_mod)?;
+            let s = enc_multisrc(*src, *full, *src_mod)?;
             macro_rules! enc4 {
                 ($enc:ident) => {
                     Ok(isa::$enc {
@@ -1031,7 +1153,7 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                 off_hi: (*offset >> 8),
                 size: *size as u32,
                 off_lo: off_u & 0xff,
-                dst_off: *offset != 0,
+                dst_off: true,
                 src1: enc_reg_gpr(ar),
                 ty: *ty as u32,
                 jp: f.jp,
@@ -1460,7 +1582,23 @@ pub fn encode_variant(
     v.info.max_half_reg = shader.max_half_reg as i8;
     v.info.double_threadsize = shader.double_threadsize;
     v.info.subgroup_size = if shader.double_threadsize { 128 } else { 64 };
-    v.info.max_waves = if shader.double_threadsize { 8 } else { 16 };
+    v.info.max_waves = {
+        let hw_max = unsafe { (*compiler.info).max_waves }.max(1);
+        let wave_gran = unsafe { (*compiler.info).wave_granularity }.max(1) as u32;
+        let reg_size = compiler.reg_size_vec4.max(1);
+        let reg_cnt = (shader.max_full_reg + 1).max(0) as u32;
+        let reg_waves = if reg_cnt == 0 {
+            hw_max
+        } else {
+            let mut pairs = reg_size / (reg_cnt * if shader.double_threadsize { 2 } else { 1 });
+            let fs_pair = unsafe { (*compiler.info).props.has_fs_wave_pair_mode };
+            if shader.stage == compiler::bindings::MESA_SHADER_FRAGMENT && fs_pair && pairs > 1 {
+                pairs &= !1;
+            }
+            (pairs * wave_gran).max(wave_gran)
+        };
+        hw_max.min(reg_waves) as i8
+    };
 
     v.instrlen = (words.len() / align_instrs) as u32;
     // Ensure constlen covers driver/push/UBO const allocations + any direct const regs.
@@ -1495,6 +1633,7 @@ pub fn encode_variant(
     v.writes_viewport = shader.writes_viewport;
     v.writes_stencilref = shader.writes_stencilref;
     v.frag_face = shader.frag_face;
+    v.reads_primid = shader.reads_primid;
     v.fragcoord_compmask = shader.fragcoord_compmask;
     v.total_in = shader.total_in;
     v.varying_in = shader.varying_in;

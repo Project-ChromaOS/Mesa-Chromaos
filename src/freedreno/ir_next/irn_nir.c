@@ -17,6 +17,25 @@
 
 #include "irn_bindings.h"
 
+static bool
+irn_atomic_supported(const nir_instr *instr, const void *data)
+{
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   /* Adreno A7xx/A8xx hardware only supports 64-bit cmpxchg/xchg atomics;
+    * lower 64-bit arithmetic atomics and float atomics into CAS loops in NIR. */
+   if (intr->def.bit_size == 64)
+      return false;
+
+   switch (nir_intrinsic_atomic_op(intr)) {
+   case nir_atomic_op_fadd:
+   case nir_atomic_op_fmin:
+   case nir_atomic_op_fmax:
+      return false;
+   default:
+      return true;
+   }
+}
+
 static unsigned
 irn_lower_bit_size_cb(const nir_instr *instr, void *data)
 {
@@ -164,6 +183,21 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
    };
    NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
 
+   const nir_lower_subgroups_options subg_opts = {
+      .subgroup_size = 0,
+      .ballot_bit_size = 32,
+      .ballot_components = 4,
+      .lower_to_scalar = true,
+      .lower_vote_feq = true,
+      .lower_vote_ieq = true,
+      .lower_vote_bool_eq = true,
+      .lower_subgroup_masks = true,
+      .lower_inverse_ballot = true,
+      .lower_boolean_shuffle = true,
+   };
+   NIR_PASS(_, nir, nir_lower_subgroups, &subg_opts);
+
+   NIR_PASS(_, nir, nir_lower_atomics, irn_atomic_supported);
    NIR_PASS(_, nir, nir_lower_int64);
    NIR_PASS(_, nir, nir_lower_64bit_phis);
    NIR_PASS(_, nir, nir_lower_bit_size, irn_lower_bit_size_cb, NULL);
@@ -180,6 +214,14 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
       NIR_PASS(progress, nir, nir_opt_copy_prop);
       NIR_PASS(progress, nir, nir_opt_constant_folding);
       NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      static const nir_opt_peephole_select_options peep_opts = {
+         .limit = 8,
+         .indirect_load_ok = false,
+         .expensive_alu_ok = true,
+         .discard_ok = false,
+      };
+      NIR_PASS(progress, nir, nir_opt_peephole_select, &peep_opts);
       NIR_PASS(progress, nir, nir_opt_dce);
       NIR_PASS(progress, nir, nir_opt_cse);
       NIR_PASS(progress, nir, nir_opt_undef);

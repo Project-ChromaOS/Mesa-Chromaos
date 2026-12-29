@@ -3,99 +3,91 @@
 //
 // IR-Next: Wave Uniformity Analysis & General A7xx/A8xx Early Preamble Pass.
 //
-// Analyzes Pure-SSA IR to identify wave-uniform values and hoists uniform
-// entry-block UBO loads (`ldc` with immediate UBO & vec4 offset, including
-// A7xx/A8xx `driver_params_ubo`) out of per-fiber execution into the hardware
-// Early Preamble (`shps` / `getone` / `ldc.u` / `(sy)stc.u32` / `shpe`).
-//
-// Main-shader uses are rewritten to zero-latency constant-file accesses
-// (`Src::Const`), reducing per-fiber memory traffic, `(sy)` stalls, and GPR
-// register pressure across Compute, Vertex, and Fragment shaders.
+// Analyzes Pure-SSA IR to hoist wave-uniform work into the hardware Early Preamble,
+// executing ONCE per wave instead of 64/128x per fiber:
+//   1. Contiguous aligned UBO ranges -> bulk `mova1.u` + `ldc.N.k` (3 instrs for entire
+//      4x4/3x3 matrices instead of 30 `ldc.u` + `stc.u32` instructions!).
+//   2. Entry-block constant-offset UBO / `driver_params_ubo` loads -> `ldc.u` + `(sy)stc.u32`.
+//   3. Entry-block uniform 32-bit Scalar ALU chains -> keep intermediates live in
+//      dedicated shared GPRs (`r50.x..r60.w`, NEVER reading back `c[N]` written by
+//      `stc.u32` inside the same preamble!) and publish to `c[N]` via `stc.u32`.
+//   4. Non-FLUT 32-bit immediate constant pool -> upload via `mov r49.*` + `stc.u32`
+//      so `opt.rs` folds them directly into Cat2/Cat3 without per-fiber `mov` stalls.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ir_next_bindings::{ir3_shader_variant, irn_variant_const_state};
 
-use crate::ir::{Dst, Instr, Op, Reg, RegFile, Shader, Src, SsaId};
+use crate::ir::{Cat2Op, Cat3Op, Dst, Instr, Op, Reg, RegFile, Shader, Src, SsaId};
 use crate::isa::HwType;
 
-/// Shared scratch register (`r49.x..r49.w`) used exclusively inside Early Preamble.
+/// Shared scratch vec4 (`r49.x..r49.w`) for transient `ldc.u` / immediate packing.
 /// Never aliases per-fiber GPRs (`r0..r47`) or Compute `workgroup_id` (`r48.x..r48.z`).
 const PREAMBLE_SCRATCH_BASE: u16 = 49 * 4;
+/// Dedicated live shared GPR allocator range (`r50.x..r60.w` = 44 scalar shared GPRs).
+const PREAMBLE_LIVE_START: u16 = 50 * 4;
+const PREAMBLE_LIVE_END: u16 = 61 * 4; // exclusive (a0.x starts at 61*4)
 
 /// Maximum scalar constant-file index reachable by direct `#const-dst-imm` `stc`
 /// without needing `a1.x` (`0..255` = 64 vec4s).
 const MAX_DIRECT_STC_COMP: u16 = 252;
 
-/// Compute conservative wave-uniformity for every SSA definition in the shader.
-pub fn analyze_uniformity(shader: &Shader) -> Vec<bool> {
-    let n = shader.ssa.len();
-    let mut uniform = vec![false; n];
+/// Check whether a 32-bit float bit pattern is covered by Adreno's inline `#flut` table.
+fn is_f32_flut(bits: u32) -> bool {
+    matches!(
+        bits & 0x7fff_ffff,
+        0x0000_0000
+            | 0x3f00_0000
+            | 0x3f80_0000
+            | 0x4000_0000
+            | 0x402d_f854
+            | 0x4049_0fdb
+            | 0x3ea2_f983
+            | 0x3f31_7218
+            | 0x3fb8_aa3b
+            | 0x3e9a_209b
+            | 0x4054_9a78
+            | 0x4080_0000
+    )
+}
 
-    let is_src_uniform = |s: Src, unif: &[bool]| -> bool {
-        match s {
-            Src::ImmU(_) | Src::ImmI(_) | Src::Const(_) | Src::Undef => true,
-            Src::Reg(r) => r.file.is_shared(),
-            Src::Ssa(SsaId(id)) => unif[id as usize],
-        }
-    };
+/// Verified A7xx/A8xx hardware Scalar ALU Cat2 opcodes (excludes `mull.u`, etc.).
+fn is_safe_scalar_cat2(op: Cat2Op) -> bool {
+    matches!(
+        op,
+        Cat2Op::AddF
+            | Cat2Op::MulF
+            | Cat2Op::MinF
+            | Cat2Op::MaxF
+            | Cat2Op::AbsNegF
+            | Cat2Op::FloorF
+            | Cat2Op::CeilF
+            | Cat2Op::TruncF
+            | Cat2Op::RndneF
+            | Cat2Op::AddU
+            | Cat2Op::SubU
+            | Cat2Op::AddS
+            | Cat2Op::SubS
+            | Cat2Op::MinU
+            | Cat2Op::MaxU
+            | Cat2Op::MinS
+            | Cat2Op::MaxS
+            | Cat2Op::AndB
+            | Cat2Op::OrB
+            | Cat2Op::XorB
+            | Cat2Op::NotB
+            | Cat2Op::ShlB
+            | Cat2Op::ShrB
+            | Cat2Op::AshrB
+            | Cat2Op::CmpSS
+            | Cat2Op::CmpSU
+            | Cat2Op::CmpSF
+    )
+}
 
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in &shader.blocks {
-            for ins in &b.instrs {
-                let Dst::Ssa(SsaId(dst_id)) = ins.dst else {
-                    continue;
-                };
-                if uniform[dst_id as usize] {
-                    continue;
-                }
-                let u = match &ins.op {
-                    Op::Input { .. } => shader.ssa[dst_id as usize]
-                        .fixed_reg
-                        .is_some_and(|r| r.file.is_shared()),
-                    Op::Undef => true,
-                    Op::Copy { src, .. } | Op::Mov { src, .. } | Op::Split { src, .. } => {
-                        is_src_uniform(*src, &uniform)
-                    }
-                    Op::Collect { srcs, .. } => srcs.iter().all(|&s| is_src_uniform(s, &uniform)),
-                    Op::Cat2 { op, src1, src2, .. } => {
-                        is_src_uniform(*src1, &uniform)
-                            && (op.is_unary() || is_src_uniform(*src2, &uniform))
-                    }
-                    Op::Cat3 {
-                        src1, src2, src3, ..
-                    } => {
-                        is_src_uniform(*src1, &uniform)
-                            && is_src_uniform(*src2, &uniform)
-                            && is_src_uniform(*src3, &uniform)
-                    }
-                    Op::Cat4 { src, .. } => is_src_uniform(*src, &uniform),
-                    Op::Ldc {
-                        ubo,
-                        ubo_uniform,
-                        offset,
-                        ..
-                    } => {
-                        (*ubo_uniform || matches!(ubo, Src::ImmU(_)))
-                            && is_src_uniform(*ubo, &uniform)
-                            && is_src_uniform(*offset, &uniform)
-                    }
-                    Op::ResinfoB {
-                        uav, uav_uniform, ..
-                    } => (*uav_uniform || matches!(uav, Src::ImmU(_))) && is_src_uniform(*uav, &uniform),
-                    _ => false,
-                };
-                if u {
-                    uniform[dst_id as usize] = true;
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    uniform
+/// Verified A7xx/A8xx hardware Scalar ALU Cat3 opcodes (excludes `madsh.*`).
+fn is_safe_scalar_cat3(op: Cat3Op) -> bool {
+    matches!(op, Cat3Op::MadF32 | Cat3Op::SelB32 | Cat3Op::SelS32)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -108,8 +100,86 @@ struct UboLoadKey {
     comps: u8,
 }
 
-/// Hoist entry-block constant-offset uniform UBO loads (`Op::Ldc`) into the
-/// A7xx/A8xx Early Preamble (`ldc.u` + `(sy)stc.u32`).
+/// A value available INSIDE the preamble without ever reading back a `c[N]` slot
+/// written by `stc.u32` in this same preamble!
+#[derive(Copy, Clone, Debug)]
+enum PreVal {
+    /// Live in a dedicated preamble shared register (`r50.x..r60.w`), already synced.
+    Shared(Reg),
+    /// Pre-existing static/push constant (`< start_const_comp`, readable before `shpe`).
+    StaticConst(u16),
+    ImmU(u32),
+    ImmI(i32),
+}
+
+fn emit_ss_nop(out: &mut Vec<Instr>) {
+    let mut nop = Instr::new(Dst::None, Op::Nop);
+    nop.flags.ss = true;
+    out.push(nop);
+}
+
+fn emit_mova1_u(out: &mut Vec<Instr>, dst_const_comp: u16) {
+    let mut ins = Instr::new(
+        Dst::Reg(Reg {
+            file: RegFile::Addr,
+            idx: 1,
+        }),
+        Op::Mov {
+            src_ty: HwType::U16,
+            dst_ty: HwType::U16,
+            src: Src::ImmU(dst_const_comp as u32),
+            round: 0,
+        },
+    );
+    // `encode.rs` maps `f.ul` on `dst == a1.x` to `src_r = true` (`mova1.u`).
+    ins.flags.ul = true;
+    out.push(ins);
+}
+
+fn load_pre_val_to_shared(out: &mut Vec<Instr>, scratch_reg: Reg, val: PreVal) -> Reg {
+    match val {
+        PreVal::Shared(r) => r,
+        PreVal::StaticConst(c) => {
+            out.push(Instr::new(
+                Dst::Reg(scratch_reg),
+                Op::Mov {
+                    src_ty: HwType::U32,
+                    dst_ty: HwType::U32,
+                    src: Src::Const(c),
+                    round: 0,
+                },
+            ));
+            scratch_reg
+        }
+        PreVal::ImmU(u) => {
+            out.push(Instr::new(
+                Dst::Reg(scratch_reg),
+                Op::Mov {
+                    src_ty: HwType::U32,
+                    dst_ty: HwType::U32,
+                    src: Src::ImmU(u),
+                    round: 0,
+                },
+            ));
+            scratch_reg
+        }
+        PreVal::ImmI(i) => {
+            out.push(Instr::new(
+                Dst::Reg(scratch_reg),
+                Op::Mov {
+                    src_ty: HwType::U32,
+                    dst_ty: HwType::U32,
+                    src: Src::ImmI(i),
+                    round: 0,
+                },
+            ));
+            scratch_reg
+        }
+    }
+}
+
+/// Hoist entry-block constant-offset uniform UBO loads (`ldc.N.k` / `ldc.u`+`stc.u32`),
+/// uniform 32-bit Scalar ALU chains, and 32-bit immediate constants into Early Preamble.
 pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant) {
     if shader.gpu_gen < 7 || shader.blocks.is_empty() {
         return;
@@ -123,28 +193,29 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
         0
     };
     let start_vec4 = alloc_vec4.max(shader.max_const_vec4);
-    let mut next_const_comp: u16 = (start_vec4 * 4) as u16;
+    let start_const_comp: u16 = (start_vec4 * 4) as u16;
+    let mut next_const_comp: u16 = start_const_comp;
     if next_const_comp >= MAX_DIRECT_STC_COMP {
         return;
     }
 
-    let _uniform = analyze_uniformity(shader);
-
-    // Map hoisted UBO load key -> assigned base constant component.
-    let mut hoisted_keys: HashMap<UboLoadKey, u16> = HashMap::new();
-    // Map hoisted `Ldc` SSA vector ID -> (base_const_comp, comps).
-    let mut hoisted_ldc_ssa: HashMap<u32, (u16, u8)> = HashMap::new();
-
-    // Pass 1: Scan entry block (block 0, always unconditionally executed) for
-    // constant-offset 32-bit UBO loads.
-    let entry = &shader.blocks[0];
     let mut new_preamble: Vec<Instr> = Vec::new();
-    let mut hoisted_indices: Vec<usize> = Vec::new();
+    let mut next_live_shared: u16 = PREAMBLE_LIVE_START;
+    let mut hoisted_ldc_ssa: HashMap<u32, (u16, u8)> = HashMap::new();
+    let mut hoisted_scalar_const: HashMap<u32, u16> = HashMap::new();
+    let mut hoisted_indices: HashSet<usize> = HashSet::new();
+    let mut pre_vals: HashMap<u32, PreVal> = HashMap::new();
 
-    for (idx, ins) in entry.instrs.iter().enumerate() {
-        let Dst::Ssa(SsaId(dst_id)) = ins.dst else {
-            continue;
-        };
+    // -------------------------------------------------------------------------
+    // Phase 1: Bulk-coalesce contiguous aligned entry-block UBO loads (`ldc.N.k`).
+    // Group all entry-block constant-offset `Op::Ldc` by `(bindless, base, ubo_idx)`
+    // and check for runs of >= 2 consecutive vec4s starting at a multiple of 4 vec4s
+    // (required by Adreno `ldc.k`).
+    // -------------------------------------------------------------------------
+    let mut ubo_vec4s: HashMap<(bool, u8, u32), BTreeMap<u32, Vec<(usize, u32, u8, u8)>>> =
+        HashMap::new();
+    for (idx, ins) in shader.blocks[0].instrs.iter().enumerate() {
+        let Dst::Ssa(SsaId(dst_id)) = ins.dst else { continue };
         let ssa_info = shader.ssa[dst_id as usize];
         if ssa_info.file != RegFile::Full || ssa_info.fixed_reg.is_some() {
             continue;
@@ -159,96 +230,529 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
             ..
         } = ins.op
         {
-            if comps == 0 || comps > 4 {
-                continue;
+            if comps >= 1 && comps <= 4 && (comp_offset + comps) <= 4 {
+                ubo_vec4s
+                    .entry((bindless, base, ubo_idx))
+                    .or_default()
+                    .entry(vec4_off)
+                    .or_default()
+                    .push((idx, dst_id, comp_offset, comps));
             }
-            let key = UboLoadKey {
-                bindless,
-                base,
-                ubo_idx,
-                vec4_off,
-                comp_offset,
-                comps,
-            };
-            let dst_const = if let Some(&existing) = hoisted_keys.get(&key) {
-                existing
-            } else {
-                if next_const_comp + (comps as u16) > MAX_DIRECT_STC_COMP {
-                    continue;
-                }
-                let base_c = next_const_comp;
-                next_const_comp += comps as u16;
-                hoisted_keys.insert(key, base_c);
-
-                // Emit `(ss)nop` before reusing `r49.x` after a prior `stc.u32` (WAR safety!).
-                if !new_preamble.is_empty() {
-                    let mut ssnop = Instr::new(Dst::None, Op::Nop);
-                    ssnop.flags.ss = true;
-                    new_preamble.push(ssnop);
-                }
-                // Emit `ldc.u` into shared scratch `r49.x` + `(sy)stc.u32` to `c[base_c]`.
-                let scratch = Reg::shared_full(PREAMBLE_SCRATCH_BASE);
-                new_preamble.push(Instr::with_comps(
-                    Dst::Reg(scratch),
-                    comps,
-                    Op::Ldc {
-                        bindless,
-                        base,
-                        comp_offset,
-                        comps,
-                        ubo: Src::ImmU(ubo_idx),
-                        ubo_uniform: true,
-                        offset: Src::ImmU(vec4_off),
-                        u: true,
-                    },
-                ));
-                let mut stc = Instr::new(
-                    Dst::None,
-                    Op::Stc {
-                        ty: HwType::U32,
-                        size: comps,
-                        dst_const: base_c,
-                        src: Src::Reg(scratch),
-                    },
-                );
-                stc.flags.sy = true;
-                new_preamble.push(stc);
-                base_c
-            };
-
-            hoisted_ldc_ssa.insert(dst_id, (dst_const, comps));
-            hoisted_indices.push(idx);
         }
     }
 
-    if hoisted_ldc_ssa.is_empty() {
+    // Track which UBO loads were satisfied by bulk `ldc.N.k`!
+    let mut bulk_covered: HashSet<usize> = HashSet::new();
+    let mut ubo_groups: Vec<((bool, u8, u32), BTreeMap<u32, Vec<(usize, u32, u8, u8)>>)> =
+        ubo_vec4s.into_iter().collect();
+    ubo_groups.sort_by_key(|(k, _)| *k);
+
+    for ((bindless, base, ubo_idx), vmap) in ubo_groups {
+        let offsets: Vec<u32> = vmap.keys().copied().collect();
+        let mut i = 0;
+        while i < offsets.len() {
+            let start_v4 = offsets[i];
+            let mut end_i = i;
+            while end_i + 1 < offsets.len() && offsets[end_i + 1] == offsets[end_i] + 1 {
+                end_i += 1;
+            }
+            let run_len = (end_i - i + 1) as u32;
+            // `ldc.k` requires `start_v4 % 4 == 0` and `dst_const_vec4 % 4 == 0`.
+            let aligned_dst_comp = next_const_comp.div_ceil(16) * 16;
+            let needed_comps = (run_len * 4) as u16;
+            if run_len >= 2
+                && (start_v4 & 3) == 0
+                && run_len <= 64
+                && aligned_dst_comp + needed_comps <= 2048
+            {
+                next_const_comp = aligned_dst_comp + needed_comps;
+                if !new_preamble.is_empty() {
+                    emit_ss_nop(&mut new_preamble);
+                }
+                emit_mova1_u(&mut new_preamble, aligned_dst_comp);
+                emit_ss_nop(&mut new_preamble);
+                new_preamble.push(Instr::new(
+                    Dst::None,
+                    Op::LdcK {
+                        bindless,
+                        base,
+                        load_size: run_len as u8,
+                        ubo: Src::ImmU(ubo_idx),
+                        ubo_uniform: true,
+                        offset: Src::ImmU(start_v4),
+                        dst_const_comp: aligned_dst_comp,
+                    },
+                ));
+                for k in i..=end_i {
+                    let v4 = offsets[k];
+                    let base_c = aligned_dst_comp + ((v4 - start_v4) * 4) as u16;
+                    for &(ins_idx, dst_id, comp_off, comps) in &vmap[&v4] {
+                        hoisted_ldc_ssa.insert(dst_id, (base_c + comp_off as u16, comps));
+                        hoisted_indices.insert(ins_idx);
+                        bulk_covered.insert(ins_idx);
+                    }
+                }
+            }
+            i = end_i + 1;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Hoist remaining entry-block UBO loads (`ldc.u` + `(sy)stc.u32`)
+    // AND uniform 32-bit Scalar ALU chains (reading ONLY from live shared regs
+    // `r50.x..r60.w`, pre-existing static/push constants, or immediates!).
+    // -------------------------------------------------------------------------
+    let mut hoisted_keys: HashMap<UboLoadKey, (u16, Option<Reg>)> = HashMap::new();
+    let mut hoisted_alu_count: usize = 0;
+
+    let resolve_pre = |s: Src, pmap: &HashMap<u32, PreVal>| -> Option<(PreVal, bool)> {
+        match s {
+            Src::Const(c) if c < start_const_comp => Some((PreVal::StaticConst(c), true)),
+            Src::ImmU(u) => Some((PreVal::ImmU(u), false)),
+            Src::ImmI(i) => Some((PreVal::ImmI(i), false)),
+            Src::Ssa(SsaId(id)) => pmap.get(&id).copied().map(|v| {
+                let is_dyn = matches!(v, PreVal::Shared(_) | PreVal::StaticConst(_));
+                (v, is_dyn)
+            }),
+            _ => None,
+        }
+    };
+
+    let entry = &shader.blocks[0];
+    for (idx, ins) in entry.instrs.iter().enumerate() {
+        let Dst::Ssa(SsaId(dst_id)) = ins.dst else { continue };
+        let ssa_info = shader.ssa[dst_id as usize];
+        if ssa_info.file != RegFile::Full || ssa_info.fixed_reg.is_some() {
+            continue;
+        }
+        if bulk_covered.contains(&idx) {
+            continue;
+        }
+
+        match &ins.op {
+            Op::Ldc {
+                bindless,
+                base,
+                comp_offset,
+                comps,
+                ubo: Src::ImmU(ubo_idx),
+                offset: Src::ImmU(vec4_off),
+                ..
+            } if *comps >= 1 && *comps <= 4 => {
+                let key = UboLoadKey {
+                    bindless: *bindless,
+                    base: *base,
+                    ubo_idx: *ubo_idx,
+                    vec4_off: *vec4_off,
+                    comp_offset: *comp_offset,
+                    comps: *comps,
+                };
+                let (dst_const, live_sh) = if let Some(&existing) = hoisted_keys.get(&key) {
+                    existing
+                } else {
+                    if next_const_comp + (*comps as u16) > MAX_DIRECT_STC_COMP {
+                        continue;
+                    }
+                    let base_c = next_const_comp;
+                    next_const_comp += *comps as u16;
+
+                    // Keep result live in a dedicated shared GPR `r50..r60` if room,
+                    // so downstream preamble Scalar ALU reads it without `stc -> c[]` hazard!
+                    let (ldc_dst, live_opt) =
+                        if next_live_shared + (*comps as u16) <= PREAMBLE_LIVE_END {
+                            let r = Reg::shared_full(next_live_shared);
+                            next_live_shared += *comps as u16;
+                            (r, Some(r))
+                        } else {
+                            (Reg::shared_full(PREAMBLE_SCRATCH_BASE), None)
+                        };
+
+                    if !new_preamble.is_empty() {
+                        emit_ss_nop(&mut new_preamble);
+                    }
+                    new_preamble.push(Instr::with_comps(
+                        Dst::Reg(ldc_dst),
+                        *comps,
+                        Op::Ldc {
+                            bindless: *bindless,
+                            base: *base,
+                            comp_offset: *comp_offset,
+                            comps: *comps,
+                            ubo: Src::ImmU(*ubo_idx),
+                            ubo_uniform: true,
+                            offset: Src::ImmU(*vec4_off),
+                            u: true,
+                        },
+                    ));
+                    let mut stc = Instr::new(
+                        Dst::None,
+                        Op::Stc {
+                            ty: HwType::U32,
+                            size: *comps,
+                            dst_const: base_c,
+                            src: Src::Reg(ldc_dst),
+                        },
+                    );
+                    stc.flags.sy = true;
+                    new_preamble.push(stc);
+                    hoisted_keys.insert(key, (base_c, live_opt));
+                    (base_c, live_opt)
+                };
+
+                hoisted_ldc_ssa.insert(dst_id, (dst_const, *comps));
+                if *comps == 1 {
+                    if let Some(r) = live_sh {
+                        pre_vals.insert(dst_id, PreVal::Shared(r));
+                    }
+                }
+                hoisted_indices.insert(idx);
+            }
+
+            Op::Split {
+                src: Src::Ssa(SsaId(vec_id)),
+                comp,
+            } => {
+                // If parent vector was loaded into a live shared reg, expose its scalar lane!
+                if let Some(&(base_c, _)) = hoisted_ldc_ssa.get(vec_id) {
+                    // Find matching live shared reg if any.
+                    if let Some(&(_, Some(r))) =
+                        hoisted_keys.values().find(|&&(bc, _)| bc == base_c)
+                    {
+                        pre_vals.insert(dst_id, PreVal::Shared(r.offset(*comp as u16)));
+                    }
+                }
+            }
+
+            Op::Mov {
+                src_ty,
+                dst_ty,
+                src,
+                round: 0,
+            } if src_ty == dst_ty && !ins.flags.sat => match *src {
+                Src::Const(c) if c < start_const_comp => {
+                    pre_vals.insert(dst_id, PreVal::StaticConst(c));
+                }
+                Src::ImmU(u) => {
+                    pre_vals.insert(dst_id, PreVal::ImmU(u));
+                }
+                Src::ImmI(i) => {
+                    pre_vals.insert(dst_id, PreVal::ImmI(i));
+                }
+                Src::Ssa(SsaId(sid)) => {
+                    if let Some(&v) = pre_vals.get(&sid) {
+                        pre_vals.insert(dst_id, v);
+                    }
+                }
+                _ => {}
+            },
+
+            Op::Copy { src, .. } if !ins.flags.sat => {
+                if let Some((v, _)) = resolve_pre(*src, &pre_vals) {
+                    pre_vals.insert(dst_id, v);
+                }
+            }
+
+            // Hoist verified uniform 32-bit Scalar ALU Cat2 ops!
+            Op::Cat2 {
+                op,
+                full: true,
+                dst_conv: false,
+                cond,
+                src1,
+                mod1,
+                src2,
+                mod2,
+            } if is_safe_scalar_cat2(*op)
+                && ssa_info.comps == 1
+                && hoisted_alu_count < 24
+                && next_const_comp < MAX_DIRECT_STC_COMP
+                && next_live_shared < PREAMBLE_LIVE_END =>
+            {
+                let Some((v1, d1)) = resolve_pre(*src1, &pre_vals) else { continue };
+                let (v2_opt, d2) = if op.is_unary() {
+                    (None, false)
+                } else {
+                    let Some((v2, d2)) = resolve_pre(*src2, &pre_vals) else { continue };
+                    (Some(v2), d2)
+                };
+                if !(d1 || d2) {
+                    continue;
+                }
+
+                let dst_c = next_const_comp;
+                next_const_comp += 1;
+                let r_dst = Reg::shared_full(next_live_shared);
+                next_live_shared += 1;
+                hoisted_alu_count += 1;
+
+                if !new_preamble.is_empty() {
+                    emit_ss_nop(&mut new_preamble);
+                }
+                let r_s0 = load_pre_val_to_shared(
+                    &mut new_preamble,
+                    Reg::shared_full(PREAMBLE_SCRATCH_BASE),
+                    v1,
+                );
+                let r_s1 = v2_opt.map(|v2| {
+                    load_pre_val_to_shared(
+                        &mut new_preamble,
+                        Reg::shared_full(PREAMBLE_SCRATCH_BASE + 1),
+                        v2,
+                    )
+                });
+
+                let mut alu = Instr::new(
+                    Dst::Reg(r_dst),
+                    Op::Cat2 {
+                        op: *op,
+                        full: true,
+                        dst_conv: false,
+                        cond: *cond,
+                        src1: Src::Reg(r_s0),
+                        mod1: *mod1,
+                        src2: r_s1.map(Src::Reg).unwrap_or(Src::Undef),
+                        mod2: *mod2,
+                    },
+                );
+                alu.flags.sat = ins.flags.sat;
+                new_preamble.push(alu);
+                emit_ss_nop(&mut new_preamble);
+                new_preamble.push(Instr::new(
+                    Dst::None,
+                    Op::Stc {
+                        ty: HwType::U32,
+                        size: 1,
+                        dst_const: dst_c,
+                        src: Src::Reg(r_dst),
+                    },
+                ));
+
+                hoisted_scalar_const.insert(dst_id, dst_c);
+                pre_vals.insert(dst_id, PreVal::Shared(r_dst));
+                hoisted_indices.insert(idx);
+            }
+
+            // Hoist verified uniform 32-bit Scalar ALU Cat3 ops (`mad.f32`, `sel.b32`, `sel.s32`).
+            Op::Cat3 {
+                op,
+                src1,
+                mod1,
+                src2,
+                mod2,
+                src3,
+                mod3,
+            } if is_safe_scalar_cat3(*op)
+                && ssa_info.comps == 1
+                && hoisted_alu_count < 24
+                && next_const_comp < MAX_DIRECT_STC_COMP
+                && next_live_shared < PREAMBLE_LIVE_END =>
+            {
+                let (Some((v1, d1)), Some((v2, d2)), Some((v3, d3))) = (
+                    resolve_pre(*src1, &pre_vals),
+                    resolve_pre(*src2, &pre_vals),
+                    resolve_pre(*src3, &pre_vals),
+                ) else {
+                    continue;
+                };
+                if !(d1 || d2 || d3) {
+                    continue;
+                }
+
+                let dst_c = next_const_comp;
+                next_const_comp += 1;
+                let r_dst = Reg::shared_full(next_live_shared);
+                next_live_shared += 1;
+                hoisted_alu_count += 1;
+
+                if !new_preamble.is_empty() {
+                    emit_ss_nop(&mut new_preamble);
+                }
+                let r_s0 = load_pre_val_to_shared(
+                    &mut new_preamble,
+                    Reg::shared_full(PREAMBLE_SCRATCH_BASE),
+                    v1,
+                );
+                let r_s1 = load_pre_val_to_shared(
+                    &mut new_preamble,
+                    Reg::shared_full(PREAMBLE_SCRATCH_BASE + 1),
+                    v2,
+                );
+                let r_s2 = load_pre_val_to_shared(
+                    &mut new_preamble,
+                    Reg::shared_full(PREAMBLE_SCRATCH_BASE + 2),
+                    v3,
+                );
+
+                let mut alu = Instr::new(
+                    Dst::Reg(r_dst),
+                    Op::Cat3 {
+                        op: *op,
+                        src1: Src::Reg(r_s0),
+                        mod1: *mod1,
+                        src2: Src::Reg(r_s1),
+                        mod2: *mod2,
+                        src3: Src::Reg(r_s2),
+                        mod3: *mod3,
+                    },
+                );
+                alu.flags.sat = ins.flags.sat;
+                new_preamble.push(alu);
+                emit_ss_nop(&mut new_preamble);
+                new_preamble.push(Instr::new(
+                    Dst::None,
+                    Op::Stc {
+                        ty: HwType::U32,
+                        size: 1,
+                        dst_const: dst_c,
+                        src: Src::Reg(r_dst),
+                    },
+                ));
+
+                hoisted_scalar_const.insert(dst_id, dst_c);
+                pre_vals.insert(dst_id, PreVal::Shared(r_dst));
+                hoisted_indices.insert(idx);
+            }
+
+            _ => {}
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Preamble 32-bit Immediate Constant Pool!
+    // Collect non-FLUT, non-imm11 32-bit immediates read by Cat2/Cat3 in the main
+    // shader (only when a preamble is already worth having or >= 3 distinct imms),
+    // upload them via `mov r49.x..w` + `(ss)nop` + `stc.u32`, and rewrite those
+    // `Mov(ImmU)` into `Mov(Const(c))` so `opt.rs` folds them directly into ALU!
+    // -------------------------------------------------------------------------
+    let mut alu_read_ssa: HashSet<u32> = HashSet::new();
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            match &ins.op {
+                Op::Cat2 { src1, src2, .. } => {
+                    if let Src::Ssa(SsaId(id)) = *src1 {
+                        alu_read_ssa.insert(id);
+                    }
+                    if let Src::Ssa(SsaId(id)) = *src2 {
+                        alu_read_ssa.insert(id);
+                    }
+                }
+                Op::Cat3 { src1, src3, .. } => {
+                    if let Src::Ssa(SsaId(id)) = *src1 {
+                        alu_read_ssa.insert(id);
+                    }
+                    if let Src::Ssa(SsaId(id)) = *src3 {
+                        alu_read_ssa.insert(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut imm_pool_order: Vec<u32> = Vec::new();
+    let mut imm_to_const: HashMap<u32, u16> = HashMap::new();
+    let mut imm_ssa_to_val: HashMap<u32, u32> = HashMap::new();
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        for (ii, ins) in b.instrs.iter().enumerate() {
+            if bi == 0 && hoisted_indices.contains(&ii) {
+                continue;
+            }
+            let Dst::Ssa(SsaId(dst_id)) = ins.dst else { continue };
+            if !alu_read_ssa.contains(&dst_id) || shader.ssa[dst_id as usize].file != RegFile::Full {
+                continue;
+            }
+            if let Op::Mov {
+                src_ty,
+                dst_ty,
+                src: Src::ImmU(u),
+                round: 0,
+            } = ins.op
+            {
+                if src_ty == dst_ty && !dst_ty.is_half() && u > 1023 && !is_f32_flut(u) {
+                    imm_ssa_to_val.insert(dst_id, u);
+                    if !imm_to_const.contains_key(&u) && imm_pool_order.len() < 16 {
+                        imm_to_const.insert(u, 0);
+                        imm_pool_order.push(u);
+                    }
+                }
+            }
+        }
+    }
+
+    let emit_imm_pool = !imm_pool_order.is_empty()
+        && (!new_preamble.is_empty() || imm_pool_order.len() >= 3)
+        && (next_const_comp + imm_pool_order.len() as u16) <= MAX_DIRECT_STC_COMP;
+
+    if emit_imm_pool {
+        let mut idx = 0;
+        while idx < imm_pool_order.len() {
+            let chunk = (imm_pool_order.len() - idx).min(4);
+            let base_c = next_const_comp;
+            next_const_comp += chunk as u16;
+            if !new_preamble.is_empty() {
+                emit_ss_nop(&mut new_preamble);
+            }
+            for k in 0..chunk {
+                let u = imm_pool_order[idx + k];
+                imm_to_const.insert(u, base_c + k as u16);
+                new_preamble.push(Instr::new(
+                    Dst::Reg(Reg::shared_full(PREAMBLE_SCRATCH_BASE + k as u16)),
+                    Op::Mov {
+                        src_ty: HwType::U32,
+                        dst_ty: HwType::U32,
+                        src: Src::ImmU(u),
+                        round: 0,
+                    },
+                ));
+            }
+            emit_ss_nop(&mut new_preamble);
+            new_preamble.push(Instr::new(
+                Dst::None,
+                Op::Stc {
+                    ty: HwType::U32,
+                    size: chunk as u8,
+                    dst_const: base_c,
+                    src: Src::Reg(Reg::shared_full(PREAMBLE_SCRATCH_BASE)),
+                },
+            ));
+            idx += chunk;
+        }
+    } else {
+        imm_to_const.clear();
+    }
+
+    if hoisted_ldc_ssa.is_empty() && hoisted_scalar_const.is_empty() && imm_to_const.is_empty() {
         return;
     }
 
-    // Record constant file footprint and preamble instructions.
     shader.record_const_comp(next_const_comp.saturating_sub(1));
     shader.preamble_instrs.extend(new_preamble);
     shader.has_early_preamble = true;
 
-    // Pass 2: Rewrite hoisted `Ldc` (scalar) and `Split(hoisted_ldc, comp)` across
-    // all blocks into zero-latency `Mov(Src::Const(c))` (which `opt.rs` folds directly
-    // into Cat2/Cat3 instructions!).
+    // Final Pass: Rewrite hoisted instructions, their Splits, and pooled Imms into `Mov(Const)`.
     for (bi, b) in shader.blocks.iter_mut().enumerate() {
         for (ii, ins) in b.instrs.iter_mut().enumerate() {
-            if bi == 0 && hoisted_indices.binary_search(&ii).is_ok() {
+            if bi == 0 && hoisted_indices.contains(&ii) {
                 if let Dst::Ssa(SsaId(dst_id)) = ins.dst {
-                    let (base_c, comps) = hoisted_ldc_ssa[&dst_id];
-                    if comps == 1 {
+                    if let Some(&dst_c) = hoisted_scalar_const.get(&dst_id) {
                         ins.op = Op::Mov {
                             src_ty: HwType::U32,
                             dst_ty: HwType::U32,
-                            src: Src::Const(base_c),
+                            src: Src::Const(dst_c),
                             round: 0,
                         };
-                    } else {
-                        // Multi-component vector: consumers read via `Op::Split` below,
-                        // so replace with harmless `Undef` (cleaned up by DCE!).
-                        ins.op = Op::Undef;
+                        ins.flags.sat = false;
+                    } else if let Some(&(base_c, comps)) = hoisted_ldc_ssa.get(&dst_id) {
+                        if comps == 1 {
+                            ins.op = Op::Mov {
+                                src_ty: HwType::U32,
+                                dst_ty: HwType::U32,
+                                src: Src::Const(base_c),
+                                round: 0,
+                            };
+                        } else {
+                            ins.op = Op::Undef;
+                        }
                     }
                 }
                 continue;
@@ -266,6 +770,22 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                         src: Src::Const(base_c + comp as u16),
                         round: 0,
                     };
+                    continue;
+                }
+            }
+
+            if !imm_to_const.is_empty() {
+                if let Dst::Ssa(SsaId(dst_id)) = ins.dst {
+                    if let Some(&u) = imm_ssa_to_val.get(&dst_id) {
+                        if let Some(&c) = imm_to_const.get(&u) {
+                            ins.op = Op::Mov {
+                                src_ty: HwType::U32,
+                                dst_ty: HwType::U32,
+                                src: Src::Const(c),
+                                round: 0,
+                            };
+                        }
+                    }
                 }
             }
         }

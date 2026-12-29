@@ -115,6 +115,24 @@ pub fn enc_multisrc_const(c: u16, m: SrcMod) -> u32 {
     .encode()
 }
 
+/// Encode Cat2/Cat4 `#multisrc` float lookup-table (`#flut`) immediate (16 bits).
+#[inline(always)]
+pub fn enc_multisrc_flut(idx: u8, full: bool, m: SrcMod) -> u32 {
+    if full {
+        SubMultisrcImmedFlutFull {
+            immed: idx as u32,
+            absneg: src_mod_to_absneg(m),
+        }
+        .encode()
+    } else {
+        SubMultisrcImmedFlutHalf {
+            immed: idx as u32,
+            absneg: src_mod_to_absneg(m),
+        }
+        .encode()
+    }
+}
+
 /// Encode Cat3 `#cat3-src` GPR operand (13 bits).
 #[inline(always)]
 pub fn enc_cat3_gpr(r: Reg, last: bool) -> u32 {
@@ -133,6 +151,16 @@ pub fn enc_cat3_const(c: u16) -> u32 {
         immed: 0,
         const_: id >> 2,
         swiz: id & 3,
+    }
+    .encode()
+}
+
+/// Encode Cat3 `#cat3-src-flut` operand (Gen8+ only, 13 bits).
+#[inline(always)]
+pub fn enc_cat3_flut(idx: u8, half: bool) -> u32 {
+    SubCat3SrcFlut {
+        immed: idx as u32,
+        half,
     }
     .encode()
 }

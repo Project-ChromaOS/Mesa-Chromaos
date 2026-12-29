@@ -12,12 +12,145 @@
 use crate::ir::{Cat2Op, Cat3Op, Dst, Op, Shader, Src, SrcMod, SsaId};
 
 pub fn optimize(shader: &mut Shader) {
-    // Run two clean passes: copy-prop + fold + mad-fuse + dce.
+    // Run two clean passes: split/collect simplify + copy-prop + fold + mad-fuse + dce.
     for _ in 0..2 {
+        simplify_split_collect(shader);
         copy_prop(shader);
         fold_modifiers_and_imms(shader);
         fuse_mad(shader);
         dce(shader);
+    }
+}
+
+/// Eliminate redundant `Split(Collect(...))` and identity `Collect(Split(V, 0..k))`
+/// patterns directly in Pure SSA before register allocation.
+fn simplify_split_collect(shader: &mut Shader) {
+    let n = shader.ssa.len();
+    // Map collect SSA -> its component sources; split SSA -> (vec_ssa, comp).
+    let mut collect_srcs: Vec<Option<Vec<Src>>> = vec![None; n];
+    let mut split_of: Vec<Option<(SsaId, u8)>> = vec![None; n];
+
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            let Dst::Ssa(SsaId(dst)) = ins.dst else { continue };
+            match &ins.op {
+                Op::Collect { srcs, .. } => {
+                    collect_srcs[dst as usize] = Some(srcs.clone());
+                }
+                Op::Split {
+                    src: Src::Ssa(vec_id),
+                    comp,
+                } => {
+                    split_of[dst as usize] = Some((*vec_id, *comp));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 1. Replace `Split(Collect([s0..sk]), c)` -> `Copy(s_c)`.
+    for b in &mut shader.blocks {
+        for ins in &mut b.instrs {
+            if let Op::Split {
+                src: Src::Ssa(SsaId(cid)),
+                comp,
+            } = ins.op
+            {
+                if let Some(ref srcs) = collect_srcs[cid as usize] {
+                    if let Some(&elem) = srcs.get(comp as usize) {
+                        if let Dst::Ssa(SsaId(did)) = ins.dst {
+                            let ty = if shader.ssa[did as usize].file.is_half() {
+                                crate::isa::HwType::U16
+                            } else {
+                                crate::isa::HwType::U32
+                            };
+                            ins.op = Op::Copy { src: elem, ty };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Detect identity `Collect([Split(V, 0), Split(V, 1), ..., Split(V, k-1)])`
+    //    where `V` has the exact same component count and register file (not a tied root).
+    let mut is_tied_src = vec![false; n];
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            if let Some(SsaId(tid)) = ins.tied_src_ssa() {
+                is_tied_src[tid as usize] = true;
+            }
+        }
+    }
+
+    let mut vec_repl: Vec<Option<SsaId>> = vec![None; n];
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            let Dst::Ssa(SsaId(cid)) = ins.dst else { continue };
+            if is_tied_src[cid as usize] || shader.ssa[cid as usize].fixed_reg.is_some() {
+                continue;
+            }
+            if let Op::Collect { srcs, .. } = &ins.op {
+                if srcs.is_empty() {
+                    continue;
+                }
+                let mut base_vec: Option<SsaId> = None;
+                let mut ok = true;
+                for (i, s) in srcs.iter().enumerate() {
+                    if let Src::Ssa(SsaId(sid)) = *s {
+                        if let Some((vid, comp)) = split_of[sid as usize] {
+                            if comp as usize == i {
+                                match base_vec {
+                                    None => base_vec = Some(vid),
+                                    Some(prev) if prev == vid => {}
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    ok = false;
+                    break;
+                }
+                if ok {
+                    if let Some(vid) = base_vec {
+                        let vinfo = shader.ssa[vid.0 as usize];
+                        let cinfo = shader.ssa[cid as usize];
+                        if vinfo.file == cinfo.file && vinfo.comps == cinfo.comps {
+                            vec_repl[cid as usize] = Some(vid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if vec_repl.iter().any(|r| r.is_some()) {
+        for b in &mut shader.blocks {
+            for ins in &mut b.instrs {
+                ins.for_each_src_mut(|s| {
+                    if let Src::Ssa(SsaId(id)) = *s {
+                        if let Some(orig) = vec_repl[id as usize] {
+                            *s = Src::Ssa(orig);
+                        }
+                    }
+                });
+            }
+        }
+        // Only redirect a stage output to `orig` if no other stage output already aliases it
+        // (distinct outputs must hold distinct physical regs at `end`).
+        let mut used_out_ssas: Vec<SsaId> = Vec::new();
+        for out in &mut shader.stage_outputs {
+            if let Some(orig) = vec_repl[out.ssa.0 as usize] {
+                if !used_out_ssas.contains(&orig) {
+                    out.ssa = orig;
+                }
+            }
+            used_out_ssas.push(out.ssa);
+        }
     }
 }
 
@@ -86,14 +219,52 @@ fn copy_prop(shader: &mut Shader) {
     }
 }
 
-/// Fold standalone `absneg.f` into downstream float Cat2/Cat4 instructions,
-/// and fold 11-bit signed constants from `Mov(Imm)` into Cat2 `#multisrc`.
+/// Map a 32-bit IEEE-754 float bit pattern to `(flut_idx, is_neg)` if it is one
+/// of Adreno's 12 inline hardware `#flut` immediates (or their negation).
+fn match_f32_flut(bits: u32) -> Option<(u8, bool)> {
+    let neg = (bits & 0x8000_0000) != 0;
+    let abs_bits = bits & 0x7fff_ffff;
+    let idx = match abs_bits {
+        0x0000_0000 => 0, // 0.0
+        0x3f00_0000 => 1, // 0.5
+        0x3f80_0000 => 2, // 1.0
+        0x4000_0000 => 3, // 2.0
+        0x402d_f854 => 4, // e
+        0x4049_0fdb => 5, // pi
+        0x3ea2_f983 => 6, // 1/pi
+        0x3f31_7218 => 7, // 1/log2(e)
+        0x3fb8_aa3b => 8, // log2(e)
+        0x3e9a_209b => 9, // 1/log2(10)
+        0x4054_9a78 => 10, // log2(10)
+        0x4080_0000 => 11, // 4.0
+        _ => return None,
+    };
+    Some((idx, neg))
+}
+
+/// Map a 16-bit IEEE-754 half-float bit pattern to `(flut_idx, is_neg)`.
+fn match_f16_flut(bits: u16) -> Option<(u8, bool)> {
+    let neg = (bits & 0x8000) != 0;
+    let abs_bits = bits & 0x7fff;
+    let idx = match abs_bits {
+        0x0000 => 0, // 0.0
+        0x3800 => 1, // 0.5
+        0x3c00 => 2, // 1.0
+        0x4000 => 3, // 2.0
+        0x4400 => 11, // 4.0
+        _ => return None,
+    };
+    Some((idx, neg))
+}
+
+/// Fold standalone `absneg.f` into downstream float Cat2/Cat3/Cat4 instructions,
+/// fold 11-bit integer immediates and `#flut` float immediates, and fold `Const`
+/// loads directly into Cat2/Cat3 operands.
 fn fold_modifiers_and_imms(shader: &mut Shader) {
     let n = shader.ssa.len();
-    // Map SSA -> (src, mod) for pure absneg.f instructions, SSA -> i32 for imm11,
-    // and SSA -> const_comp for pure `Mov(Const)`.
     let mut fmod_def: Vec<Option<(Src, SrcMod, bool)>> = vec![None; n];
     let mut imm11_def: Vec<Option<(i32, bool)>> = vec![None; n];
+    let mut flut_def: Vec<Option<(u8, bool, bool)>> = vec![None; n]; // (idx, neg, is_full)
     let mut const_def: Vec<Option<(u16, bool)>> = vec![None; n];
 
     for b in &shader.blocks {
@@ -120,16 +291,38 @@ fn fold_modifiers_and_imms(shader: &mut Shader) {
                     dst_ty,
                     src: Src::ImmI(val),
                     round: 0,
-                } if src_ty == dst_ty && (-1024..=1023).contains(val) => {
-                    imm11_def[dst.0 as usize] = Some((*val, !dst_ty.is_half()));
+                } if src_ty == dst_ty => {
+                    let is_full = !dst_ty.is_half();
+                    if (-1024..=1023).contains(val) {
+                        imm11_def[dst.0 as usize] = Some((*val, is_full));
+                    }
+                    let fl = if is_full {
+                        match_f32_flut(*val as u32)
+                    } else {
+                        match_f16_flut(*val as u16)
+                    };
+                    if let Some((idx, neg)) = fl {
+                        flut_def[dst.0 as usize] = Some((idx, neg, is_full));
+                    }
                 }
                 Op::Mov {
                     src_ty,
                     dst_ty,
                     src: Src::ImmU(val),
                     round: 0,
-                } if src_ty == dst_ty && *val <= 1023 => {
-                    imm11_def[dst.0 as usize] = Some((*val as i32, !dst_ty.is_half()));
+                } if src_ty == dst_ty => {
+                    let is_full = !dst_ty.is_half();
+                    if *val <= 1023 {
+                        imm11_def[dst.0 as usize] = Some((*val as i32, is_full));
+                    }
+                    let fl = if is_full {
+                        match_f32_flut(*val)
+                    } else {
+                        match_f16_flut(*val as u16)
+                    };
+                    if let Some((idx, neg)) = fl {
+                        flut_def[dst.0 as usize] = Some((idx, neg, is_full));
+                    }
                 }
                 Op::Mov {
                     src_ty,
@@ -156,7 +349,7 @@ fn fold_modifiers_and_imms(shader: &mut Shader) {
                     mod2,
                     ..
                 } => {
-                    // Fold fneg/fabs into float Cat2 sources.
+                    // 1. Fold fneg/fabs into float Cat2 sources.
                     if op.supports_float_mods() {
                         if let Src::Ssa(id) = *src1 {
                             if let Some((orig, m, m_full)) = fmod_def[id.0 as usize] {
@@ -178,8 +371,50 @@ fn fold_modifiers_and_imms(shader: &mut Shader) {
                         }
                     }
 
-                    // Fold small integer immediates into Cat2 src2 (never both immeds,
-                    // and never into float ops since Cat2 integer imm isn't float!).
+                    let has_non_gpr = |s: Src| !matches!(s, Src::Ssa(_) | Src::Reg(_));
+
+                    // 2. Fold Adreno `#flut` float immediates into float Cat2 (at most 1 non-GPR).
+                    if op.supports_float_mods() {
+                        if op.is_unary() {
+                            if let Src::Ssa(id) = *src1 {
+                                if let Some((fidx, fneg, f_full)) = flut_def[id.0 as usize] {
+                                    if f_full == *full {
+                                        *src1 = Src::Flut(fidx);
+                                        if fneg {
+                                            *mod1 = combine_src_mod(*mod1, SrcMod::Neg);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !has_non_gpr(*src1) && !has_non_gpr(*src2) {
+                            let mut folded = false;
+                            if let Src::Ssa(id) = *src2 {
+                                if let Some((fidx, fneg, f_full)) = flut_def[id.0 as usize] {
+                                    if f_full == *full {
+                                        *src2 = Src::Flut(fidx);
+                                        if fneg {
+                                            *mod2 = combine_src_mod(*mod2, SrcMod::Neg);
+                                        }
+                                        folded = true;
+                                    }
+                                }
+                            }
+                            if !folded {
+                                if let Src::Ssa(id) = *src1 {
+                                    if let Some((fidx, fneg, f_full)) = flut_def[id.0 as usize] {
+                                        if f_full == *full {
+                                            *src1 = Src::Flut(fidx);
+                                            if fneg {
+                                                *mod1 = combine_src_mod(*mod1, SrcMod::Neg);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Fold small integer immediates into integer Cat2 src2.
                     if !op.is_unary()
                         && !op.supports_float_mods()
                         && matches!(src1, Src::Ssa(_) | Src::Reg(_))
@@ -193,9 +428,8 @@ fn fold_modifiers_and_imms(shader: &mut Shader) {
                         }
                     }
 
-                    // Fold preamble/push constant loads directly into Cat2 `#multisrc`
+                    // 4. Fold preamble/push constant loads directly into Cat2 `#multisrc`
                     // (Adreno allows at most one non-GPR operand per Cat2 instruction).
-                    let has_non_gpr = |s: Src| !matches!(s, Src::Ssa(_) | Src::Reg(_));
                     if op.is_unary() {
                         if let Src::Ssa(id) = *src1 {
                             if let Some((c, c_full)) = const_def[id.0 as usize] {
@@ -205,16 +439,21 @@ fn fold_modifiers_and_imms(shader: &mut Shader) {
                             }
                         }
                     } else if !has_non_gpr(*src1) && !has_non_gpr(*src2) {
+                        let mut folded = false;
                         if let Src::Ssa(id) = *src2 {
                             if let Some((c, c_full)) = const_def[id.0 as usize] {
                                 if c_full == *full {
                                     *src2 = Src::Const(c);
+                                    folded = true;
                                 }
                             }
-                        } else if let Src::Ssa(id) = *src1 {
-                            if let Some((c, c_full)) = const_def[id.0 as usize] {
-                                if c_full == *full {
-                                    *src1 = Src::Const(c);
+                        }
+                        if !folded {
+                            if let Src::Ssa(id) = *src1 {
+                                if let Some((c, c_full)) = const_def[id.0 as usize] {
+                                    if c_full == *full {
+                                        *src1 = Src::Const(c);
+                                    }
                                 }
                             }
                         }
@@ -223,32 +462,64 @@ fn fold_modifiers_and_imms(shader: &mut Shader) {
                 Op::Cat3 {
                     op,
                     src1,
+                    mod1,
                     src2,
+                    mod2,
                     src3,
-                    ..
+                    mod3,
                 } => {
-                    // Cat3 allows at most one constant in src1 or src3 (never src2!).
+                    let is_float_mad = matches!(op, Cat3Op::MadF32 | Cat3Op::MadF16);
                     let is_full = !matches!(
                         op,
-                        crate::ir::Cat3Op::MadF16
-                            | crate::ir::Cat3Op::MadU16
-                            | crate::ir::Cat3Op::MadS16
-                            | crate::ir::Cat3Op::SelB16
-                            | crate::ir::Cat3Op::SelS16
+                        Cat3Op::MadF16
+                            | Cat3Op::MadU16
+                            | Cat3Op::MadS16
+                            | Cat3Op::SelB16
+                            | Cat3Op::SelS16
                     );
-                    let _ = src2;
-                    if !matches!(src1, Src::Const(_)) && !matches!(src3, Src::Const(_)) {
-                        if let Src::Ssa(id) = *src3 {
-                            if let Some((c, c_full)) = const_def[id.0 as usize] {
-                                if c_full == is_full {
-                                    *src3 = Src::Const(c);
+
+                    // 1. Fold pure `fneg` (`AbsNegF` with `SrcMod::Neg`) into `mad.f32`/`mad.f16`!
+                    if is_float_mad {
+                        if let Src::Ssa(id) = *src1 {
+                            if let Some((orig, SrcMod::Neg, m_full)) = fmod_def[id.0 as usize] {
+                                if m_full == is_full {
+                                    *src1 = orig;
+                                    *mod1 = !*mod1;
                                 }
                             }
-                        } else if let Src::Ssa(id) = *src1 {
-                            if let Some((c, c_full)) = const_def[id.0 as usize] {
-                                if c_full == is_full {
-                                    *src1 = Src::Const(c);
+                        }
+                        if let Src::Ssa(id) = *src2 {
+                            if let Some((orig, SrcMod::Neg, m_full)) = fmod_def[id.0 as usize] {
+                                if m_full == is_full {
+                                    *src2 = orig;
+                                    *mod2 = !*mod2;
                                 }
+                            }
+                        }
+                        if let Src::Ssa(id) = *src3 {
+                            if let Some((orig, SrcMod::Neg, m_full)) = fmod_def[id.0 as usize] {
+                                if m_full == is_full {
+                                    *src3 = orig;
+                                    *mod3 = !*mod3;
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Fold Const directly into BOTH `src1` AND `src3`!
+                    //    (Adreno Cat3 supports independent `#cat3-src` Const on both src1 and src3;
+                    //    only src2 must stay a GPR! Note: `#flut` is only valid on Cat2, not Cat3.)
+                    if let Src::Ssa(id) = *src1 {
+                        if let Some((c, c_full)) = const_def[id.0 as usize] {
+                            if c_full == is_full {
+                                *src1 = Src::Const(c);
+                            }
+                        }
+                    }
+                    if let Src::Ssa(id) = *src3 {
+                        if let Some((c, c_full)) = const_def[id.0 as usize] {
+                            if c_full == is_full {
+                                *src3 = Src::Const(c);
                             }
                         }
                     }
@@ -328,18 +599,25 @@ fn fuse_mad(shader: &mut Shader) {
                 ..
             } = ins.op
             {
-                if !mod1.has_abs()
-                    && !mod2.has_abs()
-                    && matches!(src1, Src::Ssa(_) | Src::Const(_))
-                    && matches!(src2, Src::Ssa(_))
-                {
-                    mul_defs[dst.0 as usize] = Some(MulInfo {
-                        full,
-                        src1,
-                        neg1: mod1.has_neg(),
-                        src2,
-                        neg2: mod2.has_neg(),
-                    });
+                if !mod1.has_abs() && !mod2.has_abs() {
+                    if matches!(src1, Src::Ssa(_) | Src::Const(_)) && matches!(src2, Src::Ssa(_)) {
+                        mul_defs[dst.0 as usize] = Some(MulInfo {
+                            full,
+                            src1,
+                            neg1: mod1.has_neg(),
+                            src2,
+                            neg2: mod2.has_neg(),
+                        });
+                    } else if matches!(src2, Src::Const(_)) && matches!(src1, Src::Ssa(_)) {
+                        // Commute `mul.f(gpr, const)` -> `mad(const, gpr, c)`.
+                        mul_defs[dst.0 as usize] = Some(MulInfo {
+                            full,
+                            src1: src2,
+                            neg1: mod2.has_neg(),
+                            src2: src1,
+                            neg2: mod1.has_neg(),
+                        });
+                    }
                 }
             }
         }
@@ -367,10 +645,6 @@ fn fuse_mad(shader: &mut Shader) {
                     if m.full != full || !matches!(add_src, Src::Ssa(_) | Src::Const(_)) {
                         return None;
                     }
-                    // Cat3 cannot have two const srcs; ensure at most one const.
-                    if matches!(m.src1, Src::Const(_)) && matches!(add_src, Src::Const(_)) {
-                        return None;
-                    }
                     // Negate the product by flipping mod1 if `mul_neg` is set.
                     let m1 = m.neg1 ^ mul_neg;
                     Some(Op::Cat3 {
@@ -395,7 +669,7 @@ fn fuse_mad(shader: &mut Shader) {
 }
 
 /// Pure-SSA Dead Code Elimination (fixed-point worklist over SSA uses).
-fn dce(shader: &mut Shader) {
+pub fn dce(shader: &mut Shader) {
     let n = shader.ssa.len();
     let mut live = vec![false; n];
     // Seed live set with all stage outputs (VS varyings / FS color & depth).

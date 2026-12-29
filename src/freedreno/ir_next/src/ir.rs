@@ -145,6 +145,8 @@ pub enum Src {
     Reg(Reg),
     ImmU(u32),
     ImmI(i32),
+    /// Adreno hardware float lookup-table immediate (`#flut`, 0..=11: 0.0, 0.5, 1.0, 2.0, ...).
+    Flut(u8),
     /// Constant register `cN.comp` indexed by scalar component (`N * 4 + comp`).
     Const(u16),
     Undef,
@@ -165,11 +167,16 @@ impl Src {
 impl fmt::Display for Src {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const SWIZ: [char; 4] = ['x', 'y', 'z', 'w'];
+        const FLUT: [&str; 12] = [
+            "(0.0)", "(0.5)", "(1.0)", "(2.0)", "(e)", "(pi)",
+            "(1/pi)", "(1/log2e)", "(log2e)", "(1/log2_10)", "(log2_10)", "(4.0)",
+        ];
         match *self {
             Src::Ssa(id) => write!(f, "%{}", id.0),
             Src::Reg(r) => write!(f, "{r}"),
             Src::ImmU(u) => write!(f, "0x{u:x}"),
             Src::ImmI(i) => write!(f, "{i}"),
+            Src::Flut(k) => write!(f, "{}", FLUT.get(k as usize).copied().unwrap_or("(flut?)")),
             Src::Const(c) => write!(f, "c{}.{}", c >> 2, SWIZ[(c & 3) as usize]),
             Src::Undef => write!(f, "undef"),
         }
@@ -419,6 +426,14 @@ pub enum Cat5Desc {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum QuadMode {
+    Horiz,
+    Vert,
+    Diag,
+    Brcst,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ShflMode {
     Xor,
     Up,
@@ -452,10 +467,34 @@ pub enum Op {
     Br { pred: Src, inv: bool, target: BlockId },
     Ball { pred: Src, inv: bool, target: BlockId },
     Bany { pred: Src, inv: bool, target: BlockId },
+    /// Direct relative-offset branches emitted during subgroup macro legalization.
+    BrRel { pred: Src, inv: bool, rel: i32 },
+    BallRel { pred: Src, inv: bool, rel: i32 },
+    BanyRel { pred: Src, inv: bool, rel: i32 },
+    GetoneRel { rel: i32 },
     Kill { pred: Src, inv: bool },
     Shps { target: BlockId },
     Getone { target: BlockId },
     Shpe,
+
+    // ---- Subgroup Macro Ops (expanded post-RA in `legalize.rs`) ----
+    /// `ballot(pred)` -> writes `comps`-wide wave mask into `SharedFull` dst.
+    Ballot { pred: Src, comps: u8 },
+    /// `vote_any(pred)` -> writes 0/1 into `Full` dst.
+    VoteAny { pred: Src },
+    /// `vote_all(pred)` -> writes 0/1 into `Full` dst.
+    VoteAll { pred: Src },
+    /// `elect()` -> writes 1 on first active fiber, 0 on others.
+    Elect,
+    /// `read_first_invocation(src)` -> mov into Shared GPR (reads first active lane).
+    ReadFirst { src: Src, ty: HwType },
+    /// Quad-level Cat5 shuffle (`quad_shuffle.{horiz,vert,diag,brcst}`).
+    QuadShuffle {
+        mode: QuadMode,
+        ty: HwType,
+        src: Src,
+        lane: Option<Src>,
+    },
 
     // ---- Cat1 (Move / Convert) ----
     Mov {
@@ -741,6 +780,8 @@ impl Instr {
             | Op::Nop
             | Op::End
             | Op::Jump { .. }
+            | Op::GetoneRel { .. }
+            | Op::Elect
             | Op::Shps { .. }
             | Op::Getone { .. }
             | Op::Shpe
@@ -756,7 +797,10 @@ impl Instr {
                     f(s);
                 }
             }
-            Op::Copy { src, .. } | Op::Split { src, .. } | Op::Mov { src, .. } => f(*src),
+            Op::Copy { src, .. }
+            | Op::Split { src, .. }
+            | Op::Mov { src, .. }
+            | Op::ReadFirst { src, .. } => f(*src),
             Op::ParCopy(pairs) => {
                 for &(_, s, _) in pairs {
                     f(s);
@@ -770,7 +814,19 @@ impl Instr {
             Op::Br { pred, .. }
             | Op::Ball { pred, .. }
             | Op::Bany { pred, .. }
+            | Op::BrRel { pred, .. }
+            | Op::BallRel { pred, .. }
+            | Op::BanyRel { pred, .. }
+            | Op::Ballot { pred, .. }
+            | Op::VoteAny { pred }
+            | Op::VoteAll { pred }
             | Op::Kill { pred, .. } => f(*pred),
+            Op::QuadShuffle { src, lane, .. } => {
+                f(*src);
+                if let Some(l) = lane {
+                    f(*l);
+                }
+            }
             Op::Cat2 { op, src1, src2, .. } => {
                 f(*src1);
                 if !op.is_unary() {
@@ -834,6 +890,8 @@ impl Instr {
             | Op::Nop
             | Op::End
             | Op::Jump { .. }
+            | Op::GetoneRel { .. }
+            | Op::Elect
             | Op::Shps { .. }
             | Op::Getone { .. }
             | Op::Shpe
@@ -849,7 +907,10 @@ impl Instr {
                     f(s);
                 }
             }
-            Op::Copy { src, .. } | Op::Split { src, .. } | Op::Mov { src, .. } => f(src),
+            Op::Copy { src, .. }
+            | Op::Split { src, .. }
+            | Op::Mov { src, .. }
+            | Op::ReadFirst { src, .. } => f(src),
             Op::ParCopy(pairs) => {
                 for (_, s, _) in pairs {
                     f(s);
@@ -863,7 +924,19 @@ impl Instr {
             Op::Br { pred, .. }
             | Op::Ball { pred, .. }
             | Op::Bany { pred, .. }
+            | Op::BrRel { pred, .. }
+            | Op::BallRel { pred, .. }
+            | Op::BanyRel { pred, .. }
+            | Op::Ballot { pred, .. }
+            | Op::VoteAny { pred }
+            | Op::VoteAll { pred }
             | Op::Kill { pred, .. } => f(pred),
+            Op::QuadShuffle { src, lane, .. } => {
+                f(src);
+                if let Some(l) = lane {
+                    f(l);
+                }
+            }
             Op::Cat2 { op, src1, src2, .. } => {
                 f(src1);
                 if !op.is_unary() {
@@ -954,6 +1027,7 @@ impl Instr {
         matches!(
             self.op,
             Op::Cat5 { .. }
+                | Op::QuadShuffle { .. }
                 | Op::Ldg { .. }
                 | Op::Ldp { .. }
                 | Op::Ldlv { .. }
@@ -964,9 +1038,9 @@ impl Instr {
         )
     }
 
-    /// True if instruction writes via SFU/local-mem/atomic-local/resinfo short scoreboard `(ss)`.
+    /// True if instruction writes via SFU/local-mem/atomic-local/resinfo/shared short scoreboard `(ss)`.
     pub fn is_ss_producer(&self) -> bool {
-        matches!(
+        if matches!(
             self.op,
             Op::Cat4 { .. }
                 | Op::Ldl { .. }
@@ -974,7 +1048,19 @@ impl Instr {
                 | Op::ResinfoB { .. }
                 | Op::GetFiberId
                 | Op::Shfl { .. }
-        )
+                | Op::MovMsk { .. }
+                | Op::Ballot { .. }
+                | Op::ReadFirst { .. }
+        ) {
+            return true;
+        }
+        // Any ALU writing a shared GPR (`r48..r63`) produces via `(ss)` on Adreno.
+        if let Dst::Reg(r) = self.dst {
+            if r.file.is_shared() {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -1048,6 +1134,7 @@ pub struct Shader {
     pub writes_viewport: bool,
     pub writes_stencilref: bool,
     pub frag_face: bool,
+    pub reads_primid: bool,
     pub fragcoord_compmask: u8,
     pub total_in: u32,
     pub varying_in: u32,
@@ -1100,6 +1187,7 @@ impl Shader {
             writes_viewport: false,
             writes_stencilref: false,
             frag_face: false,
+            reads_primid: false,
             fragcoord_compmask: 0,
             total_in: 0,
             varying_in: 0,
