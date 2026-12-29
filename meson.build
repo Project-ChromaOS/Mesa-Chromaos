@@ -938,6 +938,7 @@ endif
 _rtti = get_option('cpp_rtti')
 
 with_panfrost_rust = with_any_panfrost and get_option('panfrost-rust')
+with_freedreno_ir_next = (with_gallium_freedreno or with_freedreno_vk) and get_option('freedreno-ir-next')
 
 with_gallium_rusticl = get_option('gallium-rusticl')
 if with_gallium_rusticl
@@ -950,6 +951,7 @@ with_any_rust = [
   with_gallium_rusticl,
   with_nouveau_vk,
   with_panfrost_rust,
+  with_freedreno_ir_next,
   with_tools.contains('etnaviv'),
   with_gallium_earthqaic,
 ].contains(true)

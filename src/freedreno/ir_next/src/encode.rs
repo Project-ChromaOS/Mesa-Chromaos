@@ -1,0 +1,906 @@
+// Copyright (C) 2026 Project-ChromaOS
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// IR-Next: A7xx / A8xx XML-driven Machine Code Encoder & `ir3_shader_variant`
+// metadata publisher.
+//
+// Every 64-bit hardware instruction word is emitted through the auto-generated
+// `isa_gen` encoders (derived directly from `src/freedreno/isa/ir3.xml`).
+
+use ir_next_bindings::{
+    ir3_compiler, ir3_shader_variant, irn_variant_add_sysval_input, irn_variant_set_bin,
+    IR3_CONST_ALLOC_PUSH_CONSTS, IR3_PUSH_CONSTS_SHARED_PREAMBLE,
+};
+
+use crate::ir::{Cat2Op, Cat3Op, Cat4Op, Instr, Op, Reg, Shader, ShflMode, Src, SrcMod};
+use crate::isa::{
+    self, enc_cat3_const, enc_cat3_gpr, enc_dst_cat2, enc_multisrc_const, enc_multisrc_gpr,
+    enc_multisrc_imm, enc_reg_const, enc_reg_gpr, hw_reg_id, HwType, IsaCat6ShflMode,
+    IsaCat6SrcMode,
+};
+use crate::legalize::LinearProgram;
+
+pub struct EncodeStats {
+    pub instr_count: usize,
+    pub nop_count: usize,
+    pub constlen: u32,
+}
+
+fn enc_multisrc(s: Src, m: SrcMod) -> Result<u32, String> {
+    match s {
+        Src::Reg(r) => Ok(enc_multisrc_gpr(r, false, m)),
+        Src::ImmI(i) => Ok(enc_multisrc_imm(i, m)),
+        Src::ImmU(u) if u <= 1023 => Ok(enc_multisrc_imm(u as i32, m)),
+        Src::Const(c) => Ok(enc_multisrc_const(c, m)),
+        other => Err(format!("invalid multisrc operand: {other:?}")),
+    }
+}
+
+fn enc_cat3_src(s: Src) -> Result<u32, String> {
+    match s {
+        Src::Reg(r) => Ok(enc_cat3_gpr(r, false)),
+        Src::Const(c) => Ok(enc_cat3_const(c)),
+        other => Err(format!("invalid cat3 src operand: {other:?}")),
+    }
+}
+
+fn dst_reg(ins: &Instr) -> Result<Reg, String> {
+    ins.dst
+        .as_reg()
+        .ok_or_else(|| format!("expected allocated dst reg on {:?}", ins.op))
+}
+
+fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String> {
+    let f = &ins.flags;
+    match &ins.op {
+        Op::Nop => Ok(isa::EncNop {
+            repeat: f.repeat as u32,
+            ss: f.ss,
+            sy: f.sy,
+            jp: f.jp,
+            ..Default::default()
+        }
+        .encode()),
+
+        Op::End => Ok(isa::EncEnd {
+            ss: f.ss,
+            sy: f.sy,
+            jp: f.jp,
+            ..Default::default()
+        }
+        .encode()),
+
+        Op::Jump { .. } => Ok(isa::EncJump {
+            immed: rel_branch,
+            ss: f.ss,
+            sy: f.sy,
+            jp: f.jp,
+            ..Default::default()
+        }
+        .encode()),
+
+        Op::Br { pred, inv, .. } => {
+            let pr = pred
+                .as_reg()
+                .ok_or_else(|| format!("br pred must be reg: {pred:?}"))?;
+            Ok(isa::EncBr {
+                immed: rel_branch,
+                comp1: (pr.idx & 3) as u32,
+                inv1: *inv,
+                ss: f.ss,
+                sy: f.sy,
+                jp: f.jp,
+                ..Default::default()
+            }
+            .encode())
+        }
+
+        Op::Mov {
+            src_ty,
+            dst_ty,
+            src,
+            round,
+        } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            let st = *src_ty as u32;
+            let dt = *dst_ty as u32;
+            match *src {
+                Src::Reg(r) => Ok(isa::EncMovGpr {
+                    src: enc_reg_gpr(r),
+                    dst: d,
+                    src_type: st,
+                    dst_type: dt,
+                    round: *round as u32,
+                    dm: f.sat,
+                    ss: f.ss,
+                    sy: f.sy,
+                    jp: f.jp,
+                    ul: f.ul,
+                    repeat: f.repeat as u32,
+                    ..Default::default()
+                }
+                .encode()),
+                Src::ImmU(u) => Ok(isa::EncMovImmed {
+                    src: u,
+                    dst: d,
+                    src_type: st,
+                    dst_type: dt,
+                    round: *round as u32,
+                    dm: f.sat,
+                    ss: f.ss,
+                    sy: f.sy,
+                    jp: f.jp,
+                    ul: f.ul,
+                    repeat: f.repeat as u32,
+                    ..Default::default()
+                }
+                .encode()),
+                Src::ImmI(i) => Ok(isa::EncMovImmed {
+                    src: i as u32,
+                    dst: d,
+                    src_type: st,
+                    dst_type: dt,
+                    round: *round as u32,
+                    dm: f.sat,
+                    ss: f.ss,
+                    sy: f.sy,
+                    jp: f.jp,
+                    ul: f.ul,
+                    repeat: f.repeat as u32,
+                    ..Default::default()
+                }
+                .encode()),
+                Src::Const(c) => Ok(isa::EncMovConst {
+                    src: enc_reg_const(c),
+                    dst: d,
+                    src_type: st,
+                    dst_type: dt,
+                    round: *round as u32,
+                    dm: f.sat,
+                    ss: f.ss,
+                    sy: f.sy,
+                    jp: f.jp,
+                    ul: f.ul,
+                    repeat: f.repeat as u32,
+                    ..Default::default()
+                }
+                .encode()),
+                other => Err(format!("unsupported mov src: {other:?}")),
+            }
+        }
+
+        Op::Cat2 {
+            op,
+            full,
+            dst_conv,
+            cond,
+            src1,
+            mod1,
+            src2,
+            mod2,
+        } => {
+            let d = enc_dst_cat2(dst_reg(ins)?);
+            let s1 = enc_multisrc(*src1, *mod1)?;
+            let s2 = if op.is_unary() { 0 } else { enc_multisrc(*src2, *mod2)? };
+            // When repeat == 0, SRC1_R/SRC2_R encode inline (nopN) 0..3.
+            let src1_r = (f.nop & 1) != 0;
+            let src2_r = (f.nop & 2) != 0;
+
+            macro_rules! enc2 {
+                ($enc:ident) => {
+                    Ok(isa::$enc {
+                        src1: s1,
+                        src2: s2,
+                        dst: d,
+                        repeat: 0,
+                        sat: f.sat,
+                        src1_r,
+                        src2_r,
+                        ss: f.ss,
+                        ul: f.ul,
+                        dst_conv: *dst_conv,
+                        ei: false,
+                        full: *full,
+                        jp: f.jp,
+                        sy: f.sy,
+                    }
+                    .encode())
+                };
+            }
+            macro_rules! enc1 {
+                ($enc:ident) => {
+                    Ok(isa::$enc {
+                        src1: s1,
+                        dst: d,
+                        repeat: 0,
+                        sat: f.sat,
+                        src1_r,
+                        src2_r,
+                        ss: f.ss,
+                        ul: f.ul,
+                        dst_conv: *dst_conv,
+                        ei: false,
+                        full: *full,
+                        jp: f.jp,
+                        sy: f.sy,
+                    }
+                    .encode())
+                };
+            }
+            macro_rules! enccmp {
+                ($enc:ident) => {
+                    Ok(isa::$enc {
+                        src1: s1,
+                        src2: s2,
+                        dst: d,
+                        repeat: 0,
+                        sat: f.sat,
+                        src1_r,
+                        src2_r,
+                        ss: f.ss,
+                        ul: f.ul,
+                        dst_conv: *dst_conv,
+                        ei: false,
+                        cond: *cond as u32,
+                        full: *full,
+                        jp: f.jp,
+                        sy: f.sy,
+                    }
+                    .encode())
+                };
+            }
+
+            match op {
+                Cat2Op::AddF => enc2!(EncAddF),
+                Cat2Op::MulF => enc2!(EncMulF),
+                Cat2Op::MinF => enc2!(EncMinF),
+                Cat2Op::MaxF => enc2!(EncMaxF),
+                Cat2Op::AbsNegF => enc1!(EncAbsnegF),
+                Cat2Op::FloorF => enc1!(EncFloorF),
+                Cat2Op::CeilF => enc1!(EncCeilF),
+                Cat2Op::RndneF => enc1!(EncRndneF),
+                Cat2Op::RndazF => enc1!(EncRndazF),
+                Cat2Op::TruncF => enc1!(EncTruncF),
+                Cat2Op::SignF => enc1!(EncSignF),
+                Cat2Op::CmpSF => enccmp!(EncCmpsF),
+                Cat2Op::AddU => enc2!(EncAddU),
+                Cat2Op::SubU => enc2!(EncSubU),
+                Cat2Op::AddS => enc2!(EncAddS),
+                Cat2Op::SubS => enc2!(EncSubS),
+                Cat2Op::MinU => enc2!(EncMinU),
+                Cat2Op::MaxU => enc2!(EncMaxU),
+                Cat2Op::MinS => enc2!(EncMinS),
+                Cat2Op::MaxS => enc2!(EncMaxS),
+                Cat2Op::AbsNegS => enc1!(EncAbsnegS),
+                Cat2Op::MulU24 => enc2!(EncMulU24),
+                Cat2Op::MulS24 => enc2!(EncMulS24),
+                Cat2Op::MullU => enc2!(EncMullU),
+                Cat2Op::CmpSS => enccmp!(EncCmpsS),
+                Cat2Op::CmpSU => enccmp!(EncCmpsU),
+                Cat2Op::AndB => enc2!(EncAndB),
+                Cat2Op::OrB => enc2!(EncOrB),
+                Cat2Op::XorB => enc2!(EncXorB),
+                Cat2Op::NotB => enc1!(EncNotB),
+                Cat2Op::ShlB => enc2!(EncShlB),
+                Cat2Op::ShrB => enc2!(EncShrB),
+                Cat2Op::AshrB => enc2!(EncAshrB),
+                Cat2Op::ClzB => enc1!(EncClzB),
+                Cat2Op::ClzS => enc1!(EncClzS),
+                Cat2Op::BfrevB => enc1!(EncBfrevB),
+                Cat2Op::CbitsB => enc1!(EncCbitsB),
+                Cat2Op::GetbitB => enc2!(EncGetbitB),
+            }
+        }
+
+        Op::Cat3 {
+            op,
+            src1,
+            mod1,
+            src2,
+            mod2,
+            src3,
+            mod3,
+        } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            let s1 = enc_cat3_src(*src1)?;
+            let s2r = src2
+                .as_reg()
+                .ok_or_else(|| format!("cat3 src2 must be GPR: {src2:?}"))?;
+            let s2 = enc_reg_gpr(s2r);
+            let s3 = enc_cat3_src(*src3)?;
+            let src1_r = (f.nop & 1) != 0;
+            let src2_r = (f.nop & 2) != 0;
+
+            macro_rules! enc3 {
+                ($enc:ident) => {
+                    Ok(isa::$enc {
+                        src1: s1,
+                        src1_mod: *mod1,
+                        src2_r,
+                        src3: s3,
+                        src3_r: false,
+                        src2_mod: *mod2,
+                        src3_mod: *mod3,
+                        dst: d,
+                        repeat: 0,
+                        sat: f.sat,
+                        src1_r,
+                        ss: f.ss,
+                        ul: f.ul,
+                        dst_conv: false,
+                        src2: s2,
+                        jp: f.jp,
+                        sy: f.sy,
+                    }
+                    .encode())
+                };
+            }
+            let dr_full = !dst_reg(ins)?.file.is_half();
+            macro_rules! enc3_noconv {
+                ($enc:ident) => {
+                    Ok(isa::$enc {
+                        src1: s1,
+                        src1_mod: *mod1,
+                        src2_r,
+                        src3: s3,
+                        src3_r: false,
+                        src2_mod: *mod2,
+                        src3_mod: *mod3,
+                        dst: d,
+                        repeat: 0,
+                        full: dr_full,
+                        src1_r,
+                        ss: f.ss,
+                        ul: f.ul,
+                        dst_conv: false,
+                        src2: s2,
+                        jp: f.jp,
+                        sy: f.sy,
+                    }
+                    .encode())
+                };
+            }
+
+            match op {
+                Cat3Op::MadF32 => enc3!(EncMadF32),
+                Cat3Op::MadF16 => enc3!(EncMadF16),
+                Cat3Op::MadU24 => enc3!(EncMadU24),
+                Cat3Op::MadS24 => enc3!(EncMadS24),
+                Cat3Op::MadU16 => enc3!(EncMadU16),
+                Cat3Op::MadS16 => enc3!(EncMadS16),
+                Cat3Op::MadshM16 => enc3!(EncMadshM16),
+                Cat3Op::MadshU16 => enc3!(EncMadshU16),
+                Cat3Op::SelB32 => enc3!(EncSelB32),
+                Cat3Op::SelB16 => enc3!(EncSelB16),
+                Cat3Op::SelS32 => enc3!(EncSelS32),
+                Cat3Op::SelS16 => enc3!(EncSelS16),
+                Cat3Op::SadS32 => enc3!(EncSadS32),
+                Cat3Op::Shrm => enc3_noconv!(EncShrm),
+                Cat3Op::Shlm => enc3_noconv!(EncShlm),
+                Cat3Op::Andg => enc3_noconv!(EncAndg),
+            }
+        }
+
+        Op::Cat4 {
+            op,
+            full,
+            dst_conv,
+            src,
+            src_mod,
+        } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            let s = enc_multisrc(*src, *src_mod)?;
+            macro_rules! enc4 {
+                ($enc:ident) => {
+                    Ok(isa::$enc {
+                        src: s,
+                        dst: d,
+                        repeat: 0,
+                        sat: f.sat,
+                        src_r: false,
+                        ss: f.ss,
+                        ul: f.ul,
+                        dst_conv: *dst_conv,
+                        full: *full,
+                        jp: f.jp,
+                        sy: f.sy,
+                    }
+                    .encode())
+                };
+            }
+            match op {
+                Cat4Op::Rcp => enc4!(EncRcp),
+                Cat4Op::Rsq => enc4!(EncRsq),
+                Cat4Op::Log2 => enc4!(EncLog2),
+                Cat4Op::Exp2 => enc4!(EncExp2),
+                Cat4Op::Sin => enc4!(EncSin),
+                Cat4Op::Cos => enc4!(EncCos),
+                Cat4Op::Sqrt => enc4!(EncSqrt),
+            }
+        }
+
+        Op::Ldg {
+            ty,
+            size,
+            addr,
+            offset,
+        } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            let ar = addr.as_reg().ok_or("ldg addr must be reg")?;
+            Ok(isa::EncLdg {
+                off: *offset,
+                src1: enc_reg_gpr(ar),
+                size: *size as u32,
+                dst: d,
+                ty: *ty as u32,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
+
+        Op::Stg {
+            ty,
+            size,
+            addr,
+            data,
+            offset,
+        } => {
+            let ar = addr.as_reg().ok_or("stg addr must be reg")?;
+            let dr = data.as_reg().ok_or("stg data must be reg")?;
+            let off_u = *offset as u32;
+            Ok(isa::EncStg {
+                src3: enc_reg_gpr(dr),
+                off_hi: (*offset >> 8),
+                size: *size as u32,
+                off_lo: off_u & 0xff,
+                dst_off: *offset != 0,
+                src1: enc_reg_gpr(ar),
+                ty: *ty as u32,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
+
+        Op::Ldl {
+            ty,
+            size,
+            addr,
+            offset,
+        } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            let ar = addr.as_reg().ok_or("ldl addr must be reg")?;
+            Ok(isa::EncLdl {
+                off: *offset,
+                src: enc_reg_gpr(ar),
+                size: *size as u32,
+                dst: d,
+                ty: *ty as u32,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
+
+        Op::Stl {
+            ty,
+            size,
+            addr,
+            data,
+            offset,
+        } => {
+            let ar = addr.as_reg().ok_or("stl addr must be reg")?;
+            let dr = data.as_reg().ok_or("stl data must be reg")?;
+            let off_u = *offset as u32;
+            Ok(isa::EncStl {
+                src: enc_reg_gpr(dr),
+                off_hi: (*offset >> 8),
+                size: *size as u32,
+                off_lo: off_u & 0xff,
+                dst: enc_reg_gpr(ar),
+                ty: *ty as u32,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
+
+        Op::LdibB {
+            ty,
+            base,
+            typed,
+            dim,
+            comps,
+            uav,
+            uav_uniform,
+            coord,
+            imm_offset,
+        } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            let cr = coord.as_reg().ok_or("ldib.b coord must be reg")?;
+            let (mode, uav_bits) = match *uav {
+                Src::ImmU(idx) => (IsaCat6SrcMode::Imm as u32, idx),
+                Src::Reg(r) => (
+                    if *uav_uniform {
+                        IsaCat6SrcMode::Uniform as u32
+                    } else {
+                        IsaCat6SrcMode::Nonuniform as u32
+                    },
+                    hw_reg_id(r),
+                ),
+                other => return Err(format!("invalid ldib.b uav: {other:?}")),
+            };
+            Ok(isa::EncLdibB {
+                base: *base as u32,
+                offset_hi: (*imm_offset as u32) >> 5,
+                mode,
+                bindless: true,
+                d_minus_one: (*dim as u32).saturating_sub(1),
+                typed: u32::from(*typed),
+                type_size_minus_one: (*comps as u32).saturating_sub(1),
+                has_offset: *imm_offset != 0,
+                src2: enc_reg_gpr(cr),
+                src1: d,
+                rck: false,
+                uav: uav_bits,
+                ty: *ty as u32,
+                offset_lo: (*imm_offset as u32) & 0x1f,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
+
+        Op::StibB {
+            ty,
+            base,
+            typed,
+            dim,
+            comps,
+            uav,
+            uav_uniform,
+            coord,
+            data,
+            imm_offset,
+        } => {
+            let cr = coord.as_reg().ok_or("stib.b coord must be reg")?;
+            let dr = data.as_reg().ok_or("stib.b data must be reg")?;
+            let (mode, uav_bits) = match *uav {
+                Src::ImmU(idx) => (IsaCat6SrcMode::Imm as u32, idx),
+                Src::Reg(r) => (
+                    if *uav_uniform {
+                        IsaCat6SrcMode::Uniform as u32
+                    } else {
+                        IsaCat6SrcMode::Nonuniform as u32
+                    },
+                    hw_reg_id(r),
+                ),
+                other => return Err(format!("invalid stib.b uav: {other:?}")),
+            };
+            Ok(isa::EncStibB {
+                base: *base as u32,
+                offset_hi: (*imm_offset as u32) >> 5,
+                mode,
+                bindless: true,
+                d_minus_one: (*dim as u32).saturating_sub(1),
+                typed: u32::from(*typed),
+                type_size_minus_one: (*comps as u32).saturating_sub(1),
+                has_offset: *imm_offset != 0,
+                src2: enc_reg_gpr(cr),
+                src1: enc_reg_gpr(dr),
+                rck: false,
+                uav: uav_bits,
+                ty: *ty as u32,
+                offset_lo: (*imm_offset as u32) & 0x1f,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
+
+        Op::Ldc {
+            bindless,
+            base,
+            comp_offset,
+            comps,
+            ubo,
+            ubo_uniform,
+            offset,
+        } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            let (mode, ubo_bits) = match *ubo {
+                Src::ImmU(idx) => (IsaCat6SrcMode::Imm as u32, idx),
+                Src::Reg(r) => (
+                    if *ubo_uniform {
+                        IsaCat6SrcMode::Uniform as u32
+                    } else {
+                        IsaCat6SrcMode::Nonuniform as u32
+                    },
+                    hw_reg_id(r),
+                ),
+                other => return Err(format!("invalid ldc ubo: {other:?}")),
+            };
+            let (src1_im, src1_bits) = match *offset {
+                Src::ImmU(off) => (true, off),
+                Src::Reg(r) => (false, hw_reg_id(r)),
+                other => return Err(format!("invalid ldc offset: {other:?}")),
+            };
+            Ok(isa::EncLdc {
+                base: *base as u32,
+                mode,
+                bindless: *bindless,
+                offset: *comp_offset as u32,
+                u: false,
+                type_size_minus_one: (*comps as u32).saturating_sub(1),
+                sp: gpu_gen >= 8,
+                src1_im,
+                src1: src1_bits,
+                dst: d,
+                ubo: ubo_bits,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
+
+        Op::ResinfoB {
+            ty,
+            base,
+            typed,
+            dim,
+            comps,
+            uav,
+            uav_uniform,
+        } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            let (mode, uav_bits) = match *uav {
+                Src::ImmU(idx) => (IsaCat6SrcMode::Imm as u32, idx),
+                Src::Reg(r) => (
+                    if *uav_uniform {
+                        IsaCat6SrcMode::Uniform as u32
+                    } else {
+                        IsaCat6SrcMode::Nonuniform as u32
+                    },
+                    hw_reg_id(r),
+                ),
+                other => return Err(format!("invalid resinfo.b uav: {other:?}")),
+            };
+            Ok(isa::EncResinfoB {
+                base: *base as u32,
+                mode,
+                bindless: true,
+                d_minus_one: (*dim as u32).saturating_sub(1),
+                typed: u32::from(*typed),
+                type_size_minus_one: (*comps as u32).saturating_sub(1),
+                dst: d,
+                uav: uav_bits,
+                ty: *ty as u32,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
+
+        Op::GetFiberId => Ok(isa::EncGetfiberid {
+            dst: enc_reg_gpr(dst_reg(ins)?),
+            ty: HwType::U32 as u32,
+            jp: f.jp,
+            sy: f.sy,
+            ..Default::default()
+        }
+        .encode()),
+
+        Op::Shfl {
+            mode,
+            ty,
+            src,
+            lane,
+        } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            let sr = src.as_reg().ok_or("shfl src must be reg")?;
+            let (src2_im, src2_bits) = match *lane {
+                Src::ImmU(u) => (true, u),
+                Src::Reg(r) => (false, hw_reg_id(r)),
+                other => return Err(format!("invalid shfl lane: {other:?}")),
+            };
+            let m = match mode {
+                ShflMode::Xor => IsaCat6ShflMode::Xor as u32,
+                ShflMode::Up => IsaCat6ShflMode::Up as u32,
+                ShflMode::Down => IsaCat6ShflMode::Down as u32,
+                ShflMode::Rup => IsaCat6ShflMode::Rup as u32,
+                ShflMode::Rdown => IsaCat6ShflMode::Rdown as u32,
+            };
+            Ok(isa::EncShfl {
+                src1: enc_reg_gpr(sr),
+                src2_im,
+                src2: src2_bits,
+                dst: d,
+                mode: m,
+                ty: *ty as u32,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
+
+        Op::Bar { g, l, r, w } => Ok(isa::EncBar {
+            g: *g,
+            l: *l,
+            r: *r,
+            w: *w,
+            ss: f.ss,
+            jp: f.jp,
+            sy: f.sy,
+        }
+        .encode()),
+
+        Op::Fence { g, l, r, w } => Ok(isa::EncFence {
+            g: *g,
+            l: *l,
+            r: *r,
+            w: *w,
+            ss: f.ss,
+            jp: f.jp,
+            sy: f.sy,
+        }
+        .encode()),
+
+        other => Err(format!("unlowered pseudo op at encode stage: {other:?}")),
+    }
+}
+
+pub fn encode_variant(
+    shader: &Shader,
+    program: &LinearProgram,
+    compiler: &ir3_compiler,
+    v: &mut ir3_shader_variant,
+) -> Result<EncodeStats, String> {
+    let mut words: Vec<u64> = Vec::with_capacity(program.instrs.len() + 20);
+    let mut nop_count = 0usize;
+
+    // A7xx/A8xx Native Early Preamble for Shared Push Constants (`stsc`).
+    let emit_stsc_preamble = shader.gpu_gen >= 7
+        && v.shader_options.push_consts_type == IR3_PUSH_CONSTS_SHARED_PREAMBLE
+        && v.shader_options.push_consts_dwords > 0
+        && !v.const_state.is_null();
+    let preamble_instrs = if emit_stsc_preamble {
+        let dst_dw = unsafe {
+            (*v.const_state).allocs.consts[IR3_CONST_ALLOC_PUSH_CONSTS as usize].offset_vec4 * 4
+        };
+        let src_dw = v.shader_options.push_consts_base;
+        let size_dw = v.shader_options.push_consts_dwords;
+        // [0] shps #l4
+        words.push(isa::EncShps { immed: 4, ..Default::default() }.encode());
+        // [1] getone #l4
+        words.push(isa::EncGetone { immed: 3, ..Default::default() }.encode());
+        // [2] stsc.u32 c[dst_dw], src_dw, size_dw
+        words.push(
+            isa::EncStsc {
+                src: src_dw,
+                dst_hi: dst_dw >> 8,
+                size: size_dw,
+                dst_lo: dst_dw & 0xff,
+                ty: HwType::U32 as u32,
+                jp: false,
+                sy: false,
+            }
+            .encode(),
+        );
+        // [3] (sy)(ss)shpe
+        words.push(
+            isa::EncShpe {
+                ss: true,
+                sy: true,
+                ..Default::default()
+            }
+            .encode(),
+        );
+        4u32
+    } else {
+        0u32
+    };
+
+    for (idx, ins) in program.instrs.iter().enumerate() {
+        let rel_branch = program.branch_offsets[idx];
+        if matches!(ins.op, Op::Nop) {
+            nop_count += 1 + ins.flags.repeat as usize;
+        }
+        nop_count += ins.flags.nop as usize;
+        if idx == 0 && emit_stsc_preamble && !ins.flags.jp {
+            let mut first = ins.clone();
+            first.flags.jp = true;
+            words.push(encode_one(&first, rel_branch, shader.gpu_gen)?);
+        } else {
+            words.push(encode_one(ins, rel_branch, shader.gpu_gen)?);
+        }
+    }
+
+    let instr_count = words.len();
+
+    // Adreno A7xx/A8xx requires shader binary size padded to instruction group
+    // size (`instr_align`, 16 instructions = 128 bytes on A7xx/A8xx).
+    let align_instrs = (compiler.instr_align as usize).max(16);
+    let padded_instrs = instr_count.div_ceil(align_instrs) * align_instrs;
+    let nop_word = isa::EncNop::default().encode();
+    while words.len() < padded_instrs {
+        words.push(nop_word);
+    }
+
+    // Convert 64-bit instructions to little-endian u32 dword array.
+    let mut dwords: Vec<u32> = Vec::with_capacity(words.len() * 2);
+    for w in &words {
+        dwords.push(*w as u32);
+        dwords.push((*w >> 32) as u32);
+    }
+
+    let ok = unsafe { irn_variant_set_bin(v, dwords.as_ptr(), dwords.len() as u32) };
+    if !ok {
+        return Err("irn_variant_set_bin allocation failed".to_string());
+    }
+
+    // Populate `v->info` and `ir3_shader_variant` hardware metadata.
+    let mut ss_count = 0u32;
+    let mut sy_count = 0u32;
+    for ins in &program.instrs {
+        if ins.flags.ss {
+            ss_count += 1;
+        }
+        if ins.flags.sy {
+            sy_count += 1;
+        }
+    }
+
+    v.info.size = (dwords.len() * 4) as u32;
+    v.info.sizedwords = dwords.len() as u32;
+    v.info.instrs_count = instr_count as u32;
+    v.info.preamble_instrs_count = preamble_instrs;
+    v.info.nops_count = nop_count as u32;
+    v.info.ss = ss_count;
+    v.info.sy = sy_count;
+    v.info.max_reg = shader.max_full_reg as i8;
+    v.info.max_half_reg = shader.max_half_reg as i8;
+    v.info.double_threadsize = shader.double_threadsize;
+    v.info.subgroup_size = if shader.double_threadsize { 128 } else { 64 };
+    v.info.max_waves = if shader.double_threadsize { 8 } else { 16 };
+
+    v.instrlen = (words.len() / align_instrs) as u32;
+    // Ensure constlen covers driver/push/UBO const allocations + any direct const regs.
+    let alloc_consts = if !v.const_state.is_null() {
+        unsafe { (*v.const_state).allocs.max_const_offset_vec4 }
+    } else {
+        0
+    };
+    let constlen = shader.max_const_vec4.max(alloc_consts);
+    // On A4xx–A8xx, constlen must be a multiple of 4 vec4s (16 dwords).
+    let unit = (compiler.const_upload_unit as u32).max(4);
+    v.constlen = constlen.div_ceil(unit) * unit;
+    v.info.constlen = v.constlen;
+
+    v.mergedregs = compiler.mergedregs;
+    v.branchstack = shader.branchstack;
+    v.has_ssbo = shader.has_ssbo;
+    v.has_barrier = shader.has_barrier;
+    v.bindless_ibo = shader.bindless_ibo;
+    v.bindless_ubo = shader.bindless_ubo;
+    v.bindless_tex = shader.bindless_tex;
+    v.bindless_samp = shader.bindless_samp;
+    v.need_driver_params = shader.need_driver_params;
+    v.early_preamble = emit_stsc_preamble;
+    v.info.early_preamble = emit_stsc_preamble;
+    v.pvtmem_size = 0;
+
+    // Register sysval inputs (`local_invocation_id`, `workgroup_id`).
+    for &(slot, regid, compmask) in &shader.sysval_inputs {
+        let rc = unsafe { irn_variant_add_sysval_input(v, slot, regid, compmask) };
+        if rc < 0 {
+            return Err("exceeded v->inputs capacity".to_string());
+        }
+    }
+
+    Ok(EncodeStats {
+        instr_count,
+        nop_count,
+        constlen: v.constlen,
+    })
+}

@@ -22,6 +22,9 @@ subdir('registers')
 subdir('common')
 subdir('isa')
 subdir('ir2')
+if with_freedreno_ir_next
+  subdir('ir_next')
+endif
 subdir('ir3')
 subdir('fdl')
 

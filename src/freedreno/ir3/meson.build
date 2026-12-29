@@ -132,6 +132,13 @@ libfreedreno_ir3_files = files(
   'ir3_validate.c',
 )
 
+ir3_extra_c_args = []
+ir3_extra_deps = []
+if with_freedreno_ir_next
+  ir3_extra_c_args += '-DHAVE_FREEDRENO_IR_NEXT'
+  ir3_extra_deps += idep_freedreno_ir_next
+endif
+
 libfreedreno_ir3 = static_library(
   'freedreno_ir3',
   [libfreedreno_ir3_files,
@@ -143,11 +150,11 @@ libfreedreno_ir3 = static_library(
     ir3_lexer,
   ],
   include_directories : [inc_freedreno, inc_include, inc_src],
-  c_args : [no_override_init_args, soong_compat_c_args],
+  c_args : [no_override_init_args, soong_compat_c_args, ir3_extra_c_args],
   cpp_args : [soong_compat_cpp_args],
   gnu_symbol_visibility : 'hidden',
   link_with: [libir3encode, libfreedreno_common],
-  dependencies : [idep_libir3decode, idep_nir_headers, dep_dl, idep_mesautil],
+  dependencies : [idep_libir3decode, idep_nir_headers, dep_dl, idep_mesautil, ir3_extra_deps],
   build_by_default : false,
 )
 

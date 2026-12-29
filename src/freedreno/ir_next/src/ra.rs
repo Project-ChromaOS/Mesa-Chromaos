@@ -1,0 +1,689 @@
+// Copyright (C) 2026 Project-ChromaOS
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// IR-Next: SSA Register Allocator & CSSA / ParCopy Lowering for Adreno A7xx/A8xx.
+//
+// Hardware register file model (mergedregs = true on A7xx/A8xx):
+// - Physical per-fiber pool: 48 full vec4s = 192 full scalar slots = 384 half-units.
+//   * Full scalar `rN.c` (idx `f` in 0..192) occupies half-units `[2*f, 2*f + 1]`.
+//   * Half scalar `hrN.c` (idx `h` in 0..192) occupies half-unit `[h]` (shares RF 2:1 with r0..r23!).
+// - Shared GPR pool: `r48.x..r63.w` (hw regid 192..255), separate from per-fiber RF.
+// - Predicate pool: `p0.x..p0.w` (4 scalar slots).
+// - Wave128 (`double_threadsize`): enabled when max full reg < 24 (<= 24 full vec4s).
+
+use std::collections::HashMap;
+
+use ir_next_bindings::{ir3_compiler, ir3_shader_options, IR3_SINGLE_ONLY};
+
+use crate::ir::{BlockId, Dst, Instr, Op, Reg, RegFile, Shader, Src, SsaId};
+use crate::isa::HwType;
+
+const MAX_FULL_SCALARS: usize = 48 * 4; // 192 full scalars (r0.x..r47.w)
+const MAX_HALF_UNITS: usize = MAX_FULL_SCALARS * 2; // 384 half-units
+const MAX_HALF_SCALARS: usize = 48 * 4; // hr0.x..hr47.w (half-units 0..191)
+const MAX_SHARED_SCALARS: usize = 16 * 4; // r48.x..r63.w (64 scalars)
+const MAX_PRED_SCALARS: usize = 4; // p0.x..p0.w
+
+/// Compact bitset over SSA IDs for fast iterative backward liveness dataflow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SsaBitSet {
+    words: Vec<u64>,
+}
+
+impl SsaBitSet {
+    fn new(n: usize) -> Self {
+        Self {
+            words: vec![0u64; n.div_ceil(64)],
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, id: u32) -> bool {
+        let w = (id as usize) >> 6;
+        let b = 1u64 << (id & 63);
+        let old = self.words[w];
+        self.words[w] = old | b;
+        (old & b) == 0
+    }
+
+    #[inline(always)]
+    fn remove(&mut self, id: u32) {
+        let w = (id as usize) >> 6;
+        let b = 1u64 << (id & 63);
+        self.words[w] &= !b;
+    }
+
+    #[inline(always)]
+    fn contains(&self, id: u32) -> bool {
+        let w = (id as usize) >> 6;
+        (self.words[w] & (1u64 << (id & 63))) != 0
+    }
+
+    fn union_with(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for (a, &b) in self.words.iter_mut().zip(other.words.iter()) {
+            let next = *a | b;
+            if next != *a {
+                *a = next;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.words.iter().enumerate().flat_map(|(wi, &w)| {
+            let mut rem = w;
+            let base = (wi as u32) << 6;
+            std::iter::from_fn(move || {
+                if rem == 0 {
+                    None
+                } else {
+                    let tz = rem.trailing_zeros();
+                    rem &= rem - 1;
+                    Some(base + tz)
+                }
+            })
+        })
+    }
+}
+
+/// Linearized live interval `[start, end]` in global instruction-point coordinates.
+#[derive(Copy, Clone, Debug)]
+struct Interval {
+    ssa: u32,
+    start: u32,
+    end: u32,
+    file: RegFile,
+    comps: u8,
+    fixed: Option<Reg>,
+}
+
+/// Reserve a physical register in the unified half-unit / shared / pred pools.
+struct RegPools {
+    /// Unified per-fiber RF half-unit occupancy (`0..384`).
+    rf_units: [bool; MAX_HALF_UNITS],
+    /// Shared per-wave RF (`r48.x..r63.w`, indexed `0..64`).
+    shared_used: [bool; MAX_SHARED_SCALARS],
+    /// Predicate RF (`p0.x..p0.w`, indexed `0..4`).
+    pred_used: [bool; MAX_PRED_SCALARS],
+}
+
+impl RegPools {
+    fn new() -> Self {
+        Self {
+            rf_units: [false; MAX_HALF_UNITS],
+            shared_used: [false; MAX_SHARED_SCALARS],
+            pred_used: [false; MAX_PRED_SCALARS],
+        }
+    }
+
+    fn mark(&mut self, r: Reg, comps: u8, busy: bool) {
+        let c = comps as usize;
+        match r.file {
+            RegFile::Full => {
+                let start = (r.idx as usize) * 2;
+                for u in start..(start + c * 2) {
+                    self.rf_units[u] = busy;
+                }
+            }
+            RegFile::Half => {
+                let start = r.idx as usize;
+                for u in start..(start + c) {
+                    self.rf_units[u] = busy;
+                }
+            }
+            RegFile::SharedFull | RegFile::SharedHalf => {
+                let base = (r.idx as usize).saturating_sub(48 * 4);
+                for u in base..(base + c) {
+                    if u < MAX_SHARED_SCALARS {
+                        self.shared_used[u] = busy;
+                    }
+                }
+            }
+            RegFile::Pred => {
+                for u in (r.idx as usize)..((r.idx as usize) + c) {
+                    if u < MAX_PRED_SCALARS {
+                        self.pred_used[u] = busy;
+                    }
+                }
+            }
+            RegFile::Addr => {}
+        }
+    }
+
+    /// Allocate `comps` contiguous registers from `file`, leaving `reserve_full`
+    /// top full scalar slots free for ParCopy/legalize scratch if needed.
+    fn alloc(&mut self, file: RegFile, comps: u8, max_full_limit: usize) -> Option<Reg> {
+        let c = comps as usize;
+        match file {
+            RegFile::Full => {
+                // Full scalar `f` uses half-units `[2*f .. 2*(f+c)]`.
+                // Reserve the top 2 full scalars (190..191) for cycle-breaking scratch.
+                let limit = max_full_limit.min(MAX_FULL_SCALARS - 2);
+                for f in 0..=limit.saturating_sub(c) {
+                    let u0 = f * 2;
+                    let u1 = (f + c) * 2;
+                    if self.rf_units[u0..u1].iter().all(|&b| !b) {
+                        for u in u0..u1 {
+                            self.rf_units[u] = true;
+                        }
+                        return Some(Reg::full(f as u16));
+                    }
+                }
+                None
+            }
+            RegFile::Half => {
+                let limit = MAX_HALF_SCALARS.min(max_full_limit * 2);
+                for h in 0..=limit.saturating_sub(c) {
+                    if self.rf_units[h..(h + c)].iter().all(|&b| !b) {
+                        for u in h..(h + c) {
+                            self.rf_units[u] = true;
+                        }
+                        return Some(Reg::half(h as u16));
+                    }
+                }
+                None
+            }
+            RegFile::SharedFull | RegFile::SharedHalf => {
+                for s in 0..=MAX_SHARED_SCALARS.saturating_sub(c) {
+                    if self.shared_used[s..(s + c)].iter().all(|&b| !b) {
+                        for u in s..(s + c) {
+                            self.shared_used[u] = true;
+                        }
+                        return Some(Reg {
+                            file,
+                            idx: (48 * 4 + s) as u16,
+                        });
+                    }
+                }
+                None
+            }
+            RegFile::Pred => {
+                for p in 0..=MAX_PRED_SCALARS.saturating_sub(c) {
+                    if self.pred_used[p..(p + c)].iter().all(|&b| !b) {
+                        for u in p..(p + c) {
+                            self.pred_used[u] = true;
+                        }
+                        return Some(Reg::pred(p as u16));
+                    }
+                }
+                None
+            }
+            RegFile::Addr => Some(Reg { file, idx: 0 }),
+        }
+    }
+}
+
+pub fn allocate_regs(
+    shader: &mut Shader,
+    compiler: &ir3_compiler,
+    options: &ir3_shader_options,
+) -> Result<(), String> {
+    let n_ssa = shader.ssa.len();
+    let n_blk = shader.blocks.len();
+    if n_ssa == 0 || n_blk == 0 {
+        shader.max_full_reg = 0;
+        shader.max_half_reg = -1;
+        shader.double_threadsize = options.real_wavesize != IR3_SINGLE_ONLY;
+        return Ok(());
+    }
+
+    // 1. Compute global instruction positions per block & iterative backward liveness.
+    let mut blk_start = vec![0u32; n_blk];
+    let mut blk_end = vec![0u32; n_blk];
+    let mut pos = 0u32;
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        blk_start[bi] = pos;
+        pos += (b.instrs.len() as u32).max(1);
+        blk_end[bi] = pos;
+    }
+
+    let mut live_in: Vec<SsaBitSet> = (0..n_blk).map(|_| SsaBitSet::new(n_ssa)).collect();
+    let mut live_out: Vec<SsaBitSet> = (0..n_blk).map(|_| SsaBitSet::new(n_ssa)).collect();
+
+    // Precompute phi uses contributed along each incoming edge `(pred -> succ)`.
+    let mut phi_edge_uses: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        for ins in &b.instrs {
+            if let Op::Phi(srcs) = &ins.op {
+                for &(pred, s) in srcs {
+                    if let Src::Ssa(SsaId(id)) = s {
+                        phi_edge_uses.entry((pred.0, bi as u32)).or_default().push(id);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..n_blk).rev() {
+            let mut out_set = SsaBitSet::new(n_ssa);
+            for &succ in &shader.blocks[bi].succs {
+                out_set.union_with(&live_in[succ.0 as usize]);
+                // Remove succ's phi defs from edge liveness, add phi incoming uses from `bi`.
+                for ins in &shader.blocks[succ.0 as usize].instrs {
+                    if matches!(ins.op, Op::Phi(_)) {
+                        if let Dst::Ssa(SsaId(id)) = ins.dst {
+                            out_set.remove(id);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(uses) = phi_edge_uses.get(&(bi as u32, succ.0)) {
+                    for &u in uses {
+                        out_set.insert(u);
+                    }
+                }
+            }
+
+            let mut cur = out_set.clone();
+            for ins in shader.blocks[bi].instrs.iter().rev() {
+                if let Dst::Ssa(SsaId(id)) = ins.dst {
+                    cur.remove(id);
+                }
+                if !matches!(ins.op, Op::Phi(_)) {
+                    ins.for_each_src(|s| {
+                        if let Src::Ssa(SsaId(id)) = s {
+                            cur.insert(id);
+                        }
+                    });
+                }
+            }
+
+            if live_out[bi] != out_set {
+                live_out[bi] = out_set;
+                changed = true;
+            }
+            if live_in[bi] != cur {
+                live_in[bi] = cur;
+                changed = true;
+            }
+        }
+    }
+
+    // 2. Build conservative linear live intervals `[start, end]` covering all loops/uses.
+    let mut start_pt = vec![u32::MAX; n_ssa];
+    let mut end_pt = vec![0u32; n_ssa];
+    let extend = |start_pt: &mut [u32], end_pt: &mut [u32], id: u32, p: u32| {
+        let i = id as usize;
+        if p < start_pt[i] {
+            start_pt[i] = p;
+        }
+        if p > end_pt[i] {
+            end_pt[i] = p;
+        }
+    };
+
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        let bs = blk_start[bi];
+        let be = blk_end[bi];
+        for id in live_in[bi].iter() {
+            extend(&mut start_pt, &mut end_pt, id, bs);
+        }
+        for id in live_out[bi].iter() {
+            extend(&mut start_pt, &mut end_pt, id, be);
+        }
+        for (ii, ins) in b.instrs.iter().enumerate() {
+            let p = bs + ii as u32;
+            if let Dst::Ssa(SsaId(id)) = ins.dst {
+                extend(&mut start_pt, &mut end_pt, id, p);
+                // Fixed entry inputs must be held from program point 0!
+                if shader.ssa[id as usize].fixed_reg.is_some() {
+                    extend(&mut start_pt, &mut end_pt, id, 0);
+                }
+            }
+            if !matches!(ins.op, Op::Phi(_)) {
+                ins.for_each_src(|s| {
+                    if let Src::Ssa(SsaId(id)) = s {
+                        extend(&mut start_pt, &mut end_pt, id, p);
+                    }
+                });
+            }
+        }
+    }
+
+    let mut intervals: Vec<Interval> = Vec::with_capacity(n_ssa);
+    for id in 0..n_ssa {
+        if start_pt[id] == u32::MAX {
+            continue;
+        }
+        let info = shader.ssa[id];
+        intervals.push(Interval {
+            ssa: id as u32,
+            start: start_pt[id],
+            end: end_pt[id].max(start_pt[id]),
+            file: info.file,
+            comps: info.comps,
+            fixed: info.fixed_reg,
+        });
+    }
+    // Sort by start point (fixed inputs first when equal).
+    intervals.sort_by_key(|iv| (iv.start, if iv.fixed.is_some() { 0 } else { 1 }, iv.ssa));
+
+    // 3. Linear-scan allocation over unified mergedregs physical RF!
+    let mut pools = RegPools::new();
+    let mut active: Vec<(u32, Reg, u8)> = Vec::new(); // (end, reg, comps)
+    let mut assign: Vec<Option<Reg>> = vec![None; n_ssa];
+
+    // Pre-reserve all fixed intervals before normal allocation if they start at 0.
+    for iv in &intervals {
+        // Expire finished intervals (`end < iv.start`; keep `end == iv.start` occupied
+        // during the same instruction so dst never clobbers a src read in the same op
+        // for multi-src/vector ops unless trivial!).
+        let mut i = 0;
+        while i < active.len() {
+            if active[i].0 < iv.start {
+                let (_, reg, comps) = active.swap_remove(i);
+                pools.mark(reg, comps, false);
+            } else {
+                i += 1;
+            }
+        }
+
+        let reg = if let Some(fixed) = iv.fixed {
+            pools.mark(fixed, iv.comps, true);
+            fixed
+        } else {
+            pools
+                .alloc(iv.file, iv.comps, MAX_FULL_SCALARS)
+                .ok_or_else(|| {
+                    format!(
+                        "register pressure exceeded {:?} (comps={}) — spill pass is Phase 2",
+                        iv.file, iv.comps
+                    )
+                })?
+        };
+
+        assign[iv.ssa as usize] = Some(reg);
+        active.push((iv.end, reg, iv.comps));
+    }
+
+    // Track highest physical registers used across the shader.
+    let mut max_full_scalar: i32 = -1;
+    let mut max_half_scalar: i32 = -1;
+    let mut max_shared_scalar: i32 = -1;
+
+    let mut record_reg = |r: Reg, comps: u8| {
+        let last = r.idx as i32 + comps as i32 - 1;
+        match r.file {
+            RegFile::Full => {
+                if last > max_full_scalar {
+                    max_full_scalar = last;
+                }
+            }
+            RegFile::Half => {
+                if last > max_half_scalar {
+                    max_half_scalar = last;
+                }
+            }
+            RegFile::SharedFull | RegFile::SharedHalf => {
+                if last > max_shared_scalar {
+                    max_shared_scalar = last;
+                }
+            }
+            RegFile::Pred | RegFile::Addr => {}
+        }
+    };
+
+    for iv in &intervals {
+        if let Some(r) = assign[iv.ssa as usize] {
+            record_reg(r, iv.comps);
+        }
+    }
+
+    // 4. Lower Phi nodes to edge `ParCopy` instructions in predecessors (CSSA).
+    let mut edge_copies: HashMap<u32, Vec<(Reg, Src, HwType)>> = HashMap::new();
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            if let Op::Phi(srcs) = &ins.op {
+                let Dst::Ssa(SsaId(dst_id)) = ins.dst else { continue };
+                let Some(dst_reg) = assign[dst_id as usize] else { continue };
+                let ty = if dst_reg.file.is_half() {
+                    HwType::U16
+                } else {
+                    HwType::U32
+                };
+                for &(BlockId(pred_id), s) in srcs {
+                    let mapped_src = match s {
+                        Src::Ssa(SsaId(sid)) => match assign[sid as usize] {
+                            Some(sr) => Src::Reg(sr),
+                            None => Src::ImmU(0),
+                        },
+                        other => other,
+                    };
+                    if mapped_src != Src::Reg(dst_reg) {
+                        edge_copies
+                            .entry(pred_id)
+                            .or_default()
+                            .push((dst_reg, mapped_src, ty));
+                    }
+                }
+            }
+        }
+    }
+
+    // Scratch full register for ParCopy cycle breaking (only allocated if a real cycle occurs).
+    let scratch_full = Reg::full((MAX_FULL_SCALARS - 1) as u16);
+    let mut used_scratch = false;
+
+    // 5. Rewrite every instruction's SSA defs/uses to physical registers, lower
+    //    `Collect`, `Split`, `Copy`, and emit lowered `ParCopy`s at block exits.
+    for (bi, b) in shader.blocks.iter_mut().enumerate() {
+        let old_instrs = std::mem::take(&mut b.instrs);
+        let mut new_instrs = Vec::with_capacity(old_instrs.len() + 8);
+
+        for mut ins in old_instrs {
+            // Drop pure SSA meta instructions that are handled separately.
+            match &ins.op {
+                Op::Phi(_) | Op::Input { .. } | Op::Undef => continue,
+                _ => {}
+            }
+
+            // Rewrite dst SSA -> Reg.
+            let dst_reg_opt = match ins.dst {
+                Dst::Ssa(SsaId(id)) => match assign[id as usize] {
+                    Some(r) => {
+                        ins.dst = Dst::Reg(r);
+                        Some(r)
+                    }
+                    None => {
+                        // Dead unused def with no side effects.
+                        if !ins.has_side_effects() {
+                            continue;
+                        }
+                        ins.dst = Dst::None;
+                        None
+                    }
+                },
+                Dst::Reg(r) => Some(r),
+                Dst::None => None,
+            };
+
+            // Rewrite all src SSAs -> Regs.
+            ins.for_each_src_mut(|s| {
+                if let Src::Ssa(SsaId(id)) = *s {
+                    *s = match assign[id as usize] {
+                        Some(r) => Src::Reg(r),
+                        None => Src::ImmU(0),
+                    };
+                }
+            });
+
+            // Lower pseudo ops (`Copy`, `Collect`, `Split`) to concrete Cat1 `Mov`.
+            match ins.op {
+                Op::Copy { src, ty } => {
+                    if let Some(dr) = dst_reg_opt {
+                        if src != Src::Reg(dr) {
+                            new_instrs.push(Instr::new(
+                                Dst::Reg(dr),
+                                Op::Mov {
+                                    src_ty: ty,
+                                    dst_ty: ty,
+                                    src,
+                                    round: 0,
+                                },
+                            ));
+                        }
+                    }
+                }
+                Op::Split { src, comp } => {
+                    if let (Some(dr), Some(sr)) = (dst_reg_opt, src.as_reg()) {
+                        let src_comp = sr.offset(comp as u16);
+                        if src_comp != dr {
+                            let ty = if dr.file.is_half() {
+                                HwType::U16
+                            } else {
+                                HwType::U32
+                            };
+                            new_instrs.push(Instr::new(
+                                Dst::Reg(dr),
+                                Op::Mov {
+                                    src_ty: ty,
+                                    dst_ty: ty,
+                                    src: Src::Reg(src_comp),
+                                    round: 0,
+                                },
+                            ));
+                        }
+                    }
+                }
+                Op::Collect { srcs, ty } => {
+                    if let Some(dr) = dst_reg_opt {
+                        let mut pairs = Vec::with_capacity(srcs.len());
+                        for (i, s) in srcs.into_iter().enumerate() {
+                            let d = dr.offset(i as u16);
+                            if s != Src::Reg(d) {
+                                pairs.push((d, s, ty));
+                            }
+                        }
+                        if !pairs.is_empty() {
+                            let broke = lower_par_copy(&mut new_instrs, pairs, scratch_full);
+                            used_scratch |= broke;
+                        }
+                    }
+                }
+                _ => new_instrs.push(ins),
+            }
+        }
+
+        // Emit edge ParCopies right before the block's terminator (`Jump`/`Br`/`End`).
+        if let Some(copies) = edge_copies.remove(&(bi as u32)) {
+            let term = if matches!(
+                new_instrs.last().map(|i| &i.op),
+                Some(Op::Jump { .. } | Op::Br { .. } | Op::End)
+            ) {
+                new_instrs.pop()
+            } else {
+                None
+            };
+            // Also preserve any `cmps` defining `p0` right before `Br` so `ParCopy`
+            // doesn't reorder around branch condition if it reads a phi dest.
+            // (Since `p0` is never a phi dest here, placing ParCopy before `Br` is safe
+            // unless `Br`'s predicate was computed before `ParCopy` — which is already in `p0`!)
+            let broke = lower_par_copy(&mut new_instrs, copies, scratch_full);
+            used_scratch |= broke;
+            if let Some(t) = term {
+                new_instrs.push(t);
+            }
+        }
+
+        b.instrs = new_instrs;
+    }
+
+    if used_scratch {
+        record_reg(scratch_full, 1);
+    }
+
+    // 6. Compute Adreno A7xx/A8xx `max_reg` / `max_half_reg` / `double_threadsize`.
+    let max_full_vec4 = if max_full_scalar >= 0 {
+        max_full_scalar / 4
+    } else {
+        -1
+    };
+    let max_half_vec4 = if max_half_scalar >= 0 {
+        max_half_scalar / 4
+    } else {
+        -1
+    };
+    // With mergedregs=true, hardware `max_reg` must cover half regs as well (`half / 2`).
+    let merged_full_vec4 = if max_half_vec4 >= 0 {
+        max_full_vec4.max(max_half_vec4 / 2)
+    } else {
+        max_full_vec4
+    };
+
+    shader.max_full_reg = merged_full_vec4;
+    shader.max_half_reg = max_half_vec4;
+    shader.max_shared_reg = if max_shared_scalar >= 0 {
+        max_shared_scalar / 4
+    } else {
+        -1
+    };
+
+    let supports_double = unsafe { (*compiler.info).props.supports_double_threadsize };
+    // Wave128 (`double_threadsize`) requires <= 24 full vec4 regs (max_reg < 24).
+    shader.double_threadsize =
+        supports_double && options.real_wavesize != IR3_SINGLE_ONLY && merged_full_vec4 < 24;
+
+    Ok(())
+}
+
+/// Classic cycle-breaking parallel copy lowering.
+/// Returns `true` if `scratch` was used to break a swap cycle.
+fn lower_par_copy(
+    out: &mut Vec<Instr>,
+    mut pending: Vec<(Reg, Src, HwType)>,
+    scratch: Reg,
+) -> bool {
+    let mut used_scratch = false;
+    pending.retain(|&(d, s, _)| s != Src::Reg(d));
+
+    while !pending.is_empty() {
+        // Find a copy whose `dst` is not read as `src` by any remaining pending copy.
+        let ready_idx = pending.iter().position(|&(d, _, _)| {
+            !pending.iter().any(|&(_, s, _)| s == Src::Reg(d))
+        });
+
+        if let Some(idx) = ready_idx {
+            let (d, s, ty) = pending.swap_remove(idx);
+            out.push(Instr::new(
+                Dst::Reg(d),
+                Op::Mov {
+                    src_ty: ty,
+                    dst_ty: ty,
+                    src: s,
+                    round: 0,
+                },
+            ));
+        } else {
+            // Pure cycle: save `pending[0].dst` into `scratch`, rewrite uses of it to `scratch`.
+            let (cyc_dst, _, ty) = pending[0];
+            let tmp = if cyc_dst.file.is_half() {
+                Reg::half(scratch.idx)
+            } else {
+                scratch
+            };
+            used_scratch = true;
+            out.push(Instr::new(
+                Dst::Reg(tmp),
+                Op::Mov {
+                    src_ty: ty,
+                    dst_ty: ty,
+                    src: Src::Reg(cyc_dst),
+                    round: 0,
+                },
+            ));
+            for (_, s, _) in &mut pending {
+                if *s == Src::Reg(cyc_dst) {
+                    *s = Src::Reg(tmp);
+                }
+            }
+        }
+    }
+
+    used_scratch
+}

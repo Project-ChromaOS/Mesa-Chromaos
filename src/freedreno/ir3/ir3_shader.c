@@ -20,6 +20,9 @@
 #include "ir3_nir.h"
 #include "ir3_parser.h"
 #include "ir3_shader.h"
+#ifdef HAVE_FREEDRENO_IR_NEXT
+#include "ir_next/irn.h"
+#endif
 
 #include "nir/nir.h"
 #include "nir/nir_xfb_info.h"
@@ -456,10 +459,9 @@ fail:
 }
 
 static void
-assemble_variant(struct ir3_shader_variant *v, bool internal)
+finalize_variant_binary(struct ir3_shader_variant *v, bool internal,
+                        bool force_disasm)
 {
-   v->bin = ir3_shader_assemble(v);
-
    unsigned char blake3[BLAKE3_KEY_LEN + 1];
 
    blake3_hasher ctx;
@@ -471,7 +473,7 @@ assemble_variant(struct ir3_shader_variant *v, bool internal)
    _mesa_blake3_final(&ctx, blake3);
    _mesa_blake3_format(v->blake3_str, blake3);
 
-   bool dbg_enabled = shader_debug_enabled(v->type, internal) ||
+   bool dbg_enabled = force_disasm || shader_debug_enabled(v->type, internal) ||
                       ir3_shader_bisect_disasm_select(v);
    if (dbg_enabled || ir3_shader_override_path || v->disasm_info.write_disasm) {
       bool shader_overridden =
@@ -505,6 +507,13 @@ assemble_variant(struct ir3_shader_variant *v, bool internal)
          }
       }
    }
+}
+
+static void
+assemble_variant(struct ir3_shader_variant *v, bool internal)
+{
+   v->bin = ir3_shader_assemble(v);
+   finalize_variant_binary(v, internal, false);
 }
 
 static bool
@@ -659,6 +668,31 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
          goto fail;
       v->binning->disasm_info.write_disasm = write_disasm;
    }
+
+#ifdef HAVE_FREEDRENO_IR_NEXT
+   const bool try_irn = !needs_binning_variant(v) &&
+                        !shader->nir_finalized &&
+                        irn_is_enabled(shader->type, shader->compiler);
+   if (try_irn) {
+      struct ir3_const_state *irn_cs = ir3_const_state_mut(v);
+      irn_cs->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
+      nir_shader *irn_nir = nir_shader_clone(NULL, shader->nir);
+      int irn_ret = irn_compile_shader(shader->compiler, irn_nir, v, &shader->options);
+      ralloc_free(irn_nir);
+      if (irn_ret == 0 && v->bin) {
+         const char *dbg_env = getenv("IRN_DEBUG");
+         bool want_disasm = dbg_env && strstr(dbg_env, "disasm") != NULL;
+         finalize_variant_binary(v, shader->nir->info.internal, want_disasm);
+         return v;
+      }
+      /* Reset variant cleanly before falling back to legacy ir3. */
+      ralloc_free(v);
+      v = alloc_variant(shader, key, NULL, mem_ctx);
+      if (!v)
+         goto fail;
+      v->disasm_info.write_disasm = write_disasm;
+   }
+#endif
 
    if (ir3_disk_cache_retrieve(shader, v))
       return v;
@@ -1224,14 +1258,16 @@ ir3_shader_disasm_options(struct ir3_shader_variant *so, uint32_t *bin,
 
    dump_const_state(so, out);
 
-   foreach_input_n (instr, i, ir) {
-      reg = instr->dsts[0];
-      regid = reg->num;
-      fprintf(out, "@in(%sr%d.%c)\tin%d",
-              (reg->flags & IR3_REG_HALF) ? "h" : "", (regid >> 2),
-              "xyzw"[regid & 0x3], i);
-      fprintf(out, " (wrmask=0x%x)", reg->wrmask);
-      fprintf(out, "\n");
+   if (ir) {
+      foreach_input_n (instr, i, ir) {
+         reg = instr->dsts[0];
+         regid = reg->num;
+         fprintf(out, "@in(%sr%d.%c)\tin%d",
+                 (reg->flags & IR3_REG_HALF) ? "h" : "", (regid >> 2),
+                 "xyzw"[regid & 0x3], i);
+         fprintf(out, " (wrmask=0x%x)", reg->wrmask);
+         fprintf(out, "\n");
+      }
    }
 
    /* print pre-dispatch texture fetches: */
@@ -1260,7 +1296,7 @@ ir3_shader_disasm_options(struct ir3_shader_variant *so, uint32_t *bin,
 
    ir3_isa_disasm(bin, so->info.sizedwords * 4, out,
                   &(struct isa_decode_options){
-                     .gpu_id = ir->compiler->gen * 100,
+                     .gpu_id = so->compiler->gen * 100,
                      .show_errors = true,
                      .branch_labels = true,
                      .no_match_cb = print_raw,

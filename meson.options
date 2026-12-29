@@ -937,3 +937,10 @@ option(
   value : true,
   description : 'Build panfrost Rust components.'
 )
+
+option(
+  'freedreno-ir-next',
+  type : 'boolean',
+  value : true,
+  description : 'Build IR-Next Rust shader compiler backend for Adreno A7xx/A8xx.'
+)
