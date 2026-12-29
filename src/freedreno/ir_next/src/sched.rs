@@ -168,6 +168,24 @@ fn is_non_alu_consumer(op: &Op) -> bool {
     )
 }
 
+fn is_scalar_pred_sched(ins: &Instr) -> bool {
+    matches!(ins.dst, Dst::Reg(r) if r.file == RegFile::Pred)
+        && matches!(
+            ins.op,
+            Op::Cat2 { op, src1, src2, .. } if {
+                let is_sh = |s: Src| matches!(s, Src::Reg(r) if r.file == RegFile::SharedFull);
+                let is_uni = |s: Src| matches!(s, Src::Const(_) | Src::ImmI(_) | Src::ImmU(_) | Src::Flut(_)) || is_sh(s);
+                if op.is_unary() { is_sh(src1) } else { (is_sh(src1) || is_sh(src2)) && is_uni(src1) && is_uni(src2) }
+            }
+        )
+}
+
+fn is_scalar_alu_sched(ins: &Instr) -> bool {
+    is_scalar_pred_sched(ins)
+        || (matches!(ins.op, Op::Mov { .. } | Op::Cat2 { .. } | Op::Cat3 { .. })
+            && matches!(ins.dst, Dst::Reg(r) if r.file == RegFile::SharedFull))
+}
+
 fn raw_latency(
     compiler: &ir3_compiler,
     prod: &Instr,
@@ -177,10 +195,15 @@ fn raw_latency(
     is_cat3_src3_only: bool,
 ) -> u32 {
     if prod.is_sy_producer() {
-        return 28;
+        return 64;
     }
-    if prod.is_ss_producer() {
-        return 10;
+    // Scalar ALU -> Scalar ALU (including `mul.f r48.*` -> `cmps up0.x`) uses the
+    // 1-cycle fast feedback path on Adreno A7xx/A8xx (ZERO `(ss)` stall!).
+    if is_scalar_alu_sched(prod) && is_scalar_alu_sched(cons) {
+        return 1;
+    }
+    if prod.is_ss_producer() || is_scalar_pred_sched(prod) {
+        return 14;
     }
     let alu_to_alu = compiler.delay_slots.alu_to_alu.max(2);
     let non_alu = compiler.delay_slots.non_alu.max(5);
@@ -211,7 +234,7 @@ fn raw_latency(
     }
 }
 
-fn schedule_region(instrs: &mut [Instr], compiler: &ir3_compiler) {
+fn schedule_region(instrs: &mut [Instr], compiler: &ir3_compiler, has_preds: bool) {
     let n = instrs.len();
     if n <= 2 {
         return;
@@ -246,6 +269,10 @@ fn schedule_region(instrs: &mut [Instr], compiler: &ir3_compiler) {
     // Serialize `a1.x`-using instructions so `mova1` sequences never tangle.
     let mut last_a1_user: Option<usize> = None;
 
+    // Track non-ALU ops that read a block live-in register (no in-region producer) so
+    // at loop headers / join blocks (`has_preds`) we defer them past `non_alu` (5) cycles
+    // when ready ALU ops exist — eliminating `(jp)(rpt5)nop` inside hot loops!
+    let mut reads_live_in = vec![false; n];
     for i in 0..n {
         let ins = &instrs[i];
 
@@ -271,6 +298,11 @@ fn schedule_region(instrs: &mut [Instr], compiler: &ir3_compiler) {
                             is_src3_only,
                         );
                         add_edge(def_idx, i, lat);
+                    } else if has_preds
+                        && is_non_alu_consumer(&ins.op)
+                        && matches!(r.file, RegFile::Full | RegFile::Half)
+                    {
+                        reads_live_in[i] = true;
                     }
                 }
             }
@@ -284,17 +316,23 @@ fn schedule_region(instrs: &mut [Instr], compiler: &ir3_compiler) {
                 if let Some((def_idx, _)) = last_def[slot] {
                     // Avoid pulling a WAW writer into an in-flight async sy/ss producer's shadow!
                     let waw_lat = if instrs[def_idx].is_sy_producer() {
-                        28
+                        64
                     } else if instrs[def_idx].is_ss_producer() {
-                        10
+                        14
                     } else {
                         1
                     };
                     add_edge(def_idx, i, waw_lat);
                 }
                 for &(rd_idx, rd_async) in &last_reads[slot] {
-                    // Async Cat4/Cat5/Cat6 readers benefit from extra WAR separation.
-                    add_edge(rd_idx, i, if rd_async { 6 } else { 1 });
+                    // Async Cat4/Cat5/Cat6 readers benefit from strong WAR separation
+                    // so SFU batches and `sam` fetches never trigger spurious `(ss)` WAR stalls.
+                    let war_lat = if rd_async {
+                        if instrs[rd_idx].is_ss_producer() { 14 } else { 14 }
+                    } else {
+                        1
+                    };
+                    add_edge(rd_idx, i, war_lat);
                 }
             }
         }
@@ -367,14 +405,36 @@ fn schedule_region(instrs: &mut [Instr], compiler: &ir3_compiler) {
         height[i] = h;
     }
 
-    // Priority list scheduling with post-RA `(rptN)` vector continuity affinity.
+    // Priority list scheduling with post-RA `(rptN)` vector continuity affinity
+    // and global `(ss)` SFU-batch drain protection.
     let mut ready: Vec<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
-    let mut earliest = vec![0u32; n];
+    let non_alu_entry = compiler.delay_slots.non_alu.max(5);
+    let mut earliest: Vec<u32> = (0..n)
+        .map(|i| if reads_live_in[i] { non_alu_entry } else { 0 })
+        .collect();
     let mut order: Vec<usize> = Vec::with_capacity(n);
     let mut cur_cycle: u32 = 0;
     let mut prev_rpt_alu: Option<(u16, Reg)> = None;
+    // Track currently in-flight `is_ss_producer()` instructions and their direct
+    // non-scalar-fast-feedback consumers so we never insert nops to launch a late
+    // SFU right before an already-ready `(ss)` consumer drains the previous SFU batch!
+    let mut ss_inflight = vec![false; n];
+    let mut ss_preds_of: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for u in 0..n {
+        if instrs[u].is_ss_producer() {
+            let u_salu = is_scalar_alu_sched(&instrs[u]);
+            for &(v, _) in &succs[u] {
+                if !(u_salu && is_scalar_alu_sched(&instrs[v])) {
+                    ss_preds_of[v].push(u);
+                }
+            }
+        }
+    }
 
     while !ready.is_empty() {
+        let any_ready_drains_ss = ready.iter().any(|&r| {
+            ss_preds_of[r].iter().any(|&p| ss_inflight[p])
+        });
         let best_pos = ready
             .iter()
             .enumerate()
@@ -385,8 +445,10 @@ fn schedule_region(instrs: &mut [Instr], compiler: &ir3_compiler) {
                     0
                 } else if instrs[idx].is_ss_producer() {
                     1
-                } else {
+                } else if is_scalar_pred_sched(&instrs[idx]) {
                     2
+                } else {
+                    3
                 };
                 // Keep contiguous same-op vector elements (`rX.x, rX.y, rX.z`) glued
                 // together so `pack_repeats()` packs them into `(rpt1..rpt3)`!
@@ -407,6 +469,11 @@ fn schedule_region(instrs: &mut [Instr], compiler: &ir3_compiler) {
                 // Avoid starting in the middle of a contiguous `(rptN)` vector (`G,B` before `R`)
                 // when the vector head (`dr.idx - 1..3`) is already in `ready` within <= 2 cycles!
                 let mut eff_stall = stall;
+                // Don't insert nop stalls to launch a brand new SFU right before an
+                // already-ready `(ss)` consumer drains the older in-flight SFU batch!
+                if any_ready_drains_ss && stall > 0 && instrs[idx].is_ss_producer() {
+                    eff_stall = eff_stall.max(16);
+                }
                 if rpt_cont == 1 && k != 0 {
                     if let Dst::Reg(dr) = instrs[idx].dst {
                         if matches!(dr.file, RegFile::Full | RegFile::Half) {
@@ -444,6 +511,13 @@ fn schedule_region(instrs: &mut [Instr], compiler: &ir3_compiler) {
         let u = ready.swap_remove(best_pos);
         cur_cycle = cur_cycle.max(earliest[u]);
         order.push(u);
+
+        if ss_preds_of[u].iter().any(|&p| ss_inflight[p]) {
+            ss_inflight.fill(false);
+        }
+        if instrs[u].is_ss_producer() {
+            ss_inflight[u] = true;
+        }
 
         let k = alu_rpt_key(&instrs[u].op);
         if k != 0 {
@@ -485,6 +559,7 @@ fn schedule_region(instrs: &mut [Instr], compiler: &ir3_compiler) {
 
 pub fn schedule_post_ra(shader: &mut Shader, compiler: &ir3_compiler) {
     for b in &mut shader.blocks {
+        let has_preds = !b.preds.is_empty();
         let len = b.instrs.len();
         let mut start = 0usize;
         while start < len {
@@ -500,7 +575,7 @@ pub fn schedule_post_ra(shader: &mut Shader, compiler: &ir3_compiler) {
                 end += 1;
             }
             if end - start > 2 {
-                schedule_region(&mut b.instrs[start..end], compiler);
+                schedule_region(&mut b.instrs[start..end], compiler, has_preds && start == 0);
             }
             start = end;
         }
@@ -559,10 +634,12 @@ pub fn schedule_pre_ra(shader: &mut Shader) {
                 .iter()
                 .filter(|ins| matches!(ins.op, Op::Cat4 { .. }))
                 .count();
-            if tex_cnt >= 2 && slice.len() > 4 {
+            if tex_cnt >= 3 && slice.len() > 4 {
                 schedule_pre_ra_region(slice, &shader.ssa, &global_uses);
             } else if sfu_cnt >= 3 && slice.len() >= 8 {
                 schedule_pre_ra_sfu_region(slice, &shader.ssa, &global_uses);
+            } else if tex_cnt >= 2 && slice.len() > 4 {
+                schedule_pre_ra_region(slice, &shader.ssa, &global_uses);
             }
             start = end;
         }
@@ -909,37 +986,86 @@ fn schedule_pre_ra_sfu_region(
         }
     };
 
+    // Look through zero-cost `Op::Split` and `Op::Collect` meta ops so true
+    // hardware latencies (64-cycle `sam`/`saml`, 14-cycle `Cat4`, 6-cycle `ALU->Cat5`)
+    // propagate accurately into `earliest[]` and `height[]`!
+    let mut split_prod: Vec<Option<usize>> = vec![None; n_ssa];
+    let mut collect_prods: Vec<Option<Vec<usize>>> = vec![None; n_ssa];
+    for ins in instrs.iter() {
+        let Dst::Ssa(SsaId(did)) = ins.dst else { continue };
+        match &ins.op {
+            Op::Split {
+                src: Src::Ssa(SsaId(pid)),
+                ..
+            } => {
+                split_prod[did as usize] = def_local[*pid as usize];
+            }
+            Op::Collect { srcs, .. } => {
+                let mut ds = Vec::with_capacity(srcs.len());
+                for s in srcs {
+                    if let Src::Ssa(SsaId(sid)) = *s {
+                        if let Some(d) = def_local[sid as usize] {
+                            let rp = if matches!(instrs[d].op, Op::Split { .. }) {
+                                split_prod[sid as usize].unwrap_or(d)
+                            } else {
+                                d
+                            };
+                            ds.push(rp);
+                        }
+                    }
+                }
+                collect_prods[did as usize] = Some(ds);
+            }
+            _ => {}
+        }
+    }
+
+    let edge_lat = |prod: &Instr, cons: &Instr, src_match: Src| -> u32 {
+        if prod.is_sy_producer() {
+            64
+        } else if prod.is_ss_producer() {
+            14
+        } else if is_non_alu_consumer(&cons.op) {
+            6
+        } else {
+            let is_src3_only = matches!(
+                cons.op,
+                Op::Cat3 {
+                    op: Cat3Op::MadF32 | Cat3Op::MadF16,
+                    src1,
+                    src2,
+                    src3,
+                    ..
+                } if src3 == src_match && src1 != src_match && src2 != src_match
+            );
+            if is_src3_only { 2 } else { 4 }
+        }
+    };
+
     let mut last_mem_w: Option<usize> = None;
     let mut mem_reads: Vec<usize> = Vec::new();
     for (i, ins) in instrs.iter().enumerate() {
+        let cons_is_meta = matches!(ins.op, Op::Split { .. } | Op::Collect { .. });
         ins.for_each_src(|s| {
             if let Src::Ssa(SsaId(id)) = s {
                 if let Some(d) = def_local[id as usize] {
-                    let prod = &instrs[d];
-                    let lat = if matches!(prod.op, Op::Split { .. } | Op::Collect { .. })
-                        || matches!(ins.op, Op::Split { .. } | Op::Collect { .. })
-                    {
-                        0
-                    } else if prod.is_sy_producer() {
-                        28
-                    } else if prod.is_ss_producer() {
-                        10
-                    } else if is_non_alu_consumer(&ins.op) {
-                        6
+                    if cons_is_meta {
+                        add_edge(d, i, 0);
+                    } else if matches!(instrs[d].op, Op::Split { .. }) {
+                        add_edge(d, i, 0);
+                        if let Some(rp) = split_prod[id as usize] {
+                            add_edge(rp, i, edge_lat(&instrs[rp], ins, s));
+                        }
+                    } else if matches!(instrs[d].op, Op::Collect { .. }) {
+                        add_edge(d, i, 0);
+                        if let Some(ref ds) = collect_prods[id as usize] {
+                            for &rp in ds {
+                                add_edge(rp, i, edge_lat(&instrs[rp], ins, s));
+                            }
+                        }
                     } else {
-                        let is_src3_only = matches!(
-                            ins.op,
-                            Op::Cat3 {
-                                op: Cat3Op::MadF32 | Cat3Op::MadF16,
-                                src1,
-                                src2,
-                                src3,
-                                ..
-                            } if src3 == s && src1 != s && src2 != s
-                        );
-                        if is_src3_only { 2 } else { 4 }
-                    };
-                    add_edge(d, i, lat);
+                        add_edge(d, i, edge_lat(&instrs[d], ins, s));
+                    }
                 }
             }
         });
@@ -962,12 +1088,19 @@ fn schedule_pre_ra_sfu_region(
         }
     }
 
-    // Critical-path height (bottom-up).
+    // Critical-path height (bottom-up) and texture-feed marking.
     let mut height = vec![0u32; n];
+    let mut feeds_tex = vec![false; n];
     for i in (0..n).rev() {
         let mut h = 0u32;
+        if is_batchable_tex(&instrs[i].op) {
+            feeds_tex[i] = true;
+        }
         for &(v, lat) in &succs[i] {
             h = h.max(height[v] + lat);
+            if feeds_tex[v] {
+                feeds_tex[i] = true;
+            }
         }
         height[i] = h;
     }
@@ -988,6 +1121,7 @@ fn schedule_pre_ra_sfu_region(
     let mut order: Vec<usize> = Vec::with_capacity(n);
     let mut cur_cycle: u32 = 0;
     let mut prev_bary_inloc: Option<u16> = None;
+    let mut in_flight_tex: u32 = 0;
     // Preserve consecutive original-order vector groups (e.g. 4-wide MVP `(rpt3)mad.f32`
     // or 3-wide RGB `(rpt2)mul.f`) so we NEVER shatter `(rptN)` vectors while batching SFUs!
     let mut prev_vec_group: Option<(u16, usize, usize)> = None; // (rpt_key, last_orig_idx, run_len)
@@ -1002,6 +1136,11 @@ fn schedule_pre_ra_sfu_region(
                 let op = &instrs[idx].op;
                 if matches!(op, Op::Split { .. }) {
                     return (0u8, 0u32, 0u8, std::cmp::Reverse(height[idx]), idx);
+                }
+                // Defer stage-output `Op::Collect` (no in-region users) to the end of the
+                // region so multi-component output vectors don't pin registers early!
+                if matches!(op, Op::Collect { .. }) && succs[idx].is_empty() {
+                    return (5u8, 0u32, 0u8, std::cmp::Reverse(height[idx]), idx);
                 }
                 // Keep consecutive `bary.f` inlocs glued so `(rptN)bary.f` packs cleanly!
                 if let (Some(prev_loc), Op::BaryF { inloc, .. }) = (prev_bary_inloc, op) {
@@ -1024,7 +1163,8 @@ fn schedule_pre_ra_sfu_region(
                         }
                     }
                 }
-                let is_late_const_mov = preds[idx].is_empty()
+                let is_late_const_mov = !feeds_tex[idx]
+                    && preds[idx].is_empty()
                     && matches!(
                         op,
                         Op::Mov {
@@ -1036,10 +1176,30 @@ fn schedule_pre_ra_sfu_region(
                     return (4u8, 0u32, 2u8, std::cmp::Reverse(height[idx]), idx);
                 }
 
+                let is_tex = is_batchable_tex(op);
                 let is_sfu = matches!(op, Op::Cat4 { .. });
                 let is_bary = matches!(op, Op::BaryF { .. });
+
+                // Always hoist texture coordinate setup & first 2 textures as soon as
+                // ready (`stall == 0`) so independent `bary.f` / ALU fills delay slots
+                // while both textures issue early for MLP + early `(eq)`/`(eogm)` release!
+                if (is_tex || feeds_tex[idx]) && in_flight_tex < 2 && live_scalars < 32 && stall == 0 {
+                    let tprio: u8 = if is_bary {
+                        0
+                    } else if feeds_tex[idx] && !is_tex {
+                        1
+                    } else {
+                        2
+                    };
+                    return (0u8, 0u32, 3 + tprio, std::cmp::Reverse(height[idx]), idx);
+                }
+
                 if high_pressure {
-                    // Estimate net live-scalar delta (`< 0` kills inputs and relieves pressure).
+                    // Never pick a long-stalled `(sy)` texture consumer (`stall >= 16`)
+                    // ahead of ready/short-latency independent `dot`/`rsq` chains —
+                    // otherwise RA reuses texture outputs for `rsq`s and handcuffs post-RA!
+                    let sy_wait = u8::from(stall >= 16);
+                    // Estimate net live-scalar delta (`<= 0` kills inputs and relieves pressure).
                     let mut kills: i32 = 0;
                     instrs[idx].for_each_src(|s| {
                         if let Src::Ssa(SsaId(id)) = s {
@@ -1054,16 +1214,38 @@ fn schedule_pre_ra_sfu_region(
                         Dst::Ssa(SsaId(d)) => ssa_info[d as usize].comps as i32,
                         _ => 0,
                     };
-                    let delta_prio: u8 = if def_sz <= kills { 1 } else { 2 };
-                    return (delta_prio, stall, if is_sfu { 0 } else { 1 }, std::cmp::Reverse(height[idx]), idx);
+                    let delta_prio: u8 = if def_sz <= kills { 0 } else { 1 };
+                    // While still below the 8-vec4 (32-scalar) ceiling (`live_scalars < 30`),
+                    // let a zero-stall independent `mul` fill a 1-cycle `mad` stall bubble
+                    // so parallel `dot` chains interleave with ZERO `(nop1)` stalls!
+                    let prio_grp: u8 = if sy_wait > 0 {
+                        3 + delta_prio
+                    } else if live_scalars < 30 {
+                        if stall == 0 {
+                            1
+                        } else {
+                            2 + delta_prio
+                        }
+                    } else {
+                        1 + delta_prio
+                    };
+                    return (
+                        prio_grp,
+                        stall,
+                        if is_sfu { 0 } else if is_tex { 1 } else { 2 },
+                        std::cmp::Reverse(height[idx]),
+                        idx,
+                    );
                 }
 
                 let kind_prio: u8 = if is_bary {
                     0
-                } else if is_sfu {
+                } else if is_tex {
                     1
-                } else {
+                } else if is_sfu {
                     2
+                } else {
+                    3
                 };
                 (1u8, stall, kind_prio, std::cmp::Reverse(height[idx]), idx)
             })
@@ -1073,6 +1255,9 @@ fn schedule_pre_ra_sfu_region(
         let u = ready.swap_remove(best_pos);
         cur_cycle = cur_cycle.max(earliest[u]);
         order.push(u);
+        if is_batchable_tex(&instrs[u].op) {
+            in_flight_tex += 1;
+        }
 
         prev_bary_inloc = match instrs[u].op {
             Op::BaryF { inloc, .. } => Some(inloc),

@@ -446,6 +446,35 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
    NIR_PASS(_, nir, nir_lower_64bit_phis);
    NIR_PASS(_, nir, nir_lower_bit_size, irn_lower_bit_size_cb, NULL);
 
+   /* Binning VS only needs geometry/clip/cull outputs; strip dead varyings
+    * BEFORE NIR DCE so unused vertex attributes and varying math vanish! */
+   if (stage == MESA_SHADER_VERTEX && v->binning_pass) {
+      nir_foreach_function_impl (impl, nir) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr_safe (instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_store_output)
+                  continue;
+               unsigned loc = nir_intrinsic_io_semantics(intr).location;
+               bool keep = loc == VARYING_SLOT_POS ||
+                           loc == VARYING_SLOT_PSIZ ||
+                           loc == VARYING_SLOT_CLIP_DIST0 ||
+                           loc == VARYING_SLOT_CLIP_DIST1 ||
+                           loc == VARYING_SLOT_CULL_DIST0 ||
+                           loc == VARYING_SLOT_CULL_DIST1 ||
+                           loc == VARYING_SLOT_LAYER ||
+                           loc == VARYING_SLOT_VIEWPORT ||
+                           loc == VARYING_SLOT_PRIMITIVE_SHADING_RATE;
+               if (!keep)
+                  nir_instr_remove(instr);
+            }
+         }
+      }
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+
    /* Scalarize ALU, constants, and phis for clean scalar Adreno SSA IR. */
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);

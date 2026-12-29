@@ -242,6 +242,81 @@ impl RegPools {
         }
     }
 
+    /// Allocate `comps` contiguous registers from `file`, avoiding WAR-hot Full
+    /// registers recently read by an async Cat4/Cat5/Cat6 op when a clean free slot
+    /// already exists inside `rr_window` or the current `peak_full_vec4` occupancy tier!
+    fn alloc_avoid_war(
+        &mut self,
+        file: RegFile,
+        comps: u8,
+        max_full_limit: usize,
+        reg_async_read_pt: &[u32; MAX_FULL_SCALARS],
+        cur_pt: u32,
+        peak_full_vec4: usize,
+    ) -> Option<Reg> {
+        if file == RegFile::Full {
+            let c = comps as usize;
+            let limit = max_full_limit.min(MAX_FULL_SCALARS - 2);
+            let is_war_hot = |f: usize| -> bool {
+                (f..(f + c)).any(|k| reg_async_read_pt[k] > 0 && cur_pt <= reg_async_read_pt[k] + 10)
+            };
+            // Pass 1: clean round-robin inside max-occupancy window.
+            let win = self.rr_full_window.min(limit);
+            if win >= c {
+                let span = win - c + 1;
+                let start = self.rr_full % span;
+                for step in 0..span {
+                    let f = (start + step) % span;
+                    let u0 = f * 2;
+                    let u1 = (f + c) * 2;
+                    if !is_war_hot(f) && self.rf_units[u0..u1].iter().all(|&b| !b) {
+                        for u in u0..u1 {
+                            self.rf_units[u] = true;
+                        }
+                        self.rr_full = (f + c) % win.max(1);
+                        return Some(Reg::full(f as u16));
+                    }
+                }
+            }
+            // Pass 2: clean slot inside existing `peak_full_vec4` tier (zero occupancy cost!).
+            let tier_limit = ((peak_full_vec4 + 1) * 4).min(limit);
+            if tier_limit >= c {
+                for f in 0..=(tier_limit - c) {
+                    let u0 = f * 2;
+                    let u1 = (f + c) * 2;
+                    if !is_war_hot(f) && self.rf_units[u0..u1].iter().all(|&b| !b) {
+                        for u in u0..u1 {
+                            self.rf_units[u] = true;
+                        }
+                        return Some(Reg::full(f as u16));
+                    }
+                }
+            }
+        }
+        self.alloc(file, comps, max_full_limit)
+    }
+
+    /// Tight lowest-first allocation (used for stage-output Collects to pack outputs
+    /// densely into low dead holes without round-robin jumping to a higher vec4 tier).
+    fn alloc_tight(&mut self, file: RegFile, comps: u8, max_full_limit: usize) -> Option<Reg> {
+        let c = comps as usize;
+        if file == RegFile::Full {
+            let limit = max_full_limit.min(MAX_FULL_SCALARS - 2);
+            for f in 0..=limit.saturating_sub(c) {
+                let u0 = f * 2;
+                let u1 = (f + c) * 2;
+                if self.rf_units[u0..u1].iter().all(|&b| !b) {
+                    for u in u0..u1 {
+                        self.rf_units[u] = true;
+                    }
+                    return Some(Reg::full(f as u16));
+                }
+            }
+            return None;
+        }
+        self.alloc(file, comps, max_full_limit)
+    }
+
     /// Allocate `comps` contiguous registers from `file`, leaving `reserve_full`
     /// top full scalar slots free for ParCopy/legalize scratch if needed.
     fn alloc(&mut self, file: RegFile, comps: u8, max_full_limit: usize) -> Option<Reg> {
@@ -310,7 +385,9 @@ impl RegPools {
                 None
             }
             RegFile::SharedFull | RegFile::SharedHalf => {
-                for s in 0..=MAX_SHARED_SCALARS.saturating_sub(c) {
+                // Reserve top shared scalar `r55.w` (slot 31) for ParCopy cycle-breaking scratch.
+                let limit = MAX_SHARED_SCALARS - 1;
+                for s in 0..=limit.saturating_sub(c) {
                     if self.shared_used[s..(s + c)].iter().all(|&b| !b) {
                         for u in s..(s + c) {
                             self.shared_used[u] = true;
@@ -762,6 +839,217 @@ fn try_allocate_regs(
         }
     }
 
+    // 2b2. Loop-Latch Phi Coalescing: coalesce a loop-carried scalar Phi `P` with
+    //      its back-edge ALU update `B` (`P = mad.f32(..., P)`, `i = add.f(i, 1.0)`)
+    //      when `P` is never read after `B` is defined, eliminating loop-latch `mov`s!
+    {
+        let mut ssa_def_loc: Vec<Option<(usize, usize)>> = vec![None; n_ssa];
+        let mut non_phi_uses: Vec<Vec<(usize, usize, bool)>> = vec![Vec::new(); n_ssa];
+        let mut phi_inc_cnt: Vec<u32> = vec![0; n_ssa];
+        for (bi, b) in shader.blocks.iter().enumerate() {
+            for (ii, ins) in b.instrs.iter().enumerate() {
+                if let Dst::Ssa(SsaId(id)) = ins.dst {
+                    ssa_def_loc[id as usize] = Some((bi, ii));
+                }
+                if let Op::Phi(srcs) = &ins.op {
+                    for &(_, s) in srcs {
+                        if let Src::Ssa(SsaId(sid)) = s {
+                            phi_inc_cnt[sid as usize] += 1;
+                        }
+                    }
+                } else {
+                    let is_async_r = ins.is_ss_producer()
+                        || ins.is_sy_producer()
+                        || matches!(
+                            ins.op,
+                            Op::Stg { .. } | Op::Stl { .. } | Op::Stp { .. } | Op::StibB { .. }
+                        );
+                    ins.for_each_src(|s| {
+                        if let Src::Ssa(SsaId(sid)) = s {
+                            non_phi_uses[sid as usize].push((bi, ii, is_async_r));
+                        }
+                    });
+                }
+            }
+        }
+
+        let mut tied_roots: Vec<bool> = vec![false; n_ssa];
+        for &t in &tied_to {
+            if let Some(r) = t {
+                tied_roots[r as usize] = true;
+            }
+        }
+
+        for (h, blk) in shader.blocks.iter().enumerate() {
+            for ins in &blk.instrs {
+                let Op::Phi(srcs) = &ins.op else { break };
+                let Dst::Ssa(SsaId(p_id)) = ins.dst else { continue };
+                let pinfo = shader.ssa[p_id as usize];
+                if pinfo.comps != 1
+                    || !matches!(
+                        pinfo.file,
+                        RegFile::Full | RegFile::Half | RegFile::SharedFull
+                    )
+                    || pinfo.fixed_reg.is_some()
+                    || start_pt[p_id as usize] == u32::MAX
+                    || tied_to[p_id as usize].is_some()
+                    || tied_roots[p_id as usize]
+                    || is_stage_output[p_id as usize]
+                    || phi_inc_cnt[p_id as usize] != 0
+                {
+                    continue;
+                }
+                let back_edges: Vec<(usize, u32)> = srcs
+                    .iter()
+                    .filter_map(|&(BlockId(pred), s)| {
+                        if (pred as usize) >= h {
+                            if let Src::Ssa(SsaId(bid)) = s {
+                                Some((pred as usize, bid))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if back_edges.len() != 1 {
+                    continue;
+                }
+                let (latch_blk, b_id) = back_edges[0];
+                if b_id == p_id {
+                    continue;
+                }
+                let binfo = shader.ssa[b_id as usize];
+                if binfo.comps != 1
+                    || binfo.file != pinfo.file
+                    || binfo.fixed_reg.is_some()
+                    || start_pt[b_id as usize] == u32::MAX
+                    || tied_to[b_id as usize].is_some()
+                    || tied_roots[b_id as usize]
+                    || is_stage_output[b_id as usize]
+                    || phi_inc_cnt[b_id as usize] != 1
+                {
+                    continue;
+                }
+                let Some((d_blk, d_idx)) = ssa_def_loc[b_id as usize] else {
+                    continue;
+                };
+                if d_blk < h || d_blk > latch_blk {
+                    continue;
+                }
+                let def_ins = &shader.blocks[d_blk].instrs[d_idx];
+                if matches!(
+                    def_ins.op,
+                    Op::Phi(_)
+                        | Op::Input { .. }
+                        | Op::TexPrefetch { .. }
+                        | Op::Split { .. }
+                        | Op::Collect { .. }
+                ) {
+                    continue;
+                }
+                let mut def_reads_p = false;
+                def_ins.for_each_src(|s| {
+                    if s == Src::Ssa(SsaId(p_id)) {
+                        def_reads_p = true;
+                    }
+                });
+                let is_sync_alu = matches!(
+                    def_ins.op,
+                    Op::Cat2 { .. } | Op::Cat3 { .. } | Op::Mov { .. }
+                );
+                if def_reads_p && !is_sync_alu {
+                    continue;
+                }
+                // Ensure no block in `d_blk..=latch_blk` branches back to any block in `(h+1)..=d_blk`.
+                let mut has_inner_backedge = false;
+                for bi in d_blk..=latch_blk {
+                    for &succ in &shader.blocks[bi].succs {
+                        let s = succ.0 as usize;
+                        if s > h && s <= d_blk {
+                            has_inner_backedge = true;
+                            break;
+                        }
+                    }
+                    if has_inner_backedge {
+                        break;
+                    }
+                }
+                if has_inner_backedge {
+                    continue;
+                }
+                // Every use of `P` across the shader must occur in `h..=d_blk` at or before `d_idx`,
+                // with no async reader of `P` in `d_blk` (to avoid creating a WAR `(ss)` stall!).
+                let all_uses_safe = non_phi_uses[p_id as usize].iter().all(|&(ub, ui, u_async)| {
+                    ub >= h
+                        && ((ub < d_blk) || (ub == d_blk && ui <= d_idx))
+                        && !(ub == d_blk && u_async)
+                });
+                if !all_uses_safe {
+                    continue;
+                }
+
+                tied_to[b_id as usize] = Some(p_id);
+                tied_roots[p_id as usize] = true;
+                let bs = start_pt[b_id as usize];
+                let be = end_pt[b_id as usize];
+                extend(&mut start_pt, &mut end_pt, p_id, bs);
+                extend(&mut start_pt, &mut end_pt, p_id, be);
+                start_pt[b_id as usize] = u32::MAX;
+
+                // Also coalesce single-use preheader/entry scalar ALU producer `E -> P`
+                // so entering an inner loop emits ZERO setup `mov`s (e.g. `r3.w -> r4.y`)!
+                let fwd_edges: Vec<u32> = srcs
+                    .iter()
+                    .filter_map(|&(BlockId(pred), s)| {
+                        if (pred as usize) < h {
+                            if let Src::Ssa(SsaId(eid)) = s {
+                                Some(eid)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if fwd_edges.len() == 1 {
+                    let e_id = fwd_edges[0];
+                    if e_id != p_id
+                        && e_id != b_id
+                        && shader.ssa[e_id as usize].comps == 1
+                        && shader.ssa[e_id as usize].file == pinfo.file
+                        && shader.ssa[e_id as usize].fixed_reg.is_none()
+                        && start_pt[e_id as usize] != u32::MAX
+                        && tied_to[e_id as usize].is_none()
+                        && !tied_roots[e_id as usize]
+                        && !is_stage_output[e_id as usize]
+                        && phi_inc_cnt[e_id as usize] == 1
+                        && non_phi_uses[e_id as usize].is_empty()
+                    {
+                        if let Some((e_blk, e_idx)) = ssa_def_loc[e_id as usize] {
+                            let e_ins = &shader.blocks[e_blk].instrs[e_idx];
+                            if e_blk < h
+                                && matches!(
+                                    e_ins.op,
+                                    Op::Cat2 { .. } | Op::Cat3 { .. } | Op::Mov { .. }
+                                )
+                            {
+                                tied_to[e_id as usize] = Some(p_id);
+                                let es = start_pt[e_id as usize];
+                                let ee = end_pt[e_id as usize];
+                                extend(&mut start_pt, &mut end_pt, p_id, es);
+                                extend(&mut start_pt, &mut end_pt, p_id, ee);
+                                start_pt[e_id as usize] = u32::MAX;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 2c. Zero-Copy Split Aliasing & Collect Pre-Allocation!
     //     - `s = Split(vec_id, comp)` aliases directly onto `(vec_id, comp)` with
     //       per-component lifetime tracking -> emits ZERO `mov` instructions!
@@ -868,6 +1156,22 @@ fn try_allocate_regs(
         }
     }
 
+    // Count stage-output `Op::Collect`s in single-block VS so high-output VS
+    // shaders (e.g. >= 4 varyings + pos) pack all outputs tightly via a unified
+    // terminal ParCopy into the lowest occupancy tier (e.g. 6 full = 32 max_waves)!
+    let mut vs_output_collect_cnt = 0usize;
+    if shader.stage == MESA_SHADER_VERTEX && shader.blocks.len() == 1 {
+        for ins in &shader.blocks[0].instrs {
+            if matches!(ins.op, Op::Collect { .. }) {
+                if let Dst::Ssa(SsaId(cid)) = ins.dst {
+                    if is_stage_output[cid as usize] {
+                        vs_output_collect_cnt += 1;
+                    }
+                }
+            }
+        }
+    }
+
     let mut is_collect_coalesced = vec![false; n_ssa];
     for (bi, b) in shader.blocks.iter().enumerate() {
         for ins in &b.instrs {
@@ -877,6 +1181,7 @@ fn try_allocate_regs(
                 || is_tied_root[cid as usize]
                 || tied_to[cid as usize].is_some()
                 || split_aliased_parent[cid as usize]
+                || (vs_output_collect_cnt >= 4 && is_stage_output[cid as usize])
             {
                 continue;
             }
@@ -917,6 +1222,10 @@ fn try_allocate_regs(
                 elem_ids.push(sid);
             }
 
+            if ok && is_stage_output[cid as usize] && start_pt[cid as usize].saturating_sub(min_start) > 16 {
+                ok = false;
+            }
+
             if ok {
                 start_pt[cid as usize] = min_start;
                 for (comp, &sid) in elem_ids.iter().enumerate() {
@@ -925,6 +1234,86 @@ fn try_allocate_regs(
                     comp_end[cid as usize][comp] = ce;
                 }
                 is_collect_coalesced[cid as usize] = true;
+            }
+        }
+    }
+
+    // Track non-coalesced `Op::Collect` SSAs (lowered via cycle-safe `lower_par_copy`
+    // at `iv.start`, so dying input/source regs with `end == iv.start` can be reused!).
+    let mut is_parcopy_collect = vec![false; n_ssa];
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            if matches!(ins.op, Op::Collect { .. }) {
+                if let Dst::Ssa(SsaId(cid)) = ins.dst {
+                    if !is_collect_coalesced[cid as usize] {
+                        is_parcopy_collect[cid as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Unified Terminal Stage-Output Collect Tail (single-block VS):
+    // When multiple non-coalesced `stage_output` `Op::Collect`s sit contiguously
+    // right before `Op::End` and don't read each other, treat the entire tail as
+    // ONE joint parallel copy at `tail_start_pt` so ALL dying output sources expire
+    // together and all VS outputs pack densely into the lowest occupancy tier!
+    let mut terminal_collect_tail: Option<(usize, usize)> = None; // (tail_start_idx, end_idx) in block 0
+    if shader.stage == MESA_SHADER_VERTEX && shader.blocks.len() == 1 {
+        let instrs0 = &shader.blocks[0].instrs;
+        let end_idx = instrs0
+            .iter()
+            .rposition(|i| matches!(i.op, Op::End))
+            .unwrap_or(instrs0.len());
+        let mut tail_start = end_idx;
+        let mut tail_ssas: Vec<u32> = Vec::new();
+        while tail_start > 0 {
+            let ins = &instrs0[tail_start - 1];
+            if let (Dst::Ssa(SsaId(cid)), Op::Collect { .. }) = (ins.dst, &ins.op) {
+                if is_stage_output[cid as usize]
+                    && is_parcopy_collect[cid as usize]
+                    && start_pt[cid as usize] != u32::MAX
+                    && shader.ssa[cid as usize].fixed_reg.is_none()
+                {
+                    tail_ssas.push(cid);
+                    tail_start -= 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        if tail_ssas.len() >= 2 {
+            // Verify no instruction in the tail reads an SSA defined in the tail.
+            let self_ref = instrs0[tail_start..end_idx].iter().any(|ins| {
+                let mut hit = false;
+                ins.for_each_src(|s| {
+                    if let Src::Ssa(SsaId(sid)) = s {
+                        if tail_ssas.contains(&sid) {
+                            hit = true;
+                        }
+                    }
+                });
+                hit
+            });
+            if !self_ref {
+                let tail_pt = blk_start[0] + tail_start as u32;
+                let end_pt_limit = blk_start[0] + end_idx as u32;
+                for &cid in &tail_ssas {
+                    start_pt[cid as usize] = tail_pt;
+                }
+                for id in 0..n_ssa {
+                    if start_pt[id] != u32::MAX && start_pt[id] < tail_pt {
+                        if end_pt[id] > tail_pt && end_pt[id] < end_pt_limit {
+                            end_pt[id] = tail_pt;
+                        }
+                        for c in 0..4 {
+                            if comp_end[id][c] > tail_pt && comp_end[id][c] < end_pt_limit {
+                                comp_end[id][c] = tail_pt;
+                            }
+                        }
+                    }
+                }
+                terminal_collect_tail = Some((tail_start, end_idx));
             }
         }
     }
@@ -982,10 +1371,14 @@ fn try_allocate_regs(
     // (for `(rpt1..rpt3)` packing) without letting RAW-dependent reduction chains
     // climb monotonically into higher registers!
     let mut alu_op_key: Vec<u16> = vec![0; n_ssa];
+    let mut is_cat4_def: Vec<bool> = vec![false; n_ssa];
     let mut def_src_ssas: Vec<[u32; 3]> = vec![[u32::MAX; 3]; n_ssa];
     for b in &shader.blocks {
         for ins in &b.instrs {
             let Dst::Ssa(SsaId(id)) = ins.dst else { continue };
+            if matches!(ins.op, Op::Cat4 { .. }) {
+                is_cat4_def[id as usize] = true;
+            }
             let key: u16 = match &ins.op {
                 Op::Cat2 { op, full, dst_conv, .. } => {
                     1 + ((*op as u16) * 4) + (u16::from(*full) * 2) + u16::from(*dst_conv)
@@ -1022,6 +1415,42 @@ fn try_allocate_regs(
     let mut spill_victims: Vec<u32> = Vec::new();
     // `(blk, op_key, last_reg, run_len, group_ssas)` capped at 4 and broken on RAW!
     let mut prev_alu: Option<(Option<usize>, u16, Reg, usize, [u32; 4])> = None;
+    let mut peak_full_vec4: usize = 0;
+
+    // Track the latest global instruction point at which an asynchronous op
+    // (Cat4 SFU, Cat5 tex, global/local/private/image store/load) reads each SSA,
+    // mapped onto physical full registers during allocation to eliminate intra-block
+    // `(ss)` WAR stalls (e.g., `rcp r5.y, r4.w` followed by `sin r4.w, r3.w`)!
+    let mut ssa_async_read_pt = vec![0u32; n_ssa];
+    let mut has_cat5 = false;
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        let bs = blk_start[bi];
+        for (ii, ins) in b.instrs.iter().enumerate() {
+            if matches!(ins.op, Op::Cat5 { .. }) {
+                has_cat5 = true;
+            }
+            let is_async = ins.is_ss_producer()
+                || ins.is_sy_producer()
+                || matches!(
+                    ins.op,
+                    Op::Stg { .. } | Op::Stl { .. } | Op::Stp { .. } | Op::StibB { .. }
+                );
+            if is_async {
+                let p = bs + ii as u32;
+                ins.for_each_src(|s| {
+                    if let Src::Ssa(SsaId(mut sid)) = s {
+                        while let Some(r) = tied_to[sid as usize] {
+                            sid = r;
+                        }
+                        if p > ssa_async_read_pt[sid as usize] {
+                            ssa_async_read_pt[sid as usize] = p;
+                        }
+                    }
+                });
+            }
+        }
+    }
+    let mut reg_async_read_pt = [0u32; MAX_FULL_SCALARS];
 
     for (iv_idx, iv) in intervals.iter().enumerate() {
         let op_k = alu_op_key[iv.ssa as usize];
@@ -1029,15 +1458,20 @@ fn try_allocate_regs(
         // Pure scalar Cat2/Cat3 instructions read inputs before writing dst, so a
         // same-file single-scalar operand dying right at `iv.start` (`end == iv.start`)
         // can be safely reused in-place (`add.f r3.x, (last)r3.x, (last)r4.w`)!
+        // Non-coalesced `Op::Collect` lowers via cycle-safe `lower_par_copy` at `iv.start`,
+        // so ANY interval (even a fixed vertex input!) dying at `end == iv.start` can be
+        // safely reused for the output vector (prevents double-allocating VS outputs!).
         let allow_inplace = iv.fixed.is_none()
             && iv.comps == 1
             && (1..400).contains(&op_k)
             && matches!(iv.file, RegFile::Full | RegFile::Half);
+        let allow_collect_inplace = iv.fixed.is_none() && is_parcopy_collect[iv.ssa as usize];
 
-        // Expire finished intervals (`end < iv.start`, or `end <= iv.start` for in-place scalar ALU).
+        // Expire finished intervals (`end < iv.start`, or `end <= iv.start` for in-place ALU / Collect).
         let mut i = 0;
         while i < active.len() {
             let expired = active[i].0 < iv.start
+                || (allow_collect_inplace && active[i].0 == iv.start)
                 || (allow_inplace
                     && active[i].0 == iv.start
                     && active[i].3 == 1
@@ -1065,11 +1499,24 @@ fn try_allocate_regs(
                     && plen < 4
                     && !reads_any_in(iv.ssa, &pgroup, plen)
                 {
-                    if let Some(hr) = pools.try_alloc_at(pr.offset(1), ra_full_limit) {
-                        hint_alloc = Some(hr);
-                        let mut ng = pgroup;
-                        ng[plen] = iv.ssa;
-                        continued_group = Some((plen + 1, ng));
+                    let next_r = pr.offset(1);
+                    // Never cross into a higher full vec4 occupancy tier (>= 6 vec4s)
+                    // purely for a `(rptN)` hint — wave occupancy beats saving 1 ALU word!
+                    let crosses_tier = next_r.file == RegFile::Full
+                        && ((next_r.idx as usize) >> 2) > peak_full_vec4
+                        && peak_full_vec4 >= 5;
+                    let war_hot = has_cat5
+                        && next_r.file == RegFile::Full
+                        && (next_r.idx as usize) < MAX_FULL_SCALARS
+                        && reg_async_read_pt[next_r.idx as usize] > 0
+                        && iv.start <= reg_async_read_pt[next_r.idx as usize] + 10;
+                    if !crosses_tier && !war_hot {
+                        if let Some(hr) = pools.try_alloc_at(next_r, ra_full_limit) {
+                            hint_alloc = Some(hr);
+                            let mut ng = pgroup;
+                            ng[plen] = iv.ssa;
+                            continued_group = Some((plen + 1, ng));
+                        }
                     }
                 }
             }
@@ -1146,7 +1593,13 @@ fn try_allocate_regs(
                     if hint_alloc.is_none() {
                         if let Some(start_r) = pools.find_free_run_start(iv.file, run, ra_full_limit)
                         {
-                            hint_alloc = pools.try_alloc_at(start_r, ra_full_limit);
+                            let end_v4 = ((start_r.idx as usize) + run - 1) >> 2;
+                            let crosses_tier = start_r.file == RegFile::Full
+                                && end_v4 > peak_full_vec4
+                                && peak_full_vec4 >= 5;
+                            if !crosses_tier {
+                                hint_alloc = pools.try_alloc_at(start_r, ra_full_limit);
+                            }
                         }
                     }
                 }
@@ -1158,7 +1611,31 @@ fn try_allocate_regs(
             fixed
         } else if let Some(hr) = hint_alloc {
             hr
-        } else if let Some(r) = pools.alloc(iv.file, iv.comps, ra_full_limit) {
+        } else if let Some(r) = if allow_collect_inplace && is_stage_output[iv.ssa as usize] {
+            // Pack multi-component stage-output Collects tightly from r0.x upward so
+            // all VS outputs fit inside the lowest occupancy tier (e.g. 6 full = 32 waves!).
+            pools.alloc_tight(iv.file, iv.comps, ra_full_limit)
+        } else if is_cat4_def[iv.ssa as usize]
+            || (iv.comps == 1
+                && (1..400).contains(&op_k)
+                && reg_async_read_pt
+                    .iter()
+                    .any(|&p| {
+                        let win = if has_cat5 { 10 } else { 4 };
+                        p > 0 && iv.start <= p + win && iv.start >= p
+                    }))
+        {
+            pools.alloc_avoid_war(
+                iv.file,
+                iv.comps,
+                ra_full_limit,
+                &reg_async_read_pt,
+                iv.start,
+                peak_full_vec4,
+            )
+        } else {
+            pools.alloc(iv.file, iv.comps, ra_full_limit)
+        } {
             r
         } else {
             // Register pressure exceeded: choose best spill victims (furthest end)
@@ -1224,6 +1701,21 @@ fn try_allocate_regs(
         };
 
         assign[iv.ssa as usize] = Some(reg);
+        if reg.file == RegFile::Full {
+            let top_v4 = ((reg.idx as usize) + (iv.comps as usize).saturating_sub(1)) >> 2;
+            if top_v4 > peak_full_vec4 {
+                peak_full_vec4 = top_v4;
+            }
+            let arp = ssa_async_read_pt[iv.ssa as usize];
+            if arp > 0 {
+                for c in 0..(iv.comps as usize) {
+                    let f = reg.idx as usize + c;
+                    if f < MAX_FULL_SCALARS && arp > reg_async_read_pt[f] {
+                        reg_async_read_pt[f] = arp;
+                    }
+                }
+            }
+        }
         if iv.comps == 1 && op_k != 0 && matches!(reg.file, RegFile::Full | RegFile::Half) {
             if let Some((nlen, ng)) = continued_group {
                 prev_alu = Some((blk_k, op_k, reg, nlen, ng));
@@ -1356,8 +1848,47 @@ fn try_allocate_regs(
     for (bi, b) in shader.blocks.iter_mut().enumerate() {
         let old_instrs = std::mem::take(&mut b.instrs);
         let mut new_instrs = Vec::with_capacity(old_instrs.len() + 8);
+        let mut joint_tail_pairs: Vec<(Reg, Src, HwType)> = Vec::new();
+        let tail_range = if bi == 0 { terminal_collect_tail } else { None };
 
-        for mut ins in old_instrs {
+        let collect_live_out_regs = || -> Vec<Reg> {
+            let mut out_regs = Vec::new();
+            for so in &shader.stage_outputs {
+                if !so.has_gpr {
+                    continue;
+                }
+                let r = if so.half {
+                    Reg::half(so.regid as u16)
+                } else {
+                    Reg::full(so.regid as u16)
+                };
+                let comps = shader.ssa[so.ssa.0 as usize].comps.max(1) as u16;
+                for c in 0..comps {
+                    out_regs.push(r.offset(c));
+                }
+            }
+            out_regs
+        };
+
+        for (ii, mut ins) in old_instrs.into_iter().enumerate() {
+            if let Some((_, te)) = tail_range {
+                if ii == te && !joint_tail_pairs.is_empty() {
+                    let pairs = std::mem::take(&mut joint_tail_pairs);
+                    let live_out = collect_live_out_regs();
+                    let tier_end =
+                        (((max_full_scalar.max(0) as usize) | 3) + 1).min(MAX_FULL_SCALARS);
+                    let (used_ext, in_tier_max) = lower_par_copy_with_pool(
+                        &mut new_instrs,
+                        pairs,
+                        scratch_full,
+                        Some((&live_out, tier_end)),
+                    );
+                    used_scratch |= used_ext;
+                    if let Some(m) = in_tier_max {
+                        max_full_scalar = max_full_scalar.max(m as i32);
+                    }
+                }
+            }
             // Drop pure SSA meta instructions that are handled separately.
             match ins.op {
                 Op::Phi(_) | Op::Input { .. } | Op::Undef => continue,
@@ -1467,20 +1998,44 @@ fn try_allocate_regs(
                 }
                 Op::Collect { srcs, ty } => {
                     if let Some(dr) = dst_reg_opt {
-                        let mut pairs = Vec::with_capacity(srcs.len());
-                        for (i, s) in srcs.into_iter().enumerate() {
-                            let d = dr.offset(i as u16);
-                            if s != Src::Reg(d) {
-                                pairs.push((d, s, ty));
+                        let in_tail = matches!(tail_range, Some((ts, te)) if ii >= ts && ii < te);
+                        if in_tail {
+                            for (i, s) in srcs.into_iter().enumerate() {
+                                let d = dr.offset(i as u16);
+                                if s != Src::Reg(d) {
+                                    joint_tail_pairs.push((d, s, ty));
+                                }
                             }
-                        }
-                        if !pairs.is_empty() {
-                            let broke = lower_par_copy(&mut new_instrs, pairs, scratch_full);
-                            used_scratch |= broke;
+                        } else {
+                            let mut pairs = Vec::with_capacity(srcs.len());
+                            for (i, s) in srcs.into_iter().enumerate() {
+                                let d = dr.offset(i as u16);
+                                if s != Src::Reg(d) {
+                                    pairs.push((d, s, ty));
+                                }
+                            }
+                            if !pairs.is_empty() {
+                                let broke = lower_par_copy(&mut new_instrs, pairs, scratch_full);
+                                used_scratch |= broke;
+                            }
                         }
                     }
                 }
                 _ => new_instrs.push(ins),
+            }
+        }
+        if !joint_tail_pairs.is_empty() {
+            let live_out = collect_live_out_regs();
+            let tier_end = (((max_full_scalar.max(0) as usize) | 3) + 1).min(MAX_FULL_SCALARS);
+            let (used_ext, in_tier_max) = lower_par_copy_with_pool(
+                &mut new_instrs,
+                joint_tail_pairs,
+                scratch_full,
+                Some((&live_out, tier_end)),
+            );
+            used_scratch |= used_ext;
+            if let Some(m) = in_tier_max {
+                max_full_scalar = max_full_scalar.max(m as i32);
             }
         }
 
@@ -1602,7 +2157,17 @@ fn lower_par_copy(
     pending_in: Vec<(Reg, Src, HwType)>,
     scratch: Reg,
 ) -> bool {
-    let mut used_scratch = false;
+    lower_par_copy_with_pool(out, pending_in, scratch, None).0
+}
+
+fn lower_par_copy_with_pool(
+    out: &mut Vec<Instr>,
+    pending_in: Vec<(Reg, Src, HwType)>,
+    fallback_scratch: Reg,
+    live_out_pool: Option<(&[Reg], usize)>,
+) -> (bool, Option<u16>) {
+    let mut used_fallback = false;
+    let mut max_in_tier_scratch: Option<u16> = None;
     // Track `(dst, src, src_ty, dst_ty)` so mixed Full/Half cycle breaking can
     // spill a Half reg through a Full scratch reg above `r24` if ever needed.
     let mut pending: Vec<(Reg, Src, HwType, HwType)> = pending_in
@@ -1632,9 +2197,32 @@ fn lower_par_copy(
                 },
             ));
         } else {
-            // Pure cycle: save the source(s) conflicting with `pending[0].dst` into `scratch`.
+            // Pure cycle: pick a dead in-tier Full scalar (outside `live_out` and
+            // all remaining `pending` dst/src regs) if available, avoiding bumping
+            // `max_reg` into a worse occupancy tier!
+            let mut scratch = fallback_scratch;
+            let mut is_fallback = true;
+            if let Some((live_out, tier_end)) = live_out_pool {
+                for s in 0..tier_end {
+                    let cand = Reg::full(s as u16);
+                    let busy = live_out.iter().any(|&lr| regs_overlap(lr, cand))
+                        || pending.iter().any(|&(d, src, _, _)| {
+                            regs_overlap(d, cand)
+                                || matches!(src, Src::Reg(sr) if regs_overlap(sr, cand))
+                        });
+                    if !busy {
+                        scratch = cand;
+                        is_fallback = false;
+                        max_in_tier_scratch =
+                            Some(max_in_tier_scratch.map_or(cand.idx, |prev| prev.max(cand.idx)));
+                        break;
+                    }
+                }
+            }
+            if is_fallback {
+                used_fallback = true;
+            }
             let cyc_dst = pending[0].0;
-            used_scratch = true;
             match cyc_dst.file {
                 RegFile::Full => {
                     // Save full 32-bit reg `cyc_dst` into `scratch` (also saves both its halves!).
@@ -1727,6 +2315,23 @@ fn lower_par_copy(
                         }
                     }
                 }
+                RegFile::SharedFull => {
+                    let sh_scratch = Reg::shared_full((48 * 4 + MAX_SHARED_SCALARS - 1) as u16);
+                    out.push(Instr::new(
+                        Dst::Reg(sh_scratch),
+                        Op::Mov {
+                            src_ty: HwType::U32,
+                            dst_ty: HwType::U32,
+                            src: Src::Reg(cyc_dst),
+                            round: 0,
+                        },
+                    ));
+                    for (_, s, _, _) in &mut pending {
+                        if *s == Src::Reg(cyc_dst) {
+                            *s = Src::Reg(sh_scratch);
+                        }
+                    }
+                }
                 _ => {
                     let ty = pending[0].2;
                     out.push(Instr::new(
@@ -1748,5 +2353,5 @@ fn lower_par_copy(
         }
     }
 
-    used_scratch
+    (used_fallback, max_in_tier_scratch)
 }

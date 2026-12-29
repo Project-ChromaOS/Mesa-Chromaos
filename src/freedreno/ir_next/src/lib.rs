@@ -199,9 +199,11 @@ pub extern "C" fn irn_compile_shader(
         log_info(&format!("[IR-Next] === After from_nir ===\n{}", shader.dump()));
     }
 
-    // 3. Early DCE (strips dead UBO loads in Binning VS) + Wave Uniformity Analysis
-    //    & General A7xx/A8xx Early Preamble Hoisting.
+    // 3. Early DCE (strips dead UBO loads in Binning VS) + abs(mul/rcp) folding
+    //    (while positive float immediates are still visible) + Wave Uniformity
+    //    Analysis & General A7xx/A8xx Early Preamble Hoisting.
     opt::dce(&mut shader);
+    opt::fold_abs_into_mul_rcp(&mut shader);
     if !cfg.disable_preamble {
         preamble::hoist_to_early_preamble(&mut shader, unsafe { &*v });
     }
@@ -217,6 +219,7 @@ pub extern "C" fn irn_compile_shader(
         opt::lower_cat5_alias_tex(&mut shader);
         opt::lower_fs_alias_rt(&mut shader, unsafe { &*compiler }, unsafe { &*v });
     }
+    opt::scalarize_uniform_loops(&mut shader);
 
     if cfg.dump_ir {
         log_info(&format!("[IR-Next] === After opt ===\n{}", shader.dump()));

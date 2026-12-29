@@ -182,11 +182,103 @@ pub fn legalize_and_schedule(
         return Err("empty shader".to_string());
     }
 
-    // 1. Identify join-point blocks (targets of branches/jumps or >1 predecessor).
+    // 0. Peephole branch inversion & single-jump trampoline collapse:
+    //    Case 1: `bb[bi]` ends with `Br(pred, inv, next_nonempty); Jump(exit)`
+    //            ==> `Br(pred, !inv, exit)` (falls straight into `next_nonempty`).
+    //    Case 2: `bb[bi]` ends with `Br(pred, inv, bi+2)` falling through to
+    //            trampoline `bb[bi+1]: Jump(exit)` (sole pred `bi`), optionally
+    //            followed by fallthrough `bb[bi+2]: Jump(bi+3)` (sole pred `bi`)
+    //            ==> `Br(pred, !inv, exit)` + clear dead trampoline(s), removing
+    //            an unconditional jump, a taken branch, and `(jp)nop` on every loop iter!
+    for bi in 0..n_blk {
+        let len = shader.blocks[bi].instrs.len();
+        if len >= 2 {
+            if let (
+                Op::Br { pred, inv, target: t_br },
+                Op::Jump { target: t_jmp },
+            ) = (
+                &shader.blocks[bi].instrs[len - 2].op,
+                &shader.blocks[bi].instrs[len - 1].op,
+            ) {
+                let t_br_i = t_br.0 as usize;
+                let t_jmp_i = t_jmp.0 as usize;
+                let next_nonempty =
+                    ((bi + 1)..n_blk).find(|&k| !shader.blocks[k].instrs.is_empty());
+                if next_nonempty == Some(t_br_i) && t_jmp_i != t_br_i {
+                    shader.blocks[bi].instrs[len - 2].op = Op::Br {
+                        pred: *pred,
+                        inv: !*inv,
+                        target: *t_jmp,
+                    };
+                    shader.blocks[bi].instrs.pop();
+                    continue;
+                }
+            }
+        }
+        if len >= 1 && bi + 2 < n_blk {
+            if let Op::Br {
+                pred,
+                inv,
+                target: t_br,
+            } = shader.blocks[bi].instrs[len - 1].op
+            {
+                let t_br_i = t_br.0 as usize;
+                if t_br_i == bi + 2
+                    && shader.blocks[bi + 1].instrs.len() == 1
+                    && shader.blocks[bi + 1].preds.len() == 1
+                    && shader.blocks[bi + 1].preds[0].0 as usize == bi
+                {
+                    if let Op::Jump { target: t_jmp } = shader.blocks[bi + 1].instrs[0].op {
+                        let t_jmp_i = t_jmp.0 as usize;
+                        if t_jmp_i != t_br_i {
+                            shader.blocks[bi].instrs[len - 1].op = Op::Br {
+                                pred,
+                                inv: !inv,
+                                target: t_jmp,
+                            };
+                            shader.blocks[bi + 1].instrs.clear();
+                            shader.blocks[bi + 1].preds.clear();
+                            for p in &mut shader.blocks[t_jmp_i].preds {
+                                if p.0 as usize == bi + 1 {
+                                    *p = BlockId(bi as u32);
+                                }
+                            }
+                            if bi + 3 < n_blk
+                                && shader.blocks[bi + 2].instrs.len() == 1
+                                && shader.blocks[bi + 2].preds.len() == 1
+                                && shader.blocks[bi + 2].preds[0].0 as usize == bi
+                            {
+                                if let Op::Jump { target: t2 } = shader.blocks[bi + 2].instrs[0].op
+                                {
+                                    if t2.0 as usize == bi + 3 {
+                                        shader.blocks[bi + 2].instrs.clear();
+                                        shader.blocks[bi + 2].preds.clear();
+                                        for p in &mut shader.blocks[bi + 3].preds {
+                                            if p.0 as usize == bi + 2 {
+                                                *p = BlockId(bi as u32);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Identify true reconvergence join-point blocks `(jp)`:
+    //    On Adreno A7xx/A8xx, `(jp)` triggers hardware branch-stack reconvergence.
+    //    A pure loop header (entered via 1 forward fallthrough + 1 back-edge `Jump`)
+    //    is NOT a reconvergence point — omitting `(jp)` on loop headers eliminates
+    //    per-iteration branch-stack stalls (matching ir3 `mark_xvergence_points`).
     let mut is_jp_block = vec![false; n_blk];
     let mut has_any_branch = false;
+    let mut backedge_jmp_cnt = vec![0u32; n_blk];
     for (bi, b) in shader.blocks.iter().enumerate() {
-        if b.preds.len() > 1 {
+        let fwd_preds = b.preds.iter().filter(|p| (p.0 as usize) < bi).count();
+        if fwd_preds > 1 {
             is_jp_block[bi] = true;
         }
         for ins in &b.instrs {
@@ -203,9 +295,17 @@ pub fn legalize_and_schedule(
                     has_any_branch = true;
                 }
                 Op::Jump { target } => {
-                    // Redundant fallthrough jump will be dropped, only real jumps mark jp.
-                    if target.0 as usize != bi + 1 {
-                        is_jp_block[target.0 as usize] = true;
+                    let ti = target.0 as usize;
+                    if ti > bi + 1 {
+                        // Non-fallthrough forward jump (e.g., if/else merge) -> reconvergence!
+                        is_jp_block[ti] = true;
+                        has_any_branch = true;
+                    } else if ti <= bi {
+                        // Loop back-edge jump: only a jp if >=2 back-edges merge (e.g. `continue`).
+                        backedge_jmp_cnt[ti] += 1;
+                        if backedge_jmp_cnt[ti] > 1 {
+                            is_jp_block[ti] = true;
+                        }
                         has_any_branch = true;
                     }
                 }
@@ -214,8 +314,41 @@ pub fn legalize_and_schedule(
         }
     }
 
-    // Conservative branchstack depth for nested control flow.
-    shader.branchstack = if has_any_branch { 4 } else { 0 };
+    // Exact conservative branchstack depth from max overlapping CF spans.
+    shader.branchstack = if !has_any_branch {
+        0
+    } else {
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut extra_subg = 0u32;
+        for (bi, b) in shader.blocks.iter().enumerate() {
+            for ins in &b.instrs {
+                match ins.op {
+                    Op::Br { target, .. }
+                    | Op::Ball { target, .. }
+                    | Op::Bany { target, .. } => {
+                        let ti = target.0 as usize;
+                        spans.push((bi.min(ti), bi.max(ti)));
+                    }
+                    Op::Jump { target } => {
+                        let ti = target.0 as usize;
+                        if ti <= bi {
+                            spans.push((ti, bi));
+                        }
+                    }
+                    Op::Ballot { .. } | Op::VoteAny { .. } | Op::VoteAll { .. } | Op::Elect => {
+                        extra_subg = 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut max_depth = 0u32;
+        for bi in 0..n_blk {
+            let d = spans.iter().filter(|&&(lo, hi)| lo <= bi && bi <= hi).count() as u32;
+            max_depth = max_depth.max(d);
+        }
+        (max_depth + extra_subg).clamp(2, 8)
+    };
 
     // 2. Linearize blocks while inserting exact `(ss)` / `(sy)` / `(nopN)` synchronization.
     let mut out: Vec<Instr> = Vec::with_capacity(256);
@@ -224,7 +357,9 @@ pub fn legalize_and_schedule(
     // Scoreboard state across the linearized stream (RAW + Cat4/Cat6 WAR hazards).
     let mut pending_sy = [false; RF_SLOTS];
     let mut pending_ss = [false; RF_SLOTS];
+    let mut pending_ss_scalar = [false; RF_SLOTS];
     let mut pending_ss_war = [false; RF_SLOTS];
+    let mut pending_ss_scalar_war = [false; RF_SLOTS];
     let mut pending_ss_or_sy_war = [false; RF_SLOTS];
     let mut any_sy_inflight = false;
     let mut any_ss_inflight = false;
@@ -257,7 +392,9 @@ pub fn legalize_and_schedule(
     let sync_all_pending = |ins: &mut Instr,
                             pending_sy: &mut [bool; RF_SLOTS],
                             pending_ss: &mut [bool; RF_SLOTS],
+                            pending_ss_scalar: &mut [bool; RF_SLOTS],
                             pending_ss_war: &mut [bool; RF_SLOTS],
+                            pending_ss_scalar_war: &mut [bool; RF_SLOTS],
                             pending_ss_or_sy_war: &mut [bool; RF_SLOTS],
                             any_sy: &mut bool,
                             any_ss: &mut bool| {
@@ -270,7 +407,9 @@ pub fn legalize_and_schedule(
         if *any_ss {
             ins.flags.ss = true;
             pending_ss.fill(false);
+            pending_ss_scalar.fill(false);
             pending_ss_war.fill(false);
+            pending_ss_scalar_war.fill(false);
             pending_ss_or_sy_war.fill(false);
             *any_ss = false;
         }
@@ -327,7 +466,9 @@ pub fn legalize_and_schedule(
                                 &mut nop,
                                 &mut pending_sy,
                                 &mut pending_ss,
+                                &mut pending_ss_scalar,
                                 &mut pending_ss_war,
+                                &mut pending_ss_scalar_war,
                                 &mut pending_ss_or_sy_war,
                                 &mut any_sy_inflight,
                                 &mut any_ss_inflight,
@@ -429,7 +570,9 @@ pub fn legalize_and_schedule(
                         &mut nop,
                         &mut pending_sy,
                         &mut pending_ss,
+                        &mut pending_ss_scalar,
                         &mut pending_ss_war,
+                        &mut pending_ss_scalar_war,
                         &mut pending_ss_or_sy_war,
                         &mut any_sy_inflight,
                         &mut any_ss_inflight,
@@ -682,6 +825,99 @@ pub fn legalize_and_schedule(
                     | Op::AtomicL { .. }
                     | Op::AtomicG { .. }
             );
+            let is_scalar_pred = shader.gpu_gen >= 7
+                && matches!(ins.dst, Dst::Reg(r) if r.file == RegFile::Pred)
+                && matches!(
+                    ins.op,
+                    Op::Cat2 { op, src1, src2, .. } if {
+                        let is_sh = |s: Src| matches!(s, Src::Reg(r) if r.file == RegFile::SharedFull);
+                        let is_uni = |s: Src| matches!(s, Src::Const(_) | Src::ImmI(_) | Src::ImmU(_) | Src::Flut(_)) || is_sh(s);
+                        if op.is_unary() {
+                            is_sh(src1)
+                        } else {
+                            (is_sh(src1) || is_sh(src2)) && is_uni(src1) && is_uni(src2)
+                        }
+                    }
+                );
+            let is_scalar_alu = is_scalar_pred
+                || (matches!(
+                    ins.op,
+                    Op::Mov { .. } | Op::Cat2 { .. } | Op::Cat3 { .. }
+                ) && matches!(ins.dst, Dst::Reg(r) if r.file == RegFile::SharedFull));
+
+            let mut defer_backedge_scalar_ss: Option<usize> = None;
+            if let Op::Jump { target } = ins.op {
+                let tbi = target.0 as usize;
+                if tbi <= bi
+                    && any_ss_inflight
+                    && !pending_ss.iter().any(|&b| b)
+                    && !pending_ss_war.iter().any(|&b| b)
+                    && !pending_ss_or_sy_war.iter().any(|&b| b)
+                {
+                    // Only Scalar ALU (`pending_ss_scalar` / `pending_ss_scalar_war`) is pending
+                    // at a loop back-edge `Jump` (e.g. `mov r48.z, r48.w; jump #l85`).
+                    // Defer `(ss)` onto the first non-scalar-ALU instruction in `target` that
+                    // reads/writes those shared regs (hiding scalar ALU + branch latency!).
+                    let t_start = blk_instr_start[tbi];
+                    for idx in t_start..out.len() {
+                        let tins = &out[idx];
+                        let t_is_sp = shader.gpu_gen >= 7
+                            && matches!(tins.dst, Dst::Reg(r) if r.file == RegFile::Pred)
+                            && matches!(
+                                tins.op,
+                                Op::Cat2 { op, src1, src2, .. } if {
+                                    let is_sh = |s: Src| matches!(s, Src::Reg(r) if r.file == RegFile::SharedFull);
+                                    let is_uni = |s: Src| matches!(s, Src::Const(_) | Src::ImmI(_) | Src::ImmU(_) | Src::Flut(_)) || is_sh(s);
+                                    if op.is_unary() { is_sh(src1) } else { (is_sh(src1) || is_sh(src2)) && is_uni(src1) && is_uni(src2) }
+                                }
+                            );
+                        let t_is_salu = t_is_sp
+                            || (matches!(tins.op, Op::Mov { .. } | Op::Cat2 { .. } | Op::Cat3 { .. })
+                                && matches!(tins.dst, Dst::Reg(r) if r.file == RegFile::SharedFull));
+                        let t_is_cf = matches!(
+                            tins.op,
+                            Op::Jump { .. } | Op::Br { .. } | Op::Ball { .. } | Op::Bany { .. } | Op::End
+                        );
+                        if !t_is_salu
+                            && (reads_any_slot(tins, &pending_ss_scalar)
+                                || writes_any_slot(tins, &pending_ss_scalar)
+                                || writes_any_slot(tins, &pending_ss_scalar_war)
+                                || t_is_cf)
+                        {
+                            // Can attach `(ss)` directly iff `tins` supports `(ss)` (Cat0–Cat4).
+                            let t_supports_ss = matches!(
+                                tins.op,
+                                Op::Nop
+                                    | Op::Mov { .. }
+                                    | Op::Cat2 { .. }
+                                    | Op::Cat3 { .. }
+                                    | Op::Cat4 { .. }
+                                    | Op::BaryF { .. }
+                                    | Op::FlatB { .. }
+                                    | Op::Br { .. }
+                                    | Op::Jump { .. }
+                                    | Op::End
+                            );
+                            if t_supports_ss {
+                                defer_backedge_scalar_ss = Some(idx);
+                            }
+                            break;
+                        }
+                        if tins.flags.ss {
+                            // Already synced before any conflict!
+                            defer_backedge_scalar_ss = Some(idx);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(tidx) = defer_backedge_scalar_ss {
+                out[tidx].flags.ss = true;
+                pending_ss_scalar.fill(false);
+                pending_ss_scalar_war.fill(false);
+                any_ss_inflight = false;
+            }
+
             let need_sy = is_bar
                 || (any_sy_inflight
                     && (is_cf_or_bar
@@ -692,7 +928,11 @@ pub fn legalize_and_schedule(
                 || (any_ss_inflight
                     && (is_cf_or_bar
                         || reads_any_slot(&ins, &pending_ss)
-                        || writes_any_slot(&ins, &pending_ss)))
+                        || writes_any_slot(&ins, &pending_ss)
+                        || (!is_scalar_alu
+                            && (reads_any_slot(&ins, &pending_ss_scalar)
+                                || writes_any_slot(&ins, &pending_ss_scalar)
+                                || writes_any_slot(&ins, &pending_ss_scalar_war)))))
                 || (matches!(ins.op, Op::Ldl { .. } | Op::Stl { .. } | Op::AtomicL { .. })
                     && any_ss_inflight)
                 || writes_any_slot(&ins, &pending_ss_war)
@@ -906,14 +1146,18 @@ pub fn legalize_and_schedule(
                 }
                 out.push(ssnop);
                 pending_ss.fill(false);
+                pending_ss_scalar.fill(false);
                 pending_ss_war.fill(false);
+                pending_ss_scalar_war.fill(false);
                 pending_ss_or_sy_war.fill(false);
                 any_ss_inflight = false;
                 cycle += 1;
             } else if need_ss {
                 ins.flags.ss = true;
                 pending_ss.fill(false);
+                pending_ss_scalar.fill(false);
                 pending_ss_war.fill(false);
+                pending_ss_scalar_war.fill(false);
                 pending_ss_or_sy_war.fill(false);
                 any_ss_inflight = false;
             }
@@ -925,8 +1169,8 @@ pub fn legalize_and_schedule(
                 any_sy_inflight = false;
             }
 
-            // Track WAR hazards for asynchronous Cat4 (SFU), Cat5 (tex), and Cat6
-            // source operands (they may read source regs after issue!).
+            // Track WAR hazards for asynchronous Cat4 (SFU), Cat5 (tex), Cat6, and
+            // Scalar ALU source operands (they may read source regs after issue!).
             let is_store_op = matches!(
                 ins.op,
                 Op::Stg { .. }
@@ -935,15 +1179,20 @@ pub fn legalize_and_schedule(
                     | Op::StibB { .. }
                     | Op::Stc { .. }
             );
-            let is_war_ss = is_store_op || ins.is_ss_producer();
+            let is_war_ss = is_store_op || (ins.is_ss_producer() && !is_scalar_alu);
             let is_war_sy = ins.is_sy_producer();
-            if is_war_ss || is_war_sy {
+            if is_war_ss || is_war_sy || is_scalar_alu {
                 ins.for_each_src(|s| {
                     if let Src::Reg(r) = s {
                         let comps = src_comps_for_op(&ins.op, s);
                         for c in 0..comps {
                             let slot = reg_slot(r.offset(c));
-                            if is_war_ss {
+                            if is_scalar_alu {
+                                if r.file == RegFile::SharedFull {
+                                    pending_ss_scalar_war[slot] = true;
+                                    any_ss_inflight = true;
+                                }
+                            } else if is_war_ss {
                                 pending_ss_war[slot] = true;
                                 any_ss_inflight = true;
                             } else {
@@ -973,6 +1222,17 @@ pub fn legalize_and_schedule(
                     if is_sy {
                         pending_sy[slot] = true;
                         any_sy_inflight = true;
+                        last_write_full[slot] = 0;
+                        last_write_half[slot] = 0;
+                    } else if is_scalar_pred {
+                        // `up0.c` writes `p0.c` asynchronously via `(ss)` (per ir3_legalize.c).
+                        pending_ss[slot] = true;
+                        any_ss_inflight = true;
+                        last_write_full[slot] = 0;
+                        last_write_half[slot] = 0;
+                    } else if is_scalar_alu {
+                        pending_ss_scalar[slot] = true;
+                        any_ss_inflight = true;
                         last_write_full[slot] = 0;
                         last_write_half[slot] = 0;
                     } else if is_ss {
@@ -1168,20 +1428,19 @@ pub fn legalize_and_schedule(
         pack_repeats(&mut out, &mut blk_instr_start);
     }
 
-    // 2.6. Adreno A7xx/A8xx `(last)` Register-Kill Liveness Analysis (runs before
-    //      `insert_alias_tex` so `Cat5.src1_alias` still holds exact physical regs).
-    if shader.gpu_gen >= 7 && !crate::config().disable_last {
-        mark_last_uses(&mut out, &blk_instr_start, shader);
-    }
-
-    // 2.7. Lower Gen7/Gen8 `Cat5` scalar coordinate lists (`src1_alias`) into
-    //      zero-cycle `alias.tex` instructions with 16-instr icache line alignment.
-    insert_alias_tex(&mut out, &mut blk_instr_start, preamble_len)?;
-
-    // 2.8. Adreno Gen8 `(eogm)` End-of-Global-Memory hint on the first existing
-    //      `nop` after the shader's final Cat5/Cat6 op (when no branches/loops
-    //      jump back past it — zero extra instructions!).
-    if unsafe { (*compiler.info).props.has_eolm_eogm } && !has_any_branch {
+    // 2.6. Adreno Gen8 `(eogm)` End-of-Global-Memory hint (Fragment & Compute only,
+    //      runs before `insert_alias_tex` so icache line alignment stays exact):
+    //      - If the shader body has ZERO global/UBO/texture memory ops (e.g., all UBOs
+    //        hoisted to Early Preamble, even with loops!), emit `(eogm)nop` at entry
+    //        so the GPU immediately frees global-memory queue slots for all waves!
+    //      - Otherwise (branchless shader with body mem ops), mark the first existing
+    //        `nop` after the final Cat5/Cat6 op or emit `(eogm)nop` right after it.
+    if unsafe { (*compiler.info).props.has_eolm_eogm }
+        && matches!(
+            shader.stage,
+            compiler::bindings::MESA_SHADER_FRAGMENT | compiler::bindings::MESA_SHADER_COMPUTE
+        )
+    {
         let last_gm = out.iter().rposition(|i| {
             matches!(
                 i.op,
@@ -1205,17 +1464,182 @@ pub fn legalize_and_schedule(
                     | Op::Shfl { .. }
             )
         });
-        if let Some(gm_idx) = last_gm {
-            if let Some(end_idx) = out.iter().position(|i| matches!(i.op, Op::End)) {
-                if let Some(nop_ins) = out[(gm_idx + 1)..end_idx]
-                    .iter_mut()
-                    .find(|i| matches!(i.op, Op::Nop))
-                {
-                    nop_ins.flags.eogm = true;
+        if last_gm.is_none() && shader.tex_prefetches.is_empty() && !out.is_empty() {
+            let mut eogm_nop = Instr::new(Dst::None, Op::Nop);
+            eogm_nop.flags.eogm = true;
+            // Inherit `(jp)` if `out[0]` had one (preamble join point stays on instruction 0).
+            if out[0].flags.jp {
+                eogm_nop.flags.jp = true;
+                out[0].flags.jp = false;
+            }
+            out.insert(0, eogm_nop);
+            for bs in blk_instr_start.iter_mut().skip(1) {
+                *bs += 1;
+            }
+        } else if !has_any_branch {
+            if let Some(gm_idx) = last_gm {
+                if let Some(end_idx) = out.iter().position(|i| matches!(i.op, Op::End)) {
+                    if let Some(nop_ins) = out[(gm_idx + 1)..end_idx]
+                        .iter_mut()
+                        .find(|i| matches!(i.op, Op::Nop))
+                    {
+                        nop_ins.flags.eogm = true;
+                    } else if end_idx > gm_idx + 8 {
+                        let mut eogm_nop = Instr::new(Dst::None, Op::Nop);
+                        eogm_nop.flags.eogm = true;
+                        out.insert(gm_idx + 1, eogm_nop);
+                        for bs in &mut blk_instr_start {
+                            if *bs > gm_idx {
+                                *bs += 1;
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+
+    // 2.7. Adreno A6xx+ `(eq)` End-of-Quad helper invocation kill (Fragment Shaders):
+    //      On Adreno A6xx–A8xx, implicit-derivative ops (`sam`/`samb`/`getlod`/`dsx`/`dsy`)
+    //      do NOT need helper lanes active when they execute — only the calculation of
+    //      their coordinate sources needs helpers! Backward dataflow places `(eq)nop`
+    //      immediately after the final coordinate-writing instruction (BEFORE the last
+    //      `sam`!), skipping up to 50% of helper-lane texture fetches on small triangles!
+    if shader.stage == compiler::bindings::MESA_SHADER_FRAGMENT
+        && shader.need_pixlod
+        && shader.gpu_gen >= 6
+    {
+        if let Some(end_idx) = out.iter().position(|i| matches!(i.op, Op::End)) {
+            let mut needs_helpers = RfHalfMask::default();
+            let mut any_helper_op = false;
+            let mut last_helper_idx: Option<usize> = None;
+
+            for idx in (0..end_idx).rev() {
+                let ins = &out[idx];
+                let is_direct_helper = matches!(
+                    ins.op,
+                    Op::QuadShuffle { .. }
+                        | Op::MovMsk { .. }
+                        | Op::Ball { .. }
+                        | Op::Bany { .. }
+                        | Op::BallRel { .. }
+                        | Op::BanyRel { .. }
+                        | Op::Ballot { .. }
+                        | Op::VoteAny { .. }
+                        | Op::VoteAll { .. }
+                        | Op::Elect
+                        | Op::ReadFirst { .. }
+                        | Op::Movs { .. }
+                        | Op::Shfl { .. }
+                );
+                if is_direct_helper {
+                    any_helper_op = true;
+                    last_helper_idx = Some(idx);
+                    break;
+                }
+
+                // Check if this instruction writes any register currently needed by a
+                // later implicit-derivative op (`sam`/`samb`/`getlod`/`dsx`/`dsy`).
+                let mut writes_helper_reg = false;
+                if let Dst::Reg(dr) = ins.dst {
+                    match &ins.op {
+                        Op::Cat5 { wrmask, .. } => {
+                            for c in 0..4u16 {
+                                if (*wrmask & (1u8 << c)) != 0
+                                    && needs_helpers.any_live(dr.offset(c), 1)
+                                {
+                                    writes_helper_reg = true;
+                                }
+                            }
+                        }
+                        Op::Mov { .. }
+                        | Op::BaryF { .. }
+                        | Op::FlatB { .. }
+                        | Op::Cat2 { .. }
+                        | Op::Cat3 { .. } => {
+                            if needs_helpers.any_live(dr, (ins.flags.repeat as u16) + 1) {
+                                writes_helper_reg = true;
+                            }
+                        }
+                        _ => {
+                            if needs_helpers.any_live(dr, ins.dst_comps.max(1) as u16) {
+                                writes_helper_reg = true;
+                            }
+                        }
+                    }
+                }
+                if writes_helper_reg {
+                    last_helper_idx = Some(idx);
+                    break;
+                }
+
+                // Implicit-derivative Cat5 ops require helpers while computing their coords.
+                if let Op::Cat5 {
+                    op:
+                        op @ (Cat5Op::Sam
+                        | Cat5Op::Samb
+                        | Cat5Op::Getlod
+                        | Cat5Op::Dsx
+                        | Cat5Op::Dsy
+                        | Cat5Op::Dsxpp1
+                        | Cat5Op::Dsypp1),
+                    is_3d,
+                    src1,
+                    src1_comps,
+                    src1_alias,
+                    ..
+                } = &ins.op
+                {
+                    any_helper_op = true;
+                    let ncoords: u16 = match op {
+                        Cat5Op::Sam | Cat5Op::Samb | Cat5Op::Getlod => {
+                            if *is_3d { 3 } else { 2 }
+                        }
+                        _ => (*src1_comps).max(1) as u16,
+                    };
+                    if let Some(elems) = src1_alias {
+                        for e in elems.iter().take(ncoords as usize) {
+                            if let Src::Reg(r) = *e {
+                                needs_helpers.mark_reg(r, 1, true);
+                            }
+                        }
+                    } else if let Some(Src::Reg(r)) = *src1 {
+                        needs_helpers.mark_reg(r, ncoords, true);
+                    }
+                }
+            }
+
+            if !any_helper_op {
+                shader.prefetch_end_of_quad = true;
+            } else if !has_any_branch {
+                let h_idx = last_helper_idx.unwrap_or(0);
+                if end_idx > h_idx + 4 {
+                    if matches!(out[h_idx + 1].op, Op::Nop) && !out[h_idx + 1].flags.eogm {
+                        out[h_idx + 1].flags.eq = true;
+                    } else {
+                        let mut eq_nop = Instr::new(Dst::None, Op::Nop);
+                        eq_nop.flags.eq = true;
+                        out.insert(h_idx + 1, eq_nop);
+                        for bs in &mut blk_instr_start {
+                            if *bs > h_idx {
+                                *bs += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2.8. Adreno A7xx/A8xx `(last)` Register-Kill Liveness Analysis (runs before
+    //      `insert_alias_tex` so `Cat5.src1_alias` still holds exact physical regs).
+    if shader.gpu_gen >= 7 && !crate::config().disable_last {
+        mark_last_uses(&mut out, &blk_instr_start, shader);
+    }
+
+    // 2.9. Lower Gen7/Gen8 `Cat5` scalar coordinate lists (`src1_alias`) into
+    //      zero-cycle `alias.tex` instructions with 16-instr icache line alignment.
+    insert_alias_tex(&mut out, &mut blk_instr_start, preamble_len)?;
 
     // 3. Patch exact relative signed branch offsets (in 64-bit instruction units).
     let mut branch_offsets = vec![0i32; out.len()];
@@ -1931,9 +2355,21 @@ fn insert_alias_tex(
     blk_instr_start: &mut [usize],
     preamble_len: usize,
 ) -> Result<(), String> {
-    let any = out
-        .iter()
-        .any(|ins| matches!(ins.op, Op::Cat5 { src1_alias: Some(_), .. }));
+    let any = out.iter().any(|ins| {
+        matches!(
+            ins.op,
+            Op::Cat5 {
+                src1_alias: Some(_),
+                ..
+            } | Op::Cat5 {
+                samp_tex_alias: Some(_),
+                ..
+            } | Op::Cat5 {
+                src2_alias: Some(_),
+                ..
+            }
+        )
+    });
     if !any {
         return Ok(());
     }
@@ -1945,90 +2381,142 @@ fn insert_alias_tex(
     for (idx, mut ins) in std::mem::take(out).into_iter().enumerate() {
         old_to_new[idx] = expanded.len();
 
-        let alias_info = if let Op::Cat5 {
+        let alias_entries = if let Op::Cat5 {
             ref mut src1,
+            src1_comps,
             ref mut src1_alias,
-            src2,
+            ref mut samp_tex_alias,
+            ref mut src2,
             src2_comps,
-            ref desc,
+            ref mut src2_alias,
+            ref mut desc,
             full_src,
             ..
         } = ins.op
         {
-            if let Some(elems) = src1_alias.take() {
-                let mut regs: Vec<Reg> = Vec::with_capacity(elems.len());
-                for e in elems {
-                    let r = e
-                        .as_reg()
-                        .ok_or_else(|| format!("alias.tex coord must be Reg: {e:?}"))?;
-                    regs.push(r);
-                }
-                let len = regs.len() as u16;
-                let file = regs[0].file;
-                let is_half = !full_src || file.is_half();
-
-                // Collect register indices read by `src2` or `BindlessIndirect` so
-                // virtual alias targets NEVER collide with other sources of the same `sam`!
-                let mut forbidden = [false; 192];
-                if let Some(Src::Reg(s2r)) = src2 {
-                    if s2r.file == file {
-                        for c in 0..(src2_comps.max(1) as u16) {
-                            let i = (s2r.idx + c) as usize;
-                            if i < 192 {
-                                forbidden[i] = true;
+            let has_s1 = src1_alias.is_some();
+            let has_st = samp_tex_alias.is_some();
+            let has_s2 = src2_alias.is_some();
+            if has_s1 || has_st || has_s2 {
+                // Track occupied full-file virtual/physical slots so alias targets NEVER
+                // collide with `src1`, `src2`, or `BindlessIndirect.samp_tex`!
+                let mut forbidden_full = [false; 192];
+                let mut forbidden_half = [false; 192];
+                let mark_forb = |r: Reg, comps: u16, ff: &mut [bool; 192], fh: &mut [bool; 192]| {
+                    for c in 0..comps {
+                        let i = (r.idx + c) as usize;
+                        if i < 192 {
+                            match r.file {
+                                RegFile::Full => ff[i] = true,
+                                RegFile::Half => fh[i] = true,
+                                _ => {}
                             }
                         }
                     }
+                };
+                if !has_s1 {
+                    if let Some(Src::Reg(s1r)) = *src1 {
+                        mark_forb(s1r, src1_comps.max(1) as u16, &mut forbidden_full, &mut forbidden_half);
+                    }
                 }
-                if let Cat5Desc::BindlessIndirect {
-                    samp_tex: Src::Reg(str_r),
-                    ..
-                } = desc
-                {
-                    if str_r.file == file {
-                        for c in 0..2u16 {
-                            let i = (str_r.idx + c) as usize;
-                            if i < 192 {
-                                forbidden[i] = true;
-                            }
-                        }
+                if !has_s2 {
+                    if let Some(Src::Reg(s2r)) = *src2 {
+                        mark_forb(s2r, src2_comps.max(1) as u16, &mut forbidden_full, &mut forbidden_half);
+                    }
+                }
+                if !has_st {
+                    if let Cat5Desc::BindlessIndirect {
+                        samp_tex: Src::Reg(str_r),
+                        ..
+                    } = desc
+                    {
+                        mark_forb(*str_r, 2, &mut forbidden_full, &mut forbidden_half);
                     }
                 }
 
-                // Prefer `base = regs[0]` (saves 1 alias instruction!) if contiguous
-                // slots `base..base+len` stay inside GPR range and don't collide with `forbidden`.
-                let can_use_r0 = ((regs[0].idx as usize) + (len as usize) <= 192)
-                    && (1..len).all(|k| {
-                        let slot = (regs[0].idx + k) as usize;
-                        regs[k as usize].idx == regs[0].idx + k || !forbidden[slot]
-                    });
+                // `(dst_reg, src_operand, is_half)`
+                let mut entries: Vec<(Reg, Src, bool)> = Vec::new();
 
-                let base = if can_use_r0 {
-                    regs[0]
-                } else {
-                    // Pick a collision-free virtual alias window starting at r40.x (idx 160).
+                if let Some(elems) = src1_alias.take() {
+                    let mut regs: Vec<Reg> = Vec::with_capacity(elems.len());
+                    for e in elems {
+                        let r = e
+                            .as_reg()
+                            .ok_or_else(|| format!("alias.tex coord must be Reg: {e:?}"))?;
+                        regs.push(r);
+                    }
+                    let len = regs.len() as u16;
+                    let file = regs[0].file;
+                    let is_half = !full_src || file.is_half();
+                    let forb = if file == RegFile::Half {
+                        &mut forbidden_half
+                    } else {
+                        &mut forbidden_full
+                    };
+
+                    let can_use_r0 = ((regs[0].idx as usize) + (len as usize) <= 192)
+                        && (0..len).all(|k| {
+                            let slot = (regs[0].idx + k) as usize;
+                            !forb[slot]
+                        });
+                    let base = if can_use_r0 {
+                        regs[0]
+                    } else {
+                        let mut chosen = None;
+                        for start in (160..=(192 - len as usize)).chain(0..160) {
+                            if (0..len as usize).all(|k| !forb[start + k]) {
+                                chosen = Some(Reg {
+                                    file,
+                                    idx: start as u16,
+                                });
+                                break;
+                            }
+                        }
+                        chosen.ok_or("no free alias.tex virtual register window")?
+                    };
+                    for k in 0..len {
+                        let target = base.offset(k);
+                        forb[target.idx as usize] = true;
+                        if regs[k as usize] != target {
+                            entries.push((target, Src::Reg(regs[k as usize]), is_half));
+                        }
+                    }
+                    *src1 = Some(Src::Reg(base));
+                }
+
+                if let Some([h0, h1]) = samp_tex_alias.take() {
+                    // Pick a collision-free 2-slot Full virtual window (prefer r40.x = idx 160).
                     let mut chosen = None;
-                    for start in (160..=(192 - len as usize)).chain(0..160) {
-                        if (0..len as usize).all(|k| !forbidden[start + k]) {
-                            chosen = Some(Reg {
-                                file,
-                                idx: start as u16,
-                            });
+                    for start in (160..=190).chain(0..160) {
+                        if !forbidden_full[start] && !forbidden_full[start + 1] {
+                            chosen = Some(Reg::full(start as u16));
                             break;
                         }
                     }
-                    chosen.ok_or("no free alias.tex virtual register window")?
-                };
-
-                let mut entries: Vec<(Reg, Reg)> = Vec::new();
-                for k in 0..len {
-                    let target = base.offset(k);
-                    if regs[k as usize] != target {
-                        entries.push((target, regs[k as usize]));
+                    let base = chosen.ok_or("no free alias.tex bindless descriptor window")?;
+                    forbidden_full[base.idx as usize] = true;
+                    forbidden_full[base.idx as usize + 1] = true;
+                    entries.push((base, h0, false));
+                    entries.push((base.offset(1), h1, false));
+                    if let Cat5Desc::BindlessIndirect { samp_tex, .. } = desc {
+                        *samp_tex = Src::Reg(base);
                     }
                 }
-                *src1 = Some(Src::Reg(base));
-                Some((entries, is_half))
+
+                if let Some(s2_op) = src2_alias.take() {
+                    let mut chosen = None;
+                    for start in (160..192).chain(0..160) {
+                        if !forbidden_full[start] {
+                            chosen = Some(Reg::full(start as u16));
+                            break;
+                        }
+                    }
+                    let slot = chosen.ok_or("no free alias.tex src2 window")?;
+                    entries.push((slot, s2_op, false));
+                    *src2 = Some(Src::Reg(slot));
+                }
+
+                Some(entries)
             } else {
                 None
             }
@@ -2036,11 +2524,9 @@ fn insert_alias_tex(
             None
         };
 
-        if let Some((entries, is_half)) = alias_info {
+        if let Some(entries) = alias_entries {
             let cnt = entries.len();
             if cnt > 0 {
-                // Move `(jp)/(sy)/(ss)` from `Cat5` onto the first emitted instruction
-                // (either alignment pad `nop` or first `alias.tex`).
                 let mut move_jp = ins.flags.jp;
                 let mut move_sy = ins.flags.sy;
                 let mut move_ss = ins.flags.ss;
@@ -2067,12 +2553,12 @@ fn insert_alias_tex(
                     }
                 }
 
-                for (ai, (dst_r, src_r)) in entries.into_iter().enumerate() {
+                for (ai, (dst_r, src_op, is_half)) in entries.into_iter().enumerate() {
                     let mut ains = Instr::new(
                         Dst::None,
                         Op::AliasTex {
                             dst: dst_r,
-                            src: Src::Reg(src_r),
+                            src: src_op,
                             table_size_minus_one: if ai == 0 { (cnt - 1) as u8 } else { 0 },
                             is_half,
                         },

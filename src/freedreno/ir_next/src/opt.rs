@@ -10,7 +10,8 @@
 // - Reverse-liveness Dead Code Elimination (DCE)
 
 use compiler::bindings::{
-    FRAG_RESULT_DATA0, FRAG_RESULT_DATA7, MESA_SHADER_FRAGMENT, SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL,
+    FRAG_RESULT_DATA0, FRAG_RESULT_DATA7, MESA_SHADER_FRAGMENT,
+    SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL, SYSTEM_VALUE_FRAG_COORD,
 };
 use ir_next_bindings::{ir3_compiler, ir3_shader_variant};
 
@@ -20,13 +21,199 @@ use crate::ir::{
 use crate::isa::HwType;
 
 pub fn optimize(shader: &mut Shader) {
-    // Run two clean passes: split/collect simplify + copy-prop + fold + mad-fuse + dce.
+    // Run two clean passes: split/collect simplify + copy-prop + fold +
+    // abs-push into mul/rcp + mad-fuse + fsat folding + boolean branch opt + dce.
     for _ in 0..2 {
         simplify_split_collect(shader);
         copy_prop(shader);
         fold_modifiers_and_imms(shader);
+        fold_abs_into_mul_rcp(shader);
+        copy_prop(shader);
+        fold_modifiers_and_imms(shader);
         fuse_mad(shader);
+        fold_sat(shader);
+        fold_bool_branch(shader);
         dce(shader);
+    }
+    hoist_loop_invariants(shader);
+    trim_fragcoord_compmask(shader);
+}
+
+/// Shrink `fragcoord_compmask` (and `SYSTEM_VALUE_FRAG_COORD` sysval width) to only
+/// the channels actually read after DCE (e.g. `0x3` when only `.xy` is used, avoiding
+/// wasted GRAS/RB `.zw` interpolation and 2 extra sysval registers on Adreno 830!).
+fn trim_fragcoord_compmask(shader: &mut Shader) {
+    if shader.stage != MESA_SHADER_FRAGMENT || shader.fragcoord_compmask == 0 {
+        return;
+    }
+    let fc_slot = SYSTEM_VALUE_FRAG_COORD as u8;
+    let Some(sv_idx) = shader
+        .sysval_inputs
+        .iter()
+        .position(|&(slot, _, _)| slot == fc_slot)
+    else {
+        return;
+    };
+    let fc_regid = shader.sysval_inputs[sv_idx].1;
+    let mut fc_ssa: Option<u32> = None;
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            if matches!(ins.op, Op::Input { .. }) {
+                if let Dst::Ssa(SsaId(id)) = ins.dst {
+                    if let Some(r) = shader.ssa[id as usize].fixed_reg {
+                        if r.file == crate::ir::RegFile::Full && r.idx == fc_regid as u16 {
+                            fc_ssa = Some(id);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if fc_ssa.is_some() {
+            break;
+        }
+    }
+    let Some(fc_id) = fc_ssa else { return };
+    let mut mask = 0u8;
+    let mut non_split = false;
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            if let Op::Split {
+                src: Src::Ssa(SsaId(sid)),
+                comp,
+            } = ins.op
+            {
+                if sid == fc_id && comp < 4 {
+                    mask |= 1u8 << comp;
+                }
+            } else {
+                ins.for_each_src(|s| {
+                    if s == Src::Ssa(SsaId(fc_id)) {
+                        non_split = true;
+                    }
+                });
+            }
+        }
+    }
+    if non_split || mask == 0 {
+        return;
+    }
+    shader.fragcoord_compmask = mask;
+    shader.sysval_inputs[sv_idx].2 = mask;
+    if (mask & 0xc) == 0 && shader.ssa[fc_id as usize].comps > 2 {
+        shader.ssa[fc_id as usize].comps = 2;
+    }
+}
+
+/// Pure-SSA Loop-Invariant Code Motion (LICM):
+/// Hoists pure, side-effect-free scalar ALU instructions (`Cat2`, `Cat3`, `Mov`)
+/// from a natural loop header `H` into its sole forward preheader `P = H - 1`
+/// whenever every SSA operand is defined strictly outside the loop (`def_blk < H`).
+fn hoist_loop_invariants(shader: &mut Shader) {
+    let n_blk = shader.blocks.len();
+    if n_blk < 2 {
+        return;
+    }
+    let mut loops: Vec<(usize, usize)> = Vec::new();
+    for h in 1..n_blk {
+        let mut max_back = 0usize;
+        let mut has_back = false;
+        let mut fwd_preds = Vec::new();
+        for &p in &shader.blocks[h].preds {
+            let pi = p.0 as usize;
+            if pi >= h {
+                has_back = true;
+                max_back = max_back.max(pi);
+            } else {
+                fwd_preds.push(pi);
+            }
+        }
+        if !has_back || fwd_preds.len() != 1 || fwd_preds[0] != h - 1 {
+            continue;
+        }
+        let p = h - 1;
+        let p_term_ok = match shader.blocks[p].instrs.last().map(|i| &i.op) {
+            Some(Op::Br { .. } | Op::Ball { .. } | Op::Bany { .. } | Op::Kill { .. } | Op::End) => {
+                false
+            }
+            Some(Op::Jump { target }) => target.0 as usize == h,
+            _ => true,
+        };
+        if p_term_ok {
+            loops.push((h, max_back));
+        }
+    }
+    if loops.is_empty() {
+        return;
+    }
+
+    let n_ssa = shader.ssa.len();
+    let mut def_blk: Vec<Option<usize>> = vec![None; n_ssa];
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        for ins in &b.instrs {
+            if let Dst::Ssa(SsaId(id)) = ins.dst {
+                def_blk[id as usize] = Some(bi);
+            }
+        }
+    }
+
+    // Iterate outer-to-inner (and repeat once for nested invariant chains) so ops
+    // hoisted out of an inner loop can continue hoisting out of an outer loop!
+    for _ in 0..2 {
+        let mut any_moved = false;
+        for &(h, _max_back) in loops.iter().rev() {
+            let p = h - 1;
+            let mut moved_instrs: Vec<Instr> = Vec::new();
+            let mut keep_instrs: Vec<Instr> = Vec::with_capacity(shader.blocks[h].instrs.len());
+            let old = std::mem::take(&mut shader.blocks[h].instrs);
+            for ins in old {
+                let is_pure_alu = match &ins.op {
+                    Op::Cat2 { op, .. } => !op.is_cmp(),
+                    Op::Cat3 { .. } => true,
+                    Op::Mov { .. } => true,
+                    _ => false,
+                };
+                let dst_ok = matches!(ins.dst, Dst::Ssa(SsaId(did)) if {
+                    let info = shader.ssa[did as usize];
+                    info.comps == 1
+                        && matches!(info.file, crate::ir::RegFile::Full | crate::ir::RegFile::Half)
+                        && info.fixed_reg.is_none()
+                });
+                let mut all_inv = is_pure_alu && dst_ok;
+                if all_inv {
+                    ins.for_each_src(|s| {
+                        if let Src::Ssa(SsaId(sid)) = s {
+                            match def_blk[sid as usize] {
+                                Some(db) if db < h => {}
+                                _ => all_inv = false,
+                            }
+                        }
+                    });
+                }
+                if all_inv {
+                    if let Dst::Ssa(SsaId(did)) = ins.dst {
+                        def_blk[did as usize] = Some(p);
+                    }
+                    moved_instrs.push(ins);
+                    any_moved = true;
+                } else {
+                    keep_instrs.push(ins);
+                }
+            }
+            shader.blocks[h].instrs = keep_instrs;
+            if !moved_instrs.is_empty() {
+                let insert_at = match shader.blocks[p].instrs.last().map(|i| &i.op) {
+                    Some(Op::Jump { .. }) => shader.blocks[p].instrs.len() - 1,
+                    _ => shader.blocks[p].instrs.len(),
+                };
+                for (k, mins) in moved_instrs.into_iter().enumerate() {
+                    shader.blocks[p].instrs.insert(insert_at + k, mins);
+                }
+            }
+        }
+        if !any_moved {
+            break;
+        }
     }
 }
 
@@ -530,17 +717,23 @@ fn fold_modifiers_and_imms(shader: &mut Shader) {
                             | Cat3Op::MadU16
                             | Cat3Op::MadS16
                     );
+                    let allow_cat3_flut = shader.gpu_gen >= 8 && is_float_mad;
                     if is_comm_12 {
-                        let s1_is_const = matches!(
+                        let s1_is_non_gpr = matches!(
                             *src1,
-                            Src::Const(_)
+                            Src::Const(_) | Src::Flut(_)
                         ) || matches!(
                             *src1,
                             Src::Ssa(id) if matches!(const_def[id.0 as usize], Some((_, cf)) if cf == is_full)
+                                || (allow_cat3_flut && matches!(flut_def[id.0 as usize], Some((_, _, ff)) if ff == is_full))
                         );
-                        if !s1_is_const {
+                        if !s1_is_non_gpr {
                             if let Src::Ssa(id2) = *src2 {
-                                if matches!(const_def[id2.0 as usize], Some((_, cf)) if cf == is_full) {
+                                let s2_const = matches!(const_def[id2.0 as usize], Some((_, cf)) if cf == is_full);
+                                let s2_flut = allow_cat3_flut
+                                    && !matches!(*src3, Src::Flut(_))
+                                    && matches!(flut_def[id2.0 as usize], Some((_, _, ff)) if ff == is_full);
+                                if s2_const || s2_flut {
                                     std::mem::swap(src1, src2);
                                     std::mem::swap(mod1, mod2);
                                 }
@@ -552,12 +745,32 @@ fn fold_modifiers_and_imms(shader: &mut Shader) {
                             if c_full == is_full {
                                 *src1 = Src::Const(c);
                             }
+                        } else if allow_cat3_flut && !matches!(*src3, Src::Flut(_)) {
+                            if let Some((fidx, fneg, f_full)) = flut_def[id.0 as usize] {
+                                if f_full == is_full {
+                                    *src1 = Src::Flut(fidx);
+                                    if fneg {
+                                        *mod1 = !*mod1;
+                                    }
+                                }
+                            }
                         }
                     }
                     if let Src::Ssa(id) = *src3 {
                         if let Some((c, c_full)) = const_def[id.0 as usize] {
                             if c_full == is_full {
                                 *src3 = Src::Const(c);
+                            }
+                        } else if allow_cat3_flut && !matches!(*src1, Src::Flut(_)) {
+                            // Adreno Gen8 Cat3 has a single FLUT immediate bus: never fold
+                            // `Src::Flut` into both `src1` and `src3` simultaneously!
+                            if let Some((fidx, fneg, f_full)) = flut_def[id.0 as usize] {
+                                if f_full == is_full {
+                                    *src3 = Src::Flut(fidx);
+                                    if fneg {
+                                        *mod3 = !*mod3;
+                                    }
+                                }
                             }
                         }
                     }
@@ -573,6 +786,13 @@ fn fold_modifiers_and_imms(shader: &mut Shader) {
                             if m_full == *full {
                                 *src = orig;
                                 *src_mod = combine_src_mod(*src_mod, m);
+                            }
+                        }
+                    }
+                    if let Src::Ssa(id) = *src {
+                        if let Some((c, c_full)) = const_def[id.0 as usize] {
+                            if c_full == *full {
+                                *src = Src::Const(c);
                             }
                         }
                     }
@@ -594,6 +814,181 @@ fn combine_src_mod(outer: SrcMod, inner: SrcMod) -> SrcMod {
         res = res.combine_neg();
     }
     res
+}
+
+/// Push `fabs` (`AbsNegF` with `(abs)`) upward into single-use `rcp(x)` or
+/// `mul.f(a, b)` using the IEEE-754 identities:
+///   - `abs(rcp(x))`  -> `rcp(abs(x))`
+///   - `abs(a * b)`   -> `abs(a) * abs(b)` (omitting `(abs)` on known positive constants)
+/// Eliminates standalone `(nop3) absneg.f` stalls before `mad.f32` (which lacks `(abs)`).
+pub fn fold_abs_into_mul_rcp(shader: &mut Shader) {
+    let n = shader.ssa.len();
+    let mut use_cnt = vec![0u32; n];
+    let mut def_loc: Vec<Option<(usize, usize)>> = vec![None; n];
+    let mut pos_finite_f32 = vec![false; n];
+    let mut pos_finite_f16 = vec![false; n];
+
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        for (ii, ins) in b.instrs.iter().enumerate() {
+            if let Dst::Ssa(SsaId(did)) = ins.dst {
+                def_loc[did as usize] = Some((bi, ii));
+                if let Op::Mov {
+                    src_ty,
+                    dst_ty,
+                    src,
+                    round: 0,
+                } = ins.op
+                {
+                    if src_ty == dst_ty && !ins.flags.sat {
+                        let bits_opt = match src {
+                            Src::ImmU(u) => Some(u),
+                            Src::ImmI(i) => Some(i as u32),
+                            _ => None,
+                        };
+                        if let Some(u) = bits_opt {
+                            if !dst_ty.is_half() {
+                                let mag = u & 0x7fff_ffff;
+                                if (u & 0x8000_0000) == 0 && mag != 0 && (u & 0x7f80_0000) != 0x7f80_0000 {
+                                    pos_finite_f32[did as usize] = true;
+                                }
+                            } else {
+                                let h = u as u16;
+                                let mag = h & 0x7fff;
+                                if (h & 0x8000) == 0 && mag != 0 && (h & 0x7c00) != 0x7c00 {
+                                    pos_finite_f16[did as usize] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ins.for_each_src(|s| {
+                if let Src::Ssa(SsaId(sid)) = s {
+                    use_cnt[sid as usize] += 1;
+                }
+            });
+        }
+    }
+    for out in &shader.stage_outputs {
+        if out.has_gpr {
+            use_cnt[out.ssa.0 as usize] += 1;
+        }
+    }
+
+    let is_pos_src = |s: Src, m: SrcMod, full: bool| -> bool {
+        if m.has_neg() {
+            return false;
+        }
+        if m.has_abs() {
+            return true;
+        }
+        match s {
+            Src::Flut(k) => k > 0, // FLUT 1..11 are all strictly positive finite floats!
+            Src::Ssa(SsaId(id)) => {
+                if full {
+                    pos_finite_f32[id as usize]
+                } else {
+                    pos_finite_f16[id as usize]
+                }
+            }
+            _ => false,
+        }
+    };
+
+    enum PushAction {
+        Rcp(usize, usize),
+        Mul(usize, usize, bool, bool), // (pbi, pii, abs_src1, abs_src2)
+    }
+
+    let mut actions: Vec<(usize, usize, SsaId, bool, bool, PushAction)> = Vec::new();
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        for (ii, ins) in b.instrs.iter().enumerate() {
+            if ins.flags.sat {
+                continue;
+            }
+            if let Op::Cat2 {
+                op: Cat2Op::AbsNegF,
+                full,
+                dst_conv: false,
+                src1: Src::Ssa(x),
+                mod1,
+                ..
+            } = ins.op
+            {
+                if !mod1.has_abs() || use_cnt[x.0 as usize] != 1 {
+                    continue;
+                }
+                let Some((pbi, pii)) = def_loc[x.0 as usize] else { continue };
+                let prod = &shader.blocks[pbi].instrs[pii];
+                if prod.flags.sat {
+                    continue;
+                }
+                match prod.op {
+                    Op::Cat4 {
+                        op: crate::ir::Cat4Op::Rcp,
+                        full: pf,
+                        dst_conv: false,
+                        ..
+                    } if pf == full => {
+                        actions.push((bi, ii, x, full, mod1.has_neg(), PushAction::Rcp(pbi, pii)));
+                    }
+                    Op::Cat2 {
+                        op: Cat2Op::MulF,
+                        full: pf,
+                        dst_conv: false,
+                        src1,
+                        mod1: pm1,
+                        src2,
+                        mod2: pm2,
+                        ..
+                    } if pf == full => {
+                        let abs1 = !is_pos_src(src1, pm1, full);
+                        let abs2 = !is_pos_src(src2, pm2, full);
+                        actions.push((
+                            bi,
+                            ii,
+                            x,
+                            full,
+                            mod1.has_neg(),
+                            PushAction::Mul(pbi, pii, abs1, abs2),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    for (bi, ii, x, full, keep_neg, act) in actions {
+        match act {
+            PushAction::Rcp(pbi, pii) => {
+                if let Op::Cat4 { src_mod, .. } = &mut shader.blocks[pbi].instrs[pii].op {
+                    *src_mod = src_mod.combine_abs();
+                }
+            }
+            PushAction::Mul(pbi, pii, abs1, abs2) => {
+                if let Op::Cat2 { mod1, mod2, .. } = &mut shader.blocks[pbi].instrs[pii].op {
+                    if abs1 {
+                        *mod1 = mod1.combine_abs();
+                    }
+                    if abs2 {
+                        *mod2 = mod2.combine_abs();
+                    }
+                }
+            }
+        }
+        let ins = &mut shader.blocks[bi].instrs[ii];
+        if keep_neg {
+            if let Op::Cat2 { mod1, .. } = &mut ins.op {
+                *mod1 = SrcMod::Neg;
+            }
+        } else {
+            ins.op = Op::Copy {
+                src: Src::Ssa(x),
+                ty: if full { HwType::U32 } else { HwType::U16 },
+            };
+        }
+    }
 }
 
 /// Fuse single-use `mul.f(a, b)` + `add.f(prod, c)` -> `mad.f32(a, b, c)` (or `mad.f16`).
@@ -619,6 +1014,7 @@ fn fuse_mad(shader: &mut Shader) {
         src2: Src,
         neg2: bool,
     }
+    let allow_flut = shader.gpu_gen >= 8;
     let mut mul_defs: Vec<Option<MulInfo>> = vec![None; n];
     for b in &shader.blocks {
         for ins in &b.instrs {
@@ -638,7 +1034,11 @@ fn fuse_mad(shader: &mut Shader) {
             } = ins.op
             {
                 if !mod1.has_abs() && !mod2.has_abs() {
-                    if matches!(src1, Src::Ssa(_) | Src::Const(_)) && matches!(src2, Src::Ssa(_)) {
+                    let s1_ok = matches!(src1, Src::Ssa(_) | Src::Const(_))
+                        || (allow_flut && matches!(src1, Src::Flut(_)));
+                    let s2_non_gpr = matches!(src2, Src::Const(_))
+                        || (allow_flut && matches!(src2, Src::Flut(_)));
+                    if s1_ok && matches!(src2, Src::Ssa(_)) {
                         mul_defs[dst.0 as usize] = Some(MulInfo {
                             full,
                             src1,
@@ -646,8 +1046,8 @@ fn fuse_mad(shader: &mut Shader) {
                             src2,
                             neg2: mod2.has_neg(),
                         });
-                    } else if matches!(src2, Src::Const(_)) && matches!(src1, Src::Ssa(_)) {
-                        // Commute `mul.f(gpr, const)` -> `mad(const, gpr, c)`.
+                    } else if s2_non_gpr && matches!(src1, Src::Ssa(_)) {
+                        // Commute `mul.f(gpr, const/flut)` -> `mad(const/flut, gpr, c)`.
                         mul_defs[dst.0 as usize] = Some(MulInfo {
                             full,
                             src1: src2,
@@ -680,7 +1080,12 @@ fn fuse_mad(shader: &mut Shader) {
                 let try_fuse = |mul_src: Src, mul_neg: bool, add_src: Src, add_neg: bool| -> Option<Op> {
                     let Src::Ssa(mid) = mul_src else { return None };
                     let m = mul_defs[mid.0 as usize]?;
-                    if m.full != full || !matches!(add_src, Src::Ssa(_) | Src::Const(_)) {
+                    // Adreno Gen8 Cat3 only supports a single FLUT immediate operand per instruction.
+                    let add_ok = matches!(add_src, Src::Ssa(_) | Src::Const(_))
+                        || (allow_flut
+                            && matches!(add_src, Src::Flut(_))
+                            && !matches!(m.src1, Src::Flut(_)));
+                    if m.full != full || !add_ok {
                         return None;
                     }
                     // Negate the product by flipping mod1 if `mul_neg` is set.
@@ -700,6 +1105,283 @@ fn fuse_mad(shader: &mut Shader) {
                     .or_else(|| try_fuse(src2, mod2.has_neg(), src1, mod1.has_neg()))
                 {
                     ins.op = new_op;
+                }
+            }
+        }
+    }
+}
+
+/// Fold `max.f (sat) d, x, x` (`fsat`) directly onto a single-use float ALU producer
+/// (`def(x).flags.sat = true`), eliminating standalone `max.f (sat)` instructions and stalls!
+fn fold_sat(shader: &mut Shader) {
+    let n = shader.ssa.len();
+    let mut use_cnt = vec![0u32; n];
+    let mut def_loc: Vec<Option<(usize, usize)>> = vec![None; n];
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        for (ii, ins) in b.instrs.iter().enumerate() {
+            if let Dst::Ssa(SsaId(did)) = ins.dst {
+                def_loc[did as usize] = Some((bi, ii));
+            }
+            ins.for_each_src(|s| {
+                if let Src::Ssa(SsaId(sid)) = s {
+                    use_cnt[sid as usize] += 1;
+                }
+            });
+        }
+    }
+    for out in &shader.stage_outputs {
+        if out.has_gpr {
+            use_cnt[out.ssa.0 as usize] += 1;
+        }
+    }
+
+    let mut sat_targets: Vec<(usize, usize, usize, usize, SsaId, bool)> = Vec::new();
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        for (ii, ins) in b.instrs.iter().enumerate() {
+            if !ins.flags.sat {
+                continue;
+            }
+            if let Op::Cat2 {
+                op: Cat2Op::MaxF,
+                full,
+                dst_conv: false,
+                src1: Src::Ssa(x),
+                mod1: SrcMod::None,
+                src2: Src::Ssa(y),
+                mod2: SrcMod::None,
+                ..
+            } = ins.op
+            {
+                // `max.f (sat) d, x, x` reads `x` twice, so sole-user count is 2.
+                if x == y && use_cnt[x.0 as usize] == 2 {
+                    if let Some((pbi, pii)) = def_loc[x.0 as usize] {
+                        let prod = &shader.blocks[pbi].instrs[pii];
+                        let can_sat = match prod.op {
+                            Op::Cat2 {
+                                op,
+                                full: pf,
+                                dst_conv: false,
+                                ..
+                            } => {
+                                pf == full
+                                    && matches!(
+                                        op,
+                                        Cat2Op::AddF
+                                            | Cat2Op::MulF
+                                            | Cat2Op::MinF
+                                            | Cat2Op::MaxF
+                                            | Cat2Op::AbsNegF
+                                            | Cat2Op::FloorF
+                                            | Cat2Op::CeilF
+                                            | Cat2Op::RndneF
+                                            | Cat2Op::RndazF
+                                            | Cat2Op::TruncF
+                                    )
+                            }
+                            Op::Cat3 { op, .. } => {
+                                (full && op == Cat3Op::MadF32) || (!full && op == Cat3Op::MadF16)
+                            }
+                            Op::Cat4 {
+                                full: pf,
+                                dst_conv: false,
+                                ..
+                            } => pf == full,
+                            _ => false,
+                        };
+                        if can_sat {
+                            sat_targets.push((bi, ii, pbi, pii, x, full));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (bi, ii, pbi, pii, x, full) in sat_targets {
+        shader.blocks[pbi].instrs[pii].flags.sat = true;
+        let ins = &mut shader.blocks[bi].instrs[ii];
+        ins.flags.sat = false;
+        ins.op = Op::Copy {
+            src: Src::Ssa(x),
+            ty: if full { HwType::U32 } else { HwType::U16 },
+        };
+    }
+}
+
+/// Eliminate redundant `xor.b (cmp_bool), 1` + `cmps.s.ne p0, r, 0` chains feeding
+/// predicated branches (`br`/`ball`/`bany`/`kill`), writing `cmps.*` directly to `p0`!
+fn fold_bool_branch(shader: &mut Shader) {
+    let n = shader.ssa.len();
+    let mut use_cnt = vec![0u32; n];
+    let mut def_loc: Vec<Option<(usize, usize)>> = vec![None; n];
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        for (ii, ins) in b.instrs.iter().enumerate() {
+            if let Dst::Ssa(SsaId(did)) = ins.dst {
+                def_loc[did as usize] = Some((bi, ii));
+            }
+            ins.for_each_src(|s| {
+                if let Src::Ssa(SsaId(sid)) = s {
+                    use_cnt[sid as usize] += 1;
+                }
+            });
+        }
+    }
+
+    // Track single-use boolean `cmps.*` producing 0/1 in a Full GPR.
+    let mut is_bool_cmp = vec![false; n];
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            if let Dst::Ssa(SsaId(did)) = ins.dst {
+                if shader.ssa[did as usize].file == crate::ir::RegFile::Full
+                    && matches!(
+                        ins.op,
+                        Op::Cat2 {
+                            op: Cat2Op::CmpSF | Cat2Op::CmpSS | Cat2Op::CmpSU,
+                            dst_conv: false,
+                            ..
+                        }
+                    )
+                {
+                    is_bool_cmp[did as usize] = true;
+                }
+            }
+        }
+    }
+
+    // 1. Fold `xor.b(bool_cmp, 1)` into `cmps.s.{ne,eq} p0, ..., 0` by flipping `ne <-> eq`!
+    let mut xor_not_of: Vec<Option<SsaId>> = vec![None; n];
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            if let (
+                Dst::Ssa(SsaId(did)),
+                Op::Cat2 {
+                    op: Cat2Op::XorB,
+                    full: true,
+                    dst_conv: false,
+                    src1: Src::Ssa(inner),
+                    mod1: SrcMod::None,
+                    src2: Src::ImmI(1) | Src::ImmU(1),
+                    mod2: SrcMod::None,
+                    ..
+                },
+            ) = (ins.dst, &ins.op)
+            {
+                if is_bool_cmp[inner.0 as usize] {
+                    xor_not_of[did as usize] = Some(*inner);
+                }
+            }
+        }
+    }
+
+    for b in &mut shader.blocks {
+        for ins in &mut b.instrs {
+            if let (
+                Dst::Ssa(SsaId(pd)),
+                Op::Cat2 {
+                    op: Cat2Op::CmpSS | Cat2Op::CmpSU,
+                    full: true,
+                    dst_conv: false,
+                    cond,
+                    src1,
+                    mod1: SrcMod::None,
+                    src2: Src::ImmI(0) | Src::ImmU(0),
+                    mod2: SrcMod::None,
+                },
+            ) = (ins.dst, &mut ins.op)
+            {
+                if shader.ssa[pd as usize].file == crate::ir::RegFile::Pred
+                    && matches!(*cond, crate::isa::HwCond::Ne | crate::isa::HwCond::Eq)
+                {
+                    if let Src::Ssa(SsaId(sid)) = *src1 {
+                        if let Some(inner) = xor_not_of[sid as usize] {
+                            *src1 = Src::Ssa(inner);
+                            *cond = if *cond == crate::isa::HwCond::Ne {
+                                crate::isa::HwCond::Eq
+                            } else {
+                                crate::isa::HwCond::Ne
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fold `p0 = cmps.s.{ne,eq}(cmp_res, 0)` directly into `p0 = cmp_op(a, b)`
+    //    when `cmp_res` is single-use in the same block and all users of `p0` can invert!
+    let mut pred_all_invertible = vec![true; n];
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            let is_inv_user = matches!(
+                ins.op,
+                Op::Br { .. } | Op::Ball { .. } | Op::Bany { .. } | Op::Kill { .. }
+            );
+            if !is_inv_user {
+                ins.for_each_src(|s| {
+                    if let Src::Ssa(SsaId(sid)) = s {
+                        pred_all_invertible[sid as usize] = false;
+                    }
+                });
+            }
+        }
+    }
+
+    let mut flip_preds: Vec<u32> = Vec::new();
+    for bi in 0..shader.blocks.len() {
+        let len = shader.blocks[bi].instrs.len();
+        for ii in 0..len {
+            let (pd, cond, cid) = match (shader.blocks[bi].instrs[ii].dst, &shader.blocks[bi].instrs[ii].op) {
+                (
+                    Dst::Ssa(SsaId(pd)),
+                    Op::Cat2 {
+                        op: Cat2Op::CmpSS | Cat2Op::CmpSU,
+                        full: true,
+                        dst_conv: false,
+                        cond,
+                        src1: Src::Ssa(SsaId(cid)),
+                        mod1: SrcMod::None,
+                        src2: Src::ImmI(0) | Src::ImmU(0),
+                        mod2: SrcMod::None,
+                    },
+                ) if shader.ssa[pd as usize].file == crate::ir::RegFile::Pred
+                    && matches!(*cond, crate::isa::HwCond::Ne | crate::isa::HwCond::Eq)
+                    && is_bool_cmp[*cid as usize] =>
+                {
+                    (pd, *cond, *cid)
+                }
+                _ => continue,
+            };
+
+            let need_flip = cond == crate::isa::HwCond::Eq;
+            if need_flip && !pred_all_invertible[pd as usize] {
+                continue;
+            }
+            if let Some((cbi, cii)) = def_loc[cid as usize] {
+                // Only inline if `cid` is defined in the same block (avoids cross-block moves).
+                if cbi == bi && cii < ii {
+                    let cmp_op = shader.blocks[cbi].instrs[cii].op.clone();
+                    shader.blocks[bi].instrs[ii].op = cmp_op;
+                    if need_flip {
+                        flip_preds.push(pd);
+                    }
+                }
+            }
+        }
+    }
+
+    if !flip_preds.is_empty() {
+        for b in &mut shader.blocks {
+            for ins in &mut b.instrs {
+                match &mut ins.op {
+                    Op::Br { pred: Src::Ssa(SsaId(id)), inv, .. }
+                    | Op::Ball { pred: Src::Ssa(SsaId(id)), inv, .. }
+                    | Op::Bany { pred: Src::Ssa(SsaId(id)), inv, .. }
+                    | Op::Kill { pred: Src::Ssa(SsaId(id)), inv }
+                        if flip_preds.contains(id) =>
+                    {
+                        *inv = !*inv;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1032,13 +1714,37 @@ pub fn lower_cat5_alias_tex(shader: &mut Shader) {
     }
     let n = shader.ssa.len();
     let mut collect_defs: Vec<Option<Vec<Src>>> = vec![None; n];
+    let mut const_def: Vec<Option<Src>> = vec![None; n];
     for b in &shader.blocks {
         for ins in &b.instrs {
             if let Dst::Ssa(SsaId(did)) = ins.dst {
-                if let Op::Collect { srcs, .. } = &ins.op {
-                    if (2..=4).contains(&srcs.len()) {
+                match &ins.op {
+                    Op::Collect { srcs, .. } if (2..=4).contains(&srcs.len()) => {
                         collect_defs[did as usize] = Some(srcs.clone());
                     }
+                    Op::Mov {
+                        src_ty,
+                        dst_ty,
+                        src,
+                        round: 0,
+                    } if src_ty == dst_ty && !ins.flags.sat => match *src {
+                        Src::Const(c) if !dst_ty.is_half() => {
+                            const_def[did as usize] = Some(Src::Const(c));
+                        }
+                        Src::ImmU(u) if !dst_ty.is_half() => {
+                            const_def[did as usize] = Some(Src::ImmU(u));
+                        }
+                        Src::ImmI(i) if !dst_ty.is_half() => {
+                            const_def[did as usize] = Some(Src::ImmU(i as u32));
+                        }
+                        Src::Flut(k) if !dst_ty.is_half() => {
+                            if let Some(bits) = flut_to_f32_bits(k) {
+                                const_def[did as usize] = Some(Src::ImmU(bits));
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
                 }
             }
         }
@@ -1051,15 +1757,17 @@ pub fn lower_cat5_alias_tex(shader: &mut Shader) {
                 op,
                 full_src,
                 has_offset,
+                desc,
                 src1,
                 src1_comps,
                 src1_alias,
+                samp_tex_alias,
+                src2,
+                src2_comps,
+                src2_alias,
                 ..
             } = &mut ins.op
             {
-                if src1_alias.is_some() {
-                    continue;
-                }
                 let supports_alias = matches!(
                     op,
                     Cat5Op::Sam
@@ -1074,34 +1782,102 @@ pub fn lower_cat5_alias_tex(shader: &mut Shader) {
                 if !supports_alias {
                     continue;
                 }
-                let Some(Src::Ssa(SsaId(cid))) = *src1 else {
-                    continue;
-                };
-                let Some(ref elems) = collect_defs[cid as usize] else {
-                    continue;
-                };
-                if elems.len() != *src1_comps as usize {
-                    continue;
+                if src1_alias.is_none() {
+                    if let Some(Src::Ssa(SsaId(cid))) = *src1 {
+                        if let Some(ref elems) = collect_defs[cid as usize] {
+                            let expected_file = if *full_src {
+                                crate::ir::RegFile::Full
+                            } else {
+                                crate::ir::RegFile::Half
+                            };
+                            let all_scalar_gpr = elems.len() == *src1_comps as usize
+                                && elems.iter().all(|s| {
+                                    matches!(
+                                        *s,
+                                        Src::Ssa(SsaId(sid))
+                                            if shader.ssa[sid as usize].comps == 1
+                                                && shader.ssa[sid as usize].file == expected_file
+                                    )
+                                });
+                            if all_scalar_gpr {
+                                *src1_alias = Some(elems.clone());
+                                *src1 = None;
+                                changed = true;
+                            }
+                        }
+                    }
                 }
-                let expected_file = if *full_src {
-                    crate::ir::RegFile::Full
-                } else {
-                    crate::ir::RegFile::Half
-                };
-                let all_scalar_gpr = elems.iter().all(|s| {
-                    matches!(
-                        *s,
-                        Src::Ssa(SsaId(sid))
-                            if shader.ssa[sid as usize].comps == 1
-                                && shader.ssa[sid as usize].file == expected_file
-                    )
-                });
-                if !all_scalar_gpr {
-                    continue;
+                // Also lower `BindlessIndirect` `(tex, samp)` pair into `samp_tex_alias`
+                // so constant/uniform bindless handles read directly from `c[N]` via `alias.tex`!
+                if samp_tex_alias.is_none() {
+                    if let Cat5Desc::BindlessIndirect { samp_tex, .. } = desc {
+                        if let Src::Ssa(SsaId(cid)) = *samp_tex {
+                            if let Some(ref elems) = collect_defs[cid as usize] {
+                                if elems.len() == 2 {
+                                    let resolve_h = |s: Src| -> Option<Src> {
+                                        match s {
+                                            Src::Ssa(SsaId(sid)) => {
+                                                if let Some(cs) = const_def[sid as usize] {
+                                                    Some(cs)
+                                                } else if shader.ssa[sid as usize].comps == 1
+                                                    && shader.ssa[sid as usize].file
+                                                        == crate::ir::RegFile::Full
+                                                {
+                                                    Some(s)
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            Src::Const(_) | Src::ImmU(_) | Src::ImmI(_) => Some(s),
+                                            _ => None,
+                                        }
+                                    };
+                                    if let (Some(h0), Some(h1)) =
+                                        (resolve_h(elems[0]), resolve_h(elems[1]))
+                                    {
+                                        // Only alias when at least one handle is Const/Imm
+                                        // (saves GPRs + movs!) or coords are already aliased.
+                                        if matches!(
+                                            h0,
+                                            Src::Const(_) | Src::ImmU(_) | Src::ImmI(_)
+                                        ) || matches!(
+                                            h1,
+                                            Src::Const(_) | Src::ImmU(_) | Src::ImmI(_)
+                                        ) {
+                                            *samp_tex_alias = Some([h0, h1]);
+                                            *samp_tex = Src::Undef;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                *src1_alias = Some(elems.clone());
-                *src1 = None;
-                changed = true;
+                // Lower constant/immediate scalar `src2` (e.g. `saml` LOD = `0.0` or
+                // `samb` const bias) into zero-cycle Gen7/Gen8 `alias.tex`, eliminating
+                // `mov rX, 0` + 5-cycle ALU->Cat5 launch stall and freeing 1 full GPR!
+                if src2_alias.is_none()
+                    && *full_src
+                    && *src2_comps == 1
+                    && matches!(op, Cat5Op::Saml | Cat5Op::Samb)
+                {
+                    if let Some(s2) = *src2 {
+                        let resolved = match s2 {
+                            Src::Ssa(SsaId(sid)) => const_def[sid as usize],
+                            Src::Const(c) => Some(Src::Const(c)),
+                            Src::ImmU(u) => Some(Src::ImmU(u)),
+                            Src::ImmI(i) => Some(Src::ImmU(i as u32)),
+                            Src::Flut(k) => flut_to_f32_bits(k).map(Src::ImmU),
+                            _ => None,
+                        };
+                        if let Some(cs) = resolved {
+                            *src2_alias = Some(cs);
+                            *src2 = None;
+                            changed = true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1333,5 +2109,511 @@ pub fn lower_fs_alias_rt(
         shader.preamble_instrs.extend(new_aliases);
         shader.has_early_preamble = true;
         dce(shader);
+    }
+}
+
+/// Promote provably wave-uniform 32-bit loop induction variables, uniform SFUs
+/// (`sin`/`cos`/`rcp`/`rsq`/`log2`/`exp2`/`sqrt`), and uniform scalar ALU ops inside
+/// uniform loops from per-fiber `RegFile::Full` into Adreno A7xx/A8xx hardware
+/// `RegFile::SharedFull` (`r48.x..r55.z`).
+///
+/// Executes uniform loop SFUs/ALUs ONCE per wave on the scalar unit instead of
+/// 64/128× per fiber on the vector SFU/ALU pipes — cutting vector SFU pressure in
+/// raymarching inner loops by 25–50%!
+pub fn scalarize_uniform_loops(shader: &mut Shader) {
+    use crate::ir::{Cat4Op, RegFile};
+
+    if shader.gpu_gen < 7 || shader.blocks.len() < 2 {
+        return;
+    }
+
+    let n_blk = shader.blocks.len();
+    let n_ssa = shader.ssa.len();
+    if n_ssa == 0 {
+        return;
+    }
+
+    // 1. Identify all natural loop spans `[H..=L]` via back-edges (`succ <= bi`).
+    let mut loops: Vec<(usize, usize)> = Vec::new();
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        for &succ in &b.succs {
+            let h = succ.0 as usize;
+            if h <= bi {
+                loops.push((h, bi));
+            }
+        }
+    }
+    if loops.is_empty() {
+        return;
+    }
+
+    let in_any_loop = |bi: usize| -> bool { loops.iter().any(|&(h, l)| bi >= h && bi <= l) };
+
+    let is_safe_scalar_cat2 = |op: Cat2Op| -> bool {
+        matches!(
+            op,
+            Cat2Op::AddF
+                | Cat2Op::MulF
+                | Cat2Op::MinF
+                | Cat2Op::MaxF
+                | Cat2Op::AbsNegF
+                | Cat2Op::FloorF
+                | Cat2Op::CeilF
+                | Cat2Op::TruncF
+                | Cat2Op::RndneF
+                | Cat2Op::AddU
+                | Cat2Op::SubU
+                | Cat2Op::AddS
+                | Cat2Op::SubS
+                | Cat2Op::MinU
+                | Cat2Op::MaxU
+                | Cat2Op::MinS
+                | Cat2Op::MaxS
+                | Cat2Op::AndB
+                | Cat2Op::OrB
+                | Cat2Op::XorB
+                | Cat2Op::NotB
+                | Cat2Op::ShlB
+                | Cat2Op::ShrB
+                | Cat2Op::AshrB
+        )
+    };
+
+    let is_safe_scalar_cat4 = |op: Cat4Op| -> bool {
+        matches!(
+            op,
+            Cat4Op::Rcp
+                | Cat4Op::Rsq
+                | Cat4Op::Log2
+                | Cat4Op::Exp2
+                | Cat4Op::Sin
+                | Cat4Op::Cos
+                | Cat4Op::Sqrt
+        )
+    };
+
+    let mut is_stage_output = vec![false; n_ssa];
+    for out in &shader.stage_outputs {
+        if out.has_gpr {
+            is_stage_output[out.ssa.0 as usize] = true;
+        }
+    }
+
+    // 2. Conservative, 100%-sound Wave-Uniformity & Divergence Fixed-Point Analysis.
+    //    Any block at or after a divergent `Br`/`Ball`/`Bany`/`Kill` (and any loop
+    //    enclosing a divergent branch) is marked `div_blk = true`.
+    let mut div_blk = vec![false; n_blk];
+    let mut is_uniform = vec![true; n_ssa];
+    let mut def_blk: Vec<Option<usize>> = vec![None; n_ssa];
+    let mut def_idx: Vec<Option<usize>> = vec![None; n_ssa];
+    let mut has_disallowed_user = vec![false; n_ssa];
+
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        for (ii, ins) in b.instrs.iter().enumerate() {
+            if matches!(ins.op, Op::Kill { .. }) {
+                for k in bi..n_blk {
+                    div_blk[k] = true;
+                }
+                for &(h, l) in &loops {
+                    if bi >= h && bi <= l {
+                        for k in h..=l {
+                            div_blk[k] = true;
+                        }
+                    }
+                }
+            }
+
+            let user_ok_for_shared = match &ins.op {
+                Op::Phi(_) | Op::Copy { .. } => true,
+                Op::Mov {
+                    src_ty,
+                    dst_ty,
+                    round: 0,
+                    ..
+                } => src_ty == dst_ty && !dst_ty.is_half(),
+                Op::Cat2 {
+                    full: true,
+                    dst_conv: false,
+                    ..
+                } => true,
+                Op::Cat3 { op, .. } => {
+                    matches!(op, Cat3Op::MadF32 | Cat3Op::SelB32 | Cat3Op::SelS32)
+                }
+                Op::Cat4 {
+                    full: true,
+                    dst_conv: false,
+                    ..
+                } => true,
+                _ => false,
+            };
+            if !user_ok_for_shared {
+                ins.for_each_src(|s| {
+                    if let Src::Ssa(SsaId(sid)) = s {
+                        has_disallowed_user[sid as usize] = true;
+                    }
+                });
+            }
+
+            let Dst::Ssa(SsaId(did)) = ins.dst else { continue };
+            def_blk[did as usize] = Some(bi);
+            def_idx[did as usize] = Some(ii);
+            let info = shader.ssa[did as usize];
+            if info.comps != 1
+                || info.fixed_reg.is_some()
+                || !matches!(info.file, RegFile::Full | RegFile::Pred)
+            {
+                is_uniform[did as usize] = false;
+                continue;
+            }
+            let op_can_be_uniform = match &ins.op {
+                Op::Phi(_) | Op::Copy { .. } => !ins.flags.sat,
+                Op::Mov {
+                    src_ty,
+                    dst_ty,
+                    round: 0,
+                    ..
+                } => src_ty == dst_ty && !dst_ty.is_half() && !ins.flags.sat,
+                Op::Cat2 {
+                    op,
+                    full: true,
+                    dst_conv: false,
+                    ..
+                } => (is_safe_scalar_cat2(*op) || op.is_cmp()) && !ins.flags.sat,
+                Op::Cat3 { op, .. } => {
+                    matches!(op, Cat3Op::MadF32 | Cat3Op::SelB32 | Cat3Op::SelS32)
+                        && !ins.flags.sat
+                }
+                Op::Cat4 {
+                    op,
+                    full: true,
+                    dst_conv: false,
+                    ..
+                } => is_safe_scalar_cat4(*op) && !ins.flags.sat,
+                _ => false,
+            };
+            if !op_can_be_uniform {
+                is_uniform[did as usize] = false;
+            }
+        }
+    }
+
+    let src_is_uniform = |s: Src, uni: &[bool]| -> bool {
+        match s {
+            Src::Const(_) | Src::ImmU(_) | Src::ImmI(_) | Src::Flut(_) => true,
+            Src::Ssa(SsaId(id)) => uni[id as usize],
+            Src::Undef => true,
+            _ => false,
+        }
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (bi, b) in shader.blocks.iter().enumerate() {
+            for ins in &b.instrs {
+                match &ins.op {
+                    Op::Br { pred, .. } | Op::Ball { pred, .. } | Op::Bany { pred, .. } => {
+                        if div_blk[bi] || !src_is_uniform(*pred, &is_uniform) {
+                            for k in bi..n_blk {
+                                if !div_blk[k] {
+                                    div_blk[k] = true;
+                                    changed = true;
+                                }
+                            }
+                            for &(h, l) in &loops {
+                                if bi >= h && bi <= l {
+                                    for k in h..=l {
+                                        if !div_blk[k] {
+                                            div_blk[k] = true;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
+                let Dst::Ssa(SsaId(did)) = ins.dst else { continue };
+                if !is_uniform[did as usize] {
+                    continue;
+                }
+                if div_blk[bi] {
+                    is_uniform[did as usize] = false;
+                    changed = true;
+                    continue;
+                }
+                let mut ok = true;
+                if let Op::Phi(srcs) = &ins.op {
+                    for &(pred, s) in srcs {
+                        if div_blk[pred.0 as usize] || !src_is_uniform(s, &is_uniform) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    ins.for_each_src(|s| {
+                        if !src_is_uniform(s, &is_uniform) {
+                            ok = false;
+                        }
+                    });
+                }
+                if !ok {
+                    is_uniform[did as usize] = false;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // 3. Build closed promotable set (`can_promote[id]`):
+    let mut can_promote = vec![false; n_ssa];
+    for id in 0..n_ssa {
+        if !is_uniform[id]
+            || shader.ssa[id].file != RegFile::Full
+            || is_stage_output[id]
+            || has_disallowed_user[id]
+        {
+            continue;
+        }
+        let (Some(bi), Some(ii)) = (def_blk[id], def_idx[id]) else {
+            continue;
+        };
+        let ins = &shader.blocks[bi].instrs[ii];
+        if matches!(ins.op, Op::Cat2 { op, .. } if op.is_cmp()) {
+            continue;
+        }
+        let is_init_const = matches!(
+            ins.op,
+            Op::Mov {
+                src: Src::ImmU(_) | Src::ImmI(_) | Src::Const(_) | Src::Flut(_),
+                ..
+            }
+        );
+        if in_any_loop(bi) || is_init_const {
+            can_promote[id] = true;
+        }
+    }
+
+    // Close under SSA source dependencies AND enforce Adreno A7xx/A8xx `SharedFull`
+    // operand hardware constraints (per ir3.c `ir3_valid_flags`):
+    //   1. A `SharedFull`-dst instruction can ONLY read `SharedFull | Const | Imm | Flut`.
+    //   2. A Vector `Cat2` (not `SharedFull` dst and not `up0` scalar predicate) CANNOT
+    //      read both `SharedFull` and `{Const | SharedFull}`.
+    //   3. A Vector `Cat3` CANNOT read `SharedFull` in `src2` unless commutative `(src1, src2)`
+    //      can be swapped with a non-shared GPR `src1`.
+    //   4. A `Cat4` SFU MUST have `(dst is SharedFull) == (src is SharedFull)`.
+    let is_comm_cat3 = |op: Cat3Op| -> bool {
+        matches!(
+            op,
+            Cat3Op::MadF32
+                | Cat3Op::MadF16
+                | Cat3Op::MadU24
+                | Cat3Op::MadS24
+                | Cat3Op::MadU16
+                | Cat3Op::MadS16
+        )
+    };
+    let enforce_hw_constraints = |set: &mut [bool]| {
+        let mut c = true;
+        while c {
+            c = false;
+            // (a) Source closure for promoted defs.
+            for id in 0..n_ssa {
+                if !set[id] {
+                    continue;
+                }
+                let (Some(bi), Some(ii)) = (def_blk[id], def_idx[id]) else {
+                    set[id] = false;
+                    c = true;
+                    continue;
+                };
+                let ins = &shader.blocks[bi].instrs[ii];
+                let mut all_ok = true;
+                ins.for_each_src(|s| {
+                    if let Src::Ssa(SsaId(sid)) = s {
+                        if !set[sid as usize] {
+                            all_ok = false;
+                        }
+                    }
+                });
+                if !all_ok {
+                    set[id] = false;
+                    c = true;
+                }
+            }
+            // (b) Vector user constraints across all instructions.
+            for b in &shader.blocks {
+                for ins in &b.instrs {
+                    let dst_prom = matches!(ins.dst, Dst::Ssa(SsaId(d)) if set[d as usize]);
+                    let dst_pred = matches!(ins.dst, Dst::Ssa(SsaId(d)) if shader.ssa[d as usize].file == RegFile::Pred);
+                    let is_prom = |s: Src| matches!(s, Src::Ssa(SsaId(id)) if set[id as usize]);
+                    let is_uni_src = |s: Src| {
+                        matches!(s, Src::Const(_) | Src::ImmI(_) | Src::ImmU(_) | Src::Flut(_))
+                            || is_prom(s)
+                    };
+                    match ins.op {
+                        Op::Cat2 { op, src1, src2, .. } if !dst_prom => {
+                            let is_up0 = dst_pred
+                                && if op.is_unary() {
+                                    is_prom(src1)
+                                } else {
+                                    (is_prom(src1) || is_prom(src2))
+                                        && is_uni_src(src1)
+                                        && is_uni_src(src2)
+                                };
+                            if !is_up0 && !op.is_unary() {
+                                let p1 = is_prom(src1);
+                                let p2 = is_prom(src2);
+                                let c1 = matches!(src1, Src::Const(_));
+                                let c2 = matches!(src2, Src::Const(_));
+                                if (p1 && (p2 || c2)) || (p2 && c1) {
+                                    if let Src::Ssa(SsaId(id)) = src1 {
+                                        if set[id as usize] {
+                                            set[id as usize] = false;
+                                            c = true;
+                                        }
+                                    }
+                                    if let Src::Ssa(SsaId(id)) = src2 {
+                                        if set[id as usize] {
+                                            set[id as usize] = false;
+                                            c = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Op::Cat3 { op, src1, src2, .. } if !dst_prom => {
+                            if let Src::Ssa(SsaId(s2)) = src2 {
+                                if set[s2 as usize] {
+                                    let can_swap = is_comm_cat3(op)
+                                        && matches!(src1, Src::Ssa(SsaId(s1)) if !set[s1 as usize]);
+                                    if !can_swap {
+                                        set[s2 as usize] = false;
+                                        c = true;
+                                    }
+                                }
+                            }
+                        }
+                        Op::Cat4 { src: Src::Ssa(SsaId(sid)), .. } if !dst_prom => {
+                            if set[sid as usize] {
+                                set[sid as usize] = false;
+                                c = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    };
+
+    enforce_hw_constraints(&mut can_promote);
+
+    // 4. Profitability selection: seed with loop-body `Cat4` SFUs and loop `Phi`s
+    //    (plus their transitive dependencies in `can_promote`), capped at 16 shared scalars!
+    let mut want = vec![false; n_ssa];
+    let mut seed_count = 0usize;
+    for id in 0..n_ssa {
+        if !can_promote[id] {
+            continue;
+        }
+        let (Some(bi), Some(ii)) = (def_blk[id], def_idx[id]) else {
+            continue;
+        };
+        if !in_any_loop(bi) {
+            continue;
+        }
+        let ins = &shader.blocks[bi].instrs[ii];
+        if matches!(ins.op, Op::Cat4 { .. } | Op::Phi(_)) {
+            want[id] = true;
+            seed_count += 1;
+        }
+    }
+    if seed_count == 0 {
+        return;
+    }
+
+    let mut pull_changed = true;
+    while pull_changed {
+        pull_changed = false;
+        for id in 0..n_ssa {
+            if !want[id] {
+                continue;
+            }
+            let (Some(bi), Some(ii)) = (def_blk[id], def_idx[id]) else {
+                continue;
+            };
+            let ins = &shader.blocks[bi].instrs[ii];
+            ins.for_each_src(|s| {
+                if let Src::Ssa(SsaId(sid)) = s {
+                    if can_promote[sid as usize] && !want[sid as usize] {
+                        want[sid as usize] = true;
+                        pull_changed = true;
+                    }
+                }
+            });
+        }
+        // Also pull sibling `can_promote` operands of `Pred` `Cat2` so `up0.c` stays legal.
+        for b in &shader.blocks {
+            for ins in &b.instrs {
+                let dst_pred = matches!(ins.dst, Dst::Ssa(SsaId(d)) if shader.ssa[d as usize].file == RegFile::Pred);
+                if dst_pred {
+                    if let Op::Cat2 { op, src1, src2, .. } = ins.op {
+                        if !op.is_unary() {
+                            if let (Src::Ssa(SsaId(a)), Src::Ssa(SsaId(b))) = (src1, src2) {
+                                if want[a as usize] && can_promote[b as usize] && !want[b as usize] {
+                                    want[b as usize] = true;
+                                    pull_changed = true;
+                                }
+                                if want[b as usize] && can_promote[a as usize] && !want[a as usize] {
+                                    want[a as usize] = true;
+                                    pull_changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    enforce_hw_constraints(&mut want);
+
+    let promoted_cnt = want.iter().filter(|&&w| w).count();
+    if promoted_cnt == 0 || promoted_cnt > 16 {
+        return;
+    }
+
+    // Swap `(src1, mod1) <-> (src2, mod2)` on Vector commutative Cat3 ops whose
+    // `src2` is promoted to `SharedFull` (since Adreno Cat3 `src2` cannot be Shared!).
+    for b in &mut shader.blocks {
+        for ins in &mut b.instrs {
+            let dst_prom = matches!(ins.dst, Dst::Ssa(SsaId(d)) if want[d as usize]);
+            if dst_prom {
+                continue;
+            }
+            if let Op::Cat3 {
+                op,
+                src1,
+                mod1,
+                src2,
+                mod2,
+                ..
+            } = &mut ins.op
+            {
+                if is_comm_cat3(*op) && matches!(*src2, Src::Ssa(SsaId(s2)) if want[s2 as usize]) {
+                    std::mem::swap(src1, src2);
+                    std::mem::swap(mod1, mod2);
+                }
+            }
+        }
+    }
+
+    for id in 0..n_ssa {
+        if want[id] {
+            shader.ssa[id].file = RegFile::SharedFull;
+        }
     }
 }

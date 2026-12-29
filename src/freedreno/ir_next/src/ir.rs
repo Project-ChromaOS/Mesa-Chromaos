@@ -242,6 +242,8 @@ pub struct InstrFlags {
     pub src3_last: bool,
     /// Adreno A8xx `(eogm)` end-of-global-memory hint on `nop`.
     pub eogm: bool,
+    /// Adreno A6xx+ `(eq)` end-of-quad helper-invocation kill hint on `nop`.
+    pub eq: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -597,8 +599,12 @@ pub enum Op {
         src1_comps: u8,
         /// Optional scalar coordinate sources lowered post-legalize to Gen7/Gen8 `alias.tex`.
         src1_alias: Option<Vec<Src>>,
+        /// Optional bindless indirect `(tex, samp)` pair lowered to Gen7/Gen8 `alias.tex`.
+        samp_tex_alias: Option<[Src; 2]>,
         src2: Option<Src>,
         src2_comps: u8,
+        /// Optional scalar `src2` (e.g. `saml`/`samb` constant LOD/bias) lowered to Gen7/Gen8 `alias.tex`.
+        src2_alias: Option<Src>,
     },
 
     // ---- Cat6 (Memory / Bindless / Atomics / Private / Preamble / Subgroup) ----
@@ -892,7 +898,7 @@ impl Instr {
                 f(*src3);
             }
             Op::Cat4 { src, .. } => f(*src),
-            Op::Cat5 { desc, src1, src1_alias, src2, .. } => {
+            Op::Cat5 { desc, src1, src1_alias, samp_tex_alias, src2, src2_alias, .. } => {
                 if let Cat5Desc::BindlessIndirect { samp_tex, .. } = desc {
                     f(*samp_tex);
                 }
@@ -904,8 +910,15 @@ impl Instr {
                         f(e);
                     }
                 }
+                if let Some(pair) = samp_tex_alias {
+                    f(pair[0]);
+                    f(pair[1]);
+                }
                 if let Some(s2) = src2 {
                     f(*s2);
+                }
+                if let Some(s2a) = src2_alias {
+                    f(*s2a);
                 }
             }
             Op::AliasTex { src, .. } | Op::AliasRt { src, .. } => f(*src),
@@ -1013,7 +1026,7 @@ impl Instr {
                 f(src3);
             }
             Op::Cat4 { src, .. } => f(src),
-            Op::Cat5 { desc, src1, src1_alias, src2, .. } => {
+            Op::Cat5 { desc, src1, src1_alias, samp_tex_alias, src2, src2_alias, .. } => {
                 if let Cat5Desc::BindlessIndirect { samp_tex, .. } = desc {
                     f(samp_tex);
                 }
@@ -1025,8 +1038,15 @@ impl Instr {
                         f(e);
                     }
                 }
+                if let Some(pair) = samp_tex_alias {
+                    f(&mut pair[0]);
+                    f(&mut pair[1]);
+                }
                 if let Some(s2) = src2 {
                     f(s2);
+                }
+                if let Some(s2a) = src2_alias {
+                    f(s2a);
                 }
             }
             Op::AliasTex { src, .. } | Op::AliasRt { src, .. } => f(src),

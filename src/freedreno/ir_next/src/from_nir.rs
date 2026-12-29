@@ -519,8 +519,10 @@ impl<'a> LowerCtx<'a> {
                     src1: None,
                     src1_comps: 0,
                     src1_alias: None,
+                    samp_tex_alias: None,
                     src2: None,
                     src2_comps: 0,
+                    src2_alias: None,
                 },
             ));
             let res = if self.compiler.levels_add_one {
@@ -577,8 +579,10 @@ impl<'a> LowerCtx<'a> {
                     src1: if is_buf { None } else { lod_ssa.map(Src::Ssa) },
                     src1_comps: if is_buf { 0 } else { 1 },
                     src1_alias: None,
+                    samp_tex_alias: None,
                     src2: None,
                     src2_comps: 0,
+                    src2_alias: None,
                 },
             ));
             let mut splits = self.emit_splits(dst_vec, dst_file, 4);
@@ -872,8 +876,10 @@ impl<'a> LowerCtx<'a> {
                 src1: Some(Src::Ssa(s0_vec)),
                 src1_comps: s0_comps,
                 src1_alias: None,
+                samp_tex_alias: None,
                 src2: s1_opt,
                 src2_comps: s1_comps,
+                src2_alias: None,
             },
         ));
 
@@ -1149,39 +1155,61 @@ impl<'a> LowerCtx<'a> {
     fn prescan_stage_inputs(&mut self, entry: &nir_function_impl) -> Result<(), String> {
         if self.stage == MESA_SHADER_VERTEX {
             if self.binning_pass && !self.variant.nonbinning.is_null() {
-                // Match nonbinning Draw VS VFD input registers 1-to-1!
+                // Keep VBO `attr_in` aligned with nonbinning Draw VS, while ONLY
+                // allocating GPRs and VFD writemasks for vertex attributes actually
+                // read in the binning pass (dead attributes get `r63.x / mask=0`)!
                 let nb = unsafe { &*self.variant.nonbinning };
                 self.shader.attr_in = nb.attr_in;
-                self.shader.total_in = nb.total_in;
+                let mut used_slots: HashMap<u8, u8> = HashMap::new();
+                for nblk in entry.iter_blocks() {
+                    for ins in nblk.iter_instr_list() {
+                        let Some(intr) = ins.as_intrinsic() else { continue };
+                        if intr.intrinsic != nir_intrinsic_load_input {
+                            continue;
+                        }
+                        if let Some(off) = intr.get_src(0).as_uint() {
+                            let io = intr.io_semantics();
+                            let slot = (io.location() + off as u32) as u8;
+                            let frac = intr.component();
+                            let ncomp = intr.def.num_components as u32;
+                            let mask = (((1u32 << ncomp) - 1) << frac) as u8;
+                            *used_slots.entry(slot).or_insert(0) |= mask;
+                        }
+                    }
+                }
                 for i in 0..(nb.inputs_count as usize) {
                     let inp = &nb.inputs[i];
                     if inp.sysval() {
                         continue;
                     }
-                    let comps = (8 - inp.compmask.leading_zeros()) as u8;
+                    let Some(&used_mask) = used_slots.get(&inp.slot) else {
+                        continue;
+                    };
+                    let mask = inp.compmask & used_mask;
+                    let comps = (8 - mask.leading_zeros()) as u8;
                     if comps == 0 {
                         continue;
                     }
-                    let regid = inp.regid as u16;
-                    self.next_input_full_reg =
-                        self.next_input_full_reg.max(regid + comps as u16);
+                    let regid = self.next_input_full_reg;
+                    self.next_input_full_reg += comps as u16;
                     let vec_ssa = self.shader.new_fixed_ssa(Reg::full(regid), comps);
                     self.shader.stage_inputs.push(ShaderInputDesc {
                         slot: inp.slot,
-                        regid: inp.regid,
-                        compmask: inp.compmask,
+                        regid: regid as u8,
+                        compmask: mask,
                         inloc: 0,
                         sysval: false,
                         bary: false,
                         flat: false,
                         half: false,
                     });
+                    self.shader.total_in += mask.count_ones();
                     self.emit_entry_front(Instr::with_comps(
                         Dst::Ssa(vec_ssa),
                         comps,
                         Op::Input {
                             slot: inp.slot,
-                            compmask: inp.compmask,
+                            compmask: mask,
                         },
                     ));
                     self.vs_inputs.insert(inp.slot, (vec_ssa, comps));
@@ -1309,9 +1337,13 @@ impl<'a> LowerCtx<'a> {
                 });
                 self.fs_varyings.insert(slot, (inloc, maxcomp, flat));
                 inloc += maxcomp;
-                self.shader.varying_in += 1;
             }
             self.shader.total_in = inloc as u32;
+            self.shader.varying_in = if inloc > 0 {
+                (inloc as u32).div_ceil(4) * 4
+            } else {
+                0
+            };
         }
         Ok(())
     }
@@ -3189,8 +3221,10 @@ impl<'a> LowerCtx<'a> {
                             src1: Some(Src::Ssa(a)),
                             src1_comps: 1,
                             src1_alias: None,
+                            samp_tex_alias: None,
                             src2: None,
                             src2_comps: 0,
+                            src2_alias: None,
                         },
                     ));
                     out.push(dst);

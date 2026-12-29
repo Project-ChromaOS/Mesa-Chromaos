@@ -70,6 +70,7 @@ pub fn preamble_instr_count(shader: &Shader, v: &ir3_shader_variant) -> usize {
         return 0;
     }
     let body = usize::from(emit_stsc)
+        + usize::from(emit_stsc && emit_general_preamble)
         + shader.preamble_instrs.len()
         + usize::from(emit_general_preamble && preamble_needs_trailing_sync_nop(shader));
     body + 3
@@ -90,6 +91,7 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             sy: f.sy,
             jp: f.jp,
             eogm: f.eogm,
+            eq: f.eq,
             ..Default::default()
         }
         .encode()),
@@ -502,7 +504,28 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             src2,
             mod2,
         } => {
-            let d = enc_dst_cat2(dst_reg(ins)?);
+            let dr = dst_reg(ins)?;
+            let is_sh = |s: Src| matches!(s, Src::Reg(r) if r.file == crate::ir::RegFile::SharedFull);
+            let is_uni = |s: Src| {
+                matches!(
+                    s,
+                    Src::Const(_) | Src::ImmI(_) | Src::ImmU(_) | Src::Flut(_)
+                ) || is_sh(s)
+            };
+            // On Adreno A7xx/A8xx, encoding a Cat2 predicate destination as `a0.c` (`0xf4 + c`)
+            // executes on the Scalar ALU (`up0.c`) and writes `p0.c`!
+            let is_up0 = gpu_gen >= 7
+                && dr.file == crate::ir::RegFile::Pred
+                && if op.is_unary() {
+                    is_sh(*src1)
+                } else {
+                    (is_sh(*src1) || is_sh(*src2)) && is_uni(*src1) && is_uni(*src2)
+                };
+            let d = if is_up0 {
+                (61u32 << 2) | ((dr.idx as u32) & 3)
+            } else {
+                enc_dst_cat2(dr)
+            };
             let s1 = enc_multisrc(*src1, *full, *mod1, f.src1_last)?;
             let s2 = if op.is_unary() { 0 } else { enc_multisrc(*src2, *full, *mod2, f.src2_last)? };
             // When repeat == 0, SRC1_R/SRC2_R encode inline (nopN) 0..3;
@@ -631,6 +654,9 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             let dr = dst_reg(ins)?;
             let d = enc_reg_gpr(dr);
             let is_half = dr.file.is_half();
+            if matches!(src1, Src::Flut(_)) && matches!(src3, Src::Flut(_)) {
+                return Err("cat3 cannot encode FLUT in both src1 and src3".to_string());
+            }
             let s1 = enc_cat3_src(*src1, is_half, gpu_gen, f.src1_last)?;
             let s2r = src2
                 .as_reg()
@@ -1618,6 +1644,17 @@ pub fn encode_variant(
                 }
                 .encode(),
             );
+            if emit_general_preamble {
+                // `stsc.u32` writes push constants into c[0..N] asynchronously on the
+                // `(ss)` pipe; wait before any hoisted preamble ALU reads them!
+                pre_body.push(
+                    isa::EncNop {
+                        ss: true,
+                        ..Default::default()
+                    }
+                    .encode(),
+                );
+            }
         }
         for pins in &shader.preamble_instrs {
             pre_body.push(encode_one(pins, 0, shader.gpu_gen)?);
@@ -1744,7 +1781,7 @@ pub fn encode_variant(
     v.info.constlen = v.constlen;
 
     v.mergedregs = compiler.mergedregs;
-    v.branchstack = shader.branchstack;
+    v.branchstack = shader.branchstack.max(if has_preamble { 1 } else { 0 });
     v.has_ssbo = shader.has_ssbo;
     v.has_barrier = shader.has_barrier;
     v.bindless_ibo = shader.bindless_ibo;
