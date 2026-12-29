@@ -245,12 +245,14 @@ void main()
     float textureFactor = clamp(sqrt(varC) * 10.0, 0.35, 1.0);
     float conf = clamp((1.0 - avgErr * 4.2) * (0.65 + 0.35 * textureFactor), 0.0, 1.0);
 
-    /* FFX_LOCAL_SEARCH_FALLBACK: snap zero-error static blocks (HUD/sky) cleanly to (0, 0) */
-    float staticHint = (zeroAvg < 0.022 && (length(bestPx) < 0.5 || zeroAvg <= avgErr * 1.06)) ? 1.0 : 0.0;
+    /* FFX_LOCAL_SEARCH_FALLBACK: lock ONLY textured static blocks (HUD text/icons) to (0, 0).
+     * Never lock flat low-contrast surfaces (walls/sand/roads/sky), so the 3x3 medoid smoother
+     * and PRISM-FG FlowHead can propagate smooth camera motion instead of freezing backgrounds! */
+    float staticHint = (varC > 0.0008 && zeroAvg < 0.010 && (length(bestPx) < 0.5 || zeroAvg <= avgErr * 1.04)) ? 1.0 : 0.0;
     if (staticHint > 0.5) {
         bestOff = vec2(0.0);
         conf = max(conf, 0.85);
-    } else if (zeroDense <= bestSad * 1.02) {
+    } else if (zeroDense <= bestSad * 1.01 && varC > 0.0004) {
         bestOff = vec2(0.0);
     }
 

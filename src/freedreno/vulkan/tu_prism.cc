@@ -76,6 +76,9 @@ static const uint32_t prism_fg_dilate_spv[] = {
 static const uint32_t prism_nn_in_spv[] = {
 #include "prism/prism_nn_in.spv.h"
 };
+static const uint32_t prism_nn_in_temporal_spv[] = {
+#include "prism/prism_nn_in_temporal.spv.h"
+};
 static const uint32_t prism_conv_spv[] = {
 #include "prism/prism_conv.spv.h"
 };
@@ -93,6 +96,15 @@ static const uint32_t prism_fg_inpaint_spv[] = {
 };
 static const uint32_t prism_fg_ui_spv[] = {
 #include "prism/prism_fg_ui.spv.h"
+};
+static const uint32_t prism_fg_flow_in_spv[] = {
+#include "prism/prism_fg_flow_in.spv.h"
+};
+static const uint32_t prism_fg_synth_in_spv[] = {
+#include "prism/prism_fg_synth_in.spv.h"
+};
+static const uint32_t prism_fg_neural_comp_spv[] = {
+#include "prism/prism_fg_neural_comp.spv.h"
 };
 
 #define PRISM_IPC_MAGIC 0x5052534Du /* "PRSM" */
@@ -219,11 +231,27 @@ struct tu_prism_session {
    VkPipelineLayout pl_nn_in;
    VkPipeline pipe_nn_in;
 
+   VkDescriptorSetLayout dsl_nn_in_temporal;
+   VkPipelineLayout pl_nn_in_temporal;
+   VkPipeline pipe_nn_in_temporal;
+
    VkDescriptorSetLayout dsl_conv;
    VkPipelineLayout pl_conv;
    VkPipeline pipe_conv;
 
-   /* PRISM-SR-UNet v2 (158K) / PRISM-DLSS5-10M v3 (10.49M) */
+   VkDescriptorSetLayout dsl_fg_flow_in;
+   VkPipelineLayout pl_fg_flow_in;
+   VkPipeline pipe_fg_flow_in;
+
+   VkDescriptorSetLayout dsl_fg_synth_in;
+   VkPipelineLayout pl_fg_synth_in;
+   VkPipeline pipe_fg_synth_in;
+
+   VkDescriptorSetLayout dsl_fg_neural_comp;
+   VkPipelineLayout pl_fg_neural_comp;
+   VkPipeline pipe_fg_neural_comp;
+
+   /* PRISM-SR-UNet v2..v8 (PRSN v8: 12ch 2x2 HR-SubPixel Temporal SR) */
    bool nn_sr_ready;
    uint32_t nn_ver, nn_layers;
    uint32_t nn_pw, nn_ph;
@@ -241,6 +269,17 @@ struct tu_prism_session {
    struct tu_prism_img nn_l4b;
    struct tu_prism_img nn_u0;
    struct tu_prism_img nn_res;
+
+   /* PRISM-FG K2 (PRFG v1: Route F3 Dual-Mode 2x/3x/4x Neural MFG, 9L FlowHead + 11L SynthHead) */
+   bool fg_nn_ready;
+   bool fg_nn_flow_valid;
+   bool fg_nn_flow_init;
+   uint64_t fg_nn_flow_frame;
+   uint32_t fg_sw, fg_sh, fg_fw, fg_fh;
+   struct tu_prism_buf fg_nn_weights;
+   struct prism_nn_layer_meta fg_nn_meta[20];
+   struct tu_prism_img fg_fl_in, fg_fl_s0, fg_fl_s1a, fg_fl_s1b, fg_fl_s2a, fg_fl_s2b, fg_fl_s3a, fg_fl_s3b, fg_fl_u0, fg_fl_out;
+   struct tu_prism_img fg_sy_in, fg_sy_s0, fg_sy_s1a, fg_sy_s1b, fg_sy_s2a, fg_sy_s2b, fg_sy_s3a, fg_sy_s3b, fg_sy_u0a, fg_sy_u0b, fg_sy_out;
 
    /* Async NPU (prismd) staging rings & worker thread */
    struct tu_prism_buf npu_luma_buf[3];
@@ -755,6 +794,8 @@ prism_load_sr_unet_v2(struct tu_device *device, struct tu_prism_session *s)
          path = resolved;
    } else {
       static const char *const kDefaultModels[] = {
+         "/usr/share/chromaos/prism/prism_k2_temporal_sr_fp16.bin",
+         "/var/tmp/prismd/prism_k2_temporal_sr_fp16.bin",
          "/usr/share/chromaos/prism/prism_k2_flash_fp16.bin",
          "/var/tmp/prismd/prism_k2_flash_fp16.bin",
          "/usr/share/chromaos/prism/prism_k2_pro_600k_fp16.bin",
@@ -786,13 +827,14 @@ prism_load_sr_unet_v2(struct tu_device *device, struct tu_prism_session *s)
    memcpy(&ver, hdr + 4, 4);
    memcpy(&nl, hdr + 8, 4);
    memcpy(&tot_f16, hdr + 12, 4);
-   if (ver != 2u && ver != 3u && ver != 4u && ver != 5u && ver != 6u && ver != 7u) {
+   if (ver != 2u && ver != 3u && ver != 4u && ver != 5u && ver != 6u && ver != 7u && ver != 8u) {
       fclose(fp);
       return false;
    }
    if ((ver == 2u && nl != 11u) || (ver == 3u && nl != 27u) ||
        (ver == 4u && nl != 16u) || (ver == 5u && nl != 15u) ||
        (ver == 6u && nl != 19u) || (ver == 7u && nl != 16u) ||
+       (ver == 8u && nl != 16u) ||
        nl > 32u || tot_f16 == 0u || tot_f16 > 32u * 1024u * 1024u) {
       fclose(fp);
       return false;
@@ -884,6 +926,132 @@ prism_load_sr_unet_v2(struct tu_device *device, struct tu_prism_session *s)
    s->nn_layers = nl;
    fprintf(stderr, "[ChromaVK PRISM] Loaded PRSN v%u (%u layers): %s (%u f16vec4, %.2f MB packed SSBO, coh=%d)\n",
            ver, nl, path, cur_v4, (float)ssbo_bytes / (1024.0f * 1024.0f), w_coh ? 1 : 0);
+   return true;
+}
+
+static bool
+prism_load_fg_k2(struct tu_device *device, struct tu_prism_session *s)
+{
+   const char *path = getenv("PRISM_FG_MODEL");
+   char resolved[512] = "";
+   FILE *fp = NULL;
+   if (path && *path) {
+      fp = prism_open_model_file(path, resolved, sizeof(resolved));
+      if (fp)
+         path = resolved;
+   } else {
+      static const char *const kDefaultFgModels[] = {
+         "/usr/share/chromaos/prism/prism_fg_k2_fp16.bin",
+         "/var/tmp/prismd/prism_fg_k2_fp16.bin",
+      };
+      for (size_t i = 0; i < sizeof(kDefaultFgModels) / sizeof(kDefaultFgModels[0]); i++) {
+         fp = prism_open_model_file(kDefaultFgModels[i], resolved, sizeof(resolved));
+         if (fp) {
+            path = resolved;
+            break;
+         }
+      }
+   }
+   if (!fp)
+      return false;
+
+   uint8_t hdr[20];
+   if (fread(hdr, 1, 20, fp) != 20 || memcmp(hdr, "PRFG", 4) != 0) {
+      fclose(fp);
+      return false;
+   }
+   uint32_t ver = 0, nf = 0, ns = 0, tot_f16 = 0;
+   memcpy(&ver, hdr + 4, 4);
+   memcpy(&nf, hdr + 8, 4);
+   memcpy(&ns, hdr + 12, 4);
+   memcpy(&tot_f16, hdr + 16, 4);
+   uint32_t nl = nf + ns;
+   if (ver != 1u || nf != 9u || ns != 11u || nl != 20u || tot_f16 == 0u || tot_f16 > 8u * 1024u * 1024u) {
+      fclose(fp);
+      return false;
+   }
+
+   uint32_t raw_meta[20][6];
+   if (fread(raw_meta, sizeof(uint32_t), (size_t)nl * 6u, fp) != (size_t)nl * 6u) {
+      fclose(fp);
+      return false;
+   }
+   uint16_t *raw_f16 = (uint16_t *)malloc((size_t)tot_f16 * 2u);
+   if (!raw_f16 || fread(raw_f16, 2, tot_f16, fp) != tot_f16) {
+      free(raw_f16);
+      fclose(fp);
+      return false;
+   }
+   fclose(fp);
+
+   size_t total_vec4 = 0;
+   for (uint32_t i = 0; i < nl; i++) {
+      uint32_t oc = raw_meta[i][0], ic = raw_meta[i][1], k = raw_meta[i][2];
+      uint32_t ol = (oc + 3u) >> 2;
+      uint32_t il = (ic + 3u) >> 2;
+      total_vec4 += (size_t)ol * k * k * il * 4u + ol;
+   }
+   VkDeviceSize ssbo_bytes = (VkDeviceSize)total_vec4 * 8u;
+   bool w_coh = true;
+   if (prism_create_host_buf(device, ssbo_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                             true, &w_coh, &s->fg_nn_weights) != VK_SUCCESS) {
+      free(raw_f16);
+      return false;
+   }
+
+   uint16_t *dst = (uint16_t *)s->fg_nn_weights.mapped;
+   memset(dst, 0, (size_t)ssbo_bytes);
+   uint32_t cur_v4 = 0;
+   for (uint32_t i = 0; i < nl; i++) {
+      uint32_t oc_n = raw_meta[i][0], ic_n = raw_meta[i][1];
+      uint32_t k = raw_meta[i][2], st = raw_meta[i][3];
+      uint32_t w_off = raw_meta[i][4], b_off = raw_meta[i][5];
+      uint32_t ol_n = (oc_n + 3u) >> 2;
+      uint32_t il_n = (ic_n + 3u) >> 2;
+      uint32_t kk = k * k;
+      s->fg_nn_meta[i] = { oc_n, ic_n, k, st, cur_v4, 0u };
+      for (uint32_t ol = 0; ol < ol_n; ol++) {
+         for (uint32_t il = 0; il < il_n; il++) {
+            for (uint32_t ki = 0; ki < kk; ki++) {
+               uint32_t ky = ki / k, kx = ki % k;
+               for (uint32_t m = 0; m < 4u; m++) {
+                  uint32_t oc = (ol << 2) + m;
+                  uint16_t *d4 = dst + (size_t)cur_v4 * 4u;
+                  if (oc < oc_n) {
+                     for (uint32_t c = 0; c < 4u; c++) {
+                        uint32_t ic = (il << 2) + c;
+                        if (ic < ic_n)
+                           d4[c] = raw_f16[w_off + ((oc * ic_n + ic) * k + ky) * k + kx];
+                     }
+                  }
+                  cur_v4++;
+               }
+            }
+         }
+      }
+      s->fg_nn_meta[i].b4_off = cur_v4;
+      for (uint32_t ol = 0; ol < ol_n; ol++) {
+         uint16_t *d4 = dst + (size_t)cur_v4 * 4u;
+         for (uint32_t m = 0; m < 4u; m++) {
+            uint32_t oc = (ol << 2) + m;
+            if (oc < oc_n)
+               d4[m] = raw_f16[b_off + oc];
+         }
+         cur_v4++;
+      }
+   }
+   if (!w_coh) {
+      VkMappedMemoryRange rng = {
+         .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+         .memory = s->fg_nn_weights.memory,
+         .offset = 0,
+         .size = VK_WHOLE_SIZE,
+      };
+      device->vk.dispatch_table.FlushMappedMemoryRanges(tu_device_to_handle(device), 1, &rng);
+   }
+   free(raw_f16);
+   fprintf(stderr, "[ChromaVK PRISM] Loaded PRFG v%u (%u+%uL): %s (%u f16vec4, %.2f MB packed SSBO, coh=%d)\n",
+           ver, nf, ns, path, cur_v4, (float)ssbo_bytes / (1024.0f * 1024.0f), w_coh ? 1 : 0);
    return true;
 }
 
@@ -1224,6 +1392,28 @@ prism_session_destroy_locked(struct tu_device *device, struct tu_prism_session *
    prism_destroy_img(device, &s->nn_u0);
    prism_destroy_img(device, &s->nn_res);
    prism_destroy_buf(device, &s->nn_weights);
+   prism_destroy_img(device, &s->fg_fl_in);
+   prism_destroy_img(device, &s->fg_fl_s0);
+   prism_destroy_img(device, &s->fg_fl_s1a);
+   prism_destroy_img(device, &s->fg_fl_s1b);
+   prism_destroy_img(device, &s->fg_fl_s2a);
+   prism_destroy_img(device, &s->fg_fl_s2b);
+   prism_destroy_img(device, &s->fg_fl_s3a);
+   prism_destroy_img(device, &s->fg_fl_s3b);
+   prism_destroy_img(device, &s->fg_fl_u0);
+   prism_destroy_img(device, &s->fg_fl_out);
+   prism_destroy_img(device, &s->fg_sy_in);
+   prism_destroy_img(device, &s->fg_sy_s0);
+   prism_destroy_img(device, &s->fg_sy_s1a);
+   prism_destroy_img(device, &s->fg_sy_s1b);
+   prism_destroy_img(device, &s->fg_sy_s2a);
+   prism_destroy_img(device, &s->fg_sy_s2b);
+   prism_destroy_img(device, &s->fg_sy_s3a);
+   prism_destroy_img(device, &s->fg_sy_s3b);
+   prism_destroy_img(device, &s->fg_sy_u0a);
+   prism_destroy_img(device, &s->fg_sy_u0b);
+   prism_destroy_img(device, &s->fg_sy_out);
+   prism_destroy_buf(device, &s->fg_nn_weights);
    /* Samplers / layouts / pipelines are cached & freed by device->meta */
    free(s);
 }
@@ -1241,6 +1431,7 @@ prism_pacer_thread_main(void *arg)
 {
    struct tu_device *device = (struct tu_device *)arg;
    struct tu_prism_state *st = &device->prism;
+   VkDevice dev = tu_device_to_handle(device);
 
    pthread_mutex_lock(&st->pacer_mtx);
    for (;;) {
@@ -1256,22 +1447,59 @@ prism_pacer_thread_main(void *arg)
       }
 
       struct tu_prism_pacer_item item = st->pacer_ring[st->pacer_head];
-      bool flush_now = (item.seq <= st->pacer_flush_seq) || st->pacer_stop;
-      if (!flush_now) {
-         uint64_t now = prism_mono_ns();
-         if (item.target_ns > now) {
-            struct timespec ts;
-            ts.tv_sec = (time_t)(item.target_ns / 1000000000ULL);
-            ts.tv_nsec = (long)(item.target_ns % 1000000000ULL);
-            pthread_cond_timedwait(&st->pacer_cv, &st->pacer_mtx, &ts);
-            continue;
-         }
-      }
-
       st->pacer_head = (st->pacer_head + 1u) & 15u;
       st->pacer_count--;
+      bool flush_now = (item.seq <= st->pacer_flush_seq) || st->pacer_stop;
+      uint32_t queued_behind = st->pacer_count;
       st->pacer_busy = true;
       pthread_mutex_unlock(&st->pacer_mtx);
+
+      /* Step 1: Wait for the GPU fence FIRST so pres_sem is already signaled when we
+       * start the display pacing interval. Eliminates 20-30ms GPU-queue clumping! */
+      if (item.gpu_fence != VK_NULL_HANDLE) {
+         device->vk.dispatch_table.WaitForFences(dev, 1, &item.gpu_fence, VK_TRUE, 150000000ULL);
+      }
+
+      uint64_t ready_ns = prism_mono_ns();
+      if (item.sub_idx == 0u) {
+         if (st->pacer_last_ready_ns > 0ULL) {
+            uint64_t gdt = ready_ns - st->pacer_last_ready_ns;
+            if (gdt >= 8000000ULL && gdt <= 80000000ULL) {
+               if (st->pacer_ema_gpu_dt_ns == 0ULL)
+                  st->pacer_ema_gpu_dt_ns = gdt;
+               else
+                  st->pacer_ema_gpu_dt_ns = (st->pacer_ema_gpu_dt_ns * 3ULL + gdt) / 4ULL;
+            }
+         }
+         st->pacer_last_ready_ns = ready_ns;
+      }
+
+      /* Step 2: Space EVERY presented frame evenly on the display glass using true GPU cadence */
+      uint32_t subs = item.total_subs ? item.total_subs : 2u;
+      uint64_t ema_dt = st->pacer_ema_gpu_dt_ns ? st->pacer_ema_gpu_dt_ns : 25000000ULL;
+      uint64_t step_ns = ema_dt / (uint64_t)subs;
+      if (step_ns < 4500000ULL)  step_ns = 4500000ULL;
+      if (step_ns > 25000000ULL) step_ns = 25000000ULL;
+
+      /* Gently compress step if > 1 full real frame is queued so latency stays bounded
+       * without introducing visible cadence hitches */
+      if (queued_behind >= subs * 2u) {
+         step_ns = (step_ns * 80ULL) / 100ULL;
+      } else if (queued_behind >= subs) {
+         step_ns = (step_ns * 92ULL) / 100ULL;
+      }
+
+      if (!flush_now && st->pacer_last_glass_ns > 0ULL) {
+         uint64_t target = st->pacer_last_glass_ns + step_ns;
+         uint64_t max_target = ready_ns + step_ns;
+         if (target > max_target) target = max_target;
+         if (target > ready_ns + 250000ULL) {
+            struct timespec ts;
+            ts.tv_sec = (time_t)(target / 1000000000ULL);
+            ts.tv_nsec = (long)(target % 1000000000ULL);
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+         }
+      }
 
       VkPresentInfoKHR pi = {
          .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
@@ -1284,15 +1512,42 @@ prism_pacer_thread_main(void *arg)
       VkResult res = wsi_common_queue_present(device->physical_device->vk.wsi_device,
                                               &item.queue->vk, &pi);
 
+      uint64_t glass_now = prism_mono_ns();
+      uint64_t glass_dt = (st->pacer_last_glass_ns > 0ULL && glass_now > st->pacer_last_glass_ns)
+                             ? (glass_now - st->pacer_last_glass_ns)
+                             : 0ULL;
+      st->pacer_last_glass_ns = glass_now;
+
       pthread_mutex_lock(&st->pacer_mtx);
+      if (glass_dt > 0ULL && glass_dt < 200000000ULL) {
+         st->pacer_glass_sum_ns += glass_dt;
+         if (st->pacer_glass_cnt == 0u || glass_dt < st->pacer_glass_min_ns)
+            st->pacer_glass_min_ns = glass_dt;
+         if (glass_dt > st->pacer_glass_max_ns)
+            st->pacer_glass_max_ns = glass_dt;
+         st->pacer_glass_cnt++;
+      }
       if (res != VK_SUCCESS && !(item.is_proxy && res == VK_SUBOPTIMAL_KHR))
          st->pacer_last_res = res;
+      if (item.slot < 2u && st->pacer_slot_pending[item.slot] > 0u)
+         st->pacer_slot_pending[item.slot]--;
       st->pacer_busy = false;
-      if (st->pacer_count == 0)
+      if (st->pacer_count == 0 || (item.slot < 2u && st->pacer_slot_pending[item.slot] == 0u))
          pthread_cond_broadcast(&st->pacer_idle_cv);
    }
    pthread_mutex_unlock(&st->pacer_mtx);
    return NULL;
+}
+
+static void
+prism_pacer_wait_slot(struct tu_prism_state *st, uint32_t slot)
+{
+   pthread_mutex_lock(&st->pacer_mtx);
+   if (st->pacer_started && slot < 2u) {
+      while (st->pacer_slot_pending[slot] > 0u)
+         pthread_cond_wait(&st->pacer_idle_cv, &st->pacer_mtx);
+   }
+   pthread_mutex_unlock(&st->pacer_mtx);
 }
 
 static void
@@ -1361,7 +1616,9 @@ tu_prism_device_init(struct tu_device *device)
    st->next_handle = 1;
 
    const char *env = getenv("CHROMAPRISM");
-   if (env && env[0] && env[0] != '0') {
+   bool is_gamescope = (program_invocation_short_name != NULL &&
+                        strcmp(program_invocation_short_name, "gamescope") == 0);
+   if (env && env[0] && env[0] != '0' && !is_gamescope) {
       st->auto_enabled = true;
       /* Default: Xiaomi Pad 8 Pro tablet-native 3:2 NS2 target (1920x1280) */
       st->auto_mode = 8;
@@ -1434,6 +1691,15 @@ prism_auto_cleanup_locked(struct tu_device *device)
    struct tu_prism_state *st = &device->prism;
    VkDevice dev = tu_device_to_handle(device);
    prism_pacer_flush(st);
+   pthread_mutex_lock(&st->pacer_mtx);
+   st->pacer_last_ready_ns = 0ULL;
+   st->pacer_ema_gpu_dt_ns = 0ULL;
+   st->pacer_last_glass_ns = 0ULL;
+   st->pacer_glass_sum_ns = 0ULL;
+   st->pacer_glass_min_ns = 0ULL;
+   st->pacer_glass_max_ns = 0ULL;
+   st->pacer_glass_cnt = 0u;
+   pthread_mutex_unlock(&st->pacer_mtx);
    prism_wait_all_slots_locked(device);
    for (int s = 0; s < 2; s++) {
       for (int k = 0; k < 3; k++) {
@@ -1472,6 +1738,7 @@ prism_auto_cleanup_locked(struct tu_device *device)
    st->auto_src_mem  = st->auto_dst_mem  = st->auto_fg_mem  = VK_NULL_HANDLE;
    st->auto_pool = VK_NULL_HANDLE;
    st->auto_src_w = st->auto_src_h = 0;
+   st->auto_max_src_w = st->auto_max_src_h = 0;
    st->auto_out_w = st->auto_out_h = 0;
    st->auto_fg_gen = 0;
    st->auto_fg_skip = 0;
@@ -1494,6 +1761,15 @@ prism_proxy_cleanup_locked(struct tu_device *device)
    struct tu_prism_state *st = &device->prism;
    VkDevice dev = tu_device_to_handle(device);
    prism_pacer_flush(st);
+   pthread_mutex_lock(&st->pacer_mtx);
+   st->pacer_last_ready_ns = 0ULL;
+   st->pacer_ema_gpu_dt_ns = 0ULL;
+   st->pacer_last_glass_ns = 0ULL;
+   st->pacer_glass_sum_ns = 0ULL;
+   st->pacer_glass_min_ns = 0ULL;
+   st->pacer_glass_max_ns = 0ULL;
+   st->pacer_glass_cnt = 0u;
+   pthread_mutex_unlock(&st->pacer_mtx);
    prism_wait_all_slots_locked(device);
    for (uint32_t i = 0; i < st->proxy_count; i++) {
       if (st->proxy_imgs[i]) tu_DestroyImage(dev, st->proxy_imgs[i], NULL);
@@ -1516,7 +1792,7 @@ tu_prism_device_finish(struct tu_device *device)
    prism_pacer_stop(st);
    prism_auto_cleanup_locked(device);
    prism_proxy_cleanup_locked(device);
-   for (int i = 0; i < 3; i++) {
+   for (int i = 0; i < 4; i++) {
       if (st->trackb_view[i]) {
          device->vk.dispatch_table.DestroyImageView(dev, st->trackb_view[i], NULL);
          st->trackb_view[i] = VK_NULL_HANDLE;
@@ -1550,7 +1826,7 @@ tu_prism_trackb_tag(struct tu_cmd_buffer *cmd,
    if (!cmd || !src_image)
       return;
    uint32_t slot = tag & 0x3u;
-   if (slot >= 3u)
+   if (slot >= 4u)
       return;
    if (src_image->vk.extent.width < 128u || src_image->vk.extent.height < 64u)
       return;
@@ -1575,6 +1851,9 @@ tu_prism_trackb_tag(struct tu_cmd_buffer *cmd,
    } else if (slot == 2u) {
       st->trackb_dep_w = src_image->vk.extent.width;
       st->trackb_dep_h = src_image->vk.extent.height;
+   } else if (slot == 3u) {
+      st->trackb_ui_w = src_image->vk.extent.width;
+      st->trackb_ui_h = src_image->vk.extent.height;
    }
    mtx_unlock(&st->mtx);
 }
@@ -1586,11 +1865,11 @@ tu_prism_on_destroy_image(struct tu_device *device,
    struct tu_prism_state *st = &device->prism;
    VkDevice dev = tu_device_to_handle(device);
    bool matched = false;
-   VkImageView to_destroy[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+   VkImageView to_destroy[4] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
    VkFence wait_fences[8];
    uint32_t wait_count = 0;
    mtx_lock(&st->mtx);
-   for (int i = 0; i < 3; i++) {
+   for (int i = 0; i < 4; i++) {
       if (st->trackb_img[i] == image) {
          st->trackb_img[i] = NULL;
          matched = true;
@@ -1617,7 +1896,7 @@ tu_prism_on_destroy_image(struct tu_device *device,
       /* Drain in-flight PRISM / FG submits before vkDestroyImage frees GPU memory */
       if (wait_count > 0)
          device->vk.dispatch_table.WaitForFences(dev, wait_count, wait_fences, VK_TRUE, 2000000000ULL);
-      for (int i = 0; i < 3; i++) {
+      for (int i = 0; i < 4; i++) {
          if (to_destroy[i])
             device->vk.dispatch_table.DestroyImageView(dev, to_destroy[i], NULL);
       }
@@ -1854,6 +2133,8 @@ tu_CreatePrismSessionCHROMA(VkDevice _device,
       ds_bind(6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
       ds_bind(7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
       ds_bind(8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      ds_bind(10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
    };
    const VkDescriptorSetLayoutBinding b_nn_in[] = {
       ds_bind(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
@@ -1928,7 +2209,7 @@ tu_CreatePrismSessionCHROMA(VkDevice _device,
                                      sizeof(struct prism_fg_args),
                                      &s->dsl_fg_dilate, &s->pl_fg_dilate, &s->pipe_fg_dilate);
    if (res == VK_SUCCESS)
-      res = prism_build_compute_pipe(device, "prism_tsr_v8", b_tsr, 9,
+      res = prism_build_compute_pipe(device, "prism_tsr_v9", b_tsr, 11,
                                      prism_tsr_sr_spv, sizeof(prism_tsr_sr_spv),
                                      sizeof(struct prism_tsr_args),
                                      &s->dsl_tsr, &s->pl_tsr, &s->pipe_tsr);
@@ -1937,11 +2218,71 @@ tu_CreatePrismSessionCHROMA(VkDevice _device,
                                      prism_nn_in_spv, sizeof(prism_nn_in_spv),
                                      sizeof(struct prism_luma_args),
                                      &s->dsl_nn_in, &s->pl_nn_in, &s->pipe_nn_in);
+   if (res == VK_SUCCESS) {
+      const VkDescriptorSetLayoutBinding b_nn_in_t[] = {
+         ds_bind(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+      };
+      res = prism_build_compute_pipe(device, "prism_nn_in_temporal_v2", b_nn_in_t, 6,
+                                     prism_nn_in_temporal_spv, sizeof(prism_nn_in_temporal_spv),
+                                     sizeof(struct prism_tsr_args),
+                                     &s->dsl_nn_in_temporal, &s->pl_nn_in_temporal, &s->pipe_nn_in_temporal);
+   }
    if (res == VK_SUCCESS)
       res = prism_build_compute_pipe(device, "prism_conv_v6", b_conv, 4,
                                      prism_conv_spv, sizeof(prism_conv_spv),
                                      sizeof(struct prism_conv_args),
                                      &s->dsl_conv, &s->pl_conv, &s->pipe_conv);
+   if (res == VK_SUCCESS) {
+      const VkDescriptorSetLayoutBinding b_fg_fl[] = {
+         ds_bind(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+      };
+      res = prism_build_compute_pipe(device, "prism_fg_flow_in_v1", b_fg_fl, 4,
+                                     prism_fg_flow_in_spv, sizeof(prism_fg_flow_in_spv),
+                                     sizeof(struct prism_fg_args),
+                                     &s->dsl_fg_flow_in, &s->pl_fg_flow_in, &s->pipe_fg_flow_in);
+   }
+   if (res == VK_SUCCESS) {
+      const VkDescriptorSetLayoutBinding b_fg_sy[] = {
+         ds_bind(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+      };
+      res = prism_build_compute_pipe(device, "prism_fg_synth_in_v1", b_fg_sy, 5,
+                                     prism_fg_synth_in_spv, sizeof(prism_fg_synth_in_spv),
+                                     sizeof(struct prism_fg_args),
+                                     &s->dsl_fg_synth_in, &s->pl_fg_synth_in, &s->pipe_fg_synth_in);
+   }
+   if (res == VK_SUCCESS) {
+      const VkDescriptorSetLayoutBinding b_fg_nc[] = {
+         ds_bind(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+         ds_bind(10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+         ds_bind(12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+      };
+      res = prism_build_compute_pipe(device, "prism_fg_neural_comp_v2", b_fg_nc, 13,
+                                     prism_fg_neural_comp_spv, sizeof(prism_fg_neural_comp_spv),
+                                     sizeof(struct prism_fg_args),
+                                     &s->dsl_fg_neural_comp, &s->pl_fg_neural_comp, &s->pipe_fg_neural_comp);
+   }
    if (res == VK_SUCCESS)
       res = prism_build_compute_pipe(device, "prism_fg_v5", b_fg, 14,
                                      prism_fg_warp_spv, sizeof(prism_fg_warp_spv),
@@ -1984,7 +2325,8 @@ tu_CreatePrismSessionCHROMA(VkDevice _device,
          uint32_t s0_layers = (s->nn_ver == 6u) ? 6u : 4u;
          uint32_t s1_layers = (s->nn_ver == 6u) ? 10u : 8u;
          uint32_t s2_layers = 16u;
-         VkResult nres = prism_create_img_array(device, pw, ph, 1u, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->nn_lr0);
+         uint32_t in_layers = (s->nn_ver == 8u) ? 3u : 1u;
+         VkResult nres = prism_create_img_array(device, pw, ph, in_layers, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->nn_lr0);
          if (nres == VK_SUCCESS)
             nres = prism_create_img_array(device, pw, ph, s0_layers, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->nn_s0);
          if (nres == VK_SUCCESS)
@@ -1997,11 +2339,11 @@ tu_CreatePrismSessionCHROMA(VkDevice _device,
             nres = prism_create_img_array(device, pw4, ph4, s2_layers, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->nn_bb);
          if (nres == VK_SUCCESS)
             nres = prism_create_img_array(device, pw, ph, s0_layers, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->nn_u0);
-         if (nres == VK_SUCCESS && (s->nn_ver == 3u || s->nn_ver == 4u || s->nn_ver == 5u || s->nn_ver == 6u || s->nn_ver == 7u)) {
+         if (nres == VK_SUCCESS && (s->nn_ver == 3u || s->nn_ver == 4u || s->nn_ver == 5u || s->nn_ver == 6u || s->nn_ver == 7u || s->nn_ver == 8u)) {
             uint32_t pw8 = pw / 8u, ph8 = ph / 8u;
             uint32_t pw16 = pw / 16u, ph16 = ph / 16u;
-            uint32_t s3_layers = (s->nn_ver == 6u) ? 24u : ((s->nn_ver == 5u || s->nn_ver == 7u) ? 16u : 32u);
-            uint32_t l4_layers = (s->nn_ver == 6u) ? 24u : ((s->nn_ver == 3u) ? 64u : ((s->nn_ver == 5u || s->nn_ver == 7u) ? 20u : 32u));
+            uint32_t s3_layers = (s->nn_ver == 6u) ? 24u : ((s->nn_ver == 5u || s->nn_ver == 7u || s->nn_ver == 8u) ? 16u : 32u);
+            uint32_t l4_layers = (s->nn_ver == 6u) ? 24u : ((s->nn_ver == 3u) ? 64u : ((s->nn_ver == 5u || s->nn_ver == 7u || s->nn_ver == 8u) ? 20u : 32u));
             nres = prism_create_img_array(device, pw8, ph8, s3_layers, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->nn_s3a);
             if (nres == VK_SUCCESS)
                nres = prism_create_img_array(device, pw8, ph8, s3_layers, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->nn_s3b);
@@ -2012,6 +2354,51 @@ tu_CreatePrismSessionCHROMA(VkDevice _device,
          }
          if (nres == VK_SUCCESS)
             s->nn_sr_ready = true;
+      }
+   }
+
+   /* Optional PRISM-FG K2 (PRFG v1, Dual-Mode 2x/3x/4x Neural MFG) tensor pool & weights */
+   const char *nn_fg_env = getenv("PRISM_NN_FG");
+   if (!(nn_fg_env && nn_fg_env[0] == '0')) {
+      if (prism_load_fg_k2(device, s)) {
+         /* Training-matched fast grid: 256x160 (2x) / 224x144 (3x/4x), 2.5-3x faster on Adreno 830! */
+         uint32_t fgsw = (device->prism.auto_fg >= 3u) ? 224u : 256u;
+         uint32_t fgsh = (device->prism.auto_fg >= 3u) ? 144u : 160u;
+         const char *fg_res_env = getenv("PRISM_FG_RES");
+         uint32_t rw = 0, rh = 0;
+         if (fg_res_env && sscanf(fg_res_env, "%ux%u", &rw, &rh) == 2 && rw >= 128u && rh >= 64u) {
+            fgsw = (rw + 15u) & ~15u;
+            fgsh = (rh + 15u) & ~15u;
+         }
+         uint32_t fgfw = fgsw / 2u, fgfh = fgsh / 2u;
+         s->fg_sw = fgsw; s->fg_sh = fgsh;
+         s->fg_fw = fgfw; s->fg_fh = fgfh;
+         VkResult fres = VK_SUCCESS;
+         /* FlowHead (9L) tensors at fgfw x fgfh */
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgfw,      fgfh,      2u,  VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_fl_in);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgfw,      fgfh,      4u,  VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_fl_s0);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgfw / 2u, fgfh / 2u, 8u,  VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_fl_s1a);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgfw / 2u, fgfh / 2u, 8u,  VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_fl_s1b);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgfw / 4u, fgfh / 4u, 12u, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_fl_s2a);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgfw / 4u, fgfh / 4u, 12u, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_fl_s2b);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgfw / 8u, fgfh / 8u, 16u, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_fl_s3a);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgfw / 8u, fgfh / 8u, 16u, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_fl_s3b);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgfw,      fgfh,      4u,  VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_fl_u0);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgfw,      fgfh,      1u,  VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_fl_out);
+         /* SynthHead (11L) tensors at fgsw x fgsh */
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgsw,      fgsh,      3u,  VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_sy_in);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgsw,      fgsh,      5u,  VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_sy_s0);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgsw / 2u, fgsh / 2u, 8u,  VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_sy_s1a);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgsw / 2u, fgsh / 2u, 8u,  VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_sy_s1b);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgsw / 4u, fgsh / 4u, 12u, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_sy_s2a);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgsw / 4u, fgsh / 4u, 12u, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_sy_s2b);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgsw / 8u, fgsh / 8u, 16u, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_sy_s3a);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgsw / 8u, fgsh / 8u, 16u, VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_sy_s3b);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgsw,      fgsh,      5u,  VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_sy_u0a);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgsw,      fgsh,      5u,  VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_sy_u0b);
+         if (fres == VK_SUCCESS) fres = prism_create_img_array(device, fgsw,      fgsh,      2u,  VK_FORMAT_R16G16B16A16_SFLOAT, usages, &s->fg_sy_out);
+         if (fres == VK_SUCCESS)
+            s->fg_nn_ready = true;
       }
    }
 
@@ -2102,21 +2489,24 @@ tu_DestroyPrismSessionCHROMA(VkDevice _device, uint64_t session)
 }
 
 static void
-prism_dispatch_conv(struct tu_device *device, VkCommandBuffer cb,
-                    struct tu_prism_session *s, uint32_t layer_idx,
-                    struct tu_prism_img *in_a, struct tu_prism_img *in_b,
-                    struct tu_prism_img *out,
-                    uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h,
-                    uint32_t in_c_a, uint32_t in_c_b,
-                    uint32_t act, uint32_t upsample_a, uint32_t add_res_b)
+prism_dispatch_conv_ex(struct tu_device *device, VkCommandBuffer cb,
+                       struct tu_prism_session *s,
+                       const struct tu_prism_buf *weights,
+                       const struct prism_nn_layer_meta *meta_arr,
+                       uint32_t layer_idx,
+                       struct tu_prism_img *in_a, struct tu_prism_img *in_b,
+                       struct tu_prism_img *out,
+                       uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h,
+                       uint32_t in_c_a, uint32_t in_c_b,
+                       uint32_t act, uint32_t upsample_a, uint32_t add_res_b)
 {
-   const struct prism_nn_layer_meta *m = &s->nn_meta[layer_idx];
+   const struct prism_nn_layer_meta *m = &meta_arr[layer_idx];
    prism_arr_barrier(device, cb, out->image, out->layers,
                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                      0, VK_ACCESS_2_SHADER_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
-   VkDescriptorBufferInfo db_w = { s->nn_weights.buffer, 0, s->nn_weights.size };
+   VkDescriptorBufferInfo db_w = { weights->buffer, 0, weights->size };
    VkDescriptorImageInfo di_a = { s->linear_sampler, in_a->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
    VkDescriptorImageInfo di_b = { s->linear_sampler, in_b ? in_b->view : in_a->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
    VkDescriptorImageInfo di_o = { VK_NULL_HANDLE, out->view, VK_IMAGE_LAYOUT_GENERAL };
@@ -2146,36 +2536,99 @@ prism_dispatch_conv(struct tu_device *device, VkCommandBuffer cb,
 }
 
 static void
+prism_dispatch_conv(struct tu_device *device, VkCommandBuffer cb,
+                    struct tu_prism_session *s, uint32_t layer_idx,
+                    struct tu_prism_img *in_a, struct tu_prism_img *in_b,
+                    struct tu_prism_img *out,
+                    uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h,
+                    uint32_t in_c_a, uint32_t in_c_b,
+                    uint32_t act, uint32_t upsample_a, uint32_t add_res_b)
+{
+   prism_dispatch_conv_ex(device, cb, s, &s->nn_weights, s->nn_meta, layer_idx,
+                          in_a, in_b, out, in_w, in_h, out_w, out_h,
+                          in_c_a, in_c_b, act, upsample_a, add_res_b);
+}
+
+static void
+prism_dispatch_fg_conv(struct tu_device *device, VkCommandBuffer cb,
+                       struct tu_prism_session *s, uint32_t layer_idx,
+                       struct tu_prism_img *in_a, struct tu_prism_img *in_b,
+                       struct tu_prism_img *out,
+                       uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h,
+                       uint32_t in_c_a, uint32_t in_c_b,
+                       uint32_t act, uint32_t upsample_a, uint32_t add_res_b)
+{
+   prism_dispatch_conv_ex(device, cb, s, &s->fg_nn_weights, s->fg_nn_meta, layer_idx,
+                          in_a, in_b, out, in_w, in_h, out_w, out_h,
+                          in_c_a, in_c_b, act, upsample_a, add_res_b);
+}
+
+static void
 prism_run_sr_unet_v2(struct tu_device *device, VkCommandBuffer cb,
                      struct tu_prism_session *s, VkImageView src_view,
-                     uint32_t sw, uint32_t sh)
+                     VkImageView prev_hist_view, VkImageView mv_view,
+                     VkImageView depth_view, VkImageView prev_depth_view,
+                     uint32_t sw, uint32_t sh, uint32_t tsr_flags,
+                     float mv_scale_x, float mv_scale_y,
+                     float uv_scale_x, float uv_scale_y)
 {
    uint32_t pw = s->nn_pw;
    uint32_t ph = s->nn_ph;
    uint32_t pw2 = pw / 2u, ph2 = ph / 2u;
    uint32_t pw4 = pw / 4u, ph4 = ph / 4u;
 
-   /* 0. Sample/downsample srcColor (sampler2D) -> nn_lr0 (2DArray layer 0) */
-   prism_arr_barrier(device, cb, s->nn_lr0.image, 1u,
+   /* 0. Pack input tensor: PRSN v8 uses 12ch (3L) lossless 2x2 HR-subpixel temporal packer */
+   uint32_t lr_layers = (s->nn_ver == 8u) ? 3u : 1u;
+   prism_arr_barrier(device, cb, s->nn_lr0.image, lr_layers,
                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                      0, VK_ACCESS_2_SHADER_WRITE_BIT,
                      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-   VkDescriptorImageInfo di_s = { s->linear_sampler, src_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-   VkDescriptorImageInfo di_o = { VK_NULL_HANDLE, s->nn_lr0.view, VK_IMAGE_LAYOUT_GENERAL };
-   VkWriteDescriptorSet w_in[2] = {
-      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_s },
-      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_o },
-   };
-   struct prism_luma_args ipc = {
-      .dst_w = pw, .dst_h = ph,
-      .inv_dst_w = 1.0f / (float)pw,
-      .inv_dst_h = 1.0f / (float)ph,
-   };
-   device->vk.dispatch_table.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_nn_in);
-   device->vk.dispatch_table.CmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_nn_in, 0, 2, w_in);
-   device->vk.dispatch_table.CmdPushConstants(cb, s->pl_nn_in, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ipc), &ipc);
-   device->vk.dispatch_table.CmdDispatch(cb, (pw + 7u) / 8u, (ph + 7u) / 8u, 1);
-   prism_arr_barrier(device, cb, s->nn_lr0.image, 1u,
+   if (s->nn_ver == 8u) {
+      VkDescriptorImageInfo di_s   = { s->linear_sampler, src_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo di_ph  = { s->linear_sampler, prev_hist_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo di_mv  = { s->linear_sampler, mv_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo di_cd  = { s->linear_sampler, depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo di_pd  = { s->linear_sampler, prev_depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo di_o   = { VK_NULL_HANDLE, s->nn_lr0.view, VK_IMAGE_LAYOUT_GENERAL };
+      VkWriteDescriptorSet w_in[6] = {
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_s },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_ph },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_mv },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_cd },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_pd },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_o },
+      };
+      struct prism_tsr_args tpc_in = {
+         .src_w = sw, .src_h = sh,
+         .dst_w = pw, .dst_h = ph,
+         .inv_src_w = 1.0f / (float)sw, .inv_src_h = 1.0f / (float)sh,
+         .inv_dst_w = 1.0f / (float)pw, .inv_dst_h = 1.0f / (float)ph,
+         .mv_scale_x = mv_scale_x, .mv_scale_y = mv_scale_y,
+         .flags = tsr_flags,
+         .uv_scale_x = uv_scale_x, .uv_scale_y = uv_scale_y,
+      };
+      device->vk.dispatch_table.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_nn_in_temporal);
+      device->vk.dispatch_table.CmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_nn_in_temporal, 0, 6, w_in);
+      device->vk.dispatch_table.CmdPushConstants(cb, s->pl_nn_in_temporal, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(tpc_in), &tpc_in);
+      device->vk.dispatch_table.CmdDispatch(cb, (pw + 7u) / 8u, (ph + 7u) / 8u, 1);
+   } else {
+      VkDescriptorImageInfo di_s = { s->linear_sampler, src_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo di_o = { VK_NULL_HANDLE, s->nn_lr0.view, VK_IMAGE_LAYOUT_GENERAL };
+      VkWriteDescriptorSet w_in[2] = {
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di_s },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &di_o },
+      };
+      struct prism_luma_args ipc = {
+         .dst_w = pw, .dst_h = ph,
+         .inv_dst_w = 1.0f / (float)pw,
+         .inv_dst_h = 1.0f / (float)ph,
+      };
+      device->vk.dispatch_table.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_nn_in);
+      device->vk.dispatch_table.CmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_nn_in, 0, 2, w_in);
+      device->vk.dispatch_table.CmdPushConstants(cb, s->pl_nn_in, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ipc), &ipc);
+      device->vk.dispatch_table.CmdDispatch(cb, (pw + 7u) / 8u, (ph + 7u) / 8u, 1);
+   }
+   prism_arr_barrier(device, cb, s->nn_lr0.image, lr_layers,
                      VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                      VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
@@ -2207,11 +2660,13 @@ prism_run_sr_unet_v2(struct tu_device *device, VkCommandBuffer cb,
       prism_dispatch_conv(device, cb, s, 16, &s->nn_s1a, &s->nn_s0,  &s->nn_u0,  pw2,  ph2,  pw,   ph,   24, 24, 1, 1, 0); /* up0_p 24+24->24 */
       prism_dispatch_conv(device, cb, s, 17, &s->nn_u0,  &s->nn_u0,  &s->nn_s0,  pw,   ph,   pw,   ph,   24, 0,  1, 0, 1); /* up0_r 24+res */
       prism_dispatch_conv(device, cb, s, 18, &s->nn_s0,  NULL,       &s->nn_res, pw,   ph,   pw,   ph,   24, 0,  0, 0, 0); /* head  24->12 linear */
-   } else if (s->nn_ver == 7u) {
-      /* PRSN v7 (PRISM K2-Flash 367K): 16 layers, 0.70 MB FP16, 4.85x lower FLOPs, true 2x2 sub-pixel 12ch HR head */
+   } else if (s->nn_ver == 7u || s->nn_ver == 8u) {
+      /* PRSN v7 (K2-Flash 367K, 3ch) / PRSN v8 (K2-Temporal SR 368K, 12ch 2x2 HR-History):
+       * Identical 16-layer backbone + true 2x2 sub-pixel 12ch HR residual head! */
       uint32_t pw8 = pw / 8u, ph8 = ph / 8u;
       uint32_t pw16 = pw / 16u, ph16 = ph / 16u;
-      prism_dispatch_conv(device, cb, s,  0, &s->nn_lr0, NULL,       &s->nn_s0,  pw,   ph,   pw,   ph,   3,  0,  1, 0, 0); /* enc0   3->16 -> s0 */
+      uint32_t in_c0 = (s->nn_ver == 8u) ? 12u : 3u;
+      prism_dispatch_conv(device, cb, s,  0, &s->nn_lr0, NULL,       &s->nn_s0,  pw,   ph,   pw,   ph,   in_c0, 0,  1, 0, 0); /* enc0   3/12->16 -> s0 */
       prism_dispatch_conv(device, cb, s,  1, &s->nn_s0,  NULL,       &s->nn_s1b, pw,   ph,   pw2,  ph2,  16, 0,  1, 0, 0); /* down1  16->32 */
       prism_dispatch_conv(device, cb, s,  2, &s->nn_s1b, &s->nn_s1b, &s->nn_s1a, pw2,  ph2,  pw2,  ph2,  32, 0,  1, 0, 1); /* enc1_r 32+res -> s1 */
       prism_dispatch_conv(device, cb, s,  3, &s->nn_s1a, NULL,       &s->nn_ba,  pw2,  ph2,  pw4,  ph4,  32, 0,  1, 0, 0); /* down2  32->48 */
@@ -2299,6 +2754,23 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
    uint32_t fw = (sw + 7u) / 8u;
    uint32_t fh = (sh + 7u) / 8u;
 
+   /* Zero-Reset DRS: derive exact active sub-rect UV scale from bound src image extent */
+   VK_FROM_HANDLE(tu_image_view, src_iv, pInfo->srcColorView);
+   float uv_sx = 1.0f, uv_sy = 1.0f;
+   if (src_iv && src_iv->image && src_iv->image->vk.extent.width > 0u && src_iv->image->vk.extent.height > 0u) {
+      uv_sx = (float)sw / (float)src_iv->image->vk.extent.width;
+      uv_sy = (float)sh / (float)src_iv->image->vk.extent.height;
+      if (uv_sx > 1.0f) uv_sx = 1.0f;
+      if (uv_sy > 1.0f) uv_sy = 1.0f;
+   }
+
+   VkImageView tb_ui_view_exec = VK_NULL_HANDLE;
+   if (pInfo->flags & PRISM_FLAG_UI_OVERLAY) {
+      mtx_lock(&device->prism.mtx);
+      tb_ui_view_exec = device->prism.trackb_view[3];
+      mtx_unlock(&device->prism.mtx);
+   }
+
    bool do_reset = ((pInfo->flags & PRISM_FLAG_RESET_HISTORY) != 0) || !s->history_valid;
    if (do_reset)
       s->resets++;
@@ -2328,11 +2800,15 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
       bool use_hudless_fg = ((pInfo->flags & PRISM_FLAG_HUDLESS) != 0) &&
                             pInfo->hudlessView != VK_NULL_HANDLE &&
                             pInfo->srcColorView != VK_NULL_HANDLE;
+      bool use_ui_ov_fg = ((pInfo->flags & PRISM_FLAG_UI_OVERLAY) != 0) &&
+                          tb_ui_view_exec != VK_NULL_HANDLE;
       uint32_t fg_flags = pInfo->flags;
       if (!use_mv_fg)
          fg_flags &= ~PRISM_FLAG_USE_MV;
       if (!use_hudless_fg)
          fg_flags &= ~PRISM_FLAG_HUDLESS;
+      if (!use_ui_ov_fg)
+         fg_flags &= ~PRISM_FLAG_UI_OVERLAY;
       struct prism_fg_args pc = {
          .dst_w = dw,
          .dst_h = dh,
@@ -2351,6 +2827,157 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
          .flow_h = fh,
          .pad0 = 0u,
       };
+
+      /* Route F3 Neural MFG fast path (PRISM-FG K2, PRFG v1, 2x/3x/4x Dual-Mode):
+       * Replaces 4-pass heuristic warp+pyr+inpaint with 9L cached Track-A FlowHead +
+       * 11L SynthHead + 1 fused full-res composite (with fused Track B HR HUD-less UI)! */
+      const char *nn_fg_env = getenv("PRISM_NN_FG");
+      bool use_nn_fg = s->fg_nn_ready && !(nn_fg_env && nn_fg_env[0] == '0');
+      if (use_nn_fg) {
+         uint32_t fgfw = s->fg_fw, fgfh = s->fg_fh;
+         uint32_t fgsw = s->fg_sw, fgsh = s->fg_sh;
+         if (!use_mv_fg) {
+            bool reuse_fl = s->fg_nn_flow_valid && (s->fg_nn_flow_frame == s->frames_exec);
+            if (!reuse_fl) {
+               /* Stage 1 (Track A, cached once per real frame): FlowHead input + 9L UNet */
+               prism_arr_barrier(device, commandBuffer, s->fg_fl_in.image, 2u,
+                                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                                 0, VK_ACCESS_2_SHADER_WRITE_BIT,
+                                 VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+               VkDescriptorImageInfo df_p = { s->linear_sampler, s->hi_hist[prv].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+               VkDescriptorImageInfo df_c = { s->linear_sampler, s->hi_hist[cur].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+               VkDescriptorImageInfo df_m = { s->linear_sampler, mv_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+               VkDescriptorImageInfo df_o = { VK_NULL_HANDLE, s->fg_fl_in.view, VK_IMAGE_LAYOUT_GENERAL };
+               VkWriteDescriptorSet w_flin[4] = {
+                  { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &df_p },
+                  { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &df_c },
+                  { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &df_m },
+                  { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &df_o },
+               };
+               struct prism_fg_args fpc_in = pc;
+               fpc_in.dst_w = fgfw; fpc_in.dst_h = fgfh;
+               fpc_in.inv_dst_w = 1.0f / (float)fgfw; fpc_in.inv_dst_h = 1.0f / (float)fgfh;
+               device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_fg_flow_in);
+               device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_fg_flow_in, 0, 4, w_flin);
+               device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_fg_flow_in, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fpc_in), &fpc_in);
+               device->vk.dispatch_table.CmdDispatch(commandBuffer, (fgfw + 7u) / 8u, (fgfh + 7u) / 8u, 1);
+               prism_arr_barrier(device, commandBuffer, s->fg_fl_in.image, 2u,
+                                 VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+
+               uint32_t fw2 = fgfw / 2u, fh2 = fgfh / 2u;
+               uint32_t fw4 = fgfw / 4u, fh4 = fgfh / 4u;
+               uint32_t fw8 = fgfw / 8u, fh8 = fgfh / 8u;
+               device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_conv);
+               prism_dispatch_fg_conv(device, commandBuffer, s, 0, &s->fg_fl_in,  NULL,          &s->fg_fl_s0,  fgfw, fgfh, fgfw, fgfh, 8,  0,  1, 0, 0);
+               prism_dispatch_fg_conv(device, commandBuffer, s, 1, &s->fg_fl_s0,  NULL,          &s->fg_fl_s1a, fgfw, fgfh, fw2,  fh2,  16, 0,  1, 0, 0);
+               prism_dispatch_fg_conv(device, commandBuffer, s, 2, &s->fg_fl_s1a, NULL,          &s->fg_fl_s2a, fw2,  fh2,  fw4,  fh4,  32, 0,  1, 0, 0);
+               prism_dispatch_fg_conv(device, commandBuffer, s, 3, &s->fg_fl_s2a, NULL,          &s->fg_fl_s3a, fw4,  fh4,  fw8,  fh8,  48, 0,  1, 0, 0);
+               prism_dispatch_fg_conv(device, commandBuffer, s, 4, &s->fg_fl_s3a, &s->fg_fl_s3a, &s->fg_fl_s3b, fw8,  fh8,  fw8,  fh8,  64, 0,  1, 0, 1);
+               prism_dispatch_fg_conv(device, commandBuffer, s, 5, &s->fg_fl_s3b, &s->fg_fl_s2a, &s->fg_fl_s2b, fw8,  fh8,  fw4,  fh4,  64, 48, 1, 1, 0);
+               prism_dispatch_fg_conv(device, commandBuffer, s, 6, &s->fg_fl_s2b, &s->fg_fl_s1a, &s->fg_fl_s1b, fw4,  fh4,  fw2,  fh2,  48, 32, 1, 1, 0);
+               prism_dispatch_fg_conv(device, commandBuffer, s, 7, &s->fg_fl_s1b, &s->fg_fl_s0,  &s->fg_fl_u0,  fw2,  fh2,  fgfw, fgfh, 32, 16, 1, 1, 0);
+               prism_dispatch_fg_conv(device, commandBuffer, s, 8, &s->fg_fl_u0,  NULL,          &s->fg_fl_out, fgfw, fgfh, fgfw, fgfh, 16, 0,  0, 0, 0);
+               s->fg_nn_flow_valid = true;
+               s->fg_nn_flow_init = true;
+               s->fg_nn_flow_frame = s->frames_exec;
+            }
+         } else if (!s->fg_nn_flow_init) {
+            prism_arr_barrier(device, commandBuffer, s->fg_fl_out.image, 1u,
+                              VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              0, VK_ACCESS_2_SHADER_READ_BIT,
+                              VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+            s->fg_nn_flow_init = true;
+         }
+
+         /* Stage 2 (Track A & B): SynthHead 12ch input packer + 11L UNet at fgsw x fgsh */
+         prism_arr_barrier(device, commandBuffer, s->fg_sy_in.image, 3u,
+                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                           0, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+         VkDescriptorImageInfo ds_p = { s->linear_sampler, s->hi_hist[prv].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo ds_c = { s->linear_sampler, s->hi_hist[cur].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo ds_m = { s->linear_sampler, mv_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo ds_f = { s->linear_sampler, s->fg_fl_out.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo ds_o = { VK_NULL_HANDLE, s->fg_sy_in.view, VK_IMAGE_LAYOUT_GENERAL };
+         VkWriteDescriptorSet w_syin[5] = {
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ds_p },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ds_c },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ds_m },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ds_f },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &ds_o },
+         };
+         struct prism_fg_args spc_in = pc;
+         spc_in.dst_w = fgsw; spc_in.dst_h = fgsh;
+         spc_in.inv_dst_w = 1.0f / (float)fgsw; spc_in.inv_dst_h = 1.0f / (float)fgsh;
+         spc_in.flow_w = fgfw; spc_in.flow_h = fgfh;
+         device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_fg_synth_in);
+         device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_fg_synth_in, 0, 5, w_syin);
+         device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_fg_synth_in, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc_in), &spc_in);
+         device->vk.dispatch_table.CmdDispatch(commandBuffer, (fgsw + 7u) / 8u, (fgsh + 7u) / 8u, 1);
+         prism_arr_barrier(device, commandBuffer, s->fg_sy_in.image, 3u,
+                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+
+         uint32_t sw2 = fgsw / 2u, sh2 = fgsh / 2u;
+         uint32_t sw4 = fgsw / 4u, sh4 = fgsh / 4u;
+         uint32_t sw8 = fgsw / 8u, sh8 = fgsh / 8u;
+         device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_conv);
+         prism_dispatch_fg_conv(device, commandBuffer, s,  9, &s->fg_sy_in,  NULL,          &s->fg_sy_s0,  fgsw, fgsh, fgsw, fgsh, 12, 0,  1, 0, 0);
+         prism_dispatch_fg_conv(device, commandBuffer, s, 10, &s->fg_sy_s0,  NULL,          &s->fg_sy_s1a, fgsw, fgsh, sw2,  sh2,  20, 0,  1, 0, 0);
+         prism_dispatch_fg_conv(device, commandBuffer, s, 11, &s->fg_sy_s1a, NULL,          &s->fg_sy_s2a, sw2,  sh2,  sw4,  sh4,  32, 0,  1, 0, 0);
+         prism_dispatch_fg_conv(device, commandBuffer, s, 12, &s->fg_sy_s2a, NULL,          &s->fg_sy_s3a, sw4,  sh4,  sw8,  sh8,  48, 0,  1, 0, 0);
+         prism_dispatch_fg_conv(device, commandBuffer, s, 13, &s->fg_sy_s3a, &s->fg_sy_s3a, &s->fg_sy_s3b, sw8,  sh8,  sw8,  sh8,  64, 0,  1, 0, 1);
+         prism_dispatch_fg_conv(device, commandBuffer, s, 14, &s->fg_sy_s3b, &s->fg_sy_s3b, &s->fg_sy_s3a, sw8,  sh8,  sw8,  sh8,  64, 0,  1, 0, 1);
+         prism_dispatch_fg_conv(device, commandBuffer, s, 15, &s->fg_sy_s3a, &s->fg_sy_s2a, &s->fg_sy_s2b, sw8,  sh8,  sw4,  sh4,  64, 48, 1, 1, 0);
+         prism_dispatch_fg_conv(device, commandBuffer, s, 16, &s->fg_sy_s2b, &s->fg_sy_s1a, &s->fg_sy_s1b, sw4,  sh4,  sw2,  sh2,  48, 32, 1, 1, 0);
+         prism_dispatch_fg_conv(device, commandBuffer, s, 17, &s->fg_sy_s1b, &s->fg_sy_s0,  &s->fg_sy_u0a, sw2,  sh2,  fgsw, fgsh, 32, 20, 1, 1, 0);
+         prism_dispatch_fg_conv(device, commandBuffer, s, 18, &s->fg_sy_u0a, &s->fg_sy_u0a, &s->fg_sy_u0b, fgsw, fgsh, fgsw, fgsh, 20, 0,  1, 0, 1);
+         prism_dispatch_fg_conv(device, commandBuffer, s, 19, &s->fg_sy_u0b, NULL,          &s->fg_sy_out, fgsw, fgsh, fgsw, fgsh, 20, 0,  0, 0, 0);
+
+         /* Stage 3: Single fused full-res neural composite (with dual-depth guard + native Track B Alpha UI) */
+         struct prism_fg_args cpc = pc;
+         cpc.flow_w = fgfw;
+         cpc.flow_h = fgfh;
+         cpc.pad0 = (fgsw & 0xffffu) | ((fgsh & 0xffffu) << 16u);
+         VkDescriptorImageInfo dc_p   = { s->linear_sampler, s->hi_hist[prv].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo dc_c   = { s->linear_sampler, s->hi_hist[cur].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo dc_m   = { s->linear_sampler, mv_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo dc_fl  = { s->linear_sampler, s->fg_fl_out.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo dc_sy  = { s->linear_sampler, s->fg_sy_out.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo dc_scd = { s->linear_sampler, s->scd_img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo dc_hud = { s->linear_sampler, pInfo->srcColorView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo dc_hl  = { s->linear_sampler, use_hudless_fg ? pInfo->hudlessView : pInfo->srcColorView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo dc_sr  = { s->linear_sampler, (use_hudless_fg && s->fg_sr_hud_view) ? s->fg_sr_hud_view : pInfo->srcColorView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo dc_dst = { VK_NULL_HANDLE, pInfo->dstColorView, VK_IMAGE_LAYOUT_GENERAL };
+         VkDescriptorImageInfo dc_cd  = { s->linear_sampler, cur_dep_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo dc_pd  = { s->linear_sampler, prv_dep_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkDescriptorImageInfo dc_ui  = { s->linear_sampler, use_ui_ov_fg ? tb_ui_view_exec : pInfo->srcColorView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+         VkWriteDescriptorSet w_nc[13] = {
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dc_p },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dc_c },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dc_m },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dc_fl },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dc_sy },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dc_scd },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dc_hud },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dc_hl },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dc_sr },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 9, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &dc_dst },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dc_cd },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 11, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dc_pd },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 12, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dc_ui },
+         };
+         device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_fg_neural_comp);
+         device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_fg_neural_comp, 0, 13, w_nc);
+         device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_fg_neural_comp, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cpc), &cpc);
+         device->vk.dispatch_table.CmdDispatch(commandBuffer, (dw + 7u) / 8u, (dh + 7u) / 8u, 1);
+         s->frames_gen++;
+         tu_restore_compute_state(cmd, &saved);
+         return;
+      }
 
       /* Step 1: Reset indirect header; run fg_dilate ONLY ONCE per real frame (reused on 3x/4x MFG sub-frames!) */
       bool reuse_dilated = s->fg_dilated_valid && (s->fg_dilated_frame == s->frames_exec) &&
@@ -2596,8 +3223,9 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
       return;
    }
 
-   /* Advance ping-pong only on real frame TSR execution; invalidate cached FG dilation */
+   /* Advance ping-pong only on real frame TSR execution; invalidate cached FG dilation & neural flow */
    s->fg_dilated_valid = false;
+   s->fg_nn_flow_valid = false;
    cur = (s->ping + 1u) & 1u;
    prv = cur ^ 1u;
    s->ping = cur;
@@ -2658,8 +3286,8 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
       };
       struct prism_luma_args lpc = {
          .dst_w = sw, .dst_h = sh,
-         .inv_dst_w = 1.0f / (float)sw,
-         .inv_dst_h = 1.0f / (float)sh,
+         .inv_dst_w = uv_sx / (float)sw,
+         .inv_dst_h = uv_sy / (float)sh,
       };
       device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_luma);
       device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_luma, 0, 2, w_luma);
@@ -2960,6 +3588,20 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
                         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
    }
 
+   /* Ensure previous history image is in READ_ONLY layout BEFORE temporal PRSN v8 runs */
+   if (do_reset) {
+      prism_img_barrier(device, commandBuffer, s->hi_hist[prv].image,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        0, VK_ACCESS_2_SHADER_READ_BIT,
+                        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+   }
+
+   VkImageView mv_view = use_mv ? pInfo->motionVectorView : s->flow_smooth.view;
+   bool has_dep_sr = ((pInfo->flags & PRISM_FLAG_USE_DEPTH) != 0) && pInfo->depthView != VK_NULL_HANDLE;
+   VkImageView depth_view = has_dep_sr ? pInfo->depthView : pInfo->srcColorView;
+   bool has_prev_dep_sr = has_dep_sr && (!do_reset) && s->fg_depth_valid[prv];
+   VkImageView prev_depth_view = has_prev_dep_sr ? s->depth_hist[prv].view : depth_view;
+
    /* Optional PRISM neural inference (with optional PRISM_NN_INTERVAL temporal GI reuse) */
    const char *nn_env = getenv("PRISM_NN_SR");
    const char *ni_env = getenv("PRISM_NN_INTERVAL");
@@ -2969,8 +3611,19 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
    bool want_nn = ((pInfo->flags & PRISM_FLAG_NN_SR) != 0) || (nn_env && nn_env[0] != '0');
    bool nn_active = want_nn && s->nn_sr_ready;
    if (nn_active) {
-      if (do_reset || (s->frames_exec % nn_interval) == 0u)
-         prism_run_sr_unet_v2(device, commandBuffer, s, pInfo->srcColorView, sw, sh);
+      if (do_reset || (s->frames_exec % nn_interval) == 0u) {
+         uint32_t nn_in_flags = pInfo->flags;
+         if (do_reset) nn_in_flags |= PRISM_FLAG_RESET_HISTORY;
+         if (!use_mv)  nn_in_flags &= ~PRISM_FLAG_USE_MV;
+         if (!has_dep_sr) nn_in_flags &= ~PRISM_FLAG_USE_DEPTH;
+         if (has_prev_dep_sr) nn_in_flags |= PRISM_FLAG_PREV_DEPTH;
+         else                 nn_in_flags &= ~PRISM_FLAG_PREV_DEPTH;
+         float nn_mv_sx = (use_mv && pInfo->mvScaleX != 0.0f) ? pInfo->mvScaleX : 1.0f;
+         float nn_mv_sy = (use_mv && pInfo->mvScaleY != 0.0f) ? pInfo->mvScaleY : 1.0f;
+         prism_run_sr_unet_v2(device, commandBuffer, s, pInfo->srcColorView,
+                              s->hi_hist[prv].view, mv_view, depth_view, prev_depth_view,
+                              sw, sh, nn_in_flags, nn_mv_sx, nn_mv_sy, uv_sx, uv_sy);
+      }
    } else if (do_reset) {
       prism_arr_barrier(device, commandBuffer, s->nn_res.image, 3u,
                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -2978,24 +3631,15 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
                         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
    }
 
-   /* Ensure history images are in valid layouts */
-   if (do_reset) {
-      prism_img_barrier(device, commandBuffer, s->hi_hist[prv].image,
-                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                        0, VK_ACCESS_2_SHADER_READ_BIT,
-                        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-   }
    prism_img_barrier(device, commandBuffer, s->hi_hist[cur].image,
                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
                      VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
-   VkImageView mv_view = use_mv ? pInfo->motionVectorView : s->flow_smooth.view;
-   VkImageView depth_view = ((pInfo->flags & PRISM_FLAG_USE_DEPTH) && pInfo->depthView)
-                          ? pInfo->depthView : pInfo->srcColorView;
-
    VkImageView hl_view = ((pInfo->flags & PRISM_FLAG_HUDLESS) && pInfo->hudlessView != VK_NULL_HANDLE)
                        ? pInfo->hudlessView : pInfo->srcColorView;
+   bool use_ui_ov_sr = ((pInfo->flags & PRISM_FLAG_UI_OVERLAY) != 0) && tb_ui_view_exec != VK_NULL_HANDLE;
+   VkImageView ui_view_sr = use_ui_ov_sr ? tb_ui_view_exec : pInfo->srcColorView;
 
    VkDescriptorImageInfo d_sc   = { s->linear_sampler, pInfo->srcColorView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
    VkDescriptorImageInfo d_ph   = { s->linear_sampler, s->hi_hist[prv].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
@@ -3006,8 +3650,10 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
    VkDescriptorImageInfo d_enh  = { s->linear_sampler, s->npu_enh_img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
    VkDescriptorImageInfo d_nnr  = { s->linear_sampler, s->nn_res.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
    VkDescriptorImageInfo d_hl   = { s->linear_sampler, hl_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+   VkDescriptorImageInfo d_pdep = { s->linear_sampler, prev_depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+   VkDescriptorImageInfo d_ui   = { s->linear_sampler, ui_view_sr, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 
-   VkWriteDescriptorSet w_tsr[9] = {
+   VkWriteDescriptorSet w_tsr[11] = {
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_sc },
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_ph },
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_mv },
@@ -3017,11 +3663,17 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_enh },
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_nnr },
       { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_hl },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 9, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_pdep },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &d_ui },
    };
 
    uint32_t eff_flags = pInfo->flags;
    if (do_reset) eff_flags |= PRISM_FLAG_RESET_HISTORY;
    if (!use_mv)  eff_flags &= ~PRISM_FLAG_USE_MV;
+   if (!has_dep_sr) eff_flags &= ~PRISM_FLAG_USE_DEPTH;
+   if (has_prev_dep_sr) eff_flags |= PRISM_FLAG_PREV_DEPTH;
+   else                 eff_flags &= ~PRISM_FLAG_PREV_DEPTH;
+   if (!use_ui_ov_sr)   eff_flags &= ~PRISM_FLAG_UI_OVERLAY;
    bool enh_active = want_enh && (upload_enh_slot >= 0);
    bool enh_is_nn = false;
    if (enh_active) {
@@ -3036,7 +3688,7 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
    }
    if (nn_active) {
       eff_flags |= PRISM_FLAG_NN_SR;
-      if (s->nn_ver == 6u || s->nn_ver == 7u) {
+      if (s->nn_ver == 6u || s->nn_ver == 7u || s->nn_ver == 8u) {
          eff_flags |= PRISM_FLAG_NN_SUBPIXEL_HR;
          eff_flags &= ~PRISM_FLAG_NN_GI_SINGLE;
       } else if (s->nn_ver == 4u || s->nn_ver == 5u) {
@@ -3070,10 +3722,12 @@ tu_CmdPrismExecuteCHROMA(VkCommandBuffer commandBuffer,
       .flags = eff_flags,
       .frame_idx = (uint32_t)s->frames_exec,
       .enh_strength = enh_active ? enh_str : 0.0f,
+      .uv_scale_x = uv_sx,
+      .uv_scale_y = uv_sy,
    };
 
    device->vk.dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe_tsr);
-   device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_tsr, 0, 9, w_tsr);
+   device->vk.dispatch_table.CmdPushDescriptorSetKHR(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl_tsr, 0, 11, w_tsr);
    device->vk.dispatch_table.CmdPushConstants(commandBuffer, s->pl_tsr, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(tpc), &tpc);
    device->vk.dispatch_table.CmdDispatch(commandBuffer, (dw + 7u) / 8u, (dh + 7u) / 8u, 1);
 
@@ -3118,10 +3772,14 @@ prism_auto_ensure_resources(struct tu_device *device, struct tu_queue *queue,
                             uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh)
 {
    struct tu_prism_state *st = &device->prism;
-   if (st->auto_session && st->auto_src_w == sw && st->auto_src_h == sh &&
+   /* Zero-Reset DRS: reuse existing session + HR history buffer whenever input shrinks/scales within maxSrc! */
+   if (st->auto_session && sw <= st->auto_max_src_w && sh <= st->auto_max_src_h &&
        st->auto_out_w == dw && st->auto_out_h == dh &&
-       st->auto_qf == queue->vk.queue_family_index)
+       st->auto_qf == queue->vk.queue_family_index) {
+      st->auto_src_w = sw;
+      st->auto_src_h = sh;
       return true;
+   }
 
    VkDevice dev = tu_device_to_handle(device);
    mtx_lock(&st->mtx);
@@ -3242,6 +3900,7 @@ prism_auto_ensure_resources(struct tu_device *device, struct tu_queue *queue,
          st->auto_fg_chain_sem[s][k] = fg_chain[s][k];
    }
    st->auto_src_w = sw; st->auto_src_h = sh;
+   st->auto_max_src_w = sw; st->auto_max_src_h = sh;
    st->auto_out_w = dw; st->auto_out_h = dh;
    st->auto_qf = queue->vk.queue_family_index;
    st->auto_fg_gen = 0;
@@ -3311,6 +3970,8 @@ tu_prism_CreateSwapchainKHR(VkDevice _device,
       /* Same-resolution FG: try extra_imgs, then auto_fg - 1, then baseline */
       VkSwapchainCreateInfoKHR fg_ci = *pCreateInfo;
       fg_ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      if (st->auto_pace_mode == 1u)
+         fg_ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
       for (uint32_t ex = extra_imgs; ex >= st->auto_fg - 1u; ex--) {
          fg_ci.minImageCount = pCreateInfo->minImageCount + ex;
          if (fg_ci.minImageCount > 8u) fg_ci.minImageCount = 8u;
@@ -3343,6 +4004,8 @@ tu_prism_CreateSwapchainKHR(VkDevice _device,
    if (extra_imgs > 0u) {
       real_ci.minImageCount = pCreateInfo->minImageCount + extra_imgs;
       if (real_ci.minImageCount > 8u) real_ci.minImageCount = 8u;
+      if (st->auto_pace_mode == 1u)
+         real_ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
    }
 
    VkSwapchainKHR real_sc = VK_NULL_HANDLE;
@@ -3577,6 +4240,8 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
 
    VkDevice dev = tu_device_to_handle(device);
    int slot = (int)(st->auto_frames & 1u);
+   /* Ensure async pacer thread is done waiting on this slot's fences before ResetFences */
+   prism_pacer_wait_slot(st, (uint32_t)slot);
    if (st->auto_fence_used[slot]) {
       device->vk.dispatch_table.WaitForFences(dev, 1, &st->auto_fence[slot], VK_TRUE, UINT64_MAX);
       device->vk.dispatch_table.ResetFences(dev, 1, &st->auto_fence[slot]);
@@ -3667,19 +4332,21 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
                      VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
-   /* Snapshot optional Track B direct engine MV / Depth / HUD-less views */
+   /* Snapshot optional Track B direct engine MV / Depth / HUD-less / UI-Overlay views */
    VkImageView tb_mv_view = VK_NULL_HANDLE;
    VkImageView tb_dep_view = VK_NULL_HANDLE;
    VkImageView tb_hl_view = VK_NULL_HANDLE;
+   VkImageView tb_ui_view = VK_NULL_HANDLE;
    uint32_t tb_flags = 0u;
    float tb_mv_sx = 1.0f, tb_mv_sy = 1.0f;
    bool tb_active_now = false;
    if (unlikely(st->trackb_active)) {
-      bool any_stale = st->trackb_stale_view[0] || st->trackb_stale_view[1] || st->trackb_stale_view[2];
+      bool any_stale = st->trackb_stale_view[0] || st->trackb_stale_view[1] ||
+                       st->trackb_stale_view[2] || st->trackb_stale_view[3];
       if (any_stale)
          prism_wait_all_slots_locked(device);
       mtx_lock(&st->mtx);
-      for (int i = 0; i < 3; i++) {
+      for (int i = 0; i < 4; i++) {
          if (st->trackb_stale_view[i]) {
             device->vk.dispatch_table.DestroyImageView(dev, st->trackb_stale_view[i], NULL);
             st->trackb_stale_view[i] = VK_NULL_HANDLE;
@@ -3702,6 +4369,7 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
          tb_dep_view = prism_trackb_ensure_view_locked(device, 2);
          if (tb_use_hl)
             tb_hl_view = prism_trackb_ensure_view_locked(device, 0);
+         tb_ui_view = prism_trackb_ensure_view_locked(device, 3);
          if (tb_mv_view) {
             tb_active_now = true;
             tb_flags |= PRISM_FLAG_USE_MV;
@@ -3709,6 +4377,8 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
                tb_flags |= PRISM_FLAG_USE_DEPTH;
             if (tb_hl_view)
                tb_flags |= PRISM_FLAG_HUDLESS;
+            if (tb_ui_view)
+               tb_flags |= PRISM_FLAG_UI_OVERLAY;
             if (st->trackb_depth_inv)
                tb_flags |= PRISM_FLAG_DEPTH_INVERTED;
             if (st->trackb_mv_in_px)
@@ -3723,13 +4393,14 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
             if (tb_flipy) tb_flags ^= PRISM_FLAG_MV_FLIP_Y;
             if (!st->trackb_logged_arm) {
                st->trackb_logged_arm = true;
-               fprintf(stderr, "[ChromaVK PRISM] Track B armed! mv=%ux%u dep=%ux%u hl=%ux%u depth_inv=%d mv_px=%d flip_y=%d neg=%d hudless=%d\n",
+               fprintf(stderr, "[ChromaVK PRISM] Track B armed! mv=%ux%u dep=%ux%u hl=%ux%u ui=%ux%u depth_inv=%d mv_px=%d flip_y=%d neg=%d hudless=%d ui_ov=%d\n",
                        st->trackb_mv_w, st->trackb_mv_h,
                        st->trackb_dep_w, st->trackb_dep_h,
                        st->trackb_hl_w, st->trackb_hl_h,
+                       st->trackb_ui_w, st->trackb_ui_h,
                        (int)st->trackb_depth_inv, (int)st->trackb_mv_in_px,
                        (int)((tb_flags & PRISM_FLAG_MV_FLIP_Y) != 0u), (int)tb_neg,
-                       tb_hl_view ? 1 : 0);
+                       tb_hl_view ? 1 : 0, tb_ui_view ? 1 : 0);
             }
          }
       }
@@ -3929,15 +4600,6 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
    bool use_inline_pace = (st->auto_pace_mode == 2u) && n_fg > 0u && st->auto_pace_cap_ns >= 1000000ULL;
    if (use_pacer)
       prism_pacer_ensure_started(device);
-   if (use_pacer && st->pacer_started) {
-      /* Flush any stale frame still queued so added latency stays <= 1 real frame */
-      pthread_mutex_lock(&st->pacer_mtx);
-      if (st->pacer_count > 0) {
-         st->pacer_flush_seq = st->pacer_next_seq;
-         pthread_cond_broadcast(&st->pacer_cv);
-      }
-      pthread_mutex_unlock(&st->pacer_mtx);
-   }
 
    /* Step A: Record & QueueSubmit ALL n_fg intermediate frames BACK-TO-BACK first so the GPU
     * executes TSR -> FG1 -> FG2 continuously at full speed with ZERO CPU-sleep bubble! */
@@ -4029,12 +4691,17 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
                .swapchain = pPresentInfo->pSwapchains[0],
                .img_idx = fg_idx[k],
                .pres_sem = fg_pres_sem,
+               .gpu_fence = st->auto_fg_fence[slot][k],
+               .slot = (uint32_t)slot,
+               .sub_idx = k,
+               .total_subs = fg_submitted + 1u,
                .is_proxy = is_proxy,
                .target_ns = now_ns + (uint64_t)k * step_ns,
                .seq = seq,
             };
             st->pacer_tail = (st->pacer_tail + 1u) & 15u;
             st->pacer_count++;
+            st->pacer_slot_pending[slot]++;
             pthread_cond_signal(&st->pacer_cv);
          }
          pthread_mutex_unlock(&st->pacer_mtx);
@@ -4071,22 +4738,32 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
 
    if (st->auto_frames == 1 || st->auto_frames == 10 || (st->auto_frames % 60) == 0) {
       tu_prism_status pst = { .sType = (VkStructureType)1000739002 };
+      double g_avg = 0.0, g_min = 0.0, g_max = 0.0;
+      uint64_t pacer_dt_snap = 0ULL;
+      pthread_mutex_lock(&st->pacer_mtx);
+      pacer_dt_snap = st->pacer_ema_gpu_dt_ns;
+      if (st->pacer_glass_cnt > 0u) {
+         g_avg = ((double)st->pacer_glass_sum_ns / (double)st->pacer_glass_cnt) / 1e6;
+         g_min = (double)st->pacer_glass_min_ns / 1e6;
+         g_max = (double)st->pacer_glass_max_ns / 1e6;
+         st->pacer_glass_sum_ns = 0ULL;
+         st->pacer_glass_min_ns = 0ULL;
+         st->pacer_glass_max_ns = 0ULL;
+         st->pacer_glass_cnt = 0u;
+      }
+      pthread_mutex_unlock(&st->pacer_mtx);
       if (tu_GetPrismStatusCHROMA(dev, st->auto_session, &pst) == VK_SUCCESS) {
-         fprintf(stderr, "[ChromaVK PRISM] %s frame=%llu gen=%llu skip=%llu %ux%u->%ux%u fg=%ux pace=%.1fms dt=%.1fms trackB=%d mv=%ux%u dep=%ux%u hl=%ux%u backend=%s npuConn=%u flow=%uus sleep=%.1fms\n",
+         fprintf(stderr, "[ChromaVK PRISM] %s frame=%llu gen=%llu skip=%llu %ux%u->%ux%u fg=%ux pace=%.1fms dt=%.1fms glass=%.1fms(%.1f..%.1f) trackB=%d backend=%s\n",
                  is_proxy ? "proxy" : "auto",
                  (unsigned long long)st->auto_frames,
                  (unsigned long long)st->auto_fg_gen,
                  (unsigned long long)st->auto_fg_skip,
                  sw, sh, dw, dh, st->auto_fg,
-                 (double)st->auto_last_pace_ns / 1e6,
-                 (double)st->auto_ema_dt_ns / 1e6,
+                 (double)(pacer_dt_snap ? (pacer_dt_snap / (st->auto_fg ? st->auto_fg : 1u)) : st->auto_last_pace_ns) / 1e6,
+                 (double)(pacer_dt_snap ? pacer_dt_snap : st->auto_ema_dt_ns) / 1e6,
+                 g_avg, g_min, g_max,
                  tb_active_now ? 1 : 0,
-                 st->trackb_mv_w, st->trackb_mv_h,
-                 st->trackb_dep_w, st->trackb_dep_h,
-                 st->trackb_hl_w, st->trackb_hl_h,
-                 pst.activeBackend == 1 ? "NPU-HVX" : "GPU",
-                 pst.npuConnected, pst.lastFlowUs,
-                 (double)st->auto_last_sleep_ns / 1e6);
+                 pst.activeBackend == 1 ? "NPU-HVX" : "GPU");
       }
    }
 
@@ -4100,12 +4777,17 @@ tu_prism_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
             .swapchain = pPresentInfo->pSwapchains[0],
             .img_idx = img_idx,
             .pres_sem = cur_pres_sem,
+            .gpu_fence = st->auto_fence[slot],
+            .slot = (uint32_t)slot,
+            .sub_idx = fg_submitted,
+            .total_subs = fg_submitted + 1u,
             .is_proxy = is_proxy,
             .target_ns = now_ns + (uint64_t)fg_submitted * step_ns,
             .seq = seq,
          };
          st->pacer_tail = (st->pacer_tail + 1u) & 15u;
          st->pacer_count++;
+         st->pacer_slot_pending[slot]++;
          pthread_cond_signal(&st->pacer_cv);
          prev_res = st->pacer_last_res;
          st->pacer_last_res = VK_SUCCESS;

@@ -1,0 +1,154 @@
+/*
+ * Copyright (C) 2026 Project ChromaOS Contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * PRISM K2-Temporal SR (PRSN v8) 12ch Lossless 2x2 HR-SubPixel Input Packer:
+ *   Layer 0 (ch 0..3)  : [lr_curr.r, lr_curr.g, lr_curr.b, hist_luma_TL]
+ *   Layer 1 (ch 4..7)  : [hist_luma_TR, hist_luma_BL, hist_luma_BR, hist_Co]
+ *   Layer 2 (ch 8..11) : [hist_Cg, conf_hist, temp_err, hist_hf]
+ *
+ * Upgraded with:
+ *   - Zero-Reset DRS UV scaling (pc.uv_scale_x/y)
+ *   - 3x3 Closest-Foreground-Depth MV Dilation (supports reverse-Z DEPTH_INVERTED)
+ *   - True Cross-Frame Dual-Depth Disocclusion check (u_currDepth vs u_prevDepth)
+ *   - Auto-Reactive translucency/emissive spike rejection into conf_hist
+ * Bit-exact channel layout match to PrismK2TemporalSR.pack_temporal_input().
+ */
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "prism_defines.h"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_src;
+layout(set = 0, binding = 1) uniform sampler2D u_prevHist;
+layout(set = 0, binding = 2) uniform sampler2D u_flowOrMv;
+layout(set = 0, binding = 3) uniform sampler2D u_currDepth;
+layout(set = 0, binding = 4) uniform sampler2D u_prevDepth;
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image2DArray u_out;
+
+layout(push_constant) uniform PC {
+    prism_tsr_args pc;
+};
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.dst_w) || px.y >= int(pc.dst_h))
+        return;
+
+    vec2 invDst = vec2(pc.inv_dst_w, pc.inv_dst_h);
+    vec2 uv = clamp((vec2(px) + 0.5) * invDst, vec2(0.0), vec2(1.0));
+    vec2 uvScale = vec2(pc.uv_scale_x > 0.001 ? pc.uv_scale_x : 1.0,
+                        pc.uv_scale_y > 0.001 ? pc.uv_scale_y : 1.0);
+    vec2 srcUv = clamp(uv * uvScale, vec2(0.0), vec2(1.0));
+    vec2 invSrc = vec2(pc.inv_src_w, pc.inv_src_h);
+
+    vec3 lrCurr = textureLod(u_src, srcUv, 0.0).rgb;
+    float lumCurr = dot(lrCurr, vec3(0.299, 0.587, 0.114));
+    float coCurr = lrCurr.r - lrCurr.b;
+    float cgCurr = lrCurr.g - 0.5 * (lrCurr.r + lrCurr.b);
+
+    float conf = 0.0;
+    vec4 luma2x2 = vec4(lumCurr);
+    float coG = coCurr;
+    float cgG = cgCurr;
+    float tempErr = 0.0;
+    float histHf = 0.0;
+
+    if ((pc.flags & PRISM_FLAG_RESET_HISTORY) == 0u) {
+        bool useMv = (pc.flags & PRISM_FLAG_USE_MV) != 0u;
+        bool useDep = (pc.flags & PRISM_FLAG_USE_DEPTH) != 0u;
+        bool invDep = (pc.flags & PRISM_FLAG_DEPTH_INVERTED) != 0u;
+
+        /* 3x3 Closest-Foreground-Depth MV Dilation for crisp silhouette tracking */
+        vec2 mvSampleUv = srcUv;
+        float bestD = 0.0;
+        if (useDep) {
+            bestD = textureLod(u_currDepth, srcUv, 0.0).r;
+            if (useMv) {
+                const ivec2 dOff[8] = ivec2[8](
+                    ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1),
+                    ivec2(-1,-1), ivec2(1,-1), ivec2(-1, 1), ivec2(1, 1)
+                );
+                for (int i = 0; i < 8; ++i) {
+                    vec2 nuv = clamp(srcUv + vec2(dOff[i]) * invSrc * uvScale, vec2(0.0), vec2(1.0));
+                    float nd = textureLod(u_currDepth, nuv, 0.0).r;
+                    bool closer = invDep ? (nd > bestD) : (nd < bestD);
+                    if (closer) {
+                        bestD = nd;
+                        mvSampleUv = nuv;
+                    }
+                }
+            }
+        }
+
+        vec2 mv = vec2(0.0);
+        if (useMv) {
+            vec2 rawMv = textureLod(u_flowOrMv, mvSampleUv, 0.0).rg;
+            if ((pc.flags & PRISM_FLAG_MV_FLIP_Y) != 0u)
+                rawMv.y = -rawMv.y;
+            mv = rawMv * vec2(pc.mv_scale_x, pc.mv_scale_y);
+            if ((pc.flags & PRISM_FLAG_MV_IN_PIXELS) != 0u)
+                mv *= invSrc;
+            conf = 1.0;
+        } else {
+            vec4 fl = textureLod(u_flowOrMv, uv, 0.0);
+            mv = fl.xy;
+            conf = clamp(fl.z, 0.0, 1.0);
+        }
+
+        vec2 prevUv = uv + mv;
+        bool inB = all(greaterThanEqual(prevUv, vec2(0.0))) && all(lessThanEqual(prevUv, vec2(1.0)));
+        if (!inB)
+            conf = 0.0;
+
+        /* True cross-frame dual-depth disocclusion rejection */
+        if (conf > 0.001 && useDep && (pc.flags & PRISM_FLAG_PREV_DEPTH) != 0u) {
+            float dC = textureLod(u_currDepth, srcUv, 0.0).r;
+            float dP = textureLod(u_prevDepth, clamp(prevUv, vec2(0.0), vec2(1.0)), 0.0).r;
+            if (dC > 0.0 && dP > 0.0) {
+                float relDiff = abs(dC - dP) / max(max(dC, dP), 1e-4);
+                float depthKeep = clamp(1.0 - max(relDiff - 0.04, 0.0) * 10.0, 0.0, 1.0);
+                conf *= depthKeep;
+            }
+        }
+
+        if (conf > 0.001) {
+            /* Sample all 4 HR sub-pixels [TL, TR, BL, BR] on the 2x sub-pixel grid */
+            vec2 dSub = 0.25 * invDst;
+            vec3 c00 = textureLod(u_prevHist, clamp(prevUv + vec2(-dSub.x, -dSub.y), 0.0, 1.0), 0.0).rgb;
+            vec3 c10 = textureLod(u_prevHist, clamp(prevUv + vec2( dSub.x, -dSub.y), 0.0, 1.0), 0.0).rgb;
+            vec3 c01 = textureLod(u_prevHist, clamp(prevUv + vec2(-dSub.x,  dSub.y), 0.0, 1.0), 0.0).rgb;
+            vec3 c11 = textureLod(u_prevHist, clamp(prevUv + vec2( dSub.x,  dSub.y), 0.0, 1.0), 0.0).rgb;
+
+            vec4 lRaw = vec4(
+                dot(c00, vec3(0.299, 0.587, 0.114)),
+                dot(c10, vec3(0.299, 0.587, 0.114)),
+                dot(c01, vec3(0.299, 0.587, 0.114)),
+                dot(c11, vec3(0.299, 0.587, 0.114))
+            );
+            vec3 histLr = 0.25 * (c00 + c10 + c01 + c11);
+            float lumHist = 0.25 * (lRaw.x + lRaw.y + lRaw.z + lRaw.w);
+            float coHist = histLr.r - histLr.b;
+            float cgHist = histLr.g - 0.5 * (histLr.r + histLr.b);
+
+            /* Auto-Reactive translucency/emissive spike dampener */
+            vec3 dCol = abs(lrCurr - histLr);
+            float maxDiff = max(dCol.r, max(dCol.g, dCol.b));
+            float chromaDiff = abs(coCurr - coHist) + abs(cgCurr - cgHist);
+            float reactive = clamp((maxDiff - 0.18) * 3.5 + max(chromaDiff - 0.22, 0.0) * 2.5, 0.0, 1.0);
+            conf *= (1.0 - reactive * 0.85);
+
+            luma2x2 = mix(vec4(lumCurr), lRaw, conf);
+            coG = mix(coCurr, coHist, conf);
+            cgG = mix(cgCurr, cgHist, conf);
+            tempErr = abs(lumCurr - lumHist) * conf;
+            histHf = 0.25 * dot(abs(lRaw - vec4(lumHist)), vec4(1.0)) * conf;
+        }
+    }
+
+    imageStore(u_out, ivec3(px, 0), vec4(lrCurr, luma2x2.x));
+    imageStore(u_out, ivec3(px, 1), vec4(luma2x2.y, luma2x2.z, luma2x2.w, coG));
+    imageStore(u_out, ivec3(px, 2), vec4(cgG, conf, tempErr, histHf));
+}

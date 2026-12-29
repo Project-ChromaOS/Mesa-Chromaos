@@ -65,6 +65,10 @@ struct tu_prism_pacer_item {
    VkSwapchainKHR swapchain;
    uint32_t img_idx;
    VkSemaphore pres_sem;
+   VkFence gpu_fence;
+   uint32_t slot;
+   uint32_t sub_idx;
+   uint32_t total_subs;
    bool is_proxy;
    uint64_t target_ns;
    uint64_t seq;
@@ -87,6 +91,7 @@ struct tu_prism_state {
    uint32_t auto_dst_w, auto_dst_h;
    uint64_t auto_session;
    uint32_t auto_src_w, auto_src_h;
+   uint32_t auto_max_src_w, auto_max_src_h;
    uint32_t auto_out_w, auto_out_h;
    uint32_t auto_qf;
    float auto_sharpness;
@@ -128,8 +133,16 @@ struct tu_prism_state {
    pthread_cond_t pacer_cv;
    pthread_cond_t pacer_idle_cv;
    uint32_t pacer_head, pacer_tail, pacer_count;
+   uint32_t pacer_slot_pending[2];
    bool pacer_busy;
    uint64_t pacer_next_seq, pacer_flush_seq;
+   uint64_t pacer_last_ready_ns;
+   uint64_t pacer_ema_gpu_dt_ns;
+   uint64_t pacer_last_glass_ns;
+   uint64_t pacer_glass_sum_ns;
+   uint64_t pacer_glass_min_ns;
+   uint64_t pacer_glass_max_ns;
+   uint32_t pacer_glass_cnt;
    VkResult pacer_last_res;
    struct tu_prism_pacer_item pacer_ring[16];
 
@@ -142,22 +155,23 @@ struct tu_prism_state {
    VkDeviceMemory proxy_mems[8];
 
    /* Track B direct game-hook bridge (amd_fidelityfx_framegeneration_dx12.dll shim):
-    * slots: 0 = HUD-less color, 1 = motion vectors, 2 = depth */
+    * slots: 0 = HUD-less color, 1 = motion vectors, 2 = depth, 3 = independent Alpha UI overlay */
    bool trackb_active;
    bool trackb_depth_inv;
    bool trackb_mv_in_px;
    bool trackb_mv_flip_y;
    bool trackb_reset_pending;
    bool trackb_logged_arm;
-   struct tu_image *trackb_img[3];
-   VkImageView trackb_view[3];
-   struct tu_image *trackb_view_img[3];
-   VkImageView trackb_stale_view[3];
-   uint64_t trackb_seq[3];
+   struct tu_image *trackb_img[4];
+   VkImageView trackb_view[4];
+   struct tu_image *trackb_view_img[4];
+   VkImageView trackb_stale_view[4];
+   uint64_t trackb_seq[4];
    uint64_t trackb_last_frame;
    uint32_t trackb_mv_w, trackb_mv_h;
    uint32_t trackb_dep_w, trackb_dep_h;
    uint32_t trackb_hl_w, trackb_hl_h;
+   uint32_t trackb_ui_w, trackb_ui_h;
 };
 
 void tu_prism_device_init(struct tu_device *device);

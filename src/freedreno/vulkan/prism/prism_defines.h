@@ -19,6 +19,8 @@
 #define PRISM_FLAG_NN_GI_SINGLE   (1u << 11)
 #define PRISM_FLAG_DEPTH_INVERTED (1u << 12)
 #define PRISM_FLAG_NN_SUBPIXEL_HR (1u << 13)
+#define PRISM_FLAG_UI_OVERLAY     (1u << 14)
+#define PRISM_FLAG_PREV_DEPTH     (1u << 15)
 
 #ifdef __cplusplus
 #include <stdint.h>
@@ -66,6 +68,10 @@ struct prism_tsr_args {
    prism_u32 flags;
    prism_u32 frame_idx;
    float enh_strength;
+   float uv_scale_x;
+   float uv_scale_y;
+   prism_u32 drs_pad0;
+   prism_u32 drs_pad1;
 };
 
 struct prism_fg_args {

@@ -1,0 +1,150 @@
+/*
+ * Copyright (C) 2026 Project ChromaOS Contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * PRISM-FG K2 (PRFG v1) Full-Res Neural Frame Generation Composite (2x / 3x / 4x):
+ *   - Single fused full-res pass (replaces fg_warp + fg_pyr + fg_inpaint!).
+ *   - Native Track B Independent Alpha UI Composite (PRISM_FLAG_UI_OVERLAY) + HUD-less fallback.
+ *   - Cross-frame dual-depth disocclusion guard (u_currDepth vs u_prevDepth) reinforcing
+ *     SynthHead's learned occlusion mask on extreme depth cliffs.
+ *   - Track A static HUD lock (preserves static subtitles/icons razor-sharp).
+ */
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "prism_defines.h"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_prevHi;
+layout(set = 0, binding = 1) uniform sampler2D u_currHi;
+layout(set = 0, binding = 2) uniform sampler2D u_mvCenter;
+layout(set = 0, binding = 3) uniform sampler2DArray u_flowOut;
+layout(set = 0, binding = 4) uniform sampler2DArray u_synthOut;
+layout(set = 0, binding = 5) uniform sampler2D u_scd;
+layout(set = 0, binding = 6) uniform sampler2D u_currHud;
+layout(set = 0, binding = 7) uniform sampler2D u_currHudless;
+layout(set = 0, binding = 8) uniform sampler2D u_srHud;
+layout(set = 0, binding = 9) writeonly uniform image2D u_dstOut;
+layout(set = 0, binding = 10) uniform sampler2D u_currDepth;
+layout(set = 0, binding = 11) uniform sampler2D u_prevDepth;
+layout(set = 0, binding = 12) uniform sampler2D u_uiOverlay;
+
+layout(push_constant) uniform PC {
+    prism_fg_args pc;
+};
+
+vec2 decodeMv(vec2 raw)
+{
+    if ((pc.flags & PRISM_FLAG_MV_FLIP_Y) != 0u)
+        raw.y = -raw.y;
+    vec2 mv = raw * vec2(pc.mv_scale_x, pc.mv_scale_y);
+    if ((pc.flags & PRISM_FLAG_MV_IN_PIXELS) != 0u)
+        mv *= vec2(pc.inv_src_w, pc.inv_src_h);
+    return mv;
+}
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.dst_w) || px.y >= int(pc.dst_h))
+        return;
+
+    vec2 uv = (vec2(px) + 0.5) * vec2(pc.inv_dst_w, pc.inv_dst_h);
+    bool useMv = (pc.flags & PRISM_FLAG_USE_MV) != 0u;
+    bool useHudless = (pc.flags & PRISM_FLAG_HUDLESS) != 0u;
+    bool useUiOverlay = (pc.flags & PRISM_FLAG_UI_OVERLAY) != 0u;
+
+    /* Native Track B Independent Alpha UI early-exit for fully opaque UI pixels */
+    vec4 uiSample = vec4(0.0);
+    if (useUiOverlay) {
+        uiSample = textureLod(u_uiOverlay, uv, 0.0);
+        if (uiSample.a > 0.992) {
+            imageStore(u_dstOut, px, vec4(uiSample.rgb, 1.0));
+            return;
+        }
+    }
+
+    /* Uniform fast-exit on Track A hard scene cut */
+    if (!useMv && textureLod(u_scd, vec2(0.5), 0.0).r > 0.5) {
+        vec3 cCut = textureLod(u_currHi, uv, 0.0).rgb;
+        if (useUiOverlay && uiSample.a > 0.004)
+            cCut = mix(cCut, uiSample.rgb, uiSample.a);
+        imageStore(u_dstOut, px, vec4(cCut, 1.0));
+        return;
+    }
+
+    /* Fused Track B HUD-less UI fast-path fallback when dedicated UI overlay is not bound */
+    if (!useUiOverlay && useHudless) {
+        vec3 cHud = textureLod(u_currHud, uv, 0.0).rgb;
+        vec3 cHl  = textureLod(u_currHudless, uv, 0.0).rgb;
+        vec3 diff = abs(cHud - cHl);
+        if (max(diff.r, max(diff.g, diff.b)) > 0.015) {
+            imageStore(u_dstOut, px, vec4(textureLod(u_srHud, uv, 0.0).rgb, 1.0));
+            return;
+        }
+    }
+
+    vec2 mvUv;
+    if (useMv) {
+        mvUv = decodeMv(textureLod(u_mvCenter, uv, 0.0).rg);
+    } else {
+        vec4 rawFl = textureLod(u_mvCenter, uv, 0.0);
+        if (rawFl.w > 0.65) {
+            /* Track A static HUD lock: preserve razor-sharp UI without flow warp */
+            imageStore(u_dstOut, px, vec4(textureLod(u_currHi, uv, 0.0).rgb, 1.0));
+            return;
+        }
+        vec4 fl = textureLod(u_flowOut, vec3(uv, 0.0), 0.0);
+        vec2 dmvPx = tanh(clamp(fl.xy, vec2(-8.0), vec2(8.0))) * 4.0;
+        vec2 invFl = vec2(1.0 / max(float(pc.flow_w), 1.0), 1.0 / max(float(pc.flow_h), 1.0));
+        mvUv = rawFl.xy + dmvPx * invFl;
+    }
+
+    vec4 c0 = textureLod(u_synthOut, vec3(uv, 0.0), 0.0);
+    vec4 c1 = textureLod(u_synthOut, vec3(uv, 1.0), 0.0);
+
+    float a = clamp(pc.alpha, 0.05, 0.95);
+    float aLogit = log(a / (1.0 - a));
+    float mBlend = 1.0 / (1.0 + exp(-clamp(aLogit + c0.x * 4.0, -14.0, 14.0)));
+
+    /* SynthHead grid packed in pc.pad0: low16 = fg_sw, high16 = fg_sh. */
+    float fgSw = max(float(pc.pad0 & 0xffffu), 64.0);
+    float fgSh = max(float(pc.pad0 >> 16u), 64.0);
+    vec2 resScale = vec2(5.0 / fgSw, 5.0 / fgSh);
+    vec2 dmv0Uv = tanh(clamp(vec2(c0.y, c0.z), vec2(-8.0), vec2(8.0))) * resScale;
+    vec2 dmv1Uv = tanh(clamp(vec2(c0.w, c1.x), vec2(-8.0), vec2(8.0))) * resScale;
+    vec3 rgbRes = tanh(clamp(c1.yzw, vec3(-8.0), vec3(8.0))) * 0.35;
+
+    vec2 uv0 = uv + mvUv * a + dmv0Uv;
+    vec2 uv1 = uv - mvUv * (1.0 - a) + dmv1Uv;
+    bool in0 = all(greaterThanEqual(uv0, vec2(0.0))) && all(lessThanEqual(uv0, vec2(1.0)));
+    bool in1 = all(greaterThanEqual(uv1, vec2(0.0))) && all(lessThanEqual(uv1, vec2(1.0)));
+
+    vec3 i0Ref = textureLod(u_prevHi, clamp(uv0, 0.0, 1.0), 0.0).rgb;
+    vec3 i1Ref = textureLod(u_currHi, clamp(uv1, 0.0, 1.0), 0.0).rgb;
+
+    float mEff = (!in0 && in1) ? 1.0 : ((!in1 && in0) ? 0.0 : mBlend);
+
+    /* Cross-frame dual-depth disocclusion reinforcement on steep foreground cliffs */
+    if (pc.has_depth != 0u && in0 && in1) {
+        float dP = textureLod(u_prevDepth, clamp(uv0, 0.0, 1.0), 0.0).r;
+        float dC = textureLod(u_currDepth, clamp(uv1, 0.0, 1.0), 0.0).r;
+        if (dP > 0.0 && dC > 0.0) {
+            float relD = abs(dC - dP) / max(max(dC, dP), 1e-3);
+            if (relD > 0.14) {
+                bool invDep = (pc.flags & PRISM_FLAG_DEPTH_INVERTED) != 0u;
+                bool prevCloser = invDep ? (dP > dC) : (dP < dC);
+                float steer = clamp((relD - 0.14) * 5.0, 0.0, 0.85);
+                mEff = mix(mEff, prevCloser ? 1.0 : 0.0, steer);
+            }
+        }
+    }
+
+    vec3 pred = clamp(mix(i0Ref, i1Ref, mEff) + rgbRes, vec3(0.0), vec3(1.0));
+
+    /* Anti-aliased translucent Alpha UI composite on top */
+    if (useUiOverlay && uiSample.a > 0.004)
+        pred = mix(pred, uiSample.rgb, clamp(uiSample.a, 0.0, 1.0));
+
+    imageStore(u_dstOut, px, vec4(pred, 1.0));
+}
