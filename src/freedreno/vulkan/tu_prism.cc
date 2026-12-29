@@ -2005,10 +2005,20 @@ tu_CreatePrismSessionCHROMA(VkDevice _device,
       if (nn_res_env && sscanf(nn_res_env, "%ux%u", &rw, &rh) == 2 && rw >= 128u && rh >= 64u) {
          s->nn_pw = (rw + 15u) & ~15u;
          s->nn_ph = (rh + 15u) & ~15u;
-      } else if (sw >= 960u || sh >= 640u) {
-         /* Keep neural SR fast & smooth when base render is 640p/720p/900p+ */
-         s->nn_pw = 576u;
-         s->nn_ph = 384u;
+      } else {
+         /* Aspect-preserving mobile neural SR grid cap (~184K px: 576x320 for 16:9,
+          * 528x352 for 3:2) so 480p/540p/720p->1080p stays ~4-5ms on Adreno 830
+          * while PRSN v8's 2x2 Sub-Pixel HR head still predicts >1152x640 HR detail! */
+         const uint64_t max_nn_px = 184320ULL; /* 576 * 320 */
+         if ((uint64_t)s->nn_pw * (uint64_t)s->nn_ph > max_nn_px) {
+            double sc = sqrt((double)max_nn_px / ((double)sw * (double)sh));
+            uint32_t gw = ((uint32_t)(sw * sc + 8.0)) & ~15u;
+            uint32_t gh = ((uint32_t)(sh * sc + 8.0)) & ~15u;
+            if (gw < 128u) gw = 128u;
+            if (gh < 64u)  gh = 64u;
+            s->nn_pw = gw;
+            s->nn_ph = gh;
+         }
       }
    }
    s->dst_format = pCreateInfo->dstFormat ? pCreateInfo->dstFormat : VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -2233,7 +2243,7 @@ tu_CreatePrismSessionCHROMA(VkDevice _device,
                                      &s->dsl_nn_in_temporal, &s->pl_nn_in_temporal, &s->pipe_nn_in_temporal);
    }
    if (res == VK_SUCCESS)
-      res = prism_build_compute_pipe(device, "prism_conv_v6", b_conv, 4,
+      res = prism_build_compute_pipe(device, "prism_conv_v7", b_conv, 4,
                                      prism_conv_spv, sizeof(prism_conv_spv),
                                      sizeof(struct prism_conv_args),
                                      &s->dsl_conv, &s->pl_conv, &s->pipe_conv);

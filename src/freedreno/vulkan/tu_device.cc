@@ -1644,7 +1644,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->apiVersion =
       ((pdevice->info->chip >= 7) ? TU_API_VERSION :
          VK_MAKE_VERSION(1, 3, VK_HEADER_VERSION));
-   props->driverVersion = VK_MAKE_VERSION(27, 0, 6);
+   props->driverVersion = VK_MAKE_VERSION(27, 0, 7);
    props->vendorID = pdevice->instance->drirc.debug.force_vk_vendor != 0 ?
                      pdevice->instance->drirc.debug.force_vk_vendor : 0x5143;
    props->deviceID = pdevice->dev_id.chip_id;

@@ -2,11 +2,13 @@
  * Copyright (C) 2026 Project ChromaOS Contributors
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * Low-register, high-occupancy Adreno 830 FP16 tiled Conv2D kernel (PRSN v2-v7).
- * Keeps live accumulators to 8 f16vec4 (16 full regs) for peak A8xx wave occupancy,
- * while caching 3x3 weights cooperatively in LDS (sw0[36], sw1[36]) on the existing
- * barrier (zero extra barriers, zero global SSBO weight fetches inside the FMA loop)
- * and providing a branch-free 1x1 pointwise + upsample + concat fast path.
+ * High-occupancy Adreno 830 FP16 tiled Conv2D kernel (v7, PRSN v2-v8 & PRFG v1).
+ *   - 2x2 pixel x 8 output channel register tiling (8 f16vec4 accumulators = 16 full regs)
+ *   - k==3, s==1: cooperative 18x18 LDS input tile + sw0/sw1 weight cache + 4-row sliding
+ *     register window (cuts per-thread LDS reads from 36 -> 16, 2.25x less LDS traffic!)
+ *   - k==1: batched 8-layer cooperative LDS weight cache (64x fewer global SSBO reads!)
+ *     with branch-free pointwise + bilinear upsample + skip-concat fast path
+ *   - k==3, s==2: cooperative sw0/sw1 LDS weight cache with hoisted strided coordinates
  */
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -84,10 +86,10 @@ void main()
     ivec2 p10 = base + ivec2(1, 0);
     ivec2 p01 = base + ivec2(0, 1);
     ivec2 p11 = base + ivec2(1, 1);
+    uint tid = gl_LocalInvocationIndex;
 
     if (k == 3 && st == 1 && pc.upsample_a == 0u && pc.in_c_b == 0u) {
         ivec2 tile0 = wg - ivec2(1, 1);
-        uint tid = gl_LocalInvocationIndex;
         for (int il = 0; il < in_la; ++il) {
             for (uint idx = tid; idx < 324u; idx += 64u) {
                 int sy = int(idx / 18u);
@@ -101,13 +103,26 @@ void main()
             }
             barrier();
 
+            /* Sliding 4-element row window: 16 LDS reads instead of 36 per input layer! */
+            f16vec4 rTop[4], rBot[4];
+            rTop[0] = smem[ly][lx + 0];
+            rTop[1] = smem[ly][lx + 1];
+            rTop[2] = smem[ly][lx + 2];
+            rTop[3] = smem[ly][lx + 3];
+
             int wp = 0;
             for (int ky = 0; ky < 3; ++ky) {
+                int ry = ly + ky + 1;
+                rBot[0] = smem[ry][lx + 0];
+                rBot[1] = smem[ry][lx + 1];
+                rBot[2] = smem[ry][lx + 2];
+                rBot[3] = smem[ry][lx + 3];
+
                 for (int kx = 0; kx < 3; ++kx) {
-                    f16vec4 v00 = smem[ly + ky][lx + kx];
-                    f16vec4 v10 = smem[ly + ky][lx + kx + 1];
-                    f16vec4 v01 = smem[ly + ky + 1][lx + kx];
-                    f16vec4 v11 = smem[ly + ky + 1][lx + kx + 1];
+                    f16vec4 v00 = rTop[kx];
+                    f16vec4 v10 = rTop[kx + 1];
+                    f16vec4 v01 = rBot[kx];
+                    f16vec4 v11 = rBot[kx + 1];
 
                     f16vec4 w0 = sw0[wp + 0];
                     f16vec4 w1 = sw0[wp + 1];
@@ -130,65 +145,94 @@ void main()
                     }
                     wp += 4;
                 }
+                rTop[0] = rBot[0]; rTop[1] = rBot[1]; rTop[2] = rBot[2]; rTop[3] = rBot[3];
             }
             barrier();
         }
     } else if (k == 1) {
-        if (base.x < int(pc.out_w) && base.y < int(pc.out_h)) {
-            vec2 invOut = vec2(1.0 / float(pc.out_w), 1.0 / float(pc.out_h));
-            bool upA = (pc.upsample_a != 0u);
-            for (int il = 0; il < in_la; ++il) {
-                f16vec4 v00, v10, v01, v11;
-                if (upA) {
-                    v00 = fetchA_up(p00.x, p00.y, il, invOut);
-                    v10 = fetchA_up(p10.x, p10.y, il, invOut);
-                    v01 = fetchA_up(p01.x, p01.y, il, invOut);
-                    v11 = fetchA_up(p11.x, p11.y, il, invOut);
-                } else {
-                    v00 = fetchA(p00.x, p00.y, il);
-                    v10 = fetchA(p10.x, p10.y, il);
-                    v01 = fetchA(p01.x, p01.y, il);
-                    v11 = fetchA(p11.x, p11.y, il);
-                }
-                uint w0p = wb0_base + uint(il * 4);
-                f16vec4 w0 = w4[w0p + 0u], w1 = w4[w0p + 1u], w2 = w4[w0p + 2u], w3 = w4[w0p + 3u];
-                a00 += f16vec4(dot(v00, w0), dot(v00, w1), dot(v00, w2), dot(v00, w3));
-                a10 += f16vec4(dot(v10, w0), dot(v10, w1), dot(v10, w2), dot(v10, w3));
-                a01 += f16vec4(dot(v01, w0), dot(v01, w1), dot(v01, w2), dot(v01, w3));
-                a11 += f16vec4(dot(v11, w0), dot(v11, w1), dot(v11, w2), dot(v11, w3));
-                if (has1) {
-                    uint w1p = wb1_base + uint(il * 4);
-                    f16vec4 u0 = w4[w1p + 0u], u1 = w4[w1p + 1u], u2 = w4[w1p + 2u], u3 = w4[w1p + 3u];
-                    c00 += f16vec4(dot(v00, u0), dot(v00, u1), dot(v00, u2), dot(v00, u3));
-                    c10 += f16vec4(dot(v10, u0), dot(v10, u1), dot(v10, u2), dot(v10, u3));
-                    c01 += f16vec4(dot(v01, u0), dot(v01, u1), dot(v01, u2), dot(v01, u3));
-                    c11 += f16vec4(dot(v11, u0), dot(v11, u1), dot(v11, u2), dot(v11, u3));
+        /* Cooperative batched LDS weight cache (8 input layers = 32 f16vec4 per barrier) */
+        vec2 invOut = vec2(1.0 / float(pc.out_w), 1.0 / float(pc.out_h));
+        bool upA = (pc.upsample_a != 0u);
+        bool inBounds = (base.x < int(pc.out_w) && base.y < int(pc.out_h));
+
+        for (int il0 = 0; il0 < in_la; il0 += 8) {
+            int cnt = min(8, in_la - il0);
+            uint nLoad = uint(cnt * 4);
+            if (tid < nLoad) {
+                sw0[tid] = w4[wb0_base + uint(il0 * 4) + tid];
+                if (has1)
+                    sw1[tid] = w4[wb1_base + uint(il0 * 4) + tid];
+            }
+            barrier();
+            if (inBounds) {
+                for (int j = 0; j < cnt; ++j) {
+                    int il = il0 + j;
+                    f16vec4 v00, v10, v01, v11;
+                    if (upA) {
+                        v00 = fetchA_up(p00.x, p00.y, il, invOut);
+                        v10 = fetchA_up(p10.x, p10.y, il, invOut);
+                        v01 = fetchA_up(p01.x, p01.y, il, invOut);
+                        v11 = fetchA_up(p11.x, p11.y, il, invOut);
+                    } else {
+                        v00 = fetchA(p00.x, p00.y, il);
+                        v10 = fetchA(p10.x, p10.y, il);
+                        v01 = fetchA(p01.x, p01.y, il);
+                        v11 = fetchA(p11.x, p11.y, il);
+                    }
+                    int wp = j * 4;
+                    f16vec4 w0 = sw0[wp + 0], w1 = sw0[wp + 1], w2 = sw0[wp + 2], w3 = sw0[wp + 3];
+                    a00 += f16vec4(dot(v00, w0), dot(v00, w1), dot(v00, w2), dot(v00, w3));
+                    a10 += f16vec4(dot(v10, w0), dot(v10, w1), dot(v10, w2), dot(v10, w3));
+                    a01 += f16vec4(dot(v01, w0), dot(v01, w1), dot(v01, w2), dot(v01, w3));
+                    a11 += f16vec4(dot(v11, w0), dot(v11, w1), dot(v11, w2), dot(v11, w3));
+                    if (has1) {
+                        f16vec4 u0 = sw1[wp + 0], u1 = sw1[wp + 1], u2 = sw1[wp + 2], u3 = sw1[wp + 3];
+                        c00 += f16vec4(dot(v00, u0), dot(v00, u1), dot(v00, u2), dot(v00, u3));
+                        c10 += f16vec4(dot(v10, u0), dot(v10, u1), dot(v10, u2), dot(v10, u3));
+                        c01 += f16vec4(dot(v01, u0), dot(v01, u1), dot(v01, u2), dot(v01, u3));
+                        c11 += f16vec4(dot(v11, u0), dot(v11, u1), dot(v11, u2), dot(v11, u3));
+                    }
                 }
             }
-            for (int il = 0; il < in_lb; ++il) {
-                f16vec4 v00 = fetchB(p00.x, p00.y, il);
-                f16vec4 v10 = fetchB(p10.x, p10.y, il);
-                f16vec4 v01 = fetchB(p01.x, p01.y, il);
-                f16vec4 v11 = fetchB(p11.x, p11.y, il);
-                uint w0p = wb0_base + uint((in_la + il) * 4);
-                f16vec4 w0 = w4[w0p + 0u], w1 = w4[w0p + 1u], w2 = w4[w0p + 2u], w3 = w4[w0p + 3u];
-                a00 += f16vec4(dot(v00, w0), dot(v00, w1), dot(v00, w2), dot(v00, w3));
-                a10 += f16vec4(dot(v10, w0), dot(v10, w1), dot(v10, w2), dot(v10, w3));
-                a01 += f16vec4(dot(v01, w0), dot(v01, w1), dot(v01, w2), dot(v01, w3));
-                a11 += f16vec4(dot(v11, w0), dot(v11, w1), dot(v11, w2), dot(v11, w3));
-                if (has1) {
-                    uint w1p = wb1_base + uint((in_la + il) * 4);
-                    f16vec4 u0 = w4[w1p + 0u], u1 = w4[w1p + 1u], u2 = w4[w1p + 2u], u3 = w4[w1p + 3u];
-                    c00 += f16vec4(dot(v00, u0), dot(v00, u1), dot(v00, u2), dot(v00, u3));
-                    c10 += f16vec4(dot(v10, u0), dot(v10, u1), dot(v10, u2), dot(v10, u3));
-                    c01 += f16vec4(dot(v01, u0), dot(v01, u1), dot(v01, u2), dot(v01, u3));
-                    c11 += f16vec4(dot(v11, u0), dot(v11, u1), dot(v11, u2), dot(v11, u3));
+            barrier();
+        }
+
+        for (int il0 = 0; il0 < in_lb; il0 += 8) {
+            int cnt = min(8, in_lb - il0);
+            uint nLoad = uint(cnt * 4);
+            if (tid < nLoad) {
+                sw0[tid] = w4[wb0_base + uint((in_la + il0) * 4) + tid];
+                if (has1)
+                    sw1[tid] = w4[wb1_base + uint((in_la + il0) * 4) + tid];
+            }
+            barrier();
+            if (inBounds) {
+                for (int j = 0; j < cnt; ++j) {
+                    int il = il0 + j;
+                    f16vec4 v00 = fetchB(p00.x, p00.y, il);
+                    f16vec4 v10 = fetchB(p10.x, p10.y, il);
+                    f16vec4 v01 = fetchB(p01.x, p01.y, il);
+                    f16vec4 v11 = fetchB(p11.x, p11.y, il);
+                    int wp = j * 4;
+                    f16vec4 w0 = sw0[wp + 0], w1 = sw0[wp + 1], w2 = sw0[wp + 2], w3 = sw0[wp + 3];
+                    a00 += f16vec4(dot(v00, w0), dot(v00, w1), dot(v00, w2), dot(v00, w3));
+                    a10 += f16vec4(dot(v10, w0), dot(v10, w1), dot(v10, w2), dot(v10, w3));
+                    a01 += f16vec4(dot(v01, w0), dot(v01, w1), dot(v01, w2), dot(v01, w3));
+                    a11 += f16vec4(dot(v11, w0), dot(v11, w1), dot(v11, w2), dot(v11, w3));
+                    if (has1) {
+                        f16vec4 u0 = sw1[wp + 0], u1 = sw1[wp + 1], u2 = sw1[wp + 2], u3 = sw1[wp + 3];
+                        c00 += f16vec4(dot(v00, u0), dot(v00, u1), dot(v00, u2), dot(v00, u3));
+                        c10 += f16vec4(dot(v10, u0), dot(v10, u1), dot(v10, u2), dot(v10, u3));
+                        c01 += f16vec4(dot(v01, u0), dot(v01, u1), dot(v01, u2), dot(v01, u3));
+                        c11 += f16vec4(dot(v11, u0), dot(v11, u1), dot(v11, u2), dot(v11, u3));
+                    }
                 }
             }
+            barrier();
         }
     } else {
-        uint tid = gl_LocalInvocationIndex;
         int pad = (k == 3) ? 1 : 0;
+        bool inBounds = (base.x < int(pc.out_w) && base.y < int(pc.out_h));
         for (int il = 0; il < in_la; ++il) {
             if (tid < uint(kk * 4)) {
                 sw0[tid] = w4[wb0_base + uint(il * kk * 4) + tid];
@@ -196,7 +240,7 @@ void main()
                     sw1[tid] = w4[wb1_base + uint(il * kk * 4) + tid];
             }
             barrier();
-            if (base.x < int(pc.out_w) && base.y < int(pc.out_h)) {
+            if (inBounds) {
                 int wp = 0;
                 for (int ky = 0; ky < k; ++ky) {
                     int iy0 = p00.y * st + ky - pad;
