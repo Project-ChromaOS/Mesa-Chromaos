@@ -278,6 +278,9 @@ anv_shader_init_uuid(struct anv_physical_device *device)
    const bool fegf = device->drirc.debug.force_exact_glsl_fma;
    _mesa_blake3_update(&ctx, &fegf, sizeof(fegf));
 
+   const bool fnpmm = device->drirc.debug.force_nan_preserve_min_max;
+   _mesa_blake3_update(&ctx, &fnpmm, sizeof(fnpmm));
+
    const bool large_wg_wa =
       device->drirc.debug.large_workgroup_non_coherent_image_workaround;
    _mesa_blake3_update(&ctx, &large_wg_wa, sizeof(large_wg_wa));
@@ -359,6 +362,7 @@ anv_shader_get_spirv_options(struct vk_physical_device *device,
       .workarounds = {
          .lower_terminate_to_discard = pdevice->drirc.debug.lower_terminate_to_discard,
          .force_exact_glsl_fma = pdevice->drirc.debug.force_exact_glsl_fma,
+         .force_nan_preserve_min_max = pdevice->drirc.debug.force_nan_preserve_min_max,
       },
 
       .store_dxbc_dxil_hashes = true,
@@ -1485,20 +1489,7 @@ anv_shader_lower_nir(struct anv_device *device,
    if (nir->info.stage == MESA_SHADER_COMPUTE &&
        nir->info.cs.has_cooperative_matrix) {
       anv_fixup_subgroup_size(device, shader_data);
-
-      /* The lowering takes 8-row A and result matrices, split taller ones. */
-      const struct nir_lower_coopmat_args coopmat_args = { .m_gran = 8 };
-      bool split = false;
-      NIR_PASS(split, nir, nir_lower_cooperative_matrix_flexible_dimensions,
-               &coopmat_args);
-      if (split) {
-         NIR_PASS(_, nir, nir_opt_deref);
-         NIR_PASS(_, nir, nir_opt_dce);
-         NIR_PASS(_, nir, nir_remove_dead_variables,
-                  nir_var_function_temp | nir_var_shader_temp, NULL);
-      }
-
-      NIR_PASS(_, nir, brw_nir_lower_cmat, nir->info.api_subgroup_size);
+      NIR_PASS(_, nir, intel_nir_lower_cmat, devinfo);
 
       /* Lowering of nir_instr_type_cmat_call will produce new
        * nir_instr_type_call instructions that need to be inlined.

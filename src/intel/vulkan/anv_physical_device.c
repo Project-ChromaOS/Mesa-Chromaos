@@ -471,6 +471,7 @@ get_device_extensions(const struct anv_physical_device *device,
        * on KBL+. So just disable crast on SKL.
        */
       .EXT_conservative_rasterization        = device->info.platform != INTEL_PLATFORM_SKL,
+      .EXT_cooperative_matrix_maintenance1   = device->has_cooperative_matrix,
       .EXT_custom_border_color               = true,
       .EXT_debug_marker                      = true,
       .EXT_depth_bias_control                = true,
@@ -1093,6 +1094,16 @@ get_features(const struct anv_physical_device *pdevice,
 
       /* VK_NV_cooperative_matrix2 */
       .cooperativeMatrixPerElementOperationsNV = pdevice->has_cooperative_matrix,
+      .cooperativeMatrixFlexibleDimensions = pdevice->has_cooperative_matrix,
+      .cooperativeMatrixConversionsNV = pdevice->has_cooperative_matrix,
+      .cooperativeMatrixReductionsNV = pdevice->has_cooperative_matrix,
+
+      /* VK_EXT_cooperative_matrix_maintenance1 */
+      .cooperativeMatrixProperties2 = pdevice->has_cooperative_matrix,
+      .cooperativeMatrixReductions = pdevice->has_cooperative_matrix,
+      .cooperativeMatrixConversions = pdevice->has_cooperative_matrix,
+      .cooperativeMatrixPerElementOperations = pdevice->has_cooperative_matrix,
+      .cooperativeMatrixGetCoordinate = pdevice->has_cooperative_matrix,
 
       /* VK_KHR_shader_maximal_reconvergence */
       .shaderMaximalReconvergence = true,
@@ -1721,6 +1732,12 @@ get_properties(const struct anv_physical_device *pdevice,
 
       /* VK_KHR_cooperative_matrix */
       .cooperativeMatrixSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
+
+      /* VK_NV_cooperative_matrix2 */
+      .cooperativeMatrixWorkgroupScopeMaxWorkgroupSize = 0,
+      .cooperativeMatrixFlexibleDimensionsMaxDimension =
+         pdevice->has_cooperative_matrix ? 256 : 0,
+      .cooperativeMatrixWorkgroupScopeReservedSharedMemory = 0,
 
       /* Vulkan 1.4 */
       .dynamicRenderingLocalReadDepthStencilAttachments = true,
@@ -3819,13 +3836,89 @@ VkResult anv_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
    return vk_outarray_status(&out);
 }
 
+static void
+anv_fill_cooperative_matrix_prop2(
+   struct __vk_outarray *base, unsigned exec_size,
+   VkComponentTypeKHR a_type, VkComponentTypeKHR b_type,
+   VkComponentTypeKHR c_type, VkComponentTypeKHR r_type,
+   unsigned ops_per_chan, bool saturate)
+{
+   vk_outarray(VkCooperativeMatrixProperties2EXT) *out = (void *)base;
+
+   /* The query filters the requested saturation class before calling us. */
+   assert(!saturate);
+
+   vk_outarray_append_typed(VkCooperativeMatrixProperties2EXT, out, prop) {
+      prop->MGranularity = 8;
+      prop->NGranularity = exec_size;
+      prop->KGranularity = 8 * ops_per_chan;
+      prop->AType = a_type;
+      prop->BType = b_type;
+      prop->CType = c_type;
+      prop->ResultType = r_type;
+   }
+}
+
+VkResult anv_GetPhysicalDeviceCooperativeMatrixProperties2EXT(
+   VkPhysicalDevice                            physicalDevice,
+   const VkPhysicalDeviceCooperativeMatrixInfo2EXT* pCooperativeMatrixInfo,
+   uint32_t*                                   pPropertyCount,
+   VkCooperativeMatrixProperties2EXT*          pProperties)
+{
+   ANV_FROM_HANDLE(anv_physical_device, pdevice, physicalDevice);
+   VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixProperties2EXT, out,
+                          pProperties, pPropertyCount);
+
+   /* ANV only supports subgroup-scope, non-saturating cooperative matrices.
+    * The advertised granularities are valid at every supported cooperative
+    * matrix subgroup size, including the varying-size query (size zero).
+    */
+   if (pCooperativeMatrixInfo->scope == VK_SCOPE_SUBGROUP_KHR &&
+       pCooperativeMatrixInfo->flags == 0) {
+      anv_fill_all_cooperative_matrix_props(
+         pdevice, &out.base, anv_fill_cooperative_matrix_prop2);
+   }
+
+   return vk_outarray_status(&out);
+}
+
+static void
+anv_fill_cooperative_matrix_flexible_dimensions_prop(
+   struct __vk_outarray *base, unsigned exec_size,
+   VkComponentTypeKHR a_type, VkComponentTypeKHR b_type,
+   VkComponentTypeKHR c_type, VkComponentTypeKHR r_type,
+   unsigned ops_per_chan, bool saturate)
+{
+   vk_outarray(VkCooperativeMatrixFlexibleDimensionsPropertiesNV) *out =
+      (void *)base;
+
+   vk_outarray_append_typed(VkCooperativeMatrixFlexibleDimensionsPropertiesNV,
+                            out, prop) {
+      prop->MGranularity = 8;
+      prop->NGranularity = exec_size;
+      prop->KGranularity = 8 * ops_per_chan;
+      prop->AType      = a_type;
+      prop->BType      = b_type;
+      prop->CType      = c_type;
+      prop->ResultType = r_type;
+      prop->saturatingAccumulation = saturate ? VK_TRUE : VK_FALSE;
+      prop->scope = VK_SCOPE_SUBGROUP_KHR;
+      prop->workgroupInvocations = 0;
+   }
+}
+
 VkResult anv_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
    VkPhysicalDevice                            physicalDevice,
    uint32_t*                                   pPropertyCount,
    VkCooperativeMatrixFlexibleDimensionsPropertiesNV* pProperties)
 {
-   VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixFlexibleDimensionsPropertiesNV, out, pProperties, pPropertyCount);
-   /* TODO: When we enable flexible dimensions, fill this properly. */
+   ANV_FROM_HANDLE(anv_physical_device, pdevice, physicalDevice);
+
+   VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixFlexibleDimensionsPropertiesNV,
+                          out, pProperties, pPropertyCount);
+   anv_fill_all_cooperative_matrix_props(
+      pdevice, &out.base,
+      anv_fill_cooperative_matrix_flexible_dimensions_prop);
    return vk_outarray_status(&out);
 }
 

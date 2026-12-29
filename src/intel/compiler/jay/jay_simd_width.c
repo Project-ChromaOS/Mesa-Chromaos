@@ -63,6 +63,9 @@ max_simd_width(const jay_shader *shader, const jay_inst *I)
       return jay_simd_width_logical(shader, I) / 2;
    }
 
+   if (I->op == JAY_OPCODE_SLICE_VNNI && jay_slice_vnni_from_vnni(I))
+      return jay_slice_vnni_cluster_size(I);
+
    unsigned grf_simd = shader->devinfo->ver >= 20 ? 16 : 8;
 
    /* These special instructions need to be split for various reasons. */
@@ -224,6 +227,7 @@ pass(jay_function *func)
          b.cursor = jay_before_inst(I);
 
          if (use_movi) {
+            assert(!jay_shuffle_lane_stride(I));
             /* Writes to the address register are uniform, so this AND is
              * NoMask and covers disabled channels too.
              */
@@ -266,6 +270,12 @@ pass(jay_function *func)
             }
          } else {
             unsigned offset_B = jay_reg_offset_B(func->shader, I, 0);
+            bool lane_stride = jay_shuffle_lane_stride(I);
+
+            if (lane_stride) {
+               offset_B += I->simd_offs *
+                           jay_simd_width_physical(func->shader, I) * 4;
+            }
 
             jay_inst *add;
             if (jay_is_imm(I->src[1])) {
@@ -277,12 +287,26 @@ pass(jay_function *func)
                add = jay_ADD(&b, JAY_TYPE_U16, a0, I->src[1], offset_B);
             }
             add->uniform = !VxH;
-            add->simd_split = I->simd_split;
-            add->simd_offs = I->simd_offs;
+            if (VxH) {
+               add->simd_split = I->simd_split;
+               add->simd_offs = I->simd_offs;
+            }
 
+            static_assert(sizeof(jay_shuffle_info) >=
+                          sizeof(jay_mov_indirect_info));
             I->op = JAY_OPCODE_MOV_INDIRECT;
             I->src[1] = a0;
+            jay_set_mov_indirect_lane_stride(I, lane_stride);
          }
+      } else if (I->op == JAY_OPCODE_SLICE_VNNI) {
+         /* Each expanded instruction only reads src[index]; clear the unused
+          * source to avoid false scheduling and scoreboard dependencies.
+          */
+         jay_inst *clone = jay_clone_inst(&b, I, I->num_srcs);
+         jay_set_slice_vnni_index(clone, 1);
+         clone->src[0] = jay_null();
+         jay_builder_insert(&b, clone);
+         I->src[1] = jay_null();
       } else if (I->op == JAY_OPCODE_SLICE_REPACK) {
          b.cursor = jay_after_inst(I);
          for (unsigned i = 1; i < (1 << jay_slice_repack_factor_log2(I)); ++i) {

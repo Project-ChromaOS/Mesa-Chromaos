@@ -980,9 +980,14 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    }
 
    case nir_intrinsic_shuffle:
-   case nir_intrinsic_shuffle_intel:
       is_divergent = src_divergent(instr->src[0], state) &&
                      src_divergent(instr->src[1], state);
+      break;
+
+   case nir_intrinsic_shuffle_intel:
+      is_divergent = src_divergent(instr->src[1], state) &&
+                     (nir_src_num_components(instr->src[0]) > 1 ||
+                      src_divergent(instr->src[0], state));
       break;
 
    case nir_intrinsic_load_param:
@@ -1167,7 +1172,10 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_cmat_muladd_amd:
    case nir_intrinsic_cmat_muladd_pan:
    case nir_intrinsic_dpas_intel:
-   case nir_intrinsic_convert_cmat_intel:
+   case nir_intrinsic_slice_pack_intel:
+   case nir_intrinsic_slice_unpack_intel:
+   case nir_intrinsic_slice_to_vnni_intel:
+   case nir_intrinsic_slice_from_vnni_intel:
    case nir_intrinsic_load_coverage_mask_intel:
    case nir_intrinsic_gather_lanes_intel:
    case nir_intrinsic_replicate_intel:
