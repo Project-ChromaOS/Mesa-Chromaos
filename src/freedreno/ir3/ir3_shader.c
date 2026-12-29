@@ -670,8 +670,7 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
    }
 
 #ifdef HAVE_FREEDRENO_IR_NEXT
-   const bool try_irn = !needs_binning_variant(v) &&
-                        !shader->nir_finalized &&
+   const bool try_irn = !shader->nir_finalized &&
                         irn_is_enabled(shader->type, shader->compiler);
    if (try_irn) {
       struct ir3_const_state *irn_cs = ir3_const_state_mut(v);
@@ -679,18 +678,37 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
       nir_shader *irn_nir = nir_shader_clone(NULL, shader->nir);
       int irn_ret = irn_compile_shader(shader->compiler, irn_nir, v, &shader->options);
       ralloc_free(irn_nir);
-      if (irn_ret == 0 && v->bin) {
+
+      bool ok = (irn_ret == 0 && v->bin != NULL);
+      if (ok && needs_binning_variant(v)) {
+         nir_shader *bin_nir = nir_shader_clone(NULL, shader->nir);
+         int bin_ret =
+            irn_compile_shader(shader->compiler, bin_nir, v->binning, &shader->options);
+         ralloc_free(bin_nir);
+         ok = (bin_ret == 0 && v->binning->bin != NULL);
+      }
+
+      if (ok) {
          const char *dbg_env = getenv("IRN_DEBUG");
          bool want_disasm = dbg_env && strstr(dbg_env, "disasm") != NULL;
          finalize_variant_binary(v, shader->nir->info.internal, want_disasm);
+         if (needs_binning_variant(v))
+            finalize_variant_binary(v->binning, shader->nir->info.internal, want_disasm);
          return v;
       }
-      /* Reset variant cleanly before falling back to legacy ir3. */
+
+      /* Reset variant (and binning variant) cleanly before falling back to legacy ir3. */
       ralloc_free(v);
       v = alloc_variant(shader, key, NULL, mem_ctx);
       if (!v)
          goto fail;
       v->disasm_info.write_disasm = write_disasm;
+      if (needs_binning_variant(v)) {
+         v->binning = alloc_variant(shader, key, v, mem_ctx);
+         if (!v->binning)
+            goto fail;
+         v->binning->disasm_info.write_disasm = write_disasm;
+      }
    }
 #endif
 

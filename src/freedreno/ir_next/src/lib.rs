@@ -4,10 +4,16 @@
 // IR-Next: Modern Rust shader compiler backend for Adreno A7xx / A8xx.
 //
 // Environment controls via `IRN_DEBUG` (comma-separated flags):
-//   enable   - enable IR-Next for supported stages (currently Compute on A7xx/A8xx)
+//   enable   - enable IR-Next for Compute Shaders on A7xx/A8xx
 //   cs       - enable IR-Next for Compute Shaders
-//   all      - enable IR-Next for all implemented stages
-//   ir       - dump IR-Next SSA IR (before opt, after opt, after RA)
+//   vs       - enable IR-Next for Vertex Shaders (+ Binning VS)
+//   fs       - enable IR-Next for Fragment Shaders
+//   gfx      - enable IR-Next for Graphics (VS + FS)
+//   all      - enable IR-Next for all implemented stages (CS + VS + FS)
+//   nopre    - disable general Early Preamble hoisting
+//   nosched  - disable post-RA list scheduler
+//   spilltest- cap RA pool to 4 vec4s to stress-test private-memory ldp/stp spilling
+//   ir       - dump IR-Next SSA IR (before opt, after opt)
 //   disasm   - dump disassembled machine code via ir3_shader_disasm
 //   stats    - log per-shader instruction/nop/reg/wave/compile-time stats
 //   fallback - log why any shader fell back to legacy ir3
@@ -21,16 +27,20 @@ mod isa;
 mod isa_gen;
 mod legalize;
 mod opt;
+mod preamble;
 mod ra;
+mod sched;
 
 use std::ffi::{CStr, CString};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use compiler::bindings::{mesa_shader_stage, nir_shader, MESA_SHADER_COMPUTE};
+use compiler::bindings::{
+    mesa_shader_stage, nir_shader, MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX,
+};
 use ir_next_bindings::{
     ir3_compiler, ir3_shader_options, ir3_shader_variant, irn_log_err, irn_log_info,
-    irn_nir_prepare_cs,
+    irn_nir_prepare_shader,
 };
 
 const ENOTSUP: i32 = 95;
@@ -38,6 +48,11 @@ const ENOTSUP: i32 = 95;
 #[derive(Copy, Clone, Debug, Default)]
 pub struct IrnConfig {
     pub enable_cs: bool,
+    pub enable_vs: bool,
+    pub enable_fs: bool,
+    pub disable_preamble: bool,
+    pub disable_sched: bool,
+    pub spill_test: bool,
     pub dump_ir: bool,
     pub dump_disasm: bool,
     pub dump_stats: bool,
@@ -52,7 +67,21 @@ pub fn config() -> IrnConfig {
         if let Ok(val) = std::env::var("IRN_DEBUG") {
             for tok in val.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
                 match tok {
-                    "1" | "enable" | "cs" | "all" => cfg.enable_cs = true,
+                    "1" | "enable" | "cs" => cfg.enable_cs = true,
+                    "vs" => cfg.enable_vs = true,
+                    "fs" => cfg.enable_fs = true,
+                    "gfx" => {
+                        cfg.enable_vs = true;
+                        cfg.enable_fs = true;
+                    }
+                    "all" => {
+                        cfg.enable_cs = true;
+                        cfg.enable_vs = true;
+                        cfg.enable_fs = true;
+                    }
+                    "nopre" => cfg.disable_preamble = true,
+                    "nosched" => cfg.disable_sched = true,
+                    "spilltest" => cfg.spill_test = true,
                     "ir" => cfg.dump_ir = true,
                     "disasm" => cfg.dump_disasm = true,
                     "stats" => cfg.dump_stats = true,
@@ -92,6 +121,8 @@ pub extern "C" fn irn_is_enabled(
     let cfg = config();
     match stage {
         MESA_SHADER_COMPUTE => cfg.enable_cs,
+        MESA_SHADER_VERTEX => cfg.enable_vs,
+        MESA_SHADER_FRAGMENT => cfg.enable_fs,
         _ => false,
     }
 }
@@ -116,12 +147,13 @@ pub extern "C" fn irn_compile_shader(
     }
 
     let stage = unsafe { (*nir).info.stage() };
-    if stage != MESA_SHADER_COMPUTE {
+    if stage != MESA_SHADER_COMPUTE && stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_FRAGMENT
+    {
         return -ENOTSUP;
     }
 
     // 1. Clean A7xx/A8xx core NIR preparation (ZERO legacy ir3_nir_* calls).
-    let prep_ret = unsafe { irn_nir_prepare_cs(compiler, nir, v) };
+    let prep_ret = unsafe { irn_nir_prepare_shader(compiler, nir, v) };
     if prep_ret != 0 {
         return prep_ret;
     }
@@ -134,8 +166,8 @@ pub extern "C" fn irn_compile_shader(
         }
     };
 
-    // 2. Direct NIR -> IR-Next Pure SSA Machine IR.
-    let mut shader = match from_nir::lower_cs(
+    // 2. Direct NIR -> IR-Next Pure SSA Machine IR (CS / VS / Binning VS / FS).
+    let mut shader = match from_nir::lower_shader(
         unsafe { &*compiler },
         unsafe { &*nir },
         unsafe { &mut *v },
@@ -147,8 +179,8 @@ pub extern "C" fn irn_compile_shader(
         Err(reason) => {
             if cfg.log_fallback {
                 log_info(&format!(
-                    "[IR-Next] fallback to ir3 for '{}': {}",
-                    shader_name, reason
+                    "[IR-Next] fallback to ir3 for '{}' (stage={}): {}",
+                    shader_name, stage, reason
                 ));
             }
             return -ENOTSUP;
@@ -159,14 +191,19 @@ pub extern "C" fn irn_compile_shader(
         log_info(&format!("[IR-Next] === After from_nir ===\n{}", shader.dump()));
     }
 
-    // 3. Pure-SSA Mid-End Optimization.
+    // 3. Wave Uniformity Analysis & General A7xx/A8xx Early Preamble Hoisting.
+    if !cfg.disable_preamble {
+        preamble::hoist_to_early_preamble(&mut shader, unsafe { &*v });
+    }
+
+    // 4. Pure-SSA Mid-End Optimization.
     opt::optimize(&mut shader);
 
     if cfg.dump_ir {
         log_info(&format!("[IR-Next] === After opt ===\n{}", shader.dump()));
     }
 
-    // 4. SSA Register Allocation + CSSA/ParCopy Lowering.
+    // 5. SSA Register Allocation + Spill/Reload (`ldp`/`stp`) + CSSA/ParCopy Lowering.
     if let Err(reason) = ra::allocate_regs(&mut shader, unsafe { &*compiler }, unsafe { &*options })
     {
         if cfg.log_fallback {
@@ -178,7 +215,12 @@ pub extern "C" fn irn_compile_shader(
         return -ENOTSUP;
     }
 
-    // 5. A7xx/A8xx Legalization, Scoreboard `(ss)/(sy)/(nopN)`, Branch Offsets.
+    // 6. Post-RA Latency-Aware DAG List Scheduler.
+    if !cfg.disable_sched {
+        sched::schedule_post_ra(&mut shader, unsafe { &*compiler });
+    }
+
+    // 7. A7xx/A8xx Legalization, Scoreboard `(ss)/(sy)/(nopN)`, `(ei)`, Branch Offsets.
     let linear = match legalize::legalize_and_schedule(&mut shader, unsafe { &*compiler }) {
         Ok(l) => l,
         Err(reason) => {
@@ -192,7 +234,7 @@ pub extern "C" fn irn_compile_shader(
         }
     };
 
-    // 6. XML-Generated A7xx/A8xx ISA Binary Encoding & Variant Population.
+    // 8. XML-Generated A7xx/A8xx ISA Binary Encoding & Variant Population.
     let stats = match encode::encode_variant(
         &shader,
         &linear,
@@ -211,15 +253,29 @@ pub extern "C" fn irn_compile_shader(
 
     if cfg.dump_stats {
         let elapsed_us = t0.elapsed().as_micros();
+        let stage_tag = match stage {
+            MESA_SHADER_VERTEX => {
+                if unsafe { (*v).binning_pass } {
+                    "BVS"
+                } else {
+                    "VS"
+                }
+            }
+            MESA_SHADER_FRAGMENT => "FS",
+            _ => "CS",
+        };
         log_info(&format!(
-            "[IR-Next] compiled '{}' (gen{}): {} instrs ({} nops), {} full / {} half regs, constlen={}, wave{}, {} us",
+            "[IR-Next] compiled {} '{}' (gen{}): {} instrs ({} nops, {} pre), {} full / {} half regs, constlen={}, pvt={}, wave{}, {} us",
+            stage_tag,
             shader_name,
             gpu_gen,
             stats.instr_count,
             stats.nop_count,
+            stats.preamble_instrs,
             shader.max_full_reg + 1,
             shader.max_half_reg + 1,
             stats.constlen,
+            shader.pvtmem_size,
             if shader.double_threadsize { 128 } else { 64 },
             elapsed_us,
         ));

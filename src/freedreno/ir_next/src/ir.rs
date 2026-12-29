@@ -12,7 +12,7 @@
 
 use std::fmt;
 
-use crate::isa::{HwCond, HwType};
+use crate::isa::{HwCond, HwType, IsaTypeAtomic};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SsaId(pub u32);
@@ -363,6 +363,61 @@ pub enum AtomicOp {
     Xor,
 }
 
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AtomicType {
+    F16 = IsaTypeAtomic::F16 as u32,
+    F32 = IsaTypeAtomic::F32 as u32,
+    U16 = IsaTypeAtomic::U16 as u32,
+    U32 = IsaTypeAtomic::U32 as u32,
+    S16 = IsaTypeAtomic::S16 as u32,
+    S32 = IsaTypeAtomic::S32 as u32,
+    U64 = IsaTypeAtomic::U64 as u32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Cat5Op {
+    Sam,
+    Samb,
+    Saml,
+    Samgq,
+    Isam,
+    Isaml,
+    Isamm,
+    Getinfo,
+    Getsize,
+    Getbuf,
+    Getlod,
+    Gather4R,
+    Gather4G,
+    Gather4B,
+    Gather4A,
+    Dsx,
+    Dsy,
+    Dsxpp1,
+    Dsypp1,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Cat5Desc {
+    /// Derivatives (`dsx`/`dsy`/`dsxpp.1`/`dsypp.1`) have no texture/sampler descriptor.
+    None,
+    /// Traditional bindful immediate texture + sampler indices.
+    Bindful { tex: u8, samp: u8 },
+    /// Bindless immediate: tex and samp share `base`, both indices < 16.
+    BindlessImm { base: u8, tex: u8, samp: u8 },
+    /// Bindless immediate using `a1.x = (samp_idx << 3) | samp_base`, 8-bit `tex`.
+    BindlessA1Imm { base: u8, a1_val: u32, tex: u8 },
+    /// Bindless indirect: `samp_tex` is a vec2 GPR `(tex_idx, samp_idx)`.
+    /// If `a1_val` is `Some(samp_base)`, `a1.x` carries the sampler descriptor set.
+    BindlessIndirect {
+        base: u8,
+        a1_val: Option<u32>,
+        samp_tex: Src,
+        uniform: bool,
+    },
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ShflMode {
     Xor,
@@ -390,11 +445,17 @@ pub enum Op {
     /// Undefined value placeholder.
     Undef,
 
-    // ---- Cat0 (Control Flow) ----
+    // ---- Cat0 (Control Flow & Preamble) ----
     Nop,
     End,
     Jump { target: BlockId },
     Br { pred: Src, inv: bool, target: BlockId },
+    Ball { pred: Src, inv: bool, target: BlockId },
+    Bany { pred: Src, inv: bool, target: BlockId },
+    Kill { pred: Src, inv: bool },
+    Shps { target: BlockId },
+    Getone { target: BlockId },
+    Shpe,
 
     // ---- Cat1 (Move / Convert) ----
     Mov {
@@ -403,8 +464,10 @@ pub enum Op {
         src: Src,
         round: u8,
     },
+    /// Wave active-lane bitmask (`movmsk.w{32..128}`).
+    MovMsk { comps: u8 },
 
-    // ---- Cat2 (1/2-src ALU) ----
+    // ---- Cat2 (1/2-src ALU & FS Interpolation) ----
     Cat2 {
         op: Cat2Op,
         full: bool,
@@ -414,6 +477,17 @@ pub enum Op {
         mod1: SrcMod,
         src2: Src,
         mod2: SrcMod,
+    },
+    /// Fragment varying interpolation (`bary.f (ei)dst, inloc, ij`).
+    BaryF {
+        inloc: u16,
+        ij: Src,
+        ei: bool,
+    },
+    /// Fragment flat varying fetch (`flat.b (ei)dst, inloc, inloc`).
+    FlatB {
+        inloc: u16,
+        ei: bool,
     },
 
     // ---- Cat3 (3-src ALU) ----
@@ -436,7 +510,26 @@ pub enum Op {
         src_mod: SrcMod,
     },
 
-    // ---- Cat6 (Memory / Bindless / Subgroup) ----
+    // ---- Cat5 (Texture / Sampling / Derivatives) ----
+    Cat5 {
+        op: Cat5Op,
+        ty: HwType,
+        wrmask: u8,
+        full_src: bool,
+        is_3d: bool,
+        is_array: bool,
+        is_shadow: bool,
+        has_offset: bool,
+        is_proj: bool,
+        has_clp: bool,
+        desc: Cat5Desc,
+        src1: Option<Src>,
+        src1_comps: u8,
+        src2: Option<Src>,
+        src2_comps: u8,
+    },
+
+    // ---- Cat6 (Memory / Bindless / Atomics / Private / Preamble / Subgroup) ----
     /// Global 64-bit load (`ldg.ty dst, g[addr + off], size`).
     Ldg {
         ty: HwType,
@@ -467,6 +560,27 @@ pub enum Op {
         data: Src,
         offset: i32,
     },
+    /// Private memory / spill load (`ldp.ty dst, p[addr + off], size`).
+    Ldp {
+        ty: HwType,
+        size: u8,
+        addr: Src,
+        offset: i32,
+    },
+    /// Private memory / spill store (`stp.ty p[addr + off], data, size`).
+    Stp {
+        ty: HwType,
+        size: u8,
+        addr: Src,
+        data: Src,
+        offset: i32,
+    },
+    /// Fragment flat varying load (`ldlv.u32 dst, l[inloc], size`).
+    Ldlv {
+        ty: HwType,
+        size: u8,
+        inloc: u16,
+    },
     /// Bindless SSBO / image load (`ldib.b`).
     LdibB {
         ty: HwType,
@@ -492,7 +606,39 @@ pub enum Op {
         data: Src,
         imm_offset: u8,
     },
-    /// Bindless or bindful UBO load (`ldc`).
+    /// Bindless SSBO / image atomic (`atomic.b.*`).
+    /// Hardware ties `dst` to `data` (`src1.x` receives old value; `src1.y..` carries operand(s)).
+    AtomicB {
+        op: AtomicOp,
+        ty: AtomicType,
+        base: u8,
+        typed: bool,
+        dim: u8,
+        comps: u8,
+        uav: Src,
+        uav_uniform: bool,
+        coord: Src,
+        coord_comps: u8,
+        data: Src,
+        data_comps: u8,
+    },
+    /// Shared / LDS atomic (`atomic.* dst, l[addr], data`).
+    AtomicL {
+        op: AtomicOp,
+        ty: HwType,
+        addr: Src,
+        data: Src,
+        data_comps: u8,
+    },
+    /// Global 64-bit IOVA atomic (`atomic.g.* dst, addr, data`).
+    AtomicG {
+        op: AtomicOp,
+        ty: AtomicType,
+        addr: Src, // vec2 (lo, hi)
+        data: Src, // scalar or vec2 (swap_val, compare)
+        data_comps: u8,
+    },
+    /// Bindless or bindful UBO load (`ldc` / `ldc.u`).
     Ldc {
         bindless: bool,
         base: u8,
@@ -501,6 +647,30 @@ pub enum Op {
         ubo: Src,
         ubo_uniform: bool,
         offset: Src, // vec4 offset (ImmU or GPR)
+        u: bool,     // uniform GPR destination (used inside Early Preamble)
+    },
+    /// Preamble bulk UBO -> const file copy (`ldc.k c[a1.x], offset, ubo`).
+    LdcK {
+        bindless: bool,
+        base: u8,
+        load_size: u8, // vec4s to copy (1..=256)
+        dst_const_comp: u16, // loaded into a1.x before ldc.k
+        ubo: Src,
+        ubo_uniform: bool,
+        offset: Src, // vec4 offset (multiple of 4)
+    },
+    /// Preamble scalar store to constant file (`stc.ty c[dst_const], src, size`).
+    Stc {
+        ty: HwType,
+        size: u8,
+        dst_const: u16,
+        src: Src,
+    },
+    /// Preamble shared-const copy (`stsc.u32 c[dst_dw], src_dw, size_dw`).
+    Stsc {
+        dst_dw: u32,
+        src_dw: u32,
+        size_dw: u32,
     },
     /// Bindless resource size query (`resinfo.b`).
     ResinfoB {
@@ -554,11 +724,33 @@ impl Instr {
         }
     }
 
+    /// If this instruction ties its destination register to a source SSA operand
+    /// (e.g., Adreno `atomic.b.*` returns into `src1.x`), return that source SSA ID.
+    pub fn tied_src_ssa(&self) -> Option<SsaId> {
+        match &self.op {
+            Op::AtomicB { data, .. } => data.as_ssa(),
+            _ => None,
+        }
+    }
+
     /// Visit every `Src` operand read by this instruction (read-only).
     pub fn for_each_src(&self, mut f: impl FnMut(Src)) {
         match &self.op {
-            Op::Input { .. } | Op::Undef | Op::Nop | Op::End | Op::Jump { .. }
-            | Op::GetFiberId | Op::Bar { .. } | Op::Fence { .. } => {}
+            Op::Input { .. }
+            | Op::Undef
+            | Op::Nop
+            | Op::End
+            | Op::Jump { .. }
+            | Op::Shps { .. }
+            | Op::Getone { .. }
+            | Op::Shpe
+            | Op::MovMsk { .. }
+            | Op::FlatB { .. }
+            | Op::Ldlv { .. }
+            | Op::Stsc { .. }
+            | Op::GetFiberId
+            | Op::Bar { .. }
+            | Op::Fence { .. } => {}
             Op::Phi(srcs) => {
                 for &(_, s) in srcs {
                     f(s);
@@ -575,21 +767,40 @@ impl Instr {
                     f(s);
                 }
             }
-            Op::Br { pred, .. } => f(*pred),
+            Op::Br { pred, .. }
+            | Op::Ball { pred, .. }
+            | Op::Bany { pred, .. }
+            | Op::Kill { pred, .. } => f(*pred),
             Op::Cat2 { op, src1, src2, .. } => {
                 f(*src1);
                 if !op.is_unary() {
                     f(*src2);
                 }
             }
+            Op::BaryF { ij, .. } => f(*ij),
             Op::Cat3 { src1, src2, src3, .. } => {
                 f(*src1);
                 f(*src2);
                 f(*src3);
             }
             Op::Cat4 { src, .. } => f(*src),
-            Op::Ldg { addr, .. } | Op::Ldl { addr, .. } => f(*addr),
-            Op::Stg { addr, data, .. } | Op::Stl { addr, data, .. } => {
+            Op::Cat5 { desc, src1, src2, .. } => {
+                if let Cat5Desc::BindlessIndirect { samp_tex, .. } = desc {
+                    f(*samp_tex);
+                }
+                if let Some(s1) = src1 {
+                    f(*s1);
+                }
+                if let Some(s2) = src2 {
+                    f(*s2);
+                }
+            }
+            Op::Ldg { addr, .. } | Op::Ldl { addr, .. } | Op::Ldp { addr, .. } => f(*addr),
+            Op::Stg { addr, data, .. }
+            | Op::Stl { addr, data, .. }
+            | Op::Stp { addr, data, .. }
+            | Op::AtomicL { addr, data, .. }
+            | Op::AtomicG { addr, data, .. } => {
                 f(*addr);
                 f(*data);
             }
@@ -597,15 +808,16 @@ impl Instr {
                 f(*uav);
                 f(*coord);
             }
-            Op::StibB { uav, coord, data, .. } => {
+            Op::StibB { uav, coord, data, .. } | Op::AtomicB { uav, coord, data, .. } => {
                 f(*uav);
                 f(*coord);
                 f(*data);
             }
-            Op::Ldc { ubo, offset, .. } => {
+            Op::Ldc { ubo, offset, .. } | Op::LdcK { ubo, offset, .. } => {
                 f(*ubo);
                 f(*offset);
             }
+            Op::Stc { src, .. } => f(*src),
             Op::ResinfoB { uav, .. } => f(*uav),
             Op::Shfl { src, lane, .. } => {
                 f(*src);
@@ -617,8 +829,21 @@ impl Instr {
     /// Visit every `Src` operand mutably (for copy-prop, RA rewriting, legalization).
     pub fn for_each_src_mut(&mut self, mut f: impl FnMut(&mut Src)) {
         match &mut self.op {
-            Op::Input { .. } | Op::Undef | Op::Nop | Op::End | Op::Jump { .. }
-            | Op::GetFiberId | Op::Bar { .. } | Op::Fence { .. } => {}
+            Op::Input { .. }
+            | Op::Undef
+            | Op::Nop
+            | Op::End
+            | Op::Jump { .. }
+            | Op::Shps { .. }
+            | Op::Getone { .. }
+            | Op::Shpe
+            | Op::MovMsk { .. }
+            | Op::FlatB { .. }
+            | Op::Ldlv { .. }
+            | Op::Stsc { .. }
+            | Op::GetFiberId
+            | Op::Bar { .. }
+            | Op::Fence { .. } => {}
             Op::Phi(srcs) => {
                 for (_, s) in srcs {
                     f(s);
@@ -635,21 +860,40 @@ impl Instr {
                     f(s);
                 }
             }
-            Op::Br { pred, .. } => f(pred),
+            Op::Br { pred, .. }
+            | Op::Ball { pred, .. }
+            | Op::Bany { pred, .. }
+            | Op::Kill { pred, .. } => f(pred),
             Op::Cat2 { op, src1, src2, .. } => {
                 f(src1);
                 if !op.is_unary() {
                     f(src2);
                 }
             }
+            Op::BaryF { ij, .. } => f(ij),
             Op::Cat3 { src1, src2, src3, .. } => {
                 f(src1);
                 f(src2);
                 f(src3);
             }
             Op::Cat4 { src, .. } => f(src),
-            Op::Ldg { addr, .. } | Op::Ldl { addr, .. } => f(addr),
-            Op::Stg { addr, data, .. } | Op::Stl { addr, data, .. } => {
+            Op::Cat5 { desc, src1, src2, .. } => {
+                if let Cat5Desc::BindlessIndirect { samp_tex, .. } = desc {
+                    f(samp_tex);
+                }
+                if let Some(s1) = src1 {
+                    f(s1);
+                }
+                if let Some(s2) = src2 {
+                    f(s2);
+                }
+            }
+            Op::Ldg { addr, .. } | Op::Ldl { addr, .. } | Op::Ldp { addr, .. } => f(addr),
+            Op::Stg { addr, data, .. }
+            | Op::Stl { addr, data, .. }
+            | Op::Stp { addr, data, .. }
+            | Op::AtomicL { addr, data, .. }
+            | Op::AtomicG { addr, data, .. } => {
                 f(addr);
                 f(data);
             }
@@ -657,15 +901,16 @@ impl Instr {
                 f(uav);
                 f(coord);
             }
-            Op::StibB { uav, coord, data, .. } => {
+            Op::StibB { uav, coord, data, .. } | Op::AtomicB { uav, coord, data, .. } => {
                 f(uav);
                 f(coord);
                 f(data);
             }
-            Op::Ldc { ubo, offset, .. } => {
+            Op::Ldc { ubo, offset, .. } | Op::LdcK { ubo, offset, .. } => {
                 f(ubo);
                 f(offset);
             }
+            Op::Stc { src, .. } => f(src),
             Op::ResinfoB { uav, .. } => f(uav),
             Op::Shfl { src, lane, .. } => {
                 f(src);
@@ -682,10 +927,23 @@ impl Instr {
                 | Op::End
                 | Op::Jump { .. }
                 | Op::Br { .. }
+                | Op::Ball { .. }
+                | Op::Bany { .. }
+                | Op::Kill { .. }
+                | Op::Shps { .. }
+                | Op::Getone { .. }
+                | Op::Shpe
                 | Op::ParCopy(_)
                 | Op::Stg { .. }
                 | Op::Stl { .. }
+                | Op::Stp { .. }
                 | Op::StibB { .. }
+                | Op::AtomicB { .. }
+                | Op::AtomicL { .. }
+                | Op::AtomicG { .. }
+                | Op::LdcK { .. }
+                | Op::Stc { .. }
+                | Op::Stsc { .. }
                 | Op::Bar { .. }
                 | Op::Fence { .. }
         )
@@ -695,19 +953,27 @@ impl Instr {
     pub fn is_sy_producer(&self) -> bool {
         matches!(
             self.op,
-            Op::Ldg { .. }
+            Op::Cat5 { .. }
+                | Op::Ldg { .. }
+                | Op::Ldp { .. }
+                | Op::Ldlv { .. }
                 | Op::LdibB { .. }
+                | Op::AtomicB { .. }
+                | Op::AtomicG { .. }
                 | Op::Ldc { .. }
-                | Op::ResinfoB { .. }
-                | Op::Shfl { .. }
         )
     }
 
-    /// True if instruction writes via SFU/local-mem short scoreboard `(ss)`.
+    /// True if instruction writes via SFU/local-mem/atomic-local/resinfo short scoreboard `(ss)`.
     pub fn is_ss_producer(&self) -> bool {
         matches!(
             self.op,
-            Op::Cat4 { .. } | Op::Ldl { .. } | Op::GetFiberId
+            Op::Cat4 { .. }
+                | Op::Ldl { .. }
+                | Op::AtomicL { .. }
+                | Op::ResinfoB { .. }
+                | Op::GetFiberId
+                | Op::Shfl { .. }
         )
     }
 }
@@ -720,12 +986,40 @@ pub struct BasicBlock {
     pub instrs: Vec<Instr>,
 }
 
+/// Graphics (VS / FS) input descriptor recorded by IR-Next.
+#[derive(Copy, Clone, Debug)]
+pub struct ShaderInputDesc {
+    pub slot: u8,
+    pub regid: u8,
+    pub compmask: u8,
+    pub inloc: u8,
+    pub sysval: bool,
+    pub bary: bool,
+    pub flat: bool,
+    pub half: bool,
+}
+
+/// Graphics (VS / FS) output descriptor recorded by IR-Next.
+#[derive(Copy, Clone, Debug)]
+pub struct ShaderOutputDesc {
+    pub slot: u8,
+    pub ssa: SsaId,
+    pub regid: u8,
+    pub half: bool,
+    pub view: u8,
+}
+
 /// Complete IR-Next shader compilation unit.
 pub struct Shader {
     pub gpu_gen: u32,
+    pub stage: i32, // mesa_shader_stage
     pub name: String,
     pub ssa: Vec<SsaInfo>,
     pub blocks: Vec<BasicBlock>,
+
+    // Optional A7xx/A8xx Early Preamble instructions (lowered ahead of main body).
+    pub preamble_instrs: Vec<Instr>,
+    pub has_early_preamble: bool,
 
     // Resource & ABI usage tracked directly during IR construction.
     pub has_ssbo: bool,
@@ -737,6 +1031,29 @@ pub struct Shader {
     pub need_driver_params: bool,
     pub max_const_vec4: u32,
     pub branchstack: u32,
+    pub num_samp: i32,
+
+    // Private memory / spill state (`ldp` / `stp`).
+    pub pvtmem_size: u32,
+    pub pvtmem_per_wave: bool,
+
+    // Graphics (VS / FS) stage metadata.
+    pub has_kill: bool,
+    pub no_earlyz: bool,
+    pub need_pixlod: bool,
+    pub need_full_quad: bool,
+    pub writes_pos: bool,
+    pub writes_psize: bool,
+    pub writes_smask: bool,
+    pub writes_viewport: bool,
+    pub writes_stencilref: bool,
+    pub frag_face: bool,
+    pub fragcoord_compmask: u8,
+    pub total_in: u32,
+    pub varying_in: u32,
+    pub attr_in: u32,
+    pub clip_mask: u8,
+    pub cull_mask: u8,
 
     // Register allocation results (populated by `ra.rs`).
     pub max_full_reg: i32,
@@ -746,15 +1063,21 @@ pub struct Shader {
 
     // Recorded hardware sysval inputs: `(slot, regid, compmask)`.
     pub sysval_inputs: Vec<(u8, u8, u8)>,
+    // Recorded graphics (VS/FS) non-sysval inputs & outputs.
+    pub stage_inputs: Vec<ShaderInputDesc>,
+    pub stage_outputs: Vec<ShaderOutputDesc>,
 }
 
 impl Shader {
     pub fn new(gpu_gen: u32, name: String) -> Self {
         Self {
             gpu_gen,
+            stage: 0,
             name,
             ssa: Vec::with_capacity(256),
             blocks: Vec::new(),
+            preamble_instrs: Vec::new(),
+            has_early_preamble: false,
             has_ssbo: false,
             has_barrier: false,
             bindless_ibo: false,
@@ -764,11 +1087,32 @@ impl Shader {
             need_driver_params: false,
             max_const_vec4: 0,
             branchstack: 0,
+            num_samp: 0,
+            pvtmem_size: 0,
+            pvtmem_per_wave: false,
+            has_kill: false,
+            no_earlyz: false,
+            need_pixlod: false,
+            need_full_quad: false,
+            writes_pos: false,
+            writes_psize: false,
+            writes_smask: false,
+            writes_viewport: false,
+            writes_stencilref: false,
+            frag_face: false,
+            fragcoord_compmask: 0,
+            total_in: 0,
+            varying_in: 0,
+            attr_in: 0,
+            clip_mask: 0,
+            cull_mask: 0,
             max_full_reg: -1,
             max_half_reg: -1,
             max_shared_reg: -1,
             double_threadsize: false,
             sysval_inputs: Vec::new(),
+            stage_inputs: Vec::new(),
+            stage_outputs: Vec::new(),
         }
     }
 

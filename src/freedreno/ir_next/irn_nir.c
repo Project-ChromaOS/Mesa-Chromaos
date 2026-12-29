@@ -11,6 +11,7 @@
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "util/format/u_format.h"
 #include "util/log.h"
 #include "util/ralloc.h"
 
@@ -84,26 +85,46 @@ irn_scan_cs_needs_linear_dispatch(nir_shader *nir)
 }
 
 int
-irn_nir_prepare_cs(const struct ir3_compiler *compiler,
-                   struct nir_shader *nir,
-                   struct ir3_shader_variant *v)
+irn_nir_prepare_shader(const struct ir3_compiler *compiler,
+                       struct nir_shader *nir,
+                       struct ir3_shader_variant *v)
 {
    if (compiler->gen < 7)
       return -ENOTSUP;
 
-   if (nir->info.stage != MESA_SHADER_COMPUTE)
+   mesa_shader_stage stage = nir->info.stage;
+   if (stage != MESA_SHADER_COMPUTE &&
+       stage != MESA_SHADER_VERTEX &&
+       stage != MESA_SHADER_FRAGMENT)
       return -ENOTSUP;
 
-   /* Populate compute metadata directly from NIR (zero ir3_nir dependency). */
-   v->cs.force_linear_dispatch = irn_scan_cs_needs_linear_dispatch(nir);
-   v->cs.round_robin_mode = nir->info.occupancy_bounded_workgroup_fairness;
-   v->local_size[0] = nir->info.workgroup_size[0];
-   v->local_size[1] = nir->info.workgroup_size[1];
-   v->local_size[2] = nir->info.workgroup_size[2];
-   v->local_size_variable = nir->info.workgroup_size_variable;
-   v->shared_size = nir->info.shared_size;
-   v->cs.local_invocation_id = INVALID_REG;
-   v->cs.work_group_id = INVALID_REG;
+   /* Bail cleanly to legacy ir3 for specialized graphics keys not yet in Phase 2. */
+   if (stage == MESA_SHADER_VERTEX) {
+      if (v->key.has_gs || v->key.tessellation || v->stream_output.num_outputs > 0 ||
+          v->key.ucp_enables != 0 || v->key.sw_multiview)
+         return -ENOTSUP;
+   } else if (stage == MESA_SHADER_FRAGMENT) {
+      if (v->key.rasterflat || v->key.msaa || v->fs.uses_fbfetch_output ||
+          v->key.force_dual_color_blend || v->key.ucp_enables != 0 ||
+          nir->info.fs.uses_sample_shading || nir->info.fs.color_is_dual_source)
+         return -ENOTSUP;
+   }
+
+   /* Populate stage metadata directly from NIR (zero ir3_nir dependency). */
+   if (stage == MESA_SHADER_COMPUTE) {
+      v->cs.force_linear_dispatch = irn_scan_cs_needs_linear_dispatch(nir);
+      v->cs.round_robin_mode = nir->info.occupancy_bounded_workgroup_fairness;
+      v->local_size[0] = nir->info.workgroup_size[0];
+      v->local_size[1] = nir->info.workgroup_size[1];
+      v->local_size[2] = nir->info.workgroup_size[2];
+      v->local_size_variable = nir->info.workgroup_size_variable;
+      v->shared_size = nir->info.shared_size;
+      v->cs.local_invocation_id = INVALID_REG;
+      v->cs.work_group_id = INVALID_REG;
+   } else if (stage == MESA_SHADER_FRAGMENT) {
+      v->fs.depth_layout = nir->info.fs.depth_layout;
+      v->sample_shading = nir->info.fs.uses_sample_shading;
+   }
 
    /* Clean core NIR lowering sequence (keeps pure SSA + 1-bit bools!). */
    NIR_PASS(_, nir, nir_lower_continue_constructs);
@@ -113,24 +134,26 @@ irn_nir_prepare_cs(const struct ir3_compiler *compiler,
 
    NIR_PASS(_, nir, nir_lower_system_values);
 
-   const nir_lower_compute_system_values_options csv_opts = {
-      .has_base_workgroup_id = true,
-      .lower_local_invocation_index = true,
-      .lower_global_invocation_id = true,
-   };
-   NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_opts);
+   if (stage == MESA_SHADER_COMPUTE) {
+      const nir_lower_compute_system_values_options csv_opts = {
+         .has_base_workgroup_id = true,
+         .lower_local_invocation_index = true,
+         .lower_global_invocation_id = true,
+      };
+      NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_opts);
 
-   bool has_shared = false;
-   nir_foreach_variable_with_modes (var, nir, nir_var_mem_shared) {
-      has_shared = true;
-      break;
-   }
-   if (has_shared) {
-      NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
-               nir_var_mem_shared, glsl_get_natural_size_align_bytes);
-      NIR_PASS(_, nir, nir_lower_explicit_io,
-               nir_var_mem_shared, nir_address_format_32bit_offset);
-      v->shared_size = nir->info.shared_size;
+      bool has_shared = false;
+      nir_foreach_variable_with_modes (var, nir, nir_var_mem_shared) {
+         has_shared = true;
+         break;
+      }
+      if (has_shared) {
+         NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
+                  nir_var_mem_shared, glsl_get_natural_size_align_bytes);
+         NIR_PASS(_, nir, nir_lower_explicit_io,
+                  nir_var_mem_shared, nir_address_format_32bit_offset);
+         v->shared_size = nir->info.shared_size;
+      }
    }
 
    NIR_PASS(_, nir, nir_lower_flrp, 16 | 32, false);
@@ -171,13 +194,70 @@ irn_nir_prepare_cs(const struct ir3_compiler *compiler,
    NIR_PASS(_, nir, nir_opt_dce);
 
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-   v->shared_size = nir->info.shared_size;
+   if (stage == MESA_SHADER_COMPUTE) {
+      v->shared_size = nir->info.shared_size;
+   } else {
+      v->clip_mask = MASK(nir->info.clip_distance_array_size);
+      v->cull_mask = MASK(nir->info.cull_distance_array_size)
+                     << nir->info.clip_distance_array_size;
+   }
 
    nir_function_impl *entry = nir_shader_get_entrypoint(nir);
    nir_metadata_require(entry,
                         nir_metadata_block_index | nir_metadata_dominance);
 
    return 0;
+}
+
+const struct ir3_const_state *
+irn_variant_const_state(const struct ir3_shader_variant *v)
+{
+   return v ? ir3_const_state(v) : NULL;
+}
+
+int
+irn_variant_add_stage_input(struct ir3_shader_variant *v,
+                            uint8_t slot,
+                            uint8_t regid,
+                            uint8_t compmask,
+                            uint8_t inloc,
+                            bool bary,
+                            bool flat,
+                            bool half)
+{
+   if (v->inputs_count >= ARRAY_SIZE(v->inputs))
+      return -1;
+
+   unsigned idx = v->inputs_count++;
+   memset(&v->inputs[idx], 0, sizeof(v->inputs[idx]));
+   v->inputs[idx].slot = slot;
+   v->inputs[idx].regid = regid;
+   v->inputs[idx].compmask = compmask;
+   v->inputs[idx].inloc = inloc;
+   v->inputs[idx].sysval = false;
+   v->inputs[idx].bary = bary;
+   v->inputs[idx].flat = flat;
+   v->inputs[idx].half = half;
+   return (int)idx;
+}
+
+int
+irn_variant_add_stage_output(struct ir3_shader_variant *v,
+                             uint8_t slot,
+                             uint8_t regid,
+                             bool half,
+                             uint8_t view)
+{
+   if (v->outputs_count >= ARRAY_SIZE(v->outputs))
+      return -1;
+
+   unsigned idx = v->outputs_count++;
+   memset(&v->outputs[idx], 0, sizeof(v->outputs[idx]));
+   v->outputs[idx].slot = slot;
+   v->outputs[idx].regid = regid;
+   v->outputs[idx].half = half;
+   v->outputs[idx].view = view;
+   return (int)idx;
 }
 
 bool
@@ -222,21 +302,34 @@ irn_variant_add_sysval_input(struct ir3_shader_variant *v,
    return (int)idx;
 }
 
+static uint32_t
+irn_driver_params_size_bytes(mesa_shader_stage stage)
+{
+   switch (stage) {
+   case MESA_SHADER_VERTEX:
+      return sizeof(struct ir3_driver_params_vs);
+   case MESA_SHADER_FRAGMENT:
+      return sizeof(struct ir3_driver_params_fs);
+   default:
+      return sizeof(struct ir3_driver_params_cs);
+   }
+}
+
 int32_t
 irn_const_state_driver_params_dwords(struct ir3_shader_variant *v)
 {
    struct ir3_const_state *cs = ir3_const_state_mut(v);
    if (!cs)
       return -1;
+   uint32_t dp_bytes = irn_driver_params_size_bytes(v->type);
    struct ir3_const_allocation *a =
       &cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS];
    if (a->size_vec4 == 0) {
       a->offset_vec4 = cs->allocs.max_const_offset_vec4;
-      a->size_vec4 = DIV_ROUND_UP(sizeof(struct ir3_driver_params_cs), 16);
+      a->size_vec4 = DIV_ROUND_UP(dp_bytes, 16);
       cs->allocs.max_const_offset_vec4 += a->size_vec4;
    }
-   cs->num_driver_params =
-      MAX2(cs->num_driver_params, dword_sizeof(struct ir3_driver_params_cs));
+   cs->num_driver_params = MAX2(cs->num_driver_params, dp_bytes / 4);
    return (int32_t)(a->offset_vec4 * 4);
 }
 
@@ -251,13 +344,22 @@ irn_const_state_driver_params_ubo(struct ir3_shader_variant *v)
    if (!cs)
       return -1;
 
+   uint32_t dp_bytes = irn_driver_params_size_bytes(v->type);
    if (cs->driver_params_ubo.idx < 0) {
       cs->driver_params_ubo.idx = MAX2(cs->num_app_ubos, cs->num_ubos);
       cs->num_ubos = cs->driver_params_ubo.idx + 1;
    }
-   cs->driver_params_ubo.size =
-      MAX2(cs->driver_params_ubo.size, dword_sizeof(struct ir3_driver_params_cs));
+   cs->driver_params_ubo.size = MAX2(cs->driver_params_ubo.size, dp_bytes / 4);
    return cs->driver_params_ubo.idx;
+}
+
+uint8_t
+irn_format_num_components(uint32_t fmt)
+{
+   if (fmt == PIPE_FORMAT_NONE)
+      return 4;
+   unsigned n = util_format_get_nr_components((enum pipe_format)fmt);
+   return (uint8_t)(n < 1 ? 1 : (n > 4 ? 4 : n));
 }
 
 void

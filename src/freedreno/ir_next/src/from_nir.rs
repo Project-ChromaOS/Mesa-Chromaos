@@ -10,12 +10,12 @@ use compiler::bindings::*;
 use compiler::nir::*;
 use ir_next_bindings::{
     ir3_compiler, ir3_shader_options, ir3_shader_variant, irn_const_state_driver_params_dwords,
-    irn_const_state_driver_params_ubo,
+    irn_const_state_driver_params_ubo, irn_format_num_components, irn_variant_const_state,
 };
 
 use crate::ir::{
-    BlockId, Cat2Op, Cat3Op, Cat4Op, Dst, Instr, Op, Reg, RegFile, Shader, ShflMode, Src, SrcMod,
-    SsaId,
+    AtomicOp, AtomicType, BlockId, Cat2Op, Cat3Op, Cat4Op, Cat5Desc, Cat5Op, Dst, Instr, Op, Reg,
+    RegFile, Shader, ShaderInputDesc, ShaderOutputDesc, ShflMode, Src, SrcMod, SsaId,
 };
 use crate::isa::{HwCond, HwType};
 
@@ -71,6 +71,8 @@ struct LowerCtx<'a> {
     compiler: &'a ir3_compiler,
     variant: &'a mut ir3_shader_variant,
     options: &'a ir3_shader_options,
+    stage: mesa_shader_stage,
+    binning_pass: bool,
     dp_base_dwords: Option<u16>,
 
     /// Map `nir_def` raw pointer -> lowered `NirVal`.
@@ -83,10 +85,21 @@ struct LowerCtx<'a> {
     cur_block: BlockId,
     loop_stack: Vec<LoopCtx>,
 
-    // Lazily allocated entry-block sysvals.
+    // Lazily allocated entry-block sysvals (Compute).
     local_id_ssa: Option<[SsaId; 3]>,
     wg_id_ssa: Option<[SsaId; 3]>,
     entry_block: BlockId,
+
+    // Graphics (VS / FS) input/sysval/output tracking.
+    next_input_full_reg: u16,
+    vs_inputs: HashMap<u8, (SsaId, u8)>, // slot -> (vec_ssa, comps)
+    scalar_sysvals: HashMap<u8, SsaId>,  // gl_system_value -> scalar SsaId
+    fs_bary_sysvals: HashMap<u8, SsaId>, // gl_system_value -> 2-comp vec SsaId
+    bary_def_vec: HashMap<usize, SsaId>, // nir_def ptr of load_barycentric_* -> 2-comp vec SsaId
+    fs_varyings: HashMap<u8, (u8, u8, bool)>, // slot -> (inloc, max_comps, flat)
+    fs_frag_coord: Option<[SsaId; 4]>,
+    fs_front_face: Option<SsaId>,
+    outputs: HashMap<(u8, u8), ([Option<SsaId>; 4], RegFile)>, // (slot, view) -> (comps, file)
 }
 
 impl<'a> LowerCtx<'a> {
@@ -274,6 +287,1080 @@ impl<'a> LowerCtx<'a> {
         let arr = [x, y, z];
         self.wg_id_ssa = Some(arr);
         arr
+    }
+
+    fn map_atomic_op(op: nir_atomic_op) -> Result<(AtomicOp, bool), String> {
+        match op {
+            nir_atomic_op_iadd => Ok((AtomicOp::Add, false)),
+            nir_atomic_op_imin => Ok((AtomicOp::Min, true)),
+            nir_atomic_op_umin => Ok((AtomicOp::Min, false)),
+            nir_atomic_op_imax => Ok((AtomicOp::Max, true)),
+            nir_atomic_op_umax => Ok((AtomicOp::Max, false)),
+            nir_atomic_op_iand => Ok((AtomicOp::And, false)),
+            nir_atomic_op_ior => Ok((AtomicOp::Or, false)),
+            nir_atomic_op_ixor => Ok((AtomicOp::Xor, false)),
+            nir_atomic_op_xchg => Ok((AtomicOp::Xchg, false)),
+            nir_atomic_op_cmpxchg => Ok((AtomicOp::Cmpxchg, false)),
+            other => Err(format!("unsupported nir_atomic_op {other}")),
+        }
+    }
+
+    fn image_coord_comps(dim: glsl_sampler_dim, is_array: bool) -> Result<u8, String> {
+        let base: u8 = match dim {
+            GLSL_SAMPLER_DIM_1D | GLSL_SAMPLER_DIM_BUF => 1,
+            GLSL_SAMPLER_DIM_2D | GLSL_SAMPLER_DIM_RECT | GLSL_SAMPLER_DIM_MS
+            | GLSL_SAMPLER_DIM_EXTERNAL | GLSL_SAMPLER_DIM_SUBPASS
+            | GLSL_SAMPLER_DIM_SUBPASS_MS => 2,
+            GLSL_SAMPLER_DIM_3D | GLSL_SAMPLER_DIM_CUBE => 3,
+            other => return Err(format!("unsupported image_dim {other}")),
+        };
+        Ok(if is_array && dim != GLSL_SAMPLER_DIM_CUBE {
+            base + 1
+        } else {
+            base
+        })
+    }
+
+    fn hw_type_from_alu(ty: ALUType, bits: u8) -> Result<HwType, String> {
+        let base = ty.base_type();
+        if base == ALUType::FLOAT {
+            match bits {
+                16 => Ok(HwType::F16),
+                32 => Ok(HwType::F32),
+                _ => Err(format!("unsupported float image bits {bits}")),
+            }
+        } else if base == ALUType::INT {
+            match bits {
+                16 => Ok(HwType::S16),
+                32 => Ok(HwType::S32),
+                _ => Err(format!("unsupported int image bits {bits}")),
+            }
+        } else {
+            match bits {
+                16 => Ok(HwType::U16),
+                32 => Ok(HwType::U32),
+                _ => Err(format!("unsupported uint image bits {bits}")),
+            }
+        }
+    }
+
+    fn hw_type_from_nir_alu_type(ty: nir_alu_type) -> Result<HwType, String> {
+        match ty {
+            nir_type_float32 => Ok(HwType::F32),
+            nir_type_float16 => Ok(HwType::F16),
+            nir_type_int32 => Ok(HwType::S32),
+            nir_type_int16 => Ok(HwType::S16),
+            nir_type_uint32 | nir_type_bool32 => Ok(HwType::U32),
+            nir_type_uint16 => Ok(HwType::U16),
+            other => Err(format!("unsupported tex dest_type {other}")),
+        }
+    }
+
+    fn format_num_comps(fmt: u32) -> u8 {
+        unsafe { irn_format_num_components(fmt) }
+    }
+
+    fn scale_ssbo_offset(&mut self, offset_ssa: SsaId, offset_shift: u32, elem_shift: u32) -> SsaId {
+        if elem_shift > offset_shift {
+            self.emit_cat2(
+                Cat2Op::ShrB,
+                true,
+                RegFile::Full,
+                HwCond::Lt,
+                Src::Ssa(offset_ssa),
+                SrcMod::None,
+                Src::ImmI((elem_shift - offset_shift) as i32),
+                SrcMod::None,
+            )
+        } else if offset_shift > elem_shift {
+            self.emit_cat2(
+                Cat2Op::ShlB,
+                true,
+                RegFile::Full,
+                HwCond::Lt,
+                Src::Ssa(offset_ssa),
+                SrcMod::None,
+                Src::ImmI((offset_shift - elem_shift) as i32),
+                SrcMod::None,
+            )
+        } else {
+            offset_ssa
+        }
+    }
+
+    fn resolve_cat5_desc(&mut self, tex: &nir_tex_instr) -> Result<Cat5Desc, String> {
+        let mut tex_handle: Option<&nir_src> = None;
+        let mut samp_handle: Option<&nir_src> = None;
+        let mut has_dyn_offset = false;
+        for ts in tex.srcs_as_slice() {
+            match ts.src_type {
+                nir_tex_src_texture_handle => tex_handle = Some(&ts.src),
+                nir_tex_src_sampler_handle => samp_handle = Some(&ts.src),
+                nir_tex_src_texture_offset | nir_tex_src_sampler_offset => has_dyn_offset = true,
+                nir_tex_src_texture_2_handle | nir_tex_src_sampler_2_handle => {
+                    return Err("QCOM dual-texture handle not yet supported".to_string());
+                }
+                _ => {}
+            }
+        }
+
+        if tex_handle.is_none() && samp_handle.is_none() {
+            if has_dyn_offset {
+                return Err("bindful dynamic tex/sampler offset not yet supported".to_string());
+            }
+            let ti = tex.texture_index as u8;
+            let si = tex.sampler_index as u8;
+            self.shader.num_samp = self.shader.num_samp.max(ti as i32 + 1);
+            return Ok(Cat5Desc::Bindful { tex: ti, samp: si });
+        }
+
+        let uniform = !tex.texture_non_uniform && !tex.sampler_non_uniform;
+        let tex_desc = if let Some(th) = tex_handle {
+            self.shader.bindless_tex = true;
+            Some(self.resolve_bindless(th, 0)?)
+        } else {
+            None
+        };
+        let samp_desc = if let Some(sh) = samp_handle {
+            self.shader.bindless_samp = true;
+            Some(self.resolve_bindless(sh, 0)?)
+        } else {
+            None
+        };
+
+        let tex_base = tex_desc.map_or(0, |d| d.base);
+        let samp_base = samp_desc.map_or(tex_base, |d| d.base);
+        let tex_const = match tex_desc {
+            Some(d) => match d.idx {
+                Src::ImmU(u) => Some(u),
+                _ => None,
+            },
+            None => Some(0),
+        };
+        let samp_const = match samp_desc {
+            Some(d) => match d.idx {
+                Src::ImmU(u) => Some(u),
+                _ => None,
+            },
+            None => Some(0),
+        };
+
+        let same_base = tex_desc.is_none() || samp_desc.is_none() || tex_base == samp_base;
+        if let (Some(ti), Some(si)) = (tex_const, samp_const) {
+            if ti < 16 && si < 16 && same_base {
+                return Ok(Cat5Desc::BindlessImm {
+                    base: tex_base,
+                    tex: ti as u8,
+                    samp: si as u8,
+                });
+            }
+            if ti < 256 && si < 256 {
+                // Gen7+ A1 encoding: a1.x = (samp_idx << 3) | samp_base; src3 = tex_idx.
+                return Ok(Cat5Desc::BindlessA1Imm {
+                    base: tex_base,
+                    a1_val: (si << 3) | (samp_base as u32),
+                    tex: ti as u8,
+                });
+            }
+        }
+
+        // General indirect bindless: vec2(tex_idx, samp_idx) GPR, optional a1.x = samp_base.
+        let tex_ssa = match tex_desc.map(|d| d.idx) {
+            Some(Src::Ssa(id)) => id,
+            Some(Src::ImmU(u)) => self.emit_imm_u32(u),
+            _ => self.emit_imm_u32(0),
+        };
+        let samp_ssa = match samp_desc.map(|d| d.idx) {
+            Some(Src::Ssa(id)) => id,
+            Some(Src::ImmU(u)) => self.emit_imm_u32(u),
+            _ => self.emit_imm_u32(0),
+        };
+        let vec = self.emit_collect(vec![tex_ssa, samp_ssa], RegFile::Full, HwType::U32);
+        Ok(Cat5Desc::BindlessIndirect {
+            base: tex_base,
+            a1_val: if same_base { None } else { Some(samp_base as u32) },
+            samp_tex: Src::Ssa(vec),
+            uniform,
+        })
+    }
+
+    fn lower_tex(&mut self, tex: &nir_tex_instr) -> Result<(), String> {
+        if tex.is_sparse {
+            return Err("sparse texture ops not yet supported".to_string());
+        }
+
+        let dst_ty = Self::hw_type_from_nir_alu_type(tex.dest_type)?;
+        let dst_file = if dst_ty.is_half() {
+            RegFile::Half
+        } else {
+            RegFile::Full
+        };
+        let desc = self.resolve_cat5_desc(tex)?;
+
+        // Query ops (`query_levels`, `txs`).
+        if tex.op == nir_texop_query_levels {
+            // `getinfo.u32 (z)dst` -> comp 2; add 1 if levels_add_one.
+            let raw = self.shader.new_ssa(dst_file, 1);
+            self.emit(Instr::new(
+                Dst::Ssa(raw),
+                Op::Cat5 {
+                    op: Cat5Op::Getinfo,
+                    ty: dst_ty,
+                    wrmask: 0b0100,
+                    full_src: true,
+                    is_3d: false,
+                    is_array: false,
+                    is_shadow: false,
+                    has_offset: false,
+                    is_proj: false,
+                    has_clp: false,
+                    desc,
+                    src1: None,
+                    src1_comps: 0,
+                    src2: None,
+                    src2_comps: 0,
+                },
+            ));
+            let res = if self.compiler.levels_add_one {
+                self.emit_cat2(
+                    Cat2Op::AddU,
+                    !dst_file.is_half(),
+                    dst_file,
+                    HwCond::Lt,
+                    Src::Ssa(raw),
+                    SrcMod::None,
+                    Src::ImmI(1),
+                    SrcMod::None,
+                )
+            } else {
+                raw
+            };
+            self.set_def(&tex.def, NirVal::Scalars(vec![res]));
+            return Ok(());
+        }
+
+        if tex.op == nir_texop_txs {
+            let mut lod_ssa: Option<SsaId> = None;
+            for ts in tex.srcs_as_slice() {
+                if ts.src_type == nir_tex_src_lod {
+                    lod_ssa = Some(self.get_def(ts.src.as_def())?.comp(0)?);
+                }
+            }
+            let mut coords = match tex.sampler_dim {
+                GLSL_SAMPLER_DIM_1D | GLSL_SAMPLER_DIM_BUF => 1usize,
+                GLSL_SAMPLER_DIM_2D | GLSL_SAMPLER_DIM_RECT | GLSL_SAMPLER_DIM_MS
+                | GLSL_SAMPLER_DIM_CUBE | GLSL_SAMPLER_DIM_EXTERNAL => 2usize,
+                GLSL_SAMPLER_DIM_3D => 3usize,
+                other => return Err(format!("unsupported txs dim {other}")),
+            };
+            let is_buf = tex.sampler_dim == GLSL_SAMPLER_DIM_BUF;
+            let is_3d = tex.sampler_dim == GLSL_SAMPLER_DIM_3D
+                || tex.sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+            let dst_vec = self.shader.new_ssa(dst_file, 4);
+            self.emit(Instr::with_comps(
+                Dst::Ssa(dst_vec),
+                4,
+                Op::Cat5 {
+                    op: if is_buf { Cat5Op::Getbuf } else { Cat5Op::Getsize },
+                    ty: dst_ty,
+                    wrmask: 0b1111,
+                    full_src: true,
+                    is_3d,
+                    is_array: tex.is_array,
+                    is_shadow: false,
+                    has_offset: false,
+                    is_proj: false,
+                    has_clp: false,
+                    desc,
+                    src1: if is_buf { None } else { lod_ssa.map(Src::Ssa) },
+                    src1_comps: if is_buf { 0 } else { 1 },
+                    src2: None,
+                    src2_comps: 0,
+                },
+            ));
+            let mut splits = self.emit_splits(dst_vec, dst_file, 4);
+            if tex.is_array && coords < 4 {
+                let layers = if self.compiler.levels_add_one {
+                    self.emit_cat2(
+                        Cat2Op::AddU,
+                        !dst_file.is_half(),
+                        dst_file,
+                        HwCond::Lt,
+                        Src::Ssa(splits[3]),
+                        SrcMod::None,
+                        Src::ImmI(1),
+                        SrcMod::None,
+                    )
+                } else {
+                    splits[3]
+                };
+                splits[coords] = layers;
+                coords += 1;
+            }
+            let _ = coords;
+            splits.truncate(tex.def.num_components as usize);
+            self.set_def(&tex.def, NirVal::Scalars(splits));
+            return Ok(());
+        }
+
+        // Gather standard texture sources.
+        let mut coord_vals: Option<(Vec<SsaId>, u8)> = None;
+        let mut lod: Option<SsaId> = None;
+        let mut has_lod = false;
+        let mut has_bias = false;
+        let mut lod_zero = false;
+        let mut compare: Option<SsaId> = None;
+        let mut proj: Option<SsaId> = None;
+        let mut off_vals: Option<Vec<SsaId>> = None;
+        let mut ddx_vals: Option<Vec<SsaId>> = None;
+        let mut ddy_vals: Option<Vec<SsaId>> = None;
+        let mut ms_index: Option<SsaId> = None;
+        let mut min_lod: Option<SsaId> = None;
+
+        for ts in tex.srcs_as_slice() {
+            match ts.src_type {
+                nir_tex_src_coord => {
+                    let d = ts.src.as_def();
+                    let nv = self.get_def(d)?;
+                    let mut v = Vec::with_capacity(d.num_components as usize);
+                    for c in 0..(d.num_components as usize) {
+                        v.push(nv.comp(c)?);
+                    }
+                    coord_vals = Some((v, d.bit_size));
+                }
+                nir_tex_src_bias => {
+                    lod = Some(self.get_def(ts.src.as_def())?.comp(0)?);
+                    has_bias = true;
+                }
+                nir_tex_src_lod => {
+                    lod_zero = ts.src.as_uint() == Some(0);
+                    lod = Some(self.get_def(ts.src.as_def())?.comp(0)?);
+                    has_lod = true;
+                }
+                nir_tex_src_comparator => {
+                    compare = Some(self.get_def(ts.src.as_def())?.comp(0)?);
+                }
+                nir_tex_src_projector => {
+                    proj = Some(self.get_def(ts.src.as_def())?.comp(0)?);
+                }
+                nir_tex_src_offset => {
+                    let d = ts.src.as_def();
+                    let nv = self.get_def(d)?;
+                    let mut v = Vec::with_capacity(d.num_components as usize);
+                    for c in 0..(d.num_components as usize) {
+                        v.push(nv.comp(c)?);
+                    }
+                    off_vals = Some(v);
+                }
+                nir_tex_src_ddx => {
+                    let d = ts.src.as_def();
+                    let nv = self.get_def(d)?;
+                    let mut v = Vec::with_capacity(d.num_components as usize);
+                    for c in 0..(d.num_components as usize) {
+                        v.push(nv.comp(c)?);
+                    }
+                    ddx_vals = Some(v);
+                }
+                nir_tex_src_ddy => {
+                    let d = ts.src.as_def();
+                    let nv = self.get_def(d)?;
+                    let mut v = Vec::with_capacity(d.num_components as usize);
+                    for c in 0..(d.num_components as usize) {
+                        v.push(nv.comp(c)?);
+                    }
+                    ddy_vals = Some(v);
+                }
+                nir_tex_src_ms_index => {
+                    ms_index = Some(self.get_def(ts.src.as_def())?.comp(0)?);
+                }
+                nir_tex_src_min_lod => {
+                    min_lod = Some(self.get_def(ts.src.as_def())?.comp(0)?);
+                }
+                nir_tex_src_texture_handle
+                | nir_tex_src_sampler_handle
+                | nir_tex_src_texture_offset
+                | nir_tex_src_sampler_offset => {}
+                other => return Err(format!("unsupported nir_tex_src_type {other}")),
+            }
+        }
+
+        let cat5_op = match tex.op {
+            nir_texop_tex => {
+                if has_lod {
+                    Cat5Op::Saml
+                } else {
+                    Cat5Op::Sam
+                }
+            }
+            nir_texop_txb => Cat5Op::Samb,
+            nir_texop_txl => Cat5Op::Saml,
+            nir_texop_txd => Cat5Op::Samgq,
+            nir_texop_txf => {
+                if lod_zero || !has_lod {
+                    has_lod = false;
+                    Cat5Op::Isam
+                } else {
+                    Cat5Op::Isaml
+                }
+            }
+            nir_texop_txf_ms => Cat5Op::Isamm,
+            nir_texop_lod => Cat5Op::Getlod,
+            nir_texop_tg4 => match tex.component() {
+                0 => Cat5Op::Gather4R,
+                1 => Cat5Op::Gather4G,
+                2 => Cat5Op::Gather4B,
+                3 => Cat5Op::Gather4A,
+                c => return Err(format!("invalid tg4 component {c}")),
+            },
+            other => return Err(format!("unsupported nir_texop {other}")),
+        };
+
+        if matches!(cat5_op, Cat5Op::Sam | Cat5Op::Samb | Cat5Op::Getlod) {
+            self.shader.need_pixlod = true;
+        }
+
+        let (coords_vec, coord_bits) = coord_vals.ok_or("tex missing coord src")?;
+        if coord_bits != 32 && coord_bits != 16 {
+            return Err(format!("unsupported tex coord bit_size {coord_bits}"));
+        }
+        let coord_file = if coord_bits == 16 {
+            RegFile::Half
+        } else {
+            RegFile::Full
+        };
+        let coord_ty = if coord_bits == 16 {
+            HwType::U16
+        } else {
+            HwType::U32
+        };
+
+        let dim_coords: usize = match tex.sampler_dim {
+            GLSL_SAMPLER_DIM_1D | GLSL_SAMPLER_DIM_BUF => 1,
+            GLSL_SAMPLER_DIM_2D | GLSL_SAMPLER_DIM_RECT | GLSL_SAMPLER_DIM_MS
+            | GLSL_SAMPLER_DIM_EXTERNAL => 2,
+            GLSL_SAMPLER_DIM_3D | GLSL_SAMPLER_DIM_CUBE => 3,
+            other => return Err(format!("unsupported tex dim {other}")),
+        };
+        let is_3d = dim_coords == 3;
+        let is_shadow = tex.is_shadow && tex.op != nir_texop_lod;
+        let is_array = tex.is_array && tex.op != nir_texop_lod;
+
+        // Pack src0: coords (+ 1D pad) + shadow_ref + array_layer + proj (+ ddx/ddy or ms_index).
+        let mut s0: Vec<SsaId> = Vec::with_capacity(8);
+        for c in 0..dim_coords {
+            s0.push(coords_vec[c]);
+        }
+        if dim_coords == 1 {
+            // Hardware treats 1D as 2D with y = 0 (isam) or 0.5 (sam).
+            let pad = if matches!(cat5_op, Cat5Op::Isam | Cat5Op::Isaml | Cat5Op::Isamm) {
+                if coord_bits == 16 {
+                    self.emit_imm_u16(0)
+                } else {
+                    self.emit_imm_u32(0)
+                }
+            } else if coord_bits == 16 {
+                self.emit_imm_u16(0x3800) // f16(0.5)
+            } else {
+                self.emit_imm_u32(0.5f32.to_bits())
+            };
+            s0.push(pad);
+        }
+        if is_shadow {
+            s0.push(compare.ok_or("shadow tex missing comparator")?);
+        }
+        if is_array {
+            s0.push(coords_vec[dim_coords]);
+        }
+        if let Some(p) = proj {
+            s0.push(p);
+        }
+        if cat5_op == Cat5Op::Samgq {
+            let zero = if coord_bits == 16 {
+                self.emit_imm_u16(0)
+            } else {
+                self.emit_imm_u32(0)
+            };
+            while s0.len() < 4 {
+                s0.push(zero);
+            }
+            let ddx = ddx_vals.ok_or("txd missing ddx")?;
+            let ddy = ddy_vals.ok_or("txd missing ddy")?;
+            for c in 0..dim_coords {
+                s0.push(ddx[c]);
+            }
+            if dim_coords < 2 {
+                s0.push(zero);
+            }
+            for c in 0..dim_coords {
+                s0.push(ddy[c]);
+            }
+            if dim_coords < 2 {
+                s0.push(zero);
+            }
+        }
+        if cat5_op == Cat5Op::Isamm {
+            s0.push(ms_index.ok_or("txf_ms missing ms_index")?);
+        }
+
+        // Pack src1 (optional): offset + lod/bias + min_lod.
+        let mut s1: Vec<SsaId> = Vec::new();
+        if let Some(ref ov) = off_vals {
+            let off_c = if tex.sampler_dim == GLSL_SAMPLER_DIM_CUBE {
+                dim_coords - 1
+            } else {
+                dim_coords
+            };
+            for c in 0..off_c {
+                s1.push(ov[c]);
+            }
+            if off_c < 2 {
+                let zero = if coord_bits == 16 {
+                    self.emit_imm_u16(0)
+                } else {
+                    self.emit_imm_u32(0)
+                };
+                s1.push(zero);
+            }
+        }
+        if has_lod || has_bias {
+            s1.push(lod.ok_or("tex missing lod/bias")?);
+        }
+        if let Some(ml) = min_lod {
+            s1.push(ml);
+        }
+
+        let s0_comps = s0.len() as u8;
+        let s0_vec = self.emit_collect(s0, coord_file, coord_ty);
+        let s1_comps = s1.len() as u8;
+        let s1_opt = if s1.is_empty() {
+            None
+        } else {
+            Some(Src::Ssa(self.emit_collect(s1, coord_file, coord_ty)))
+        };
+
+        let ncomp = tex.def.num_components;
+        let wrmask = ((1u8 << ncomp) - 1) & 0xf;
+        let hw_ty = if cat5_op == Cat5Op::Getlod {
+            HwType::S32
+        } else {
+            dst_ty
+        };
+        let hw_file = if hw_ty.is_half() {
+            RegFile::Half
+        } else {
+            RegFile::Full
+        };
+        let dst_vec = self.shader.new_ssa(hw_file, ncomp);
+        self.emit(Instr::with_comps(
+            Dst::Ssa(dst_vec),
+            ncomp,
+            Op::Cat5 {
+                op: cat5_op,
+                ty: hw_ty,
+                wrmask,
+                full_src: coord_bits == 32,
+                is_3d,
+                is_array,
+                is_shadow,
+                has_offset: off_vals.is_some(),
+                is_proj: proj.is_some(),
+                has_clp: min_lod.is_some(),
+                desc,
+                src1: Some(Src::Ssa(s0_vec)),
+                src1_comps: s0_comps,
+                src2: s1_opt,
+                src2_comps: s1_comps,
+            },
+        ));
+
+        let mut splits = self.emit_splits(dst_vec, hw_file, ncomp);
+        if cat5_op == Cat5Op::Getlod {
+            // GETLOD returns 4.8 signed fixed point; convert to float * (1/256).
+            let half = tex.def.bit_size == 16;
+            let f_file = if half { RegFile::Half } else { RegFile::Full };
+            let factor = if half {
+                self.emit_imm_u16(0x1c00) // f16(1/256)
+            } else {
+                self.emit_imm_u32((1.0f32 / 256.0f32).to_bits())
+            };
+            for s in &mut splits {
+                let flt = self.shader.new_ssa(f_file, 1);
+                self.emit(Instr::new(
+                    Dst::Ssa(flt),
+                    Op::Mov {
+                        src_ty: HwType::S32,
+                        dst_ty: if half { HwType::F16 } else { HwType::F32 },
+                        src: Src::Ssa(*s),
+                        round: 1,
+                    },
+                ));
+                *s = self.emit_cat2(
+                    Cat2Op::MulF,
+                    !half,
+                    f_file,
+                    HwCond::Lt,
+                    Src::Ssa(flt),
+                    SrcMod::None,
+                    Src::Ssa(factor),
+                    SrcMod::None,
+                );
+            }
+        }
+        self.set_def(&tex.def, NirVal::Scalars(splits));
+        Ok(())
+    }
+
+    fn ensure_scalar_sysval(&mut self, slot: u8) -> SsaId {
+        if let Some(&ssa) = self.scalar_sysvals.get(&slot) {
+            return ssa;
+        }
+        let regid = self.next_input_full_reg;
+        self.next_input_full_reg += 1;
+        let ssa = self.shader.new_fixed_ssa(Reg::full(regid), 1);
+        self.shader.sysval_inputs.push((slot, regid as u8, 0x1));
+        self.emit_entry_front(Instr::new(
+            Dst::Ssa(ssa),
+            Op::Input {
+                slot,
+                compmask: 0x1,
+            },
+        ));
+        self.scalar_sysvals.insert(slot, ssa);
+        ssa
+    }
+
+    fn ensure_fs_bary(&mut self, slot: u8) -> SsaId {
+        if let Some(&vec_ssa) = self.fs_bary_sysvals.get(&slot) {
+            return vec_ssa;
+        }
+        let comps: u8 = if slot == SYSTEM_VALUE_BARYCENTRIC_PERSP_CENTER_RHW as u8 {
+            1
+        } else {
+            2
+        };
+        let mask: u8 = (1u8 << comps) - 1;
+        let regid = self.next_input_full_reg;
+        self.next_input_full_reg += comps as u16;
+        let vec_ssa = self.shader.new_fixed_ssa(Reg::full(regid), comps);
+        self.shader.sysval_inputs.push((slot, regid as u8, mask));
+        self.emit_entry_front(Instr::with_comps(
+            Dst::Ssa(vec_ssa),
+            comps,
+            Op::Input {
+                slot,
+                compmask: mask,
+            },
+        ));
+        self.fs_bary_sysvals.insert(slot, vec_ssa);
+        vec_ssa
+    }
+
+    fn ensure_fs_frag_coord(&mut self) -> [SsaId; 4] {
+        if let Some(arr) = self.fs_frag_coord {
+            return arr;
+        }
+        let regid = self.next_input_full_reg;
+        self.next_input_full_reg += 4;
+        let vec_ssa = self.shader.new_fixed_ssa(Reg::full(regid), 4);
+        let slot = SYSTEM_VALUE_FRAG_COORD as u8;
+        self.shader.sysval_inputs.push((slot, regid as u8, 0xf));
+        self.shader.fragcoord_compmask = 0xf;
+
+        let rx = self.shader.new_ssa(RegFile::Full, 1);
+        let ry = self.shader.new_ssa(RegFile::Full, 1);
+        let rz = self.shader.new_ssa(RegFile::Full, 1);
+        let rw = self.shader.new_ssa(RegFile::Full, 1);
+
+        // Hardware frag_coord.xy arrives as unsigned 16.4 fixed-point:
+        // convert u32 -> f32 and multiply by 1/16.0.
+        let fx_u = self.shader.new_ssa(RegFile::Full, 1);
+        let fy_u = self.shader.new_ssa(RegFile::Full, 1);
+        let scale = self.shader.new_ssa(RegFile::Full, 1);
+        let fx = self.shader.new_ssa(RegFile::Full, 1);
+        let fy = self.shader.new_ssa(RegFile::Full, 1);
+
+        // Emit in reverse order at entry block front.
+        self.emit_entry_front(Instr::new(
+            Dst::Ssa(fy),
+            Op::Cat2 {
+                op: Cat2Op::MulF,
+                full: true,
+                dst_conv: false,
+                cond: HwCond::Lt,
+                src1: Src::Ssa(fy_u),
+                mod1: SrcMod::None,
+                src2: Src::Ssa(scale),
+                mod2: SrcMod::None,
+            },
+        ));
+        self.emit_entry_front(Instr::new(
+            Dst::Ssa(fx),
+            Op::Cat2 {
+                op: Cat2Op::MulF,
+                full: true,
+                dst_conv: false,
+                cond: HwCond::Lt,
+                src1: Src::Ssa(fx_u),
+                mod1: SrcMod::None,
+                src2: Src::Ssa(scale),
+                mod2: SrcMod::None,
+            },
+        ));
+        self.emit_entry_front(Instr::new(
+            Dst::Ssa(scale),
+            Op::Mov {
+                src_ty: HwType::U32,
+                dst_ty: HwType::U32,
+                src: Src::ImmU((1.0f32 / 16.0f32).to_bits()),
+                round: 0,
+            },
+        ));
+        self.emit_entry_front(Instr::new(
+            Dst::Ssa(fy_u),
+            Op::Mov {
+                src_ty: HwType::U32,
+                dst_ty: HwType::F32,
+                src: Src::Ssa(ry),
+                round: 1,
+            },
+        ));
+        self.emit_entry_front(Instr::new(
+            Dst::Ssa(fx_u),
+            Op::Mov {
+                src_ty: HwType::U32,
+                dst_ty: HwType::F32,
+                src: Src::Ssa(rx),
+                round: 1,
+            },
+        ));
+        self.emit_entry_front(Instr::new(Dst::Ssa(rw), Op::Split { src: Src::Ssa(vec_ssa), comp: 3 }));
+        self.emit_entry_front(Instr::new(Dst::Ssa(rz), Op::Split { src: Src::Ssa(vec_ssa), comp: 2 }));
+        self.emit_entry_front(Instr::new(Dst::Ssa(ry), Op::Split { src: Src::Ssa(vec_ssa), comp: 1 }));
+        self.emit_entry_front(Instr::new(Dst::Ssa(rx), Op::Split { src: Src::Ssa(vec_ssa), comp: 0 }));
+        self.emit_entry_front(Instr::with_comps(
+            Dst::Ssa(vec_ssa),
+            4,
+            Op::Input {
+                slot,
+                compmask: 0xf,
+            },
+        ));
+
+        let arr = [fx, fy, rz, rw];
+        self.fs_frag_coord = Some(arr);
+        arr
+    }
+
+    fn ensure_fs_front_face(&mut self) -> SsaId {
+        if let Some(ssa) = self.fs_front_face {
+            return ssa;
+        }
+        // Hardware frag_face is Half: -1 for back-facing, 0 for front-facing.
+        let half_idx = self.next_input_full_reg * 2;
+        self.next_input_full_reg += 1;
+        let slot = SYSTEM_VALUE_FRONT_FACE as u8;
+        let hw_face = self.shader.new_fixed_ssa(Reg::half(half_idx), 1);
+        self.shader.sysval_inputs.push((slot, half_idx as u8, 0x1));
+        self.shader.frag_face = true;
+
+        let cmp_h = self.shader.new_ssa(RegFile::Half, 1);
+        let bool_f = self.shader.new_ssa(RegFile::Full, 1);
+
+        // Emit in reverse order at entry block front.
+        self.emit_entry_front(Instr::new(
+            Dst::Ssa(bool_f),
+            Op::Mov {
+                src_ty: HwType::U16,
+                dst_ty: HwType::U32,
+                src: Src::Ssa(cmp_h),
+                round: 0,
+            },
+        ));
+        self.emit_entry_front(Instr::new(
+            Dst::Ssa(cmp_h),
+            Op::Cat2 {
+                op: Cat2Op::CmpSS,
+                full: false,
+                dst_conv: false,
+                cond: HwCond::Eq,
+                src1: Src::Ssa(hw_face),
+                mod1: SrcMod::None,
+                src2: Src::ImmI(0),
+                mod2: SrcMod::None,
+            },
+        ));
+        self.emit_entry_front(Instr::new(
+            Dst::Ssa(hw_face),
+            Op::Input {
+                slot,
+                compmask: 0x1,
+            },
+        ));
+        self.fs_front_face = Some(bool_f);
+        bool_f
+    }
+
+    fn emit_driver_param(&mut self, dp_off: u16, n: u8) -> Result<Vec<SsaId>, String> {
+        self.shader.need_driver_params = true;
+        let dp_ubo = unsafe { irn_const_state_driver_params_ubo(self.variant) };
+        if dp_ubo >= 0 {
+            let vec4_idx = (dp_off >> 2) as u32;
+            let comp_off = (dp_off & 3) as u8;
+            let dst_vec = self.shader.new_ssa(RegFile::Full, n);
+            self.emit(Instr::with_comps(
+                Dst::Ssa(dst_vec),
+                n,
+                Op::Ldc {
+                    bindless: false,
+                    base: 0,
+                    comp_offset: comp_off,
+                    comps: n,
+                    ubo: Src::ImmU(dp_ubo as u32),
+                    ubo_uniform: true,
+                    offset: Src::ImmU(vec4_idx),
+                    u: false,
+                },
+            ));
+            Ok(self.emit_splits(dst_vec, RegFile::Full, n))
+        } else {
+            let dp_base = match self.dp_base_dwords {
+                Some(b) => b,
+                None => {
+                    let d = unsafe { irn_const_state_driver_params_dwords(self.variant) };
+                    if d < 0 {
+                        return Err("driver_params const allocation failed".to_string());
+                    }
+                    self.dp_base_dwords = Some(d as u16);
+                    d as u16
+                }
+            };
+            let mut out = Vec::with_capacity(n as usize);
+            for i in 0..(n as usize) {
+                out.push(self.emit_const_load(dp_base + dp_off + (i as u16), 32)?);
+            }
+            Ok(out)
+        }
+    }
+
+    fn prescan_stage_inputs(&mut self, entry: &nir_function_impl) -> Result<(), String> {
+        if self.stage == MESA_SHADER_VERTEX {
+            if self.binning_pass && !self.variant.nonbinning.is_null() {
+                // Match nonbinning Draw VS VFD input registers 1-to-1!
+                let nb = unsafe { &*self.variant.nonbinning };
+                self.shader.attr_in = nb.attr_in;
+                self.shader.total_in = nb.total_in;
+                for i in 0..(nb.inputs_count as usize) {
+                    let inp = &nb.inputs[i];
+                    if inp.sysval() {
+                        continue;
+                    }
+                    let comps = (8 - inp.compmask.leading_zeros()) as u8;
+                    if comps == 0 {
+                        continue;
+                    }
+                    let regid = inp.regid as u16;
+                    self.next_input_full_reg =
+                        self.next_input_full_reg.max(regid + comps as u16);
+                    let vec_ssa = self.shader.new_fixed_ssa(Reg::full(regid), comps);
+                    self.shader.stage_inputs.push(ShaderInputDesc {
+                        slot: inp.slot,
+                        regid: inp.regid,
+                        compmask: inp.compmask,
+                        inloc: 0,
+                        sysval: false,
+                        bary: false,
+                        flat: false,
+                        half: false,
+                    });
+                    self.emit_entry_front(Instr::with_comps(
+                        Dst::Ssa(vec_ssa),
+                        comps,
+                        Op::Input {
+                            slot: inp.slot,
+                            compmask: inp.compmask,
+                        },
+                    ));
+                    self.vs_inputs.insert(inp.slot, (vec_ssa, comps));
+                }
+                return Ok(());
+            }
+
+            // Draw VS: gather all `load_input` slots and component masks.
+            let mut attr_masks: HashMap<u8, u8> = HashMap::new();
+            for nb in entry.iter_blocks() {
+                for ins in nb.iter_instr_list() {
+                    let Some(intr) = ins.as_intrinsic() else { continue };
+                    if intr.intrinsic != nir_intrinsic_load_input {
+                        continue;
+                    }
+                    if intr.def.bit_size != 32 {
+                        return Err(format!("VS load_input bit_size {} not yet supported", intr.def.bit_size));
+                    }
+                    let off = intr.get_src(0).as_uint().ok_or("dynamic VS load_input offset")?;
+                    let io = intr.io_semantics();
+                    let slot = (io.location() + off as u32) as u8;
+                    let frac = intr.component();
+                    let ncomp = intr.def.num_components as u32;
+                    let mask = (((1u32 << ncomp) - 1) << frac) as u8;
+                    *attr_masks.entry(slot).or_insert(0) |= mask;
+                }
+            }
+            let mut slots: Vec<(u8, u8)> = attr_masks.into_iter().collect();
+            slots.sort_by_key(|&(s, _)| s);
+            for (slot, mask) in slots {
+                let comps = (8 - mask.leading_zeros()) as u8;
+                let regid = self.next_input_full_reg;
+                self.next_input_full_reg += comps as u16;
+                let vec_ssa = self.shader.new_fixed_ssa(Reg::full(regid), comps);
+                self.shader.stage_inputs.push(ShaderInputDesc {
+                    slot,
+                    regid: regid as u8,
+                    compmask: mask,
+                    inloc: 0,
+                    sysval: false,
+                    bary: false,
+                    flat: false,
+                    half: false,
+                });
+                self.shader.total_in += mask.count_ones();
+                if slot as u32 >= VERT_ATTRIB_GENERIC0 {
+                    let attr = (slot as u32 - VERT_ATTRIB_GENERIC0) + 1;
+                    self.shader.attr_in = self.shader.attr_in.max(attr);
+                }
+                self.emit_entry_front(Instr::with_comps(
+                    Dst::Ssa(vec_ssa),
+                    comps,
+                    Op::Input {
+                        slot,
+                        compmask: mask,
+                    },
+                ));
+                self.vs_inputs.insert(slot, (vec_ssa, comps));
+            }
+        } else if self.stage == MESA_SHADER_FRAGMENT {
+            // FS: gather all varyings (`load_interpolated_input` and `load_input`).
+            let mut var_info: HashMap<u8, (u8, bool)> = HashMap::new(); // slot -> (mask, flat)
+            for nb in entry.iter_blocks() {
+                for ins in nb.iter_instr_list() {
+                    let Some(intr) = ins.as_intrinsic() else { continue };
+                    let (off_idx, is_flat) = match intr.intrinsic {
+                        nir_intrinsic_load_interpolated_input => (1usize, false),
+                        nir_intrinsic_load_input => (0usize, true),
+                        _ => continue,
+                    };
+                    if intr.def.bit_size != 32 {
+                        return Err(format!("FS varying bit_size {} not yet supported", intr.def.bit_size));
+                    }
+                    let off = intr
+                        .get_src(off_idx)
+                        .as_uint()
+                        .ok_or("dynamic FS varying offset")?;
+                    let io = intr.io_semantics();
+                    let slot = (io.location() + off as u32) as u8;
+                    if slot == VARYING_SLOT_POS as u8 {
+                        return Err("FS load_input VARYING_SLOT_POS unexpected".to_string());
+                    }
+                    let frac = intr.component();
+                    let ncomp = intr.def.num_components as u32;
+                    let mask = (((1u32 << ncomp) - 1) << frac) as u8;
+                    let entry = var_info.entry(slot).or_insert((0, is_flat));
+                    entry.0 |= mask;
+                    entry.1 &= is_flat;
+                }
+            }
+            let mut vars: Vec<(u8, u8, bool)> = var_info
+                .into_iter()
+                .map(|(s, (m, f))| (s, m, f))
+                .collect();
+            // Sort normal varyings first, VARYING_SLOT_PRIMITIVE_ID last.
+            vars.sort_by_key(|&(s, _, _)| (s == VARYING_SLOT_PRIMITIVE_ID as u8, s));
+
+            let mut inloc: u8 = 0;
+            for (slot, mask, flat) in vars {
+                let maxcomp = (8 - mask.leading_zeros()) as u8;
+                let packed_mask = (1u8 << maxcomp) - 1;
+                self.shader.stage_inputs.push(ShaderInputDesc {
+                    slot,
+                    regid: 0,
+                    compmask: packed_mask,
+                    inloc,
+                    sysval: false,
+                    bary: true,
+                    flat,
+                    half: false,
+                });
+                self.fs_varyings.insert(slot, (inloc, maxcomp, flat));
+                inloc += maxcomp;
+                self.shader.varying_in += 1;
+            }
+            self.shader.total_in = inloc as u32;
+        }
+        Ok(())
+    }
+
+    fn emit_stage_outputs(&mut self, exit_block: BlockId) -> Result<(), String> {
+        if self.outputs.is_empty() {
+            return Ok(());
+        }
+        self.cur_block = exit_block;
+        // Pop trailing `Op::End` if already emitted so output collects sit right before `End`.
+        let had_end = matches!(
+            self.shader.blocks[exit_block.0 as usize].instrs.last().map(|i| &i.op),
+            Some(Op::End)
+        );
+        let saved_end = if had_end {
+            self.shader.blocks[exit_block.0 as usize].instrs.pop()
+        } else {
+            None
+        };
+
+        let mut items: Vec<((u8, u8), ([Option<SsaId>; 4], RegFile))> =
+            self.outputs.drain().collect();
+        items.sort_by_key(|&(k, _)| k);
+
+        for ((slot, view), (comps, file)) in items {
+            let mut max_c = 0usize;
+            for c in 0..4 {
+                if comps[c].is_some() {
+                    max_c = c + 1;
+                }
+            }
+            if max_c == 0 {
+                continue;
+            }
+            let ty = if file.is_half() {
+                HwType::U16
+            } else {
+                HwType::U32
+            };
+            let mut vec_ssas = Vec::with_capacity(max_c);
+            for c in 0..max_c {
+                let s = match comps[c] {
+                    Some(id) => id,
+                    None => {
+                        if file.is_half() {
+                            self.emit_imm_u16(0)
+                        } else {
+                            self.emit_imm_u32(0)
+                        }
+                    }
+                };
+                vec_ssas.push(s);
+            }
+            let out_vec = self.emit_collect(vec_ssas, file, ty);
+            self.shader.stage_outputs.push(ShaderOutputDesc {
+                slot,
+                ssa: out_vec,
+                regid: 0,
+                half: file.is_half(),
+                view,
+            });
+        }
+
+        if let Some(end) = saved_end {
+            self.emit(end);
+        }
+        Ok(())
     }
 
     fn emit_collect(&mut self, srcs: Vec<SsaId>, file: RegFile, ty: HwType) -> SsaId {
@@ -747,6 +1834,46 @@ impl<'a> LowerCtx<'a> {
                 let hi0 = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(hh), SrcMod::None, Src::Ssa(t1_hi), SrcMod::None);
                 self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(hi0), SrcMod::None, Src::Ssa(t2_hi), SrcMod::None)
             }
+            nir_op_bitnz | nir_op_bitz => {
+                let sbits = alu.get_src(0).bit_size();
+                let sfull = sbits == 32 || sbits == 1;
+                let a = self.alu_src_ssa(alu, 0)?;
+                let cond = if alu.op == nir_op_bitnz { HwCond::Ne } else { HwCond::Eq };
+                if sfull {
+                    self.emit_cat2(
+                        Cat2Op::CmpSU,
+                        true,
+                        RegFile::Full,
+                        cond,
+                        Src::Ssa(a),
+                        SrcMod::None,
+                        Src::ImmI(0),
+                        SrcMod::None,
+                    )
+                } else {
+                    let cmp_h = self.emit_cat2(
+                        Cat2Op::CmpSU,
+                        false,
+                        RegFile::Half,
+                        cond,
+                        Src::Ssa(a),
+                        SrcMod::None,
+                        Src::ImmI(0),
+                        SrcMod::None,
+                    );
+                    let res = self.shader.new_ssa(RegFile::Full, 1);
+                    self.emit(Instr::new(
+                        Dst::Ssa(res),
+                        Op::Mov {
+                            src_ty: HwType::U16,
+                            dst_ty: HwType::U32,
+                            src: Src::Ssa(cmp_h),
+                            round: 0,
+                        },
+                    ));
+                    res
+                }
+            }
             nir_op_umul24 => {
                 let a = self.alu_src_ssa(alu, 0)?;
                 let b = self.alu_src_ssa(alu, 1)?;
@@ -1126,7 +2253,6 @@ impl<'a> LowerCtx<'a> {
             | nir_intrinsic_load_base_workgroup_id
             | nir_intrinsic_load_subgroup_size
             | nir_intrinsic_load_workgroup_size => {
-                self.shader.need_driver_params = true;
                 let dp_off = match intr.intrinsic {
                     nir_intrinsic_load_num_workgroups => 0u16,
                     nir_intrinsic_load_base_workgroup_id => 4u16,
@@ -1134,49 +2260,344 @@ impl<'a> LowerCtx<'a> {
                     nir_intrinsic_load_workgroup_size => 8u16,
                     _ => unreachable!(),
                 };
-                let n = intr.def.num_components;
-                let dp_ubo = unsafe { irn_const_state_driver_params_ubo(self.variant) };
-                if dp_ubo >= 0 {
-                    // A7xx/A8xx Turnip path (`load_shader_consts_via_preamble`):
-                    // driver params live in bindful UBO slot `dp_ubo` (ST6_UBO).
-                    let vec4_idx = (dp_off >> 2) as u32;
-                    let comp_off = (dp_off & 3) as u8;
-                    let dst_vec = self.shader.new_ssa(RegFile::Full, n);
-                    self.emit(Instr::with_comps(
-                        Dst::Ssa(dst_vec),
-                        n,
-                        Op::Ldc {
-                            bindless: false,
-                            base: 0,
-                            comp_offset: comp_off,
-                            comps: n,
-                            ubo: Src::ImmU(dp_ubo as u32),
-                            ubo_uniform: true,
-                            offset: Src::ImmU(vec4_idx),
-                        },
-                    ));
-                    let splits = self.emit_splits(dst_vec, RegFile::Full, n);
-                    self.set_def(&intr.def, NirVal::Scalars(splits));
-                } else {
-                    // Direct const-file path (Gallium / non-preamble consts).
-                    let dp_base = match self.dp_base_dwords {
-                        Some(b) => b,
-                        None => {
-                            let d = unsafe { irn_const_state_driver_params_dwords(self.variant) };
-                            if d < 0 {
-                                return Err("driver_params const allocation failed".to_string());
-                            }
-                            self.dp_base_dwords = Some(d as u16);
-                            d as u16
+                let vals = self.emit_driver_param(dp_off, intr.def.num_components)?;
+                self.set_def(&intr.def, NirVal::Scalars(vals));
+            }
+
+            // ---- Graphics VS / FS Sysvals & Driver Params ----
+            nir_intrinsic_load_vertex_id | nir_intrinsic_load_vertex_id_zero_base => {
+                let ssa = self.ensure_scalar_sysval(SYSTEM_VALUE_VERTEX_ID as u8);
+                self.set_def(&intr.def, NirVal::Scalars(vec![ssa]));
+            }
+            nir_intrinsic_load_instance_id => {
+                let ssa = self.ensure_scalar_sysval(SYSTEM_VALUE_INSTANCE_ID as u8);
+                self.set_def(&intr.def, NirVal::Scalars(vec![ssa]));
+            }
+            nir_intrinsic_load_view_index => {
+                let ssa = self.ensure_scalar_sysval(SYSTEM_VALUE_VIEW_INDEX as u8);
+                self.set_def(&intr.def, NirVal::Scalars(vec![ssa]));
+            }
+            nir_intrinsic_load_draw_id => {
+                let vals = self.emit_driver_param(0, 1)?; // IR3_DP_VS(draw_id)
+                self.set_def(&intr.def, NirVal::Scalars(vals));
+            }
+            nir_intrinsic_load_first_vertex | nir_intrinsic_load_base_vertex => {
+                let vals = self.emit_driver_param(1, 1)?; // IR3_DP_VS(vtxid_base)
+                self.set_def(&intr.def, NirVal::Scalars(vals));
+            }
+            nir_intrinsic_load_base_instance => {
+                let vals = self.emit_driver_param(2, 1)?; // IR3_DP_VS(instid_base)
+                self.set_def(&intr.def, NirVal::Scalars(vals));
+            }
+            nir_intrinsic_load_is_indexed_draw => {
+                let vals = self.emit_driver_param(4, 1)?; // IR3_DP_VS(is_indexed_draw)
+                self.set_def(&intr.def, NirVal::Scalars(vals));
+            }
+            nir_intrinsic_load_frag_coord => {
+                let arr = self.ensure_fs_frag_coord();
+                let n = intr.def.num_components as usize;
+                self.set_def(&intr.def, NirVal::Scalars(arr[..n].to_vec()));
+            }
+            nir_intrinsic_load_front_face => {
+                let ssa = self.ensure_fs_front_face();
+                self.set_def(&intr.def, NirVal::Scalars(vec![ssa]));
+            }
+            nir_intrinsic_load_sample_id => {
+                let ssa = self.ensure_scalar_sysval(SYSTEM_VALUE_SAMPLE_ID as u8);
+                self.set_def(&intr.def, NirVal::Scalars(vec![ssa]));
+            }
+            nir_intrinsic_load_sample_mask_in => {
+                let ssa = self.ensure_scalar_sysval(SYSTEM_VALUE_SAMPLE_MASK_IN as u8);
+                self.set_def(&intr.def, NirVal::Scalars(vec![ssa]));
+            }
+            nir_intrinsic_load_barycentric_pixel
+            | nir_intrinsic_load_barycentric_centroid
+            | nir_intrinsic_load_barycentric_sample => {
+                let linear = intr.interp_mode() == INTERP_MODE_NOPERSPECTIVE;
+                let slot = match (intr.intrinsic, linear) {
+                    (nir_intrinsic_load_barycentric_pixel, false) => {
+                        SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL as u8
+                    }
+                    (nir_intrinsic_load_barycentric_pixel, true) => {
+                        SYSTEM_VALUE_BARYCENTRIC_LINEAR_PIXEL as u8
+                    }
+                    (nir_intrinsic_load_barycentric_centroid, false) => {
+                        SYSTEM_VALUE_BARYCENTRIC_PERSP_CENTROID as u8
+                    }
+                    (nir_intrinsic_load_barycentric_centroid, true) => {
+                        SYSTEM_VALUE_BARYCENTRIC_LINEAR_CENTROID as u8
+                    }
+                    (nir_intrinsic_load_barycentric_sample, false) => {
+                        SYSTEM_VALUE_BARYCENTRIC_PERSP_SAMPLE as u8
+                    }
+                    (nir_intrinsic_load_barycentric_sample, true) => {
+                        SYSTEM_VALUE_BARYCENTRIC_LINEAR_SAMPLE as u8
+                    }
+                    _ => unreachable!(),
+                };
+                let vec_ssa = self.ensure_fs_bary(slot);
+                self.bary_def_vec
+                    .insert(&intr.def as *const nir_def as usize, vec_ssa);
+                let splits = self.emit_splits(vec_ssa, RegFile::Full, 2);
+                self.set_def(&intr.def, NirVal::Scalars(splits));
+            }
+            nir_intrinsic_load_input => {
+                let off = intr.get_src(0).as_uint().ok_or("dynamic load_input offset")?;
+                let io = intr.io_semantics();
+                let slot = (io.location() + off as u32) as u8;
+                let frac = intr.component() as u8;
+                let ncomp = intr.def.num_components;
+                if self.stage == MESA_SHADER_VERTEX {
+                    let &(vec_ssa, total_c) = self
+                        .vs_inputs
+                        .get(&slot)
+                        .ok_or_else(|| format!("missing prescanned VS input slot {slot}"))?;
+                    let mut out = Vec::with_capacity(ncomp as usize);
+                    for c in 0..ncomp {
+                        let comp = frac + c;
+                        if total_c == 1 && comp == 0 {
+                            out.push(vec_ssa);
+                        } else {
+                            let s = self.shader.new_ssa(RegFile::Full, 1);
+                            self.emit(Instr::new(
+                                Dst::Ssa(s),
+                                Op::Split {
+                                    src: Src::Ssa(vec_ssa),
+                                    comp,
+                                },
+                            ));
+                            out.push(s);
                         }
-                    };
-                    let mut out = Vec::with_capacity(n as usize);
-                    for i in 0..(n as usize) {
-                        let c = dp_base + dp_off + (i as u16);
-                        out.push(self.emit_const_load(c, 32)?);
                     }
                     self.set_def(&intr.def, NirVal::Scalars(out));
+                } else if self.stage == MESA_SHADER_FRAGMENT {
+                    let &(base_inloc, _, _) = self
+                        .fs_varyings
+                        .get(&slot)
+                        .ok_or_else(|| format!("missing prescanned FS flat input slot {slot}"))?;
+                    let mut out = Vec::with_capacity(ncomp as usize);
+                    for c in 0..ncomp {
+                        let s = self.shader.new_ssa(RegFile::Full, 1);
+                        self.emit(Instr::new(
+                            Dst::Ssa(s),
+                            Op::FlatB {
+                                inloc: (base_inloc + frac + c) as u16,
+                                ei: false,
+                            },
+                        ));
+                        out.push(s);
+                    }
+                    self.set_def(&intr.def, NirVal::Scalars(out));
+                } else {
+                    return Err("load_input in unsupported stage".to_string());
                 }
+            }
+            nir_intrinsic_load_interpolated_input => {
+                if self.stage != MESA_SHADER_FRAGMENT {
+                    return Err("load_interpolated_input outside FS".to_string());
+                }
+                let bary_def = intr.get_src(0).as_def();
+                let bary_vec = *self
+                    .bary_def_vec
+                    .get(&(bary_def as *const nir_def as usize))
+                    .ok_or("load_interpolated_input with non-sysval bary coord")?;
+                let off = intr
+                    .get_src(1)
+                    .as_uint()
+                    .ok_or("dynamic FS interpolated input offset")?;
+                let io = intr.io_semantics();
+                let slot = (io.location() + off as u32) as u8;
+                let frac = intr.component() as u8;
+                let ncomp = intr.def.num_components;
+                let &(base_inloc, _, _) = self
+                    .fs_varyings
+                    .get(&slot)
+                    .ok_or_else(|| format!("missing prescanned FS varying slot {slot}"))?;
+                let mut out = Vec::with_capacity(ncomp as usize);
+                for c in 0..ncomp {
+                    let s = self.shader.new_ssa(RegFile::Full, 1);
+                    self.emit(Instr::new(
+                        Dst::Ssa(s),
+                        Op::BaryF {
+                            inloc: (base_inloc + frac + c) as u16,
+                            ij: Src::Ssa(bary_vec),
+                            ei: false,
+                        },
+                    ));
+                    out.push(s);
+                }
+                self.set_def(&intr.def, NirVal::Scalars(out));
+            }
+            nir_intrinsic_store_output => {
+                let off = intr.get_src(1).as_uint().ok_or("dynamic store_output offset")?;
+                let io = intr.io_semantics();
+                let slot = (io.location() + off as u32) as u8;
+                let frac = intr.component() as usize;
+                let val_def = intr.get_src(0).as_def();
+                let bits = val_def.bit_size;
+                let ncomp = val_def.num_components as usize;
+                let wrmask = intr.write_mask();
+                if (bits != 32 && bits != 16) || frac + ncomp > 4 {
+                    return Err(format!("store_output bits={bits} frac={frac} n={ncomp}"));
+                }
+
+                if self.stage == MESA_SHADER_VERTEX {
+                    let is_binning_slot = matches!(
+                        slot as u32,
+                        VARYING_SLOT_POS
+                            | VARYING_SLOT_PSIZ
+                            | VARYING_SLOT_CLIP_DIST0
+                            | VARYING_SLOT_CLIP_DIST1
+                            | VARYING_SLOT_LAYER
+                            | VARYING_SLOT_VIEWPORT
+                    );
+                    if self.binning_pass && !is_binning_slot {
+                        // Binning VS strips non-position varyings automatically!
+                        return Ok(());
+                    }
+                    match slot as u32 {
+                        VARYING_SLOT_POS => self.shader.writes_pos = true,
+                        VARYING_SLOT_PSIZ => self.shader.writes_psize = true,
+                        VARYING_SLOT_VIEWPORT => self.shader.writes_viewport = true,
+                        _ => {}
+                    }
+                } else if self.stage == MESA_SHADER_FRAGMENT {
+                    if io.dual_source_blend_index() != 0 || slot as u32 == FRAG_RESULT_COLOR {
+                        return Err("FS dual-source / legacy FRAG_RESULT_COLOR fallback".to_string());
+                    }
+                    match slot as u32 {
+                        FRAG_RESULT_DEPTH => self.shader.writes_pos = true,
+                        FRAG_RESULT_SAMPLE_MASK => self.shader.writes_smask = true,
+                        FRAG_RESULT_STENCIL => self.shader.writes_stencilref = true,
+                        _ => {}
+                    }
+                } else {
+                    return Err("store_output in unsupported stage".to_string());
+                }
+
+                let file = if bits == 16 { RegFile::Half } else { RegFile::Full };
+                let vals: Vec<SsaId> = {
+                    let nv = self.get_def(val_def)?;
+                    let mut v = Vec::with_capacity(ncomp);
+                    for c in 0..ncomp {
+                        v.push(nv.comp(c)?);
+                    }
+                    v
+                };
+                let entry = self
+                    .outputs
+                    .entry((slot, 0))
+                    .or_insert(([None; 4], file));
+                if entry.1 != file {
+                    return Err("mixed half/full store_output on same slot".to_string());
+                }
+                for c in 0..ncomp {
+                    if (wrmask & (1u32 << c)) != 0 {
+                        entry.0[frac + c] = Some(vals[c]);
+                    }
+                }
+            }
+            nir_intrinsic_ddx
+            | nir_intrinsic_ddx_coarse
+            | nir_intrinsic_ddy
+            | nir_intrinsic_ddy_coarse
+            | nir_intrinsic_ddx_fine
+            | nir_intrinsic_ddy_fine => {
+                let bits = intr.def.bit_size;
+                let n = intr.def.num_components as usize;
+                if bits != 32 && bits != 16 {
+                    return Err(format!("ddx/ddy unsupported bits {bits}"));
+                }
+                let full = bits == 32;
+                let dst_file = if full { RegFile::Full } else { RegFile::Half };
+                let ty = if full { HwType::F32 } else { HwType::F16 };
+                self.shader.need_pixlod = true;
+                let cat5_op = match intr.intrinsic {
+                    nir_intrinsic_ddx | nir_intrinsic_ddx_coarse => Cat5Op::Dsx,
+                    nir_intrinsic_ddy | nir_intrinsic_ddy_coarse => Cat5Op::Dsy,
+                    nir_intrinsic_ddx_fine => {
+                        self.shader.need_full_quad = true;
+                        Cat5Op::Dsxpp1
+                    }
+                    nir_intrinsic_ddy_fine => {
+                        self.shader.need_full_quad = true;
+                        Cat5Op::Dsypp1
+                    }
+                    _ => unreachable!(),
+                };
+                let src_nv = self.get_def(intr.get_src(0).as_def())?;
+                let mut srcs = Vec::with_capacity(n);
+                for c in 0..n {
+                    srcs.push(src_nv.comp(c)?);
+                }
+                let mut out = Vec::with_capacity(n);
+                for a in srcs {
+                    let dst = self.shader.new_ssa(dst_file, 1);
+                    self.emit(Instr::new(
+                        Dst::Ssa(dst),
+                        Op::Cat5 {
+                            op: cat5_op,
+                            ty,
+                            wrmask: 0b0001,
+                            full_src: full,
+                            is_3d: false,
+                            is_array: false,
+                            is_shadow: false,
+                            has_offset: false,
+                            is_proj: false,
+                            has_clp: false,
+                            desc: Cat5Desc::None,
+                            src1: Some(Src::Ssa(a)),
+                            src1_comps: 1,
+                            src2: None,
+                            src2_comps: 0,
+                        },
+                    ));
+                    out.push(dst);
+                }
+                self.set_def(&intr.def, NirVal::Scalars(out));
+            }
+            nir_intrinsic_demote | nir_intrinsic_terminate => {
+                self.shader.has_kill = true;
+                let one = self.emit_imm_u32(1);
+                let pred = self.emit_cat2(
+                    Cat2Op::CmpSS,
+                    true,
+                    RegFile::Pred,
+                    HwCond::Ne,
+                    Src::Ssa(one),
+                    SrcMod::None,
+                    Src::ImmI(0),
+                    SrcMod::None,
+                );
+                self.emit(Instr::new(
+                    Dst::None,
+                    Op::Kill {
+                        pred: Src::Ssa(pred),
+                        inv: false,
+                    },
+                ));
+            }
+            nir_intrinsic_demote_if | nir_intrinsic_terminate_if => {
+                self.shader.has_kill = true;
+                let cond = self.get_def(intr.get_src(0).as_def())?.comp(0)?;
+                let pred = self.emit_cat2(
+                    Cat2Op::CmpSS,
+                    true,
+                    RegFile::Pred,
+                    HwCond::Ne,
+                    Src::Ssa(cond),
+                    SrcMod::None,
+                    Src::ImmI(0),
+                    SrcMod::None,
+                );
+                self.emit(Instr::new(
+                    Dst::None,
+                    Op::Kill {
+                        pred: Src::Ssa(pred),
+                        inv: false,
+                    },
+                ));
             }
 
             nir_intrinsic_load_subgroup_invocation => {
@@ -1211,12 +2632,13 @@ impl<'a> LowerCtx<'a> {
                 let Some(byte_off) = off_src.as_uint() else {
                     return Err("dynamic load_push_constant not yet implemented".to_string());
                 };
+                let cs_ptr = unsafe { irn_variant_const_state(self.variant) };
                 let pc_base = if self.options.push_consts_type
                     == ir_next_bindings::IR3_PUSH_CONSTS_SHARED_PREAMBLE
-                    && !self.variant.const_state.is_null()
+                    && !cs_ptr.is_null()
                 {
                     (unsafe {
-                        (*self.variant.const_state).allocs.consts
+                        (*cs_ptr).allocs.consts
                             [ir_next_bindings::IR3_CONST_ALLOC_PUSH_CONSTS as usize]
                             .offset_vec4
                     } * 4) as u16
@@ -1296,6 +2718,7 @@ impl<'a> LowerCtx<'a> {
                         ubo: desc.idx,
                         ubo_uniform: desc.uniform,
                         offset,
+                        u: false,
                     },
                 ));
                 let splits = self.emit_splits(dst_vec, RegFile::Full, n);
@@ -1337,6 +2760,7 @@ impl<'a> LowerCtx<'a> {
                         ubo: desc.idx,
                         ubo_uniform: desc.uniform,
                         offset: vec4_off,
+                        u: false,
                     },
                 ));
                 let splits = self.emit_splits(dst_vec, RegFile::Full, n);
@@ -1648,6 +3072,357 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            nir_intrinsic_ssbo_atomic | nir_intrinsic_ssbo_atomic_swap => {
+                let bits = intr.def.bit_size;
+                if bits != 32 {
+                    return Err(format!("ssbo_atomic unsupported bit_size {bits}"));
+                }
+                let (aop, signed) = Self::map_atomic_op(intr.atomic_op())?;
+                let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
+                self.shader.has_ssbo = true;
+                self.shader.bindless_ibo = true;
+                self.shader.no_earlyz = true;
+
+                let raw_off = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
+                let elem_off = self.scale_ssbo_offset(raw_off, intr.offset_shift(), 2);
+                let dummy = self.emit_imm_u32(0);
+
+                // Adreno `atomic.b.*`: src1 = (dummy/dst, data) or (dummy/dst, swap_val, compare).
+                let (data_vec, data_comps) = if aop == AtomicOp::Cmpxchg {
+                    let cmp = self.get_def(intr.get_src(2).as_def())?.comp(0)?;
+                    let val = self.get_def(intr.get_src(3).as_def())?.comp(0)?;
+                    (self.emit_collect(vec![dummy, val, cmp], RegFile::Full, HwType::U32), 3u8)
+                } else {
+                    let val = self.get_def(intr.get_src(2).as_def())?.comp(0)?;
+                    (self.emit_collect(vec![dummy, val], RegFile::Full, HwType::U32), 2u8)
+                };
+
+                let atom_res = self.shader.new_ssa(RegFile::Full, data_comps);
+                self.emit(Instr::with_comps(
+                    Dst::Ssa(atom_res),
+                    data_comps,
+                    Op::AtomicB {
+                        op: aop,
+                        ty: if signed { AtomicType::S32 } else { AtomicType::U32 },
+                        base: desc.base,
+                        typed: false,
+                        dim: 1,
+                        comps: 1,
+                        uav: desc.idx,
+                        uav_uniform: desc.uniform,
+                        coord: Src::Ssa(elem_off),
+                        coord_comps: 1,
+                        data: Src::Ssa(data_vec),
+                        data_comps,
+                    },
+                ));
+                let out = self.shader.new_ssa(RegFile::Full, 1);
+                self.emit(Instr::new(
+                    Dst::Ssa(out),
+                    Op::Split {
+                        src: Src::Ssa(atom_res),
+                        comp: 0,
+                    },
+                ));
+                self.set_def(&intr.def, NirVal::Scalars(vec![out]));
+            }
+
+            nir_intrinsic_shared_atomic | nir_intrinsic_shared_atomic_swap => {
+                let bits = intr.def.bit_size;
+                if bits != 32 {
+                    return Err(format!("shared_atomic unsupported bit_size {bits}"));
+                }
+                let (aop, signed) = Self::map_atomic_op(intr.atomic_op())?;
+                let mut addr = self.get_def(intr.get_src(0).as_def())?.comp(0)?;
+                let base_off = intr.base();
+                if base_off != 0 {
+                    let off_src = if (-1024..=1023).contains(&base_off) {
+                        Src::ImmI(base_off)
+                    } else {
+                        Src::Ssa(self.emit_imm_u32(base_off as u32))
+                    };
+                    addr = self.emit_cat2(
+                        Cat2Op::AddU,
+                        true,
+                        RegFile::Full,
+                        HwCond::Lt,
+                        Src::Ssa(addr),
+                        SrcMod::None,
+                        off_src,
+                        SrcMod::None,
+                    );
+                }
+                let (data, data_comps) = if aop == AtomicOp::Cmpxchg {
+                    let cmp = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
+                    let val = self.get_def(intr.get_src(2).as_def())?.comp(0)?;
+                    (self.emit_collect(vec![val, cmp], RegFile::Full, HwType::U32), 2u8)
+                } else {
+                    (self.get_def(intr.get_src(1).as_def())?.comp(0)?, 1u8)
+                };
+                let dst = self.shader.new_ssa(RegFile::Full, 1);
+                self.emit(Instr::new(
+                    Dst::Ssa(dst),
+                    Op::AtomicL {
+                        op: aop,
+                        ty: if signed { HwType::S32 } else { HwType::U32 },
+                        addr: Src::Ssa(addr),
+                        data: Src::Ssa(data),
+                        data_comps,
+                    },
+                ));
+                self.set_def(&intr.def, NirVal::Scalars(vec![dst]));
+            }
+
+            nir_intrinsic_global_atomic | nir_intrinsic_global_atomic_swap => {
+                let bits = intr.def.bit_size;
+                if bits != 32 {
+                    return Err(format!("global_atomic unsupported bit_size {bits}"));
+                }
+                let (aop, signed) = Self::map_atomic_op(intr.atomic_op())?;
+                self.shader.no_earlyz = true;
+                let (alo, ahi) = self.get_def(intr.get_src(0).as_def())?.as_u64()?;
+                let addr_vec = self.emit_collect(vec![alo, ahi], RegFile::Full, HwType::U32);
+                let (data, data_comps) = if aop == AtomicOp::Cmpxchg {
+                    let cmp = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
+                    let val = self.get_def(intr.get_src(2).as_def())?.comp(0)?;
+                    (self.emit_collect(vec![val, cmp], RegFile::Full, HwType::U32), 2u8)
+                } else {
+                    (self.get_def(intr.get_src(1).as_def())?.comp(0)?, 1u8)
+                };
+                let dst = self.shader.new_ssa(RegFile::Full, 1);
+                self.emit(Instr::new(
+                    Dst::Ssa(dst),
+                    Op::AtomicG {
+                        op: aop,
+                        ty: if signed { AtomicType::S32 } else { AtomicType::U32 },
+                        addr: Src::Ssa(addr_vec),
+                        data: Src::Ssa(data),
+                        data_comps,
+                    },
+                ));
+                self.set_def(&intr.def, NirVal::Scalars(vec![dst]));
+            }
+
+            nir_intrinsic_bindless_image_load => {
+                let bits = intr.def.bit_size;
+                let n = intr.def.num_components;
+                if (bits != 32 && bits != 16) || n > 4 {
+                    return Err(format!("bindless_image_load bits={bits} n={n}"));
+                }
+                let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
+                self.shader.bindless_ibo = true;
+                let ncoords = Self::image_coord_comps(intr.image_dim(), intr.image_array())?;
+                let coord_nv = self.get_def(intr.get_src(1).as_def())?;
+                let mut coords = Vec::with_capacity(ncoords as usize);
+                for c in 0..(ncoords as usize) {
+                    coords.push(coord_nv.comp(c)?);
+                }
+                let coord_vec = self.emit_collect(coords, RegFile::Full, HwType::U32);
+                let ty = Self::hw_type_from_alu(intr.dest_type(), bits)?;
+                let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
+                let dst_vec = self.shader.new_ssa(file, n);
+                self.emit(Instr::with_comps(
+                    Dst::Ssa(dst_vec),
+                    n,
+                    Op::LdibB {
+                        ty,
+                        base: desc.base,
+                        typed: true,
+                        dim: ncoords,
+                        comps: n,
+                        uav: desc.idx,
+                        uav_uniform: desc.uniform,
+                        coord: Src::Ssa(coord_vec),
+                        imm_offset: 0,
+                    },
+                ));
+                let splits = self.emit_splits(dst_vec, file, n);
+                self.set_def(&intr.def, NirVal::Scalars(splits));
+            }
+
+            nir_intrinsic_bindless_image_store => {
+                let val_def = intr.get_src(3).as_def();
+                let bits = val_def.bit_size;
+                if bits != 32 && bits != 16 {
+                    return Err(format!("bindless_image_store bits={bits}"));
+                }
+                let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
+                self.shader.bindless_ibo = true;
+                self.shader.no_earlyz = true;
+                let ncoords = Self::image_coord_comps(intr.image_dim(), intr.image_array())?;
+                let coord_nv = self.get_def(intr.get_src(1).as_def())?;
+                let mut coords = Vec::with_capacity(ncoords as usize);
+                for c in 0..(ncoords as usize) {
+                    coords.push(coord_nv.comp(c)?);
+                }
+                let coord_vec = self.emit_collect(coords, RegFile::Full, HwType::U32);
+                let ncomp = Self::format_num_comps(intr.get_const_index(NIR_INTRINSIC_FORMAT))
+                    .min(val_def.num_components);
+                let vals: Vec<SsaId> = {
+                    let nv = self.get_def(val_def)?;
+                    let mut v = Vec::with_capacity(ncomp as usize);
+                    for c in 0..(ncomp as usize) {
+                        v.push(nv.comp(c)?);
+                    }
+                    v
+                };
+                let ty = Self::hw_type_from_alu(intr.src_type(), bits)?;
+                let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
+                let data_vec = self.emit_collect(vals, file, ty);
+                self.emit(Instr::new(
+                    Dst::None,
+                    Op::StibB {
+                        ty,
+                        base: desc.base,
+                        typed: true,
+                        dim: ncoords,
+                        comps: ncomp,
+                        uav: desc.idx,
+                        uav_uniform: desc.uniform,
+                        coord: Src::Ssa(coord_vec),
+                        data: Src::Ssa(data_vec),
+                        imm_offset: 0,
+                    },
+                ));
+            }
+
+            nir_intrinsic_bindless_image_atomic | nir_intrinsic_bindless_image_atomic_swap => {
+                let bits = intr.def.bit_size;
+                if bits != 32 {
+                    return Err(format!("bindless_image_atomic unsupported bits={bits}"));
+                }
+                let (aop, signed) = Self::map_atomic_op(intr.atomic_op())?;
+                let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
+                self.shader.bindless_ibo = true;
+                self.shader.no_earlyz = true;
+                let ncoords = Self::image_coord_comps(intr.image_dim(), intr.image_array())?;
+                let coord_nv = self.get_def(intr.get_src(1).as_def())?;
+                let mut coords = Vec::with_capacity(ncoords as usize);
+                for c in 0..(ncoords as usize) {
+                    coords.push(coord_nv.comp(c)?);
+                }
+                let coord_vec = self.emit_collect(coords, RegFile::Full, HwType::U32);
+                let dummy = self.emit_imm_u32(0);
+                let (data_vec, data_comps) = if aop == AtomicOp::Cmpxchg {
+                    let cmp = self.get_def(intr.get_src(3).as_def())?.comp(0)?;
+                    let val = self.get_def(intr.get_src(4).as_def())?.comp(0)?;
+                    (self.emit_collect(vec![dummy, val, cmp], RegFile::Full, HwType::U32), 3u8)
+                } else {
+                    let val = self.get_def(intr.get_src(3).as_def())?.comp(0)?;
+                    (self.emit_collect(vec![dummy, val], RegFile::Full, HwType::U32), 2u8)
+                };
+                let atom_res = self.shader.new_ssa(RegFile::Full, data_comps);
+                self.emit(Instr::with_comps(
+                    Dst::Ssa(atom_res),
+                    data_comps,
+                    Op::AtomicB {
+                        op: aop,
+                        ty: if signed { AtomicType::S32 } else { AtomicType::U32 },
+                        base: desc.base,
+                        typed: true,
+                        dim: ncoords,
+                        comps: 1,
+                        uav: desc.idx,
+                        uav_uniform: desc.uniform,
+                        coord: Src::Ssa(coord_vec),
+                        coord_comps: ncoords,
+                        data: Src::Ssa(data_vec),
+                        data_comps,
+                    },
+                ));
+                let out = self.shader.new_ssa(RegFile::Full, 1);
+                self.emit(Instr::new(
+                    Dst::Ssa(out),
+                    Op::Split {
+                        src: Src::Ssa(atom_res),
+                        comp: 0,
+                    },
+                ));
+                self.set_def(&intr.def, NirVal::Scalars(vec![out]));
+            }
+
+            nir_intrinsic_bindless_image_size => {
+                let n = intr.def.num_components;
+                if n > 3 {
+                    return Err(format!("bindless_image_size n={n}"));
+                }
+                let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
+                self.shader.bindless_ibo = true;
+                let dst_vec = self.shader.new_ssa(RegFile::Full, 3);
+                self.emit(Instr::with_comps(
+                    Dst::Ssa(dst_vec),
+                    3,
+                    Op::ResinfoB {
+                        ty: HwType::U32,
+                        base: desc.base,
+                        typed: false,
+                        dim: n,
+                        comps: 1,
+                        uav: desc.idx,
+                        uav_uniform: desc.uniform,
+                    },
+                ));
+                let mut splits = self.emit_splits(dst_vec, RegFile::Full, 3);
+                splits.truncate(n as usize);
+                self.set_def(&intr.def, NirVal::Scalars(splits));
+            }
+
+            nir_intrinsic_load_scratch => {
+                let bits = intr.def.bit_size;
+                let n = intr.def.num_components;
+                if (bits != 32 && bits != 16) || n > 4 {
+                    return Err(format!("load_scratch bits={bits} n={n}"));
+                }
+                let addr = self.get_def(intr.get_src(0).as_def())?.comp(0)?;
+                let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
+                let ty = if bits == 32 { HwType::U32 } else { HwType::U16 };
+                let dst_vec = self.shader.new_ssa(file, n);
+                self.emit(Instr::with_comps(
+                    Dst::Ssa(dst_vec),
+                    n,
+                    Op::Ldp {
+                        ty,
+                        size: n,
+                        addr: Src::Ssa(addr),
+                        offset: 0,
+                    },
+                ));
+                let splits = self.emit_splits(dst_vec, file, n);
+                self.set_def(&intr.def, NirVal::Scalars(splits));
+            }
+
+            nir_intrinsic_store_scratch => {
+                let val_def = intr.get_src(0).as_def();
+                let bits = val_def.bit_size;
+                let n = val_def.num_components;
+                let wrmask = intr.write_mask();
+                if (bits != 32 && bits != 16) || n > 4 || wrmask != ((1u32 << n) - 1) {
+                    return Err(format!("store_scratch bits={bits} n={n} mask={wrmask:#x}"));
+                }
+                let addr = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
+                let vals: Vec<SsaId> = {
+                    let nv = self.get_def(val_def)?;
+                    let mut v = Vec::with_capacity(n as usize);
+                    for c in 0..(n as usize) {
+                        v.push(nv.comp(c)?);
+                    }
+                    v
+                };
+                let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
+                let ty = if bits == 32 { HwType::U32 } else { HwType::U16 };
+                let data_vec = self.emit_collect(vals, file, ty);
+                self.emit(Instr::new(
+                    Dst::None,
+                    Op::Stp {
+                        ty,
+                        size: n,
+                        addr: Src::Ssa(addr),
+                        data: Src::Ssa(data_vec),
+                        offset: 0,
+                    },
+                ));
+            }
+
             nir_intrinsic_get_ssbo_size => {
                 let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
                 self.shader.has_ssbo = true;
@@ -1764,6 +3539,8 @@ impl<'a> LowerCtx<'a> {
                 self.set_def(&phi.def, NirVal::Scalars(vec![dst]));
             } else if let Some(alu) = instr.as_alu() {
                 self.lower_alu(alu)?;
+            } else if let Some(tex) = instr.as_tex() {
+                self.lower_tex(tex)?;
             } else if let Some(intr) = instr.as_intrinsic() {
                 self.lower_intrinsic(intr)?;
             } else if let Some(jmp) = instr.as_jump() {
@@ -1925,7 +3702,7 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
-pub fn lower_cs(
+pub fn lower_shader(
     compiler: &ir3_compiler,
     nir: &nir_shader,
     variant: &mut ir3_shader_variant,
@@ -1934,24 +3711,35 @@ pub fn lower_cs(
     name: String,
 ) -> Result<Shader, String> {
     let entry = nir.get_entrypoint().ok_or("no NIR entrypoint")?;
+    let stage = nir.info.stage();
+    let binning_pass = variant.binning_pass;
 
     let mut shader = Shader::new(gpu_gen, name);
+    shader.stage = stage;
+    shader.pvtmem_size = nir.scratch_size;
+    shader.num_samp = 0;
+
     let mut blocks_map = HashMap::new();
     let mut first_bid = None;
+    let mut last_bid = None;
     for nb in entry.iter_blocks() {
         let bid = shader.new_block();
         if first_bid.is_none() {
             first_bid = Some(bid);
         }
+        last_bid = Some(bid);
         blocks_map.insert(nb as *const nir_block as usize, bid);
     }
     let entry_block = first_bid.ok_or("empty NIR function")?;
+    let fallback_exit = last_bid.unwrap_or(entry_block);
 
     let mut ctx = LowerCtx {
         shader,
         compiler,
         variant,
         options,
+        stage,
+        binning_pass,
         dp_base_dwords: None,
         defs: HashMap::with_capacity(256),
         blocks: blocks_map,
@@ -1961,14 +3749,31 @@ pub fn lower_cs(
         local_id_ssa: None,
         wg_id_ssa: None,
         entry_block,
+        next_input_full_reg: 0,
+        vs_inputs: HashMap::new(),
+        scalar_sysvals: HashMap::new(),
+        fs_bary_sysvals: HashMap::new(),
+        bary_def_vec: HashMap::new(),
+        fs_varyings: HashMap::new(),
+        fs_frag_coord: None,
+        fs_front_face: None,
+        outputs: HashMap::new(),
     };
 
-    if let Some(last) = ctx.lower_cf_list(entry.iter_body(), None)? {
-        if !ctx.block_is_terminated(last) {
-            ctx.emit_in(last, Instr::new(Dst::None, Op::End));
-        }
-    }
+    // Pre-scan & assign fixed hardware input registers for VS / FS before lowering body.
+    ctx.prescan_stage_inputs(entry)?;
 
+    let exit_bid = match ctx.lower_cf_list(entry.iter_body(), None)? {
+        Some(last) => {
+            if !ctx.block_is_terminated(last) {
+                ctx.emit_in(last, Instr::new(Dst::None, Op::End));
+            }
+            last
+        }
+        None => fallback_exit,
+    };
+
+    ctx.emit_stage_outputs(exit_bid)?;
     ctx.resolve_pending_phis()?;
     Ok(ctx.shader)
 }

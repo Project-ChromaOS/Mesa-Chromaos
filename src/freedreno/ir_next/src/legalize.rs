@@ -15,7 +15,10 @@
 
 use ir_next_bindings::ir3_compiler;
 
-use crate::ir::{BlockId, Dst, Instr, Op, Reg, RegFile, Shader, Src};
+use crate::ir::{
+    BlockId, Cat5Desc, Cat5Op, Dst, Instr, Op, Reg, RegFile, Shader, Src,
+};
+use crate::isa::HwType;
 
 pub struct LinearProgram {
     pub instrs: Vec<Instr>,
@@ -46,7 +49,10 @@ fn required_alu_gap(
     cons: &Op,
     cons_half: bool,
 ) -> u32 {
-    let prod_is_alu = matches!(prod, Op::Mov { .. } | Op::Cat2 { .. } | Op::Cat3 { .. });
+    let prod_is_alu = matches!(
+        prod,
+        Op::Mov { .. } | Op::Cat2 { .. } | Op::Cat3 { .. } | Op::BaryF { .. } | Op::FlatB { .. }
+    );
     if !prod_is_alu {
         return 0;
     }
@@ -54,17 +60,28 @@ fn required_alu_gap(
     let alu_to_alu = compiler.delay_slots.alu_to_alu.max(2);
     let delay = match cons {
         Op::Br { .. }
+        | Op::Ball { .. }
+        | Op::Bany { .. }
+        | Op::Kill { .. }
         | Op::Cat4 { .. }
+        | Op::Cat5 { .. }
         | Op::Ldg { .. }
         | Op::Stg { .. }
         | Op::Ldl { .. }
         | Op::Stl { .. }
+        | Op::Ldp { .. }
+        | Op::Stp { .. }
         | Op::LdibB { .. }
         | Op::StibB { .. }
+        | Op::AtomicB { .. }
+        | Op::AtomicL { .. }
+        | Op::AtomicG { .. }
         | Op::Ldc { .. }
+        | Op::LdcK { .. }
+        | Op::Stc { .. }
         | Op::ResinfoB { .. }
         | Op::Shfl { .. } => non_alu,
-        Op::Cat2 { .. } | Op::Cat3 { .. } | Op::Mov { .. } => {
+        Op::Cat2 { .. } | Op::Cat3 { .. } | Op::Mov { .. } | Op::BaryF { .. } | Op::FlatB { .. } => {
             let mismatch = if prod_half != cons_half { 3 } else { 0 };
             alu_to_alu + mismatch
         }
@@ -108,7 +125,31 @@ fn src_comps_for_op(op: &Op, s: Src) -> u16 {
         Op::Stg { addr, .. } if *addr == s => 2,
         Op::Stg { data, size, .. } if *data == s => *size as u16,
         Op::Stl { data, size, .. } if *data == s => *size as u16,
+        Op::Stp { data, size, .. } if *data == s => *size as u16,
         Op::StibB { data, comps, .. } if *data == s => *comps as u16,
+        Op::StibB { coord, dim, .. } if *coord == s => *dim as u16,
+        Op::LdibB { coord, dim, .. } if *coord == s => *dim as u16,
+        Op::AtomicB { coord, coord_comps, .. } if *coord == s => *coord_comps as u16,
+        Op::AtomicB { data, data_comps, .. } if *data == s => *data_comps as u16,
+        Op::AtomicL { data, data_comps, .. } if *data == s => *data_comps as u16,
+        Op::AtomicG { addr, .. } if *addr == s => 2,
+        Op::AtomicG { data, data_comps, .. } if *data == s => *data_comps as u16,
+        Op::BaryF { ij, .. } if *ij == s => 2,
+        Op::Stc { src, size, .. } if *src == s => *size as u16,
+        Op::Cat5 { desc, src1, src1_comps, src2, src2_comps, .. } => {
+            if let Cat5Desc::BindlessIndirect { samp_tex, .. } = desc {
+                if *samp_tex == s {
+                    return 2;
+                }
+            }
+            if *src1 == Some(s) {
+                return (*src1_comps).max(1) as u16;
+            }
+            if *src2 == Some(s) {
+                return (*src2_comps).max(1) as u16;
+            }
+            1
+        }
         _ => 1,
     }
 }
@@ -131,7 +172,11 @@ pub fn legalize_and_schedule(
         }
         for ins in &b.instrs {
             match ins.op {
-                Op::Br { target, .. } => {
+                Op::Br { target, .. }
+                | Op::Ball { target, .. }
+                | Op::Bany { target, .. }
+                | Op::Shps { target }
+                | Op::Getone { target } => {
                     is_jp_block[target.0 as usize] = true;
                     has_any_branch = true;
                 }
@@ -239,27 +284,93 @@ pub fn legalize_and_schedule(
                 ins.op,
                 Op::Jump { .. }
                     | Op::Br { .. }
+                    | Op::Ball { .. }
+                    | Op::Bany { .. }
+                    | Op::Kill { .. }
+                    | Op::Shps { .. }
+                    | Op::Getone { .. }
+                    | Op::Shpe
                     | Op::Bar { .. }
                     | Op::Fence { .. }
                     | Op::End
             );
 
+            // If this instruction requires `a1.x` (`Cat5` BindlessA1* or `LdcK`),
+            // emit `mova1 a1.x, imm` + required `non_alu` delay ahead of it!
+            let a1_imm_needed: Option<u32> = match &ins.op {
+                Op::Cat5 {
+                    desc: Cat5Desc::BindlessA1Imm { a1_val, .. },
+                    ..
+                } => Some(*a1_val),
+                Op::Cat5 {
+                    desc: Cat5Desc::BindlessIndirect { a1_val: Some(v), .. },
+                    ..
+                } => Some(*v),
+                Op::LdcK { dst_const_comp, .. } => Some(*dst_const_comp as u32),
+                _ => None,
+            };
+            if let Some(a1_val) = a1_imm_needed {
+                let mut mova1 = Instr::new(
+                    Dst::Reg(Reg { file: RegFile::Addr, idx: 1 }),
+                    Op::Mov {
+                        src_ty: HwType::U16,
+                        dst_ty: HwType::U16,
+                        src: Src::ImmU(a1_val),
+                        round: 0,
+                    },
+                );
+                if need_jp {
+                    mova1.flags.jp = true;
+                    need_jp = false;
+                }
+                out.push(mova1);
+                let a1_slot = reg_slot(Reg { file: RegFile::Addr, idx: 1 });
+                last_write_cycle[a1_slot] = cycle;
+                last_write_op[a1_slot] = Some(Op::Mov {
+                    src_ty: HwType::U16,
+                    dst_ty: HwType::U16,
+                    src: Src::ImmU(a1_val),
+                    round: 0,
+                });
+                last_write_half[a1_slot] = true;
+                cycle += 1;
+                // Wait non_alu cycles before Cat5/Cat6 reads a1.x!
+                let wait = compiler.delay_slots.non_alu.max(5);
+                let mut nop = Instr::new(Dst::None, Op::Nop);
+                nop.flags.repeat = (wait.min(6) - 1) as u8;
+                out.push(nop);
+                cycle += wait.min(6);
+            }
+
             // Check if any source needs `(sy)` or `(ss)`.
             let is_bar = matches!(ins.op, Op::Bar { .. });
+            let is_mem_or_atomic = matches!(
+                ins.op,
+                Op::Stg { .. }
+                    | Op::StibB { .. }
+                    | Op::Stp { .. }
+                    | Op::Ldg { .. }
+                    | Op::LdibB { .. }
+                    | Op::Ldp { .. }
+                    | Op::Ldl { .. }
+                    | Op::Stl { .. }
+                    | Op::AtomicB { .. }
+                    | Op::AtomicL { .. }
+                    | Op::AtomicG { .. }
+            );
             let need_sy = is_bar
-                || (any_sy_inflight && (is_cf_or_bar || reads_any_slot(&ins, &pending_sy)))
-                || (matches!(
-                    ins.op,
-                    Op::Stg { .. }
-                        | Op::StibB { .. }
-                        | Op::Ldg { .. }
-                        | Op::LdibB { .. }
-                        | Op::Ldl { .. }
-                        | Op::Stl { .. }
-                ) && any_sy_inflight);
+                || (any_sy_inflight
+                    && (is_cf_or_bar
+                        || reads_any_slot(&ins, &pending_sy)
+                        || writes_any_slot(&ins, &pending_sy)))
+                || (is_mem_or_atomic && any_sy_inflight);
             let need_ss = is_bar
-                || (any_ss_inflight && (is_cf_or_bar || reads_any_slot(&ins, &pending_ss)))
-                || (matches!(ins.op, Op::Ldl { .. } | Op::Stl { .. }) && any_ss_inflight)
+                || (any_ss_inflight
+                    && (is_cf_or_bar
+                        || reads_any_slot(&ins, &pending_ss)
+                        || writes_any_slot(&ins, &pending_ss)))
+                || (matches!(ins.op, Op::Ldl { .. } | Op::Stl { .. } | Op::AtomicL { .. })
+                    && any_ss_inflight)
                 || writes_any_slot(&ins, &pending_ss_war)
                 || (!need_sy && writes_any_slot(&ins, &pending_ss_or_sy_war));
 
@@ -321,10 +432,18 @@ pub fn legalize_and_schedule(
             }
 
             // Attach `(jp)` to the first emitted instruction of this block.
-            // Never place `(jp)` directly on a `jump`/`br`/`end` instruction:
+            // Never place `(jp)` directly on a control-flow instruction:
             // emit a dedicated `(jp)nop` anchor before control-flow instructions.
             if need_jp {
-                if matches!(ins.op, Op::Jump { .. } | Op::Br { .. } | Op::End) {
+                if matches!(
+                    ins.op,
+                    Op::Jump { .. }
+                        | Op::Br { .. }
+                        | Op::Ball { .. }
+                        | Op::Bany { .. }
+                        | Op::Kill { .. }
+                        | Op::End
+                ) {
                     let mut jpnop = Instr::new(Dst::None, Op::Nop);
                     jpnop.flags.jp = true;
                     out.push(jpnop);
@@ -335,23 +454,33 @@ pub fn legalize_and_schedule(
                 need_jp = false;
             }
 
-            // Attach `(sy)` / `(ss)` — note: Cat6 instructions don't encode `(ss)`,
-            // so if a Cat6 instruction needs `(ss)`, emit a `(ss)nop` right before it!
-            let is_cat6 = matches!(
+            // Attach `(sy)` / `(ss)` — note: Cat5 and Cat6 instructions don't encode `(ss)`,
+            // so if a Cat5/Cat6 instruction needs `(ss)`, emit a `(ss)nop` right before it!
+            let no_ss_field = matches!(
                 ins.op,
-                Op::Ldg { .. }
+                Op::Cat5 { .. }
+                    | Op::Ldg { .. }
                     | Op::Stg { .. }
                     | Op::Ldl { .. }
                     | Op::Stl { .. }
+                    | Op::Ldp { .. }
+                    | Op::Stp { .. }
+                    | Op::Ldlv { .. }
                     | Op::LdibB { .. }
                     | Op::StibB { .. }
+                    | Op::AtomicB { .. }
+                    | Op::AtomicL { .. }
+                    | Op::AtomicG { .. }
                     | Op::Ldc { .. }
+                    | Op::LdcK { .. }
+                    | Op::Stc { .. }
+                    | Op::Stsc { .. }
                     | Op::ResinfoB { .. }
                     | Op::GetFiberId
                     | Op::Shfl { .. }
             );
 
-            if need_ss && is_cat6 {
+            if need_ss && no_ss_field {
                 let mut ssnop = Instr::new(Dst::None, Op::Nop);
                 ssnop.flags.ss = true;
                 if ins.flags.jp {
@@ -379,9 +508,16 @@ pub fn legalize_and_schedule(
                 any_sy_inflight = false;
             }
 
-            // Track WAR hazards for asynchronous Cat4 (SFU) and Cat6 (mem/shfl)
+            // Track WAR hazards for asynchronous Cat4 (SFU), Cat5 (tex), and Cat6
             // source operands (they may read source regs after issue!).
-            let is_store_op = matches!(ins.op, Op::Stg { .. } | Op::Stl { .. } | Op::StibB { .. });
+            let is_store_op = matches!(
+                ins.op,
+                Op::Stg { .. }
+                    | Op::Stl { .. }
+                    | Op::Stp { .. }
+                    | Op::StibB { .. }
+                    | Op::Stc { .. }
+            );
             let is_war_ss = is_store_op || ins.is_ss_producer();
             let is_war_sy = ins.is_sy_producer();
             if is_war_ss || is_war_sy {
@@ -424,12 +560,17 @@ pub fn legalize_and_schedule(
                     }
                 }
             }
-            // Stores and barriers also engage memory pipelines.
+            // Stores, atomics, preamble const loads, and barriers engage memory pipelines.
             match ins.op {
-                Op::Stg { .. } | Op::StibB { .. } => {
+                Op::Stg { .. }
+                | Op::StibB { .. }
+                | Op::Stp { .. }
+                | Op::AtomicB { .. }
+                | Op::AtomicG { .. }
+                | Op::LdcK { .. } => {
                     any_sy_inflight = true;
                 }
-                Op::Stl { .. } => {
+                Op::Stl { .. } | Op::AtomicL { .. } | Op::Stc { .. } | Op::Stsc { .. } => {
                     any_ss_inflight = true;
                 }
                 Op::Bar { .. } | Op::Fence { .. } => {
@@ -439,8 +580,31 @@ pub fn legalize_and_schedule(
                 _ => {}
             }
 
-            out.push(ins);
-            cycle += 1;
+            // Expand Adreno fine derivatives (`dsxpp.1` / `dsypp.1`):
+            // hardware requires TWO back-to-back instructions (pass 0 with `p=false`,
+            // then pass 1 with `p=true`) with NO intervening sync.
+            let is_fine_deriv = matches!(
+                ins.op,
+                Op::Cat5 {
+                    op: Cat5Op::Dsxpp1 | Cat5Op::Dsypp1,
+                    ..
+                }
+            );
+            if is_fine_deriv {
+                let mut pass2 = ins.clone();
+                pass2.flags.jp = false;
+                pass2.flags.sy = false;
+                pass2.flags.ss = false;
+                if let Op::Cat5 { ref mut is_proj, .. } = pass2.op {
+                    *is_proj = true;
+                }
+                out.push(ins);
+                out.push(pass2);
+                cycle += 2;
+            } else {
+                out.push(ins);
+                cycle += 1;
+            }
         }
 
         // If a join-point block was completely empty, emit a `(jp)nop` anchor so
@@ -450,6 +614,41 @@ pub fn legalize_and_schedule(
             nop.flags.jp = true;
             out.push(nop);
             cycle += 1;
+        }
+    }
+
+    // Ensure Fragment Shader releases varying local memory via `(ei)` on its
+    // last varying fetch (`bary.f`, or trailing dummy `bary.f (ei)r63.x, 0, r0.x`
+    // if last varying fetch is `flat.b`/`ldlv` to avoid A7xx/A8xx QCTDD10204462).
+    let last_varying_idx = out
+        .iter()
+        .rposition(|i| matches!(i.op, Op::BaryF { .. } | Op::FlatB { .. } | Op::Ldlv { .. }));
+    if let Some(vidx) = last_varying_idx {
+        match &mut out[vidx].op {
+            Op::BaryF { ei, .. } => {
+                *ei = true;
+            }
+            Op::FlatB { .. } | Op::Ldlv { .. } => {
+                // Insert dummy `(ss)bary.f (ei)r63.x, 0, r0.x` right after it!
+                // Note: shift blk_instr_start for any block starting after vidx.
+                let mut dummy_bary = Instr::new(
+                    Dst::Reg(Reg::shared_full(63 * 4)),
+                    Op::BaryF {
+                        inloc: 0,
+                        ij: Src::Reg(Reg::full(0)),
+                        ei: true,
+                    },
+                );
+                dummy_bary.flags.ss = true;
+                let insert_pos = vidx + 1;
+                out.insert(insert_pos, dummy_bary);
+                for bs in &mut blk_instr_start {
+                    if *bs > vidx {
+                        *bs += 1;
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -472,7 +671,12 @@ pub fn legalize_and_schedule(
     let mut branch_offsets = vec![0i32; out.len()];
     for (idx, ins) in out.iter().enumerate() {
         let target: Option<BlockId> = match ins.op {
-            Op::Jump { target } | Op::Br { target, .. } => Some(target),
+            Op::Jump { target }
+            | Op::Br { target, .. }
+            | Op::Ball { target, .. }
+            | Op::Bany { target, .. }
+            | Op::Shps { target }
+            | Op::Getone { target } => Some(target),
             _ => None,
         };
         if let Some(BlockId(t)) = target {

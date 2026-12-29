@@ -21,15 +21,28 @@
 extern "C" {
 #endif
 
-/* Clean A7xx/A8xx-only core NIR preparation (ZERO legacy ir3_nir_* calls). */
-int irn_nir_prepare_cs(const struct ir3_compiler *compiler,
-                       struct nir_shader *nir,
-                       struct ir3_shader_variant *v);
+/* Clean A7xx/A8xx-only core NIR preparation for CS / VS / FS (ZERO ir3_nir_* calls). */
+int irn_nir_prepare_shader(const struct ir3_compiler *compiler,
+                           struct nir_shader *nir,
+                           struct ir3_shader_variant *v);
 
 /* Allocate v->bin via ralloc owned by v and copy encoded machine words. */
 bool irn_variant_set_bin(struct ir3_shader_variant *v,
                          const uint32_t *dwords,
                          uint32_t count);
+
+/* Return const_state for v (handles binning VS sharing nonbinning->const_state). */
+const struct ir3_const_state *irn_variant_const_state(const struct ir3_shader_variant *v);
+
+/* Record a non-sysval stage input (VS attribute / FS varying) into v->inputs[]. */
+int irn_variant_add_stage_input(struct ir3_shader_variant *v,
+                                uint8_t slot,
+                                uint8_t regid,
+                                uint8_t compmask,
+                                uint8_t inloc,
+                                bool bary,
+                                bool flat,
+                                bool half);
 
 /* Record a system-value input into v->inputs[] and return its index. */
 int irn_variant_add_sysval_input(struct ir3_shader_variant *v,
@@ -37,12 +50,22 @@ int irn_variant_add_sysval_input(struct ir3_shader_variant *v,
                                  uint8_t regid,
                                  uint8_t compmask);
 
+/* Record a stage output (VS varying / FS color or depth) into v->outputs[]. */
+int irn_variant_add_stage_output(struct ir3_shader_variant *v,
+                                 uint8_t slot,
+                                 uint8_t regid,
+                                 bool half,
+                                 uint8_t view);
+
 /* Ensure driver-param const allocation exists and return base offset (dwords). */
 int32_t irn_const_state_driver_params_dwords(struct ir3_shader_variant *v);
 
 /* On A7xx/A8xx (load_shader_consts_via_preamble), allocate driver_params_ubo
  * and return its bindful UBO slot index (>= 0), or -1 if direct consts apply. */
 int32_t irn_const_state_driver_params_ubo(struct ir3_shader_variant *v);
+
+/* Number of color components for a pipe_format (for typed image stores). */
+uint8_t irn_format_num_components(uint32_t fmt);
 
 /* Logging helpers routed through Mesa's logger. */
 void irn_log_info(const char *msg);

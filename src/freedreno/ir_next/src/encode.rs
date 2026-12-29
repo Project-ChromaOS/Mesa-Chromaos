@@ -8,21 +8,26 @@
 // `isa_gen` encoders (derived directly from `src/freedreno/isa/ir3.xml`).
 
 use ir_next_bindings::{
-    ir3_compiler, ir3_shader_variant, irn_variant_add_sysval_input, irn_variant_set_bin,
+    ir3_compiler, ir3_shader_variant, irn_variant_add_stage_input, irn_variant_add_stage_output,
+    irn_variant_add_sysval_input, irn_variant_const_state, irn_variant_set_bin,
     IR3_CONST_ALLOC_PUSH_CONSTS, IR3_PUSH_CONSTS_SHARED_PREAMBLE,
 };
 
-use crate::ir::{Cat2Op, Cat3Op, Cat4Op, Instr, Op, Reg, Shader, ShflMode, Src, SrcMod};
+use crate::ir::{
+    AtomicOp, Cat2Op, Cat3Op, Cat4Op, Cat5Desc, Cat5Op, Instr, Op, Reg, Shader, ShflMode, Src,
+    SrcMod,
+};
 use crate::isa::{
     self, enc_cat3_const, enc_cat3_gpr, enc_dst_cat2, enc_multisrc_const, enc_multisrc_gpr,
-    enc_multisrc_imm, enc_reg_const, enc_reg_gpr, hw_reg_id, HwType, IsaCat6ShflMode,
-    IsaCat6SrcMode,
+    enc_multisrc_imm, enc_reg_const, enc_reg_gpr, hw_reg_id, HwType,
+    IsaCat5S2enBindlessDescMode, IsaCat6ShflMode, IsaCat6SrcMode,
 };
 use crate::legalize::LinearProgram;
 
 pub struct EncodeStats {
     pub instr_count: usize,
     pub nop_count: usize,
+    pub preamble_instrs: u32,
     pub constlen: u32,
 }
 
@@ -91,6 +96,138 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                 sy: f.sy,
                 jp: f.jp,
                 ..Default::default()
+            }
+            .encode())
+        }
+
+        Op::Ball { pred, inv, .. } => {
+            let pr = pred
+                .as_reg()
+                .ok_or_else(|| format!("ball pred must be reg: {pred:?}"))?;
+            Ok(isa::EncBall {
+                immed: rel_branch,
+                comp1: (pr.idx & 3) as u32,
+                inv1: *inv,
+                ss: f.ss,
+                sy: f.sy,
+                jp: f.jp,
+                ..Default::default()
+            }
+            .encode())
+        }
+
+        Op::Bany { pred, inv, .. } => {
+            let pr = pred
+                .as_reg()
+                .ok_or_else(|| format!("bany pred must be reg: {pred:?}"))?;
+            Ok(isa::EncBany {
+                immed: rel_branch,
+                comp1: (pr.idx & 3) as u32,
+                inv1: *inv,
+                ss: f.ss,
+                sy: f.sy,
+                jp: f.jp,
+                ..Default::default()
+            }
+            .encode())
+        }
+
+        Op::Kill { pred, inv } => {
+            let pr = pred
+                .as_reg()
+                .ok_or_else(|| format!("kill pred must be reg: {pred:?}"))?;
+            Ok(isa::EncKill {
+                comp1: (pr.idx & 3) as u32,
+                inv1: *inv,
+                ss: f.ss,
+                sy: f.sy,
+                jp: f.jp,
+                ..Default::default()
+            }
+            .encode())
+        }
+
+        Op::Shps { .. } => Ok(isa::EncShps {
+            immed: rel_branch,
+            ss: f.ss,
+            sy: f.sy,
+            jp: f.jp,
+            ..Default::default()
+        }
+        .encode()),
+
+        Op::Getone { .. } => Ok(isa::EncGetone {
+            immed: rel_branch,
+            ss: f.ss,
+            sy: f.sy,
+            jp: f.jp,
+            ..Default::default()
+        }
+        .encode()),
+
+        Op::Shpe => Ok(isa::EncShpe {
+            ss: f.ss,
+            sy: f.sy,
+            jp: f.jp,
+            ..Default::default()
+        }
+        .encode()),
+
+        Op::MovMsk { comps } => Ok(isa::EncMovmsk {
+            dst: enc_reg_gpr(dst_reg(ins)?),
+            repeat: (*comps as u32).saturating_sub(1),
+            ss: f.ss,
+            sy: f.sy,
+            jp: f.jp,
+            ul: f.ul,
+            ..Default::default()
+        }
+        .encode()),
+
+        Op::BaryF { inloc, ij, ei } => {
+            let d = enc_dst_cat2(dst_reg(ins)?);
+            let ijr = ij.as_reg().ok_or("bary.f ij must be reg")?;
+            let src1_r = (f.nop & 1) != 0;
+            let src2_r = (f.nop & 2) != 0;
+            Ok(isa::EncBaryF {
+                src1: enc_multisrc_imm(*inloc as i32, SrcMod::None),
+                src2: enc_multisrc_gpr(ijr, false, SrcMod::None),
+                dst: d,
+                repeat: 0,
+                sat: false,
+                src1_r,
+                src2_r,
+                ss: f.ss,
+                ul: f.ul,
+                dst_conv: false,
+                ei: *ei,
+                full: true,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
+
+        Op::FlatB { inloc, ei } => {
+            let d = enc_dst_cat2(dst_reg(ins)?);
+            let imm = enc_multisrc_imm(*inloc as i32, SrcMod::None);
+            let src1_r = (f.nop & 1) != 0;
+            let src2_r = (f.nop & 2) != 0;
+            Ok(isa::EncFlatB {
+                src1: imm,
+                src2: imm,
+                dst: d,
+                repeat: 0,
+                sat: false,
+                src1_r,
+                src2_r,
+                ss: f.ss,
+                ul: f.ul,
+                dst_conv: false,
+                ei: *ei,
+                full: true,
+                jp: f.jp,
+                sy: f.sy,
             }
             .encode())
         }
@@ -419,6 +556,446 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             }
         }
 
+        Op::Cat5 {
+            op,
+            ty,
+            wrmask,
+            full_src,
+            is_3d,
+            is_array,
+            is_shadow,
+            has_offset,
+            is_proj,
+            has_clp,
+            desc,
+            src1,
+            src2,
+            ..
+        } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            let s1 = match src1 {
+                Some(Src::Reg(r)) => enc_reg_gpr(*r),
+                None => 0,
+                other => return Err(format!("cat5 src1 must be reg: {other:?}")),
+            };
+            let s2 = match src2 {
+                Some(Src::Reg(r)) => enc_reg_gpr(*r),
+                None => 0,
+                other => return Err(format!("cat5 src2 must be reg: {other:?}")),
+            };
+            let (s2en_bindless, base, base_hi, samp, tex, src3, desc_mode) = match *desc {
+                Cat5Desc::None => (false, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32),
+                Cat5Desc::Bindful { tex, samp } => {
+                    (false, 0, 0, samp as u32, tex as u32, 0, 0)
+                }
+                Cat5Desc::BindlessImm { base, tex, samp } => (
+                    true,
+                    (base as u32) & 1,
+                    (base as u32) >> 1,
+                    0,
+                    0,
+                    (((tex as u32) & 0xf) << 4) | ((samp as u32) & 0xf),
+                    IsaCat5S2enBindlessDescMode::CAT5BINDLESSIMM as u32,
+                ),
+                Cat5Desc::BindlessA1Imm { base, tex, .. } => (
+                    true,
+                    (base as u32) & 1,
+                    (base as u32) >> 1,
+                    0,
+                    0,
+                    tex as u32,
+                    IsaCat5S2enBindlessDescMode::CAT5BINDLESSA1IMM as u32,
+                ),
+                Cat5Desc::BindlessIndirect {
+                    base,
+                    a1_val,
+                    samp_tex,
+                    uniform,
+                } => {
+                    let sr = samp_tex
+                        .as_reg()
+                        .ok_or("cat5 bindless indirect samp_tex must be reg")?;
+                    let mode = match (a1_val.is_some(), uniform) {
+                        (false, true) => IsaCat5S2enBindlessDescMode::CAT5BINDLESSUNIFORM as u32,
+                        (false, false) => {
+                            IsaCat5S2enBindlessDescMode::CAT5BINDLESSNONUNIFORM as u32
+                        }
+                        (true, true) => IsaCat5S2enBindlessDescMode::CAT5BINDLESSA1UNIFORM as u32,
+                        (true, false) => {
+                            IsaCat5S2enBindlessDescMode::CAT5BINDLESSA1NONUNIFORM as u32
+                        }
+                    };
+                    (
+                        true,
+                        (base as u32) & 1,
+                        (base as u32) >> 1,
+                        0,
+                        0,
+                        enc_reg_gpr(sr),
+                        mode,
+                    )
+                }
+            };
+
+            if *op == Cat5Op::Isam {
+                Ok(isa::EncIsam {
+                    full: *full_src,
+                    src1: s1,
+                    src2: s2,
+                    f_1d: 0,
+                    base_hi,
+                    samp,
+                    src3,
+                    tex,
+                    desc_mode,
+                    dst: d,
+                    wrmask: *wrmask as u32,
+                    ty: *ty as u32,
+                    base,
+                    f_3d: *is_3d,
+                    a: *is_array,
+                    sv: false,
+                    s2en_bindless,
+                    o: *has_offset,
+                    src2_imm_offset: false,
+                    jp: f.jp,
+                    sy: f.sy,
+                }
+                .encode())
+            } else {
+                macro_rules! enc5 {
+                    ($enc:ident) => {
+                        Ok(isa::$enc {
+                            full: *full_src,
+                            src1: s1,
+                            src2: s2,
+                            clp: *has_clp,
+                            base_hi,
+                            samp,
+                            src3,
+                            tex,
+                            desc_mode,
+                            dst: d,
+                            wrmask: *wrmask as u32,
+                            ty: *ty as u32,
+                            base,
+                            f_3d: *is_3d,
+                            a: *is_array,
+                            sv: *is_shadow,
+                            s2en_bindless,
+                            o: *has_offset,
+                            p: *is_proj,
+                            jp: f.jp,
+                            sy: f.sy,
+                        }
+                        .encode())
+                    };
+                }
+                match op {
+                    Cat5Op::Sam => enc5!(EncSam),
+                    Cat5Op::Samb => enc5!(EncSamb),
+                    Cat5Op::Saml => enc5!(EncSaml),
+                    Cat5Op::Samgq => enc5!(EncSamgq),
+                    Cat5Op::Isaml => enc5!(EncIsaml),
+                    Cat5Op::Isamm => enc5!(EncIsamm),
+                    Cat5Op::Getinfo => enc5!(EncGetinfo),
+                    Cat5Op::Getsize => enc5!(EncGetsize),
+                    Cat5Op::Getbuf => enc5!(EncGetbuf),
+                    Cat5Op::Getlod => enc5!(EncGetlod),
+                    Cat5Op::Gather4R => enc5!(EncGather4r),
+                    Cat5Op::Gather4G => enc5!(EncGather4g),
+                    Cat5Op::Gather4B => enc5!(EncGather4b),
+                    Cat5Op::Gather4A => enc5!(EncGather4a),
+                    Cat5Op::Dsx => enc5!(EncDsx),
+                    Cat5Op::Dsy => enc5!(EncDsy),
+                    Cat5Op::Dsxpp1 => enc5!(EncDsxpp1),
+                    Cat5Op::Dsypp1 => enc5!(EncDsypp1),
+                    Cat5Op::Isam => unreachable!(),
+                }
+            }
+        }
+
+        Op::Ldp {
+            ty,
+            size,
+            addr,
+            offset,
+        } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            let ar = addr.as_reg().ok_or("ldp addr must be reg")?;
+            Ok(isa::EncLdp {
+                off: *offset,
+                src: enc_reg_gpr(ar),
+                size: *size as u32,
+                dst: d,
+                ty: *ty as u32,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
+
+        Op::Stp {
+            ty,
+            size,
+            addr,
+            data,
+            offset,
+        } => {
+            let ar = addr.as_reg().ok_or("stp addr must be reg")?;
+            let dr = data.as_reg().ok_or("stp data must be reg")?;
+            let off_u = *offset as u32;
+            Ok(isa::EncStp {
+                src: enc_reg_gpr(dr),
+                off_hi: *offset >> 8,
+                size: *size as u32,
+                off_lo: off_u & 0xff,
+                dst: enc_reg_gpr(ar),
+                ty: *ty as u32,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
+
+        Op::Ldlv { ty, size, inloc } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            Ok(isa::EncLdlv {
+                off: *inloc as u32,
+                size: *size as u32,
+                dst: d,
+                ty: *ty as u32,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
+
+        Op::AtomicB {
+            op,
+            ty,
+            base,
+            typed,
+            dim,
+            comps,
+            uav,
+            uav_uniform,
+            coord,
+            data,
+            ..
+        } => {
+            let cr = coord.as_reg().ok_or("atomic.b coord must be reg")?;
+            let dr = data.as_reg().ok_or("atomic.b data/dst must be reg")?;
+            let (mode, uav_bits) = match *uav {
+                Src::ImmU(idx) => (IsaCat6SrcMode::Imm as u32, idx),
+                Src::Reg(r) => (
+                    if *uav_uniform {
+                        IsaCat6SrcMode::Uniform as u32
+                    } else {
+                        IsaCat6SrcMode::Nonuniform as u32
+                    },
+                    hw_reg_id(r),
+                ),
+                other => return Err(format!("invalid atomic.b uav: {other:?}")),
+            };
+            macro_rules! enc_ab {
+                ($enc:ident) => {
+                    Ok(isa::$enc {
+                        base: *base as u32,
+                        mode,
+                        bindless: true,
+                        d_minus_one: (*dim as u32).saturating_sub(1),
+                        typed: u32::from(*typed),
+                        type_size_minus_one: (*comps as u32).saturating_sub(1),
+                        src2: enc_reg_gpr(cr),
+                        src1: enc_reg_gpr(dr),
+                        rck: false,
+                        uav: uav_bits,
+                        ty: *ty as u32,
+                        jp: f.jp,
+                        sy: f.sy,
+                    }
+                    .encode())
+                };
+            }
+            match op {
+                AtomicOp::Add => enc_ab!(EncAtomicBAdd),
+                AtomicOp::Sub => enc_ab!(EncAtomicBSub),
+                AtomicOp::Xchg => enc_ab!(EncAtomicBXchg),
+                AtomicOp::Cmpxchg => enc_ab!(EncAtomicBCmpxchg),
+                AtomicOp::Min => enc_ab!(EncAtomicBMin),
+                AtomicOp::Max => enc_ab!(EncAtomicBMax),
+                AtomicOp::And => enc_ab!(EncAtomicBAnd),
+                AtomicOp::Or => enc_ab!(EncAtomicBOr),
+                AtomicOp::Xor => enc_ab!(EncAtomicBXor),
+            }
+        }
+
+        Op::AtomicL {
+            op,
+            ty,
+            addr,
+            data,
+            ..
+        } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            let (s1_im, s1) = match *addr {
+                Src::ImmU(u) => (true, u),
+                Src::Reg(r) => (false, hw_reg_id(r)),
+                other => return Err(format!("invalid atomic.l addr: {other:?}")),
+            };
+            let (s2_im, s2) = match *data {
+                Src::ImmU(u) => (true, u),
+                Src::Reg(r) => (false, hw_reg_id(r)),
+                other => return Err(format!("invalid atomic.l data: {other:?}")),
+            };
+            macro_rules! enc_al {
+                ($enc:ident) => {
+                    Ok(isa::$enc {
+                        d_minus_one: 0,
+                        typed: 0,
+                        type_size_minus_one: 0,
+                        src1: s1,
+                        src1_im: s1_im,
+                        src2_im: s2_im,
+                        src2: s2,
+                        dst: d,
+                        ty: *ty as u32,
+                        jp: f.jp,
+                        sy: f.sy,
+                    }
+                    .encode())
+                };
+            }
+            match op {
+                AtomicOp::Add => enc_al!(EncAtomicAdd),
+                AtomicOp::Sub => enc_al!(EncAtomicSub),
+                AtomicOp::Xchg => enc_al!(EncAtomicXchg),
+                AtomicOp::Cmpxchg => enc_al!(EncAtomicCmpxchg),
+                AtomicOp::Min => enc_al!(EncAtomicMin),
+                AtomicOp::Max => enc_al!(EncAtomicMax),
+                AtomicOp::And => enc_al!(EncAtomicAnd),
+                AtomicOp::Or => enc_al!(EncAtomicOr),
+                AtomicOp::Xor => enc_al!(EncAtomicXor),
+            }
+        }
+
+        Op::AtomicG {
+            op,
+            ty,
+            addr,
+            data,
+            ..
+        } => {
+            let d = enc_reg_gpr(dst_reg(ins)?);
+            let ar = addr.as_reg().ok_or("atomic.g addr must be reg")?;
+            let dr = data.as_reg().ok_or("atomic.g data must be reg")?;
+            macro_rules! enc_ag {
+                ($enc:ident) => {
+                    Ok(isa::$enc {
+                        d_minus_one: 0,
+                        typed: 0,
+                        type_size_minus_one: 0,
+                        src1: enc_reg_gpr(ar),
+                        src1_im: false,
+                        src2_im: false,
+                        src2: enc_reg_gpr(dr),
+                        dst: d,
+                        ty: *ty as u32,
+                        jp: f.jp,
+                        sy: f.sy,
+                    }
+                    .encode())
+                };
+            }
+            match op {
+                AtomicOp::Add => enc_ag!(EncAtomicGAdd),
+                AtomicOp::Sub => enc_ag!(EncAtomicGSub),
+                AtomicOp::Xchg => enc_ag!(EncAtomicGXchg),
+                AtomicOp::Cmpxchg => enc_ag!(EncAtomicGCmpxchg),
+                AtomicOp::Min => enc_ag!(EncAtomicGMin),
+                AtomicOp::Max => enc_ag!(EncAtomicGMax),
+                AtomicOp::And => enc_ag!(EncAtomicGAnd),
+                AtomicOp::Or => enc_ag!(EncAtomicGOr),
+                AtomicOp::Xor => enc_ag!(EncAtomicGXor),
+            }
+        }
+
+        Op::LdcK {
+            bindless,
+            base,
+            load_size,
+            ubo,
+            ubo_uniform,
+            offset,
+            ..
+        } => {
+            let (mode, ubo_bits) = match *ubo {
+                Src::ImmU(idx) => (IsaCat6SrcMode::Imm as u32, idx),
+                Src::Reg(r) => (
+                    if *ubo_uniform {
+                        IsaCat6SrcMode::Uniform as u32
+                    } else {
+                        IsaCat6SrcMode::Nonuniform as u32
+                    },
+                    hw_reg_id(r),
+                ),
+                other => return Err(format!("invalid ldc.k ubo: {other:?}")),
+            };
+            let (src1_im, src1_bits) = match *offset {
+                Src::ImmU(off) => (true, off),
+                Src::Reg(r) => (false, hw_reg_id(r)),
+                other => return Err(format!("invalid ldc.k offset: {other:?}")),
+            };
+            Ok(isa::EncLdcK {
+                base: *base as u32,
+                mode,
+                bindless: *bindless,
+                type_size_minus_one: 0,
+                sp: gpu_gen >= 8,
+                src1_im,
+                src1: src1_bits,
+                load_size_minus_one: (*load_size as u32).saturating_sub(1),
+                ubo: ubo_bits,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
+
+        Op::Stc {
+            ty,
+            size,
+            dst_const,
+            src,
+        } => {
+            let sr = src.as_reg().ok_or("stc src must be reg")?;
+            Ok(isa::EncStc {
+                src: enc_reg_gpr(sr),
+                size: *size as u32,
+                dst: *dst_const as u32,
+                ty: *ty as u32,
+                jp: f.jp,
+                sy: f.sy,
+            }
+            .encode())
+        }
+
+        Op::Stsc {
+            dst_dw,
+            src_dw,
+            size_dw,
+        } => Ok(isa::EncStsc {
+            src: *src_dw,
+            dst_hi: *dst_dw >> 8,
+            size: *size_dw,
+            dst_lo: *dst_dw & 0xff,
+            ty: HwType::U32 as u32,
+            jp: f.jp,
+            sy: f.sy,
+        }
+        .encode()),
+
         Op::Ldg {
             ty,
             size,
@@ -607,6 +1184,7 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             ubo,
             ubo_uniform,
             offset,
+            u,
         } => {
             let d = enc_reg_gpr(dst_reg(ins)?);
             let (mode, ubo_bits) = match *ubo {
@@ -631,7 +1209,7 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
                 mode,
                 bindless: *bindless,
                 offset: *comp_offset as u32,
-                u: false,
+                u: *u,
                 type_size_minus_one: (*comps as u32).saturating_sub(1),
                 sp: gpu_gen >= 8,
                 src1_im,
@@ -759,35 +1337,55 @@ pub fn encode_variant(
     let mut words: Vec<u64> = Vec::with_capacity(program.instrs.len() + 20);
     let mut nop_count = 0usize;
 
-    // A7xx/A8xx Native Early Preamble for Shared Push Constants (`stsc`).
-    let emit_stsc_preamble = shader.gpu_gen >= 7
+    // A7xx/A8xx Native Early Preamble (`shps` / `getone` / `stsc` / hoisted `ldc.u`+`stc` / `shpe`).
+    let cs_ptr = unsafe { irn_variant_const_state(v) };
+    let emit_stsc = shader.gpu_gen >= 7
         && v.shader_options.push_consts_type == IR3_PUSH_CONSTS_SHARED_PREAMBLE
         && v.shader_options.push_consts_dwords > 0
-        && !v.const_state.is_null();
-    let preamble_instrs = if emit_stsc_preamble {
-        let dst_dw = unsafe {
-            (*v.const_state).allocs.consts[IR3_CONST_ALLOC_PUSH_CONSTS as usize].offset_vec4 * 4
-        };
-        let src_dw = v.shader_options.push_consts_base;
-        let size_dw = v.shader_options.push_consts_dwords;
-        // [0] shps #l4
-        words.push(isa::EncShps { immed: 4, ..Default::default() }.encode());
-        // [1] getone #l4
-        words.push(isa::EncGetone { immed: 3, ..Default::default() }.encode());
-        // [2] stsc.u32 c[dst_dw], src_dw, size_dw
-        words.push(
-            isa::EncStsc {
-                src: src_dw,
-                dst_hi: dst_dw >> 8,
-                size: size_dw,
-                dst_lo: dst_dw & 0xff,
-                ty: HwType::U32 as u32,
-                jp: false,
-                sy: false,
-            }
-            .encode(),
-        );
-        // [3] (sy)(ss)shpe
+        && !cs_ptr.is_null();
+    let emit_general_preamble = shader.gpu_gen >= 7 && !shader.preamble_instrs.is_empty();
+    let has_preamble = emit_stsc || emit_general_preamble;
+
+    let preamble_instrs = if has_preamble {
+        let mut pre_body: Vec<u64> = Vec::with_capacity(shader.preamble_instrs.len() + 3);
+        if emit_stsc {
+            let dst_dw = unsafe {
+                (*cs_ptr).allocs.consts[IR3_CONST_ALLOC_PUSH_CONSTS as usize].offset_vec4 * 4
+            };
+            let src_dw = v.shader_options.push_consts_base;
+            let size_dw = v.shader_options.push_consts_dwords;
+            pre_body.push(
+                isa::EncStsc {
+                    src: src_dw,
+                    dst_hi: dst_dw >> 8,
+                    size: size_dw,
+                    dst_lo: dst_dw & 0xff,
+                    ty: HwType::U32 as u32,
+                    jp: false,
+                    sy: false,
+                }
+                .encode(),
+            );
+        }
+        for pins in &shader.preamble_instrs {
+            pre_body.push(encode_one(pins, 0, shader.gpu_gen)?);
+        }
+        if emit_general_preamble {
+            // Explicit `(sy)(ss)nop` before `shpe` satisfies Gen8 uGPR/const sync.
+            pre_body.push(
+                isa::EncNop {
+                    ss: true,
+                    sy: true,
+                    ..Default::default()
+                }
+                .encode(),
+            );
+        }
+        // Total preamble = `shps` + `getone` + `pre_body` + `(sy)(ss)shpe`.
+        let total = (pre_body.len() + 3) as i32;
+        words.push(isa::EncShps { immed: total, ..Default::default() }.encode());
+        words.push(isa::EncGetone { immed: total - 1, ..Default::default() }.encode());
+        words.extend(pre_body);
         words.push(
             isa::EncShpe {
                 ss: true,
@@ -796,7 +1394,7 @@ pub fn encode_variant(
             }
             .encode(),
         );
-        4u32
+        total as u32
     } else {
         0u32
     };
@@ -807,7 +1405,7 @@ pub fn encode_variant(
             nop_count += 1 + ins.flags.repeat as usize;
         }
         nop_count += ins.flags.nop as usize;
-        if idx == 0 && emit_stsc_preamble && !ins.flags.jp {
+        if idx == 0 && has_preamble && !ins.flags.jp {
             let mut first = ins.clone();
             first.flags.jp = true;
             words.push(encode_one(&first, rel_branch, shader.gpu_gen)?);
@@ -866,8 +1464,8 @@ pub fn encode_variant(
 
     v.instrlen = (words.len() / align_instrs) as u32;
     // Ensure constlen covers driver/push/UBO const allocations + any direct const regs.
-    let alloc_consts = if !v.const_state.is_null() {
-        unsafe { (*v.const_state).allocs.max_const_offset_vec4 }
+    let alloc_consts = if !cs_ptr.is_null() {
+        unsafe { (*cs_ptr).allocs.max_const_offset_vec4 }
     } else {
         0
     };
@@ -886,11 +1484,46 @@ pub fn encode_variant(
     v.bindless_tex = shader.bindless_tex;
     v.bindless_samp = shader.bindless_samp;
     v.need_driver_params = shader.need_driver_params;
-    v.early_preamble = emit_stsc_preamble;
-    v.info.early_preamble = emit_stsc_preamble;
-    v.pvtmem_size = 0;
+    v.num_samp = shader.num_samp;
+    v.has_kill = shader.has_kill;
+    v.no_earlyz = shader.no_earlyz;
+    v.need_pixlod = shader.need_pixlod;
+    v.need_full_quad = shader.need_full_quad;
+    v.writes_pos = shader.writes_pos;
+    v.writes_psize = shader.writes_psize;
+    v.writes_smask = shader.writes_smask;
+    v.writes_viewport = shader.writes_viewport;
+    v.writes_stencilref = shader.writes_stencilref;
+    v.frag_face = shader.frag_face;
+    v.fragcoord_compmask = shader.fragcoord_compmask;
+    v.total_in = shader.total_in;
+    v.varying_in = shader.varying_in;
+    v.attr_in = shader.attr_in;
+    v.early_preamble = has_preamble;
+    v.info.early_preamble = has_preamble;
+    v.pvtmem_size = shader.pvtmem_size;
+    v.pvtmem_per_wave = shader.pvtmem_per_wave;
 
-    // Register sysval inputs (`local_invocation_id`, `workgroup_id`).
+    // Register normal stage inputs FIRST (required by Turnip/ir3 ABI: sysvals come after!).
+    for inp in &shader.stage_inputs {
+        let rc = unsafe {
+            irn_variant_add_stage_input(
+                v,
+                inp.slot,
+                inp.regid,
+                inp.compmask,
+                inp.inloc,
+                inp.bary,
+                inp.flat,
+                inp.half,
+            )
+        };
+        if rc < 0 {
+            return Err("exceeded v->inputs capacity (stage_inputs)".to_string());
+        }
+    }
+
+    // Register sysval inputs (`local_invocation_id`, `workgroup_id`, VS/FS sysvals).
     for &(slot, regid, compmask) in &shader.sysval_inputs {
         let rc = unsafe { irn_variant_add_sysval_input(v, slot, regid, compmask) };
         if rc < 0 {
@@ -898,9 +1531,20 @@ pub fn encode_variant(
         }
     }
 
+    // Register stage outputs (VS varyings / FS color & depth outputs).
+    for out in &shader.stage_outputs {
+        let rc = unsafe {
+            irn_variant_add_stage_output(v, out.slot, out.regid, out.half, out.view)
+        };
+        if rc < 0 {
+            return Err("exceeded v->outputs capacity".to_string());
+        }
+    }
+
     Ok(EncodeStats {
         instr_count,
         nop_count,
+        preamble_instrs,
         constlen: v.constlen,
     })
 }

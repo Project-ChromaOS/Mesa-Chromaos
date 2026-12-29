@@ -90,9 +90,11 @@ fn copy_prop(shader: &mut Shader) {
 /// and fold 11-bit signed constants from `Mov(Imm)` into Cat2 `#multisrc`.
 fn fold_modifiers_and_imms(shader: &mut Shader) {
     let n = shader.ssa.len();
-    // Map SSA -> (src, mod) for pure absneg.f instructions, and SSA -> i32 for imm11.
+    // Map SSA -> (src, mod) for pure absneg.f instructions, SSA -> i32 for imm11,
+    // and SSA -> const_comp for pure `Mov(Const)`.
     let mut fmod_def: Vec<Option<(Src, SrcMod, bool)>> = vec![None; n];
     let mut imm11_def: Vec<Option<(i32, bool)>> = vec![None; n];
+    let mut const_def: Vec<Option<(u16, bool)>> = vec![None; n];
 
     for b in &shader.blocks {
         for ins in &b.instrs {
@@ -128,6 +130,14 @@ fn fold_modifiers_and_imms(shader: &mut Shader) {
                     round: 0,
                 } if src_ty == dst_ty && *val <= 1023 => {
                     imm11_def[dst.0 as usize] = Some((*val as i32, !dst_ty.is_half()));
+                }
+                Op::Mov {
+                    src_ty,
+                    dst_ty,
+                    src: Src::Const(c),
+                    round: 0,
+                } if src_ty == dst_ty => {
+                    const_def[dst.0 as usize] = Some((*c, !dst_ty.is_half()));
                 }
                 _ => {}
             }
@@ -178,6 +188,66 @@ fn fold_modifiers_and_imms(shader: &mut Shader) {
                             if let Some((imm, imm_full)) = imm11_def[id.0 as usize] {
                                 if imm_full == *full && *mod2 == SrcMod::None {
                                     *src2 = Src::ImmI(imm);
+                                }
+                            }
+                        }
+                    }
+
+                    // Fold preamble/push constant loads directly into Cat2 `#multisrc`
+                    // (Adreno allows at most one non-GPR operand per Cat2 instruction).
+                    let has_non_gpr = |s: Src| !matches!(s, Src::Ssa(_) | Src::Reg(_));
+                    if op.is_unary() {
+                        if let Src::Ssa(id) = *src1 {
+                            if let Some((c, c_full)) = const_def[id.0 as usize] {
+                                if c_full == *full {
+                                    *src1 = Src::Const(c);
+                                }
+                            }
+                        }
+                    } else if !has_non_gpr(*src1) && !has_non_gpr(*src2) {
+                        if let Src::Ssa(id) = *src2 {
+                            if let Some((c, c_full)) = const_def[id.0 as usize] {
+                                if c_full == *full {
+                                    *src2 = Src::Const(c);
+                                }
+                            }
+                        } else if let Src::Ssa(id) = *src1 {
+                            if let Some((c, c_full)) = const_def[id.0 as usize] {
+                                if c_full == *full {
+                                    *src1 = Src::Const(c);
+                                }
+                            }
+                        }
+                    }
+                }
+                Op::Cat3 {
+                    op,
+                    src1,
+                    src2,
+                    src3,
+                    ..
+                } => {
+                    // Cat3 allows at most one constant in src1 or src3 (never src2!).
+                    let is_full = !matches!(
+                        op,
+                        crate::ir::Cat3Op::MadF16
+                            | crate::ir::Cat3Op::MadU16
+                            | crate::ir::Cat3Op::MadS16
+                            | crate::ir::Cat3Op::SelB16
+                            | crate::ir::Cat3Op::SelS16
+                    );
+                    let _ = src2;
+                    if !matches!(src1, Src::Const(_)) && !matches!(src3, Src::Const(_)) {
+                        if let Src::Ssa(id) = *src3 {
+                            if let Some((c, c_full)) = const_def[id.0 as usize] {
+                                if c_full == is_full {
+                                    *src3 = Src::Const(c);
+                                }
+                            }
+                        } else if let Src::Ssa(id) = *src1 {
+                            if let Some((c, c_full)) = const_def[id.0 as usize] {
+                                if c_full == is_full {
+                                    *src1 = Src::Const(c);
                                 }
                             }
                         }
@@ -328,6 +398,10 @@ fn fuse_mad(shader: &mut Shader) {
 fn dce(shader: &mut Shader) {
     let n = shader.ssa.len();
     let mut live = vec![false; n];
+    // Seed live set with all stage outputs (VS varyings / FS color & depth).
+    for out in &shader.stage_outputs {
+        live[out.ssa.0 as usize] = true;
+    }
     let mut changed = true;
 
     while changed {
