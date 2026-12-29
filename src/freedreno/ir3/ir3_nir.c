@@ -1393,7 +1393,12 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
       bool progress = false;
       NIR_PASS(progress, s, ir3_nir_lower_subgroup_id_cs, shader);
 
-      if (s->info.derivative_group == DERIVATIVE_GROUP_LINEAR)
+      /* Per Vulkan spec, compute subgroups are partitioned in linear order of
+       * LocalInvocationIndex unless DerivativeGroupQuadsKHR is used.
+       */
+      if (s->info.derivative_group == DERIVATIVE_GROUP_LINEAR ||
+          (s->info.uses_wide_subgroup_intrinsics &&
+           s->info.derivative_group != DERIVATIVE_GROUP_QUADS))
          shader->cs.force_linear_dispatch = true;
 
       /* ir3_nir_lower_subgroup_id_cs creates extra compute intrinsics which

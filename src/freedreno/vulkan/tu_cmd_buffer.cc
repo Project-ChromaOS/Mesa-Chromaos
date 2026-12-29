@@ -6766,9 +6766,12 @@ vk2tu_access(VkAccessFlags2 flags, VkAccessFlags3KHR flags2,
     VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT | \
     VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT | \
     VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT | \
+    VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | \
+    VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT | \
     VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT | \
     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | \
-    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
+    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | \
+    VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR)
 
 
    if (gfx_read_access(flags, stages,
@@ -7015,6 +7018,8 @@ vk2tu_single_stage(struct tu_device *dev,
           vk_stage == VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT ||
           vk_stage == VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT ||
           vk_stage == VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT ||
+          vk_stage == VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT ||
+          vk_stage == VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT ||
           vk_stage == VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT ||
           vk_stage == VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT ||
           vk_stage == VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT ||
@@ -7662,7 +7667,7 @@ tu_emit_subpass_begin_gmem(struct tu_cmd_buffer *cmd, struct tu_resolve_group *r
       for (uint32_t i = 0; i < cmd->state.pass->attachment_count; ++i) {
          struct tu_render_pass_attachment *att =
             &cmd->state.pass->attachments[i];
-         if (att->clear_mask && att->first_subpass_idx == subpass_idx) {
+         if (att->gmem && att->clear_mask && att->first_subpass_idx == subpass_idx) {
             if (!emitted_scissor && !per_layer_render_area) {
                tu6_emit_blit_scissor(cmd, cs, 0, false);
                emitted_scissor = true;
@@ -7725,6 +7730,7 @@ tu7_emit_subpass_clear(struct tu_cmd_buffer *cmd, struct tu_resolve_group *resol
       tu_cs_set_writeable(cs, true);
 
    if (!cmd->state.hybrid_z) {
+      bool has_non_gmem_clear = false;
       tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
                              CP_COND_REG_EXEC_0_GMEM |
                              CP_COND_REG_EXEC_0_SYSMEM);
@@ -7734,6 +7740,10 @@ tu7_emit_subpass_clear(struct tu_cmd_buffer *cmd, struct tu_resolve_group *resol
          struct tu_render_pass_attachment *att =
             &cmd->state.pass->attachments[i];
          if (att->clear_mask && att->first_subpass_idx == subpass_idx) {
+            if (!att->gmem) {
+               has_non_gmem_clear = true;
+               continue;
+            }
             if (!emitted_scissor && emit_blit_scissor) {
                tu6_emit_blit_scissor(cmd, cs, 0, false);
                emitted_scissor = true;
@@ -7744,6 +7754,44 @@ tu7_emit_subpass_clear(struct tu_cmd_buffer *cmd, struct tu_resolve_group *resol
       }
 
       tu_cond_exec_end(cs);
+
+      if (has_non_gmem_clear) {
+         tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
+                                CP_COND_REG_EXEC_0_SYSMEM);
+         emitted_scissor = false;
+         for (uint32_t i = 0; i < cmd->state.pass->attachment_count; ++i) {
+            struct tu_render_pass_attachment *att =
+               &cmd->state.pass->attachments[i];
+            if (!att->gmem && att->clear_mask && att->first_subpass_idx == subpass_idx) {
+               if (!emitted_scissor && emit_blit_scissor) {
+                  tu6_emit_blit_scissor(cmd, cs, 0, false);
+                  emitted_scissor = true;
+               }
+               tu7_generic_clear_attachment(cmd, cs, resolve_group,
+                                            cmd->state.per_layer_render_area, i);
+            }
+         }
+         tu_cond_exec_end(cs);
+
+         tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
+                                CP_COND_REG_EXEC_0_GMEM);
+         emitted_scissor = false;
+         for (uint32_t i = 0; i < cmd->state.pass->attachment_count; ++i) {
+            struct tu_render_pass_attachment *att =
+               &cmd->state.pass->attachments[i];
+            if (!att->gmem && att->clear_mask && att->first_subpass_idx == subpass_idx) {
+               if (!emitted_scissor && emit_blit_scissor) {
+                  tu6_emit_blit_scissor(cmd, cs, 0, false);
+                  emitted_scissor = true;
+               }
+               tu_cs_emit_regs(cs, RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_SYSMEM));
+               tu7_generic_clear_attachment(cmd, cs, resolve_group,
+                                            cmd->state.per_layer_render_area, i);
+               tu_cs_emit_regs(cs, RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_GMEM));
+            }
+         }
+         tu_cond_exec_end(cs);
+      }
    } else {
       tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
                              CP_COND_REG_EXEC_0_SYSMEM);
@@ -7773,7 +7821,7 @@ tu7_emit_subpass_clear(struct tu_cmd_buffer *cmd, struct tu_resolve_group *resol
                tu6_emit_blit_scissor(cmd, cs, 0, false);
                emitted_scissor = true;
             }
-            if ((int32_t)i != cmd->state.pass->hybrid_z_ds_att) {
+            if (!att->gmem || (int32_t)i != cmd->state.pass->hybrid_z_ds_att) {
                tu_cs_emit_regs(cs, RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_SYSMEM));
                tu7_generic_clear_attachment(cmd, cs, resolve_group,
                                             cmd->state.per_layer_render_area, i);
@@ -9232,15 +9280,14 @@ tu6_build_depth_plane_z_mode(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    if (fs->variant->fs.early_fragment_tests)
       zmode = A6XX_EARLY_Z;
    else if (fs->variant->fs.early_and_late_fragment_tests) {
-      if (!fs_kill_fragments && !fs->variant->writes_pos &&
-          !fs->variant->writes_stencilref && !fs->fs.lrz.force_late_z)
+      bool depth_replacing =
+         fs->variant->writes_pos ||
+         (fs->variant->fs.depth_layout != FRAG_DEPTH_LAYOUT_NONE &&
+          fs->variant->fs.depth_layout != FRAG_DEPTH_LAYOUT_UNCHANGED);
+      if (!depth_replacing && !fs->variant->writes_stencilref)
          zmode = A6XX_EARLY_Z;
-      else if (ds_test_enable && vk_format_has_depth(depth_format) &&
-               !cmd->state.stencil_written_on_depth_fail &&
-               !fs->variant->sample_shading &&
-               !(CHIP == A6XX && depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
-                 stencil_test_enable))
-         zmode = A6XX_EARLY_Z_LATE_Z;
+      else
+         zmode = A6XX_LATE_Z;
    }
 
    /* FS bypass requires early Z */
@@ -9435,8 +9482,7 @@ tu_calc_bary_flags(const struct tu_cmd_buffer *cmd)
    uint32_t flags = mode;
    if (provoking_last)
       flags |= TU_BARY_FLAG_PROVOKING_LAST;
-   else if (allow_strip_primid_swap && mode == TU_BARY_MODE_TRI)
-      flags |= TU_BARY_FLAG_SWAP_ODD_PRIMID;
+   (void)allow_strip_primid_swap;
    return flags;
 }
 
@@ -10461,9 +10507,9 @@ tu_emit_mesh_stage_ib(struct tu_cmd_buffer *cmd,
       }
    }
 
-   if (prog->shared_consts.type == IR3_PUSH_CONSTS_SHARED) {
+   if (prog && prog->shared_consts.type == IR3_PUSH_CONSTS_SHARED) {
       tu6_emit_shared_consts(&ib, &prog->shared_consts, cmd->push_constants, true);
-   } else if (prog->shared_consts.type == IR3_PUSH_CONSTS_SHARED_PREAMBLE) {
+   } else if (prog && prog->shared_consts.type == IR3_PUSH_CONSTS_SHARED_PREAMBLE) {
       if (prog->shared_consts.dwords > 0) {
          with_crb (&ib) {
             for (uint32_t i = 0; i < prog->shared_consts.dwords; i++) {
@@ -10476,14 +10522,16 @@ tu_emit_mesh_stage_ib(struct tu_cmd_buffer *cmd,
       }
    }
 
-   const struct tu_program_descriptor_linkage *link = &prog->link[stage];
-   tu6_emit_per_stage_push_consts(&ib, &link->tu_const_state,
-                                  &link->const_state, stage, cmd->push_constants);
-   tu_emit_inline_ubo(&ib, &link->tu_const_state, &link->const_state,
-                      link->constlen, stage, desc);
-   tu_emit_bindless_base_addresses(&ib, &link->tu_const_state,
-                                   &link->const_state, stage, desc);
-   tu6_emit_dynamic_offset(&ib, v, shader, prog);
+   if (prog) {
+      const struct tu_program_descriptor_linkage *link = &prog->link[stage];
+      tu6_emit_per_stage_push_consts(&ib, &link->tu_const_state,
+                                     &link->const_state, stage, cmd->push_constants);
+      tu_emit_inline_ubo(&ib, &link->tu_const_state, &link->const_state,
+                         link->constlen, stage, desc);
+      tu_emit_bindless_base_addresses(&ib, &link->tu_const_state,
+                                      &link->const_state, stage, desc);
+      tu6_emit_dynamic_offset(&ib, v, shader, prog);
+   }
 
    if (emit_dp) {
       tu_cs_emit_pkt7(&ib, CP_LOAD_STATE6_FRAG, 5);
@@ -10528,14 +10576,13 @@ tu_emit_mesh_aqe_dispatch(struct tu_cmd_buffer *cmd,
    struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
    assert(ms && ms->variant);
 
-   bool has_siv = (ms->mesh.layer_attr >= 0 || ms->mesh.viewport_attr >= 0 || ms->mesh.writes_shading_rate);
    uint32_t idx_prim_bytes =
       ms->mesh.prim_type == MESA_PRIM_TRIANGLES ? 8 :
-      (ms->mesh.prim_type == MESA_PRIM_LINES ? (has_siv ? 6 : 4) : 2);
+      (ms->mesh.prim_type == MESA_PRIM_LINES ? 6 : 2);
    uint32_t prim_count_mesh_stride = 4;
    uint32_t index_mesh_stride = align(MAX2(ms->mesh.max_primitives_out, 1u) * idx_prim_bytes, 16);
    uint32_t vbe_mesh_stride = ms->mesh.vertex_stride > 0
-      ? align(MAX2(ms->mesh.max_vertices_out, 1u) * ms->mesh.vertex_stride, 16) : 0;
+      ? MAX2(ms->mesh.max_vertices_out, 1u) * ms->mesh.vertex_stride : 0;
    uint32_t spv_mesh_stride = ms->mesh.pp_dwords > 0
       ? align(MAX2(ms->mesh.max_primitives_out, 1u) * ms->mesh.pp_dwords * 4u, 16) : 0;
    uint32_t vis_stride = MAX2(ms->mesh.vis_stride, 0u);
@@ -10550,13 +10597,15 @@ tu_emit_mesh_aqe_dispatch(struct tu_cmd_buffer *cmd,
    uint32_t mpc = CLAMP((1024u * 1024u) / MAX2(bytes_per_mesh, 16u), 1u, 32u);
    uint32_t tpc = ts ? CLAMP((256u * 1024u) / MAX2(payload_stride, 16u), 1u, 32u) : 1u;
 
-   uint32_t prim_count_sz = align(MAX2(prim_count_mesh_stride * mpc, 64u), 64);
-   uint32_t index_sz = align(MAX2(index_mesh_stride * mpc, 64u), 64);
-   uint32_t vbe_sz = align(MAX2(vbe_mesh_stride * mpc, 64u), 64);
-   uint32_t spv_sz = align(MAX2(spv_mesh_stride * mpc, 64u), 64);
-   uint32_t vis_sz = align(MAX2(vis_stride * mpc, 64u), 64);
-   uint32_t payload_sz = align(MAX2(payload_stride * tpc, 64u), 64);
-   uint32_t mcnt_sz = align(MAX2(24u * tpc, 64u), 64);
+   /* AQE ping-pong double-buffers every scratch ring across chunks (halving
+    * each ring size per chunk), so allocate 2x the per-chunk byte size. */
+   uint32_t prim_count_sz = align(MAX2(prim_count_mesh_stride * mpc, 64u), 64) * 2u;
+   uint32_t index_sz = align(MAX2(index_mesh_stride * mpc, 64u), 64) * 2u;
+   uint32_t vbe_sz = align(MAX2(vbe_mesh_stride * mpc, 64u), 64) * 2u;
+   uint32_t spv_sz = align(MAX2(spv_mesh_stride * mpc, 64u), 64) * 2u;
+   uint32_t vis_sz = align(MAX2(vis_stride * mpc, 64u), 64) * 2u;
+   uint32_t payload_sz = align(MAX2(payload_stride * tpc, 64u), 64) * 2u;
+   uint32_t mcnt_sz = align(MAX2(24u * tpc, 64u), 64) * 2u;
 
    uint64_t total_sz = (uint64_t)prim_count_sz + index_sz + vbe_sz +
                        spv_sz + vis_sz + payload_sz + mcnt_sz;
@@ -10737,21 +10786,17 @@ tu_CmdDrawMeshTasksEXT(VkCommandBuffer commandBuffer,
 TU_GENX(tu_CmdDrawMeshTasksEXT);
 
 template <chip CHIP>
-VKAPI_ATTR void VKAPI_CALL
-tu_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer,
-                               VkBuffer _buffer,
-                               VkDeviceSize offset,
-                               uint32_t drawCount,
-                               uint32_t stride)
+static void
+tu_draw_mesh_tasks_indirect_addr(struct tu_cmd_buffer *cmd,
+                                 uint64_t base_iova,
+                                 uint32_t drawCount,
+                                 uint32_t stride)
 {
-   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(tu_buffer, buffer, _buffer);
    struct tu_cs *cs = &cmd->draw_cs;
 
    if (drawCount == 0)
       return;
 
-   uint64_t base_iova = vk_buffer_address(&buffer->vk, offset);
    tu6_draw_common<CHIP>(cmd, cs, false, 0);
    tu_apply_mesh_draw_states(cmd, cs);
    uint32_t view_mask = cmd->state.vk_mv.view_mask;
@@ -10772,21 +10817,41 @@ tu_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer,
    }
    trace_end_draw(&cmd->rp_trace, cs);
 }
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer,
+                               VkBuffer _buffer,
+                               VkDeviceSize offset,
+                               uint32_t drawCount,
+                               uint32_t stride)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_buffer, buffer, _buffer);
+   tu_draw_mesh_tasks_indirect_addr<CHIP>(cmd, vk_buffer_address(&buffer->vk, offset),
+                                          drawCount, stride);
+}
 TU_GENX(tu_CmdDrawMeshTasksIndirectEXT);
 
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
-tu_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer,
-                                    VkBuffer _buffer,
-                                    VkDeviceSize offset,
-                                    VkBuffer _countBuffer,
-                                    VkDeviceSize countBufferOffset,
-                                    uint32_t maxDrawCount,
-                                    uint32_t stride)
+tu_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
+                                const VkDrawIndirect2InfoKHR *pInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(tu_buffer, buffer, _buffer);
-   VK_FROM_HANDLE(tu_buffer, count_buf, _countBuffer);
+   tu_draw_mesh_tasks_indirect_addr<CHIP>(cmd, pInfo->addressRange.address,
+                                          pInfo->drawCount, pInfo->addressRange.stride);
+}
+TU_GENX(tu_CmdDrawMeshTasksIndirect2EXT);
+
+template <chip CHIP>
+static void
+tu_draw_mesh_tasks_indirect_count_addr(struct tu_cmd_buffer *cmd,
+                                       uint64_t base_iova,
+                                       uint64_t count_iova,
+                                       uint32_t maxDrawCount,
+                                       uint32_t stride)
+{
    struct tu_cs *cs = &cmd->draw_cs;
 
    if (maxDrawCount == 0)
@@ -10799,8 +10864,6 @@ tu_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer,
    }
    *reinterpret_cast<uint32_t *>(one_mem.map) = 1;
 
-   uint64_t base_iova = vk_buffer_address(&buffer->vk, offset);
-   uint64_t count_iova = vk_buffer_address(&count_buf->vk, countBufferOffset);
    tu6_draw_common<CHIP>(cmd, cs, false, 0);
    tu_apply_mesh_draw_states(cmd, cs);
 
@@ -10840,7 +10903,39 @@ tu_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer,
    }
    trace_end_draw(&cmd->rp_trace, cs);
 }
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer,
+                                    VkBuffer _buffer,
+                                    VkDeviceSize offset,
+                                    VkBuffer _countBuffer,
+                                    VkDeviceSize countBufferOffset,
+                                    uint32_t maxDrawCount,
+                                    uint32_t stride)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(tu_buffer, buffer, _buffer);
+   VK_FROM_HANDLE(tu_buffer, count_buf, _countBuffer);
+   tu_draw_mesh_tasks_indirect_count_addr<CHIP>(
+      cmd, vk_buffer_address(&buffer->vk, offset),
+      vk_buffer_address(&count_buf->vk, countBufferOffset),
+      maxDrawCount, stride);
+}
 TU_GENX(tu_CmdDrawMeshTasksIndirectCountEXT);
+
+template <chip CHIP>
+VKAPI_ATTR void VKAPI_CALL
+tu_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer,
+                                     const VkDrawIndirectCount2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   tu_draw_mesh_tasks_indirect_count_addr<CHIP>(
+      cmd, pInfo->addressRange.address,
+      pInfo->countAddressRange.address,
+      pInfo->maxDrawCount, pInfo->addressRange.stride);
+}
+TU_GENX(tu_CmdDrawMeshTasksIndirectCount2EXT);
 
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
@@ -12598,8 +12693,11 @@ tu_barrier(struct tu_cmd_buffer *cmd,
          VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
          VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
          VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+         VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+         VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+         VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
          VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))) {
       cache->flush_bits |= TU_CMD_FLAG_CACHE_CLEAN;
@@ -12678,6 +12776,8 @@ tu_begin_conditional_rendering_addr(struct tu_cmd_buffer *cmd,
                                     VkConditionalRenderingFlagsEXT flags)
 {
    cmd->state.predication_active = true;
+   cmd->state.predication_inverted =
+      (flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT) != 0;
 
    /* Conditional rendering inside a renderpass predicates only some of its draws,
     * which hangs hw binning with some a630_sqe.fw versions (see predicated_binning_quirk).
@@ -12796,6 +12896,7 @@ tu_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
 
    cmd->state.predication_active = false;
+   cmd->state.predication_inverted = false;
 
    struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
 
@@ -14205,11 +14306,26 @@ tu_dgc_dispatch_prep_cs(struct tu_cmd_buffer *cmd,
                                       .localsizey = local_size[1] - 1,
                                       .localsizez = local_size[2] - 1));
 
+      /* DGC prep CS writes the IB3 / indirect dispatch parameters consumed by
+       * CP_INDIRECT_BUFFER or CP_SEND_ME_TO_AQE. It must always execute even
+       * when conditional rendering is active and false, otherwise IB3 memory
+       * remains uninitialized and CP_INDIRECT_BUFFER hangs the GPU.
+       */
+      if (cmd->state.predication_active) {
+         tu_cs_emit_pkt7(cs, CP_DRAW_PRED_ENABLE_GLOBAL, 1);
+         tu_cs_emit(cs, 0);
+      }
+
       tu_cs_emit_pkt7(cs, CP_EXEC_CS, 4);
       tu_cs_emit(cs, 0);
       tu_cs_emit(cs, CP_EXEC_CS_1_NGROUPS_X(gx));
       tu_cs_emit(cs, CP_EXEC_CS_2_NGROUPS_Y(gy));
       tu_cs_emit(cs, CP_EXEC_CS_3_NGROUPS_Z(gz));
+
+      if (cmd->state.predication_active) {
+         tu_cs_emit_pkt7(cs, CP_DRAW_PRED_ENABLE_GLOBAL, 1);
+         tu_cs_emit(cs, 1);
+      }
 
       if (cmd->state.shaders[MESA_SHADER_COMPUTE]) {
          tu_cs_emit_state_ib(cs, cmd->state.shaders[MESA_SHADER_COMPUTE]->state);
@@ -14337,7 +14453,8 @@ tu_dgc_emit_gfx_execute(struct tu_cmd_buffer *cmd,
       cmd->state.last_vs_params.empty = true;
    }
    if (has_ies)
-      cmd->state.dirty |= TU_CMD_DIRTY_PROGRAM | TU_CMD_DIRTY_DRAW_STATE;
+      cmd->state.dirty |= TU_CMD_DIRTY_PROGRAM | TU_CMD_DIRTY_DRAW_STATE |
+                          TU_CMD_DIRTY_TESS_PARAMS | TU_CMD_DIRTY_TCS | TU_CMD_DIRTY_TES;
    cmd->state.index_size = 0xff;
    BITSET_SET(cmd->vk.dynamic_graphics_state.dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
    BITSET_SET(cmd->vk.dynamic_graphics_state.dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX);
@@ -14442,9 +14559,43 @@ tu_dgc_emit_cs_execute(struct tu_cmd_buffer *cmd,
 
       tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
 
-      tu_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
-      tu_cs_emit_qw(cs, ib3_iova);
-      tu_cs_emit(cs, ib3_dwords);
+      if (cmd->state.predication_active) {
+         if (!cmd->state.predication_inverted) {
+            struct tu_cs_memory zero_mem;
+            if (tu_cs_alloc(&cmd->sub_cs, 1, 1, &zero_mem) == VK_SUCCESS) {
+               *reinterpret_cast<uint32_t *>(zero_mem.map) = 0u;
+               tu_cs_reserve(cs, 12);
+               tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
+               tu_cs_emit_qw(cs, global_iova(cmd, predicate));
+               tu_cs_emit_qw(cs, zero_mem.iova);
+               tu_cs_emit(cs, 1u);
+               tu_cs_emit(cs, 4u);
+               tu_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
+               tu_cs_emit_qw(cs, ib3_iova);
+               tu_cs_emit(cs, ib3_dwords);
+            }
+         } else {
+            const uint32_t scratch_reg = CP_SCRATCH_PIPE_REG(CHIP, 0, 0).reg;
+            tu_cs_reserve(cs, 14);
+            tu_cs_emit_pkt7(cs, CP_MEM_TO_REG, 3);
+            tu_cs_emit(cs, CP_MEM_TO_REG_0_REG(scratch_reg) |
+                           CP_MEM_TO_REG_0_CNT(1));
+            tu_cs_emit_qw(cs, global_iova(cmd, predicate));
+            tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+            tu_cs_emit_pkt7(cs, CP_COND_REG_EXEC, 3);
+            tu_cs_emit(cs, CP_COND_REG_EXEC_0_MODE(REG_COMPARE_IMM) |
+                           CP_COND_REG_EXEC_0_REG0(scratch_reg));
+            tu_cs_emit(cs, 0u);
+            tu_cs_emit(cs, 4u);
+            tu_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
+            tu_cs_emit_qw(cs, ib3_iova);
+            tu_cs_emit(cs, ib3_dwords);
+         }
+      } else {
+         tu_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
+         tu_cs_emit_qw(cs, ib3_iova);
+         tu_cs_emit(cs, ib3_dwords);
+      }
 
       if (has_ies && shader && shader->variant) {
          tu_cs_emit_state_ib(cs, shader->state);
@@ -14457,62 +14608,84 @@ TU_GENX(tu_dgc_emit_cs_execute);
 template <chip CHIP>
 void
 tu_dgc_emit_mesh_execute(struct tu_cmd_buffer *cmd,
-                         struct tu_shader *ts,
-                         struct tu_shader *ms,
-                         struct tu_shader *fs,
+                         const struct tu_dgc_mesh_exec_pipe *pipes,
+                         uint32_t num_pipes,
+                         bool has_ies,
                          uint64_t preprocess_addr,
                          uint32_t exec_slot_offset_bytes,
-                         uint32_t scratch_offset_bytes,
-                         uint32_t max_draws,
+                         uint64_t exec_scratch_iova,
+                         uint32_t exec_slot_stride,
+                         uint32_t exec_pc_off,
+                         uint32_t total_max_draws,
+                         bool need_per_draw_tmpl,
                          bool per_seq_pc)
 {
    if constexpr (CHIP < A8XX) {
       return;
    } else {
-      if (preprocess_addr == 0 || max_draws == 0)
+      if (preprocess_addr == 0 || total_max_draws == 0 || num_pipes == 0)
          return;
-
-      struct tu_dgc_mesh_template_info tmpl = {};
-      VkResult res = tu_dgc_capture_mesh_template<CHIP>(
-         cmd, ts, ms, fs, cmd->push_constants, 0, false, false, &tmpl);
-      if (res != VK_SUCCESS) {
-         vk_command_buffer_set_error(&cmd->vk, res);
-         return;
-      }
 
       struct tu_cs_memory zero_mem;
       if (tu_cs_alloc(&cmd->sub_cs, 1, 1, &zero_mem) != VK_SUCCESS) {
-         tu_dgc_free_mesh_template(&tmpl);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
       *reinterpret_cast<uint32_t *>(zero_mem.map) = 0u;
 
+      const struct tu_program_state *saved_prog = cmd->state.program;
+      struct tu_shader *saved_shaders[MESA_SHADER_MESH + 1];
+      for (unsigned s = 0; s <= MESA_SHADER_MESH; s++)
+         saved_shaders[s] = cmd->state.shaders[s];
+
+      /* Ensure draw_common + initial mesh draw states have a valid mesh program/shaders */
+      if (!cmd->state.program || (!has_ies && pipes[0].prog)) {
+         cmd->state.program = pipes[0].prog;
+         cmd->state.shaders[MESA_SHADER_TASK] = pipes[0].ts;
+         cmd->state.shaders[MESA_SHADER_MESH] = pipes[0].ms;
+         cmd->state.shaders[MESA_SHADER_FRAGMENT] = pipes[0].fs;
+         cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS | TU_CMD_DIRTY_PROGRAM;
+      }
+
       struct tu_cs *cs = &cmd->draw_cs;
       tu6_draw_common<CHIP>(cmd, cs, false, 0);
       tu_apply_mesh_draw_states(cmd, cs);
+
+      /* Precompute per-IES pipeline FS consts IB (bindless_base_addrs_ubo, inline_ubo,
+       * per-stage PC, shared PC) using the live bound graphics descriptors.
+       */
+      struct tu_draw_state *ies_fs_consts = NULL;
+      if (has_ies) {
+         ies_fs_consts = static_cast<struct tu_draw_state *>(
+            calloc(num_pipes, sizeof(*ies_fs_consts)));
+         if (!ies_fs_consts) {
+            cmd->state.program = saved_prog;
+            for (unsigned s = 0; s <= MESA_SHADER_MESH; s++)
+               cmd->state.shaders[s] = saved_shaders[s];
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+            return;
+         }
+         for (uint32_t p = 0; p < num_pipes; p++) {
+            cmd->state.program = pipes[p].prog;
+            for (unsigned s = MESA_SHADER_VERTEX; s < MESA_SHADER_FRAGMENT; s++)
+               cmd->state.shaders[s] = NULL;
+            cmd->state.shaders[MESA_SHADER_FRAGMENT] = pipes[p].fs;
+            ies_fs_consts[p] = tu_emit_consts<CHIP>(cmd, false);
+         }
+      }
+
+      cmd->state.program = saved_prog;
+      for (unsigned s = 0; s <= MESA_SHADER_MESH; s++)
+         cmd->state.shaders[s] = saved_shaders[s];
 
       tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
       tu_cs_emit_pkt7(cs, CP_WAIT_FOR_IDLE, 0);
       tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
       tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
 
-      for (uint32_t d = 0; d < max_draws; d++) {
-         uint64_t slot_va = preprocess_addr + exec_slot_offset_bytes + static_cast<uint64_t>(d) * 16u;
-         uint64_t active_va = slot_va + 12u;
-         uint64_t desc_va = per_seq_pc
-            ? (preprocess_addr + scratch_offset_bytes + static_cast<uint64_t>(d) * 4096u + tmpl.desc_rel_off_bytes)
-            : (preprocess_addr + 64u + tmpl.desc_rel_off_bytes);
-
-         tu_cs_reserve(cs, 8u + tmpl.aqe_pkt_dw);
-         tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
-         tu_cs_emit_qw(cs, active_va);
-         tu_cs_emit_qw(cs, zero_mem.iova);
-         tu_cs_emit(cs, 1u);
-         uint32_t *dwords_ptr = cs->cur;
-         tu_cs_emit(cs, 0);
-         uint32_t *body_start = cs->cur;
-
+      auto emit_aqe_pkt = [&](const struct tu_dgc_mesh_template_info &tmpl,
+                              uint64_t slot_va,
+                              uint64_t desc_va) {
          for (uint32_t k = 0; k < tmpl.aqe_pkt_dw; k++) {
             uint32_t w = tmpl.aqe_pkt[k];
             if (k == tmpl.aqe_ind_lo_dw)
@@ -14525,10 +14698,106 @@ tu_dgc_emit_mesh_execute(struct tu_cmd_buffer *cmd,
                w = static_cast<uint32_t>(desc_va >> 32);
             tu_cs_emit(cs, w);
          }
-         *dwords_ptr = static_cast<uint32_t>(cs->cur - body_start);
+      };
+
+      auto emit_fs_pc_update = [&](const struct tu_program_state *prog, uint64_t exec_pc_va) {
+         if (!per_seq_pc || !prog)
+            return;
+         if (prog->shared_consts.type == IR3_PUSH_CONSTS_SHARED_PREAMBLE &&
+             prog->shared_consts.dwords > 0) {
+            uint32_t reg_base =
+               SP_SHARED_CONSTANT_GFX_REG(CHIP, prog->shared_consts.lo_dwords).reg;
+            tu_cs_emit_pkt7(cs, CP_MEM_TO_REG, 3);
+            tu_cs_emit(cs, CP_MEM_TO_REG_0_REG(reg_base) |
+                           CP_MEM_TO_REG_0_CNT(prog->shared_consts.dwords));
+            tu_cs_emit_qw(cs, exec_pc_va + prog->shared_consts.lo_dwords * 4u);
+            tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+         }
+      };
+
+      const uint32_t scratch_reg = CP_SCRATCH_PIPE_REG(CHIP, 0, 0).reg;
+
+      for (uint32_t d = 0; d < total_max_draws; d++) {
+         uint64_t slot_va = preprocess_addr + exec_slot_offset_bytes + static_cast<uint64_t>(d) * 16u;
+         uint64_t active_va = slot_va + 12u;
+         uint64_t draw_scratch_va = exec_scratch_iova + static_cast<uint64_t>(d) * exec_slot_stride;
+         uint64_t draw_pc_va = draw_scratch_va + exec_pc_off;
+
+         if (!has_ies) {
+            const struct tu_dgc_mesh_exec_pipe &ep = pipes[0];
+            uint64_t desc_va = need_per_draw_tmpl
+               ? (draw_scratch_va + ep.tmpl.desc_rel_off_bytes)
+               : (ep.static_tmpl_iova + ep.tmpl.desc_rel_off_bytes);
+
+            tu_cs_reserve(cs, 16u + ep.tmpl.aqe_pkt_dw);
+            tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
+            tu_cs_emit_qw(cs, active_va);
+            tu_cs_emit_qw(cs, zero_mem.iova);
+            tu_cs_emit(cs, 1u);
+            uint32_t *dwords_ptr = cs->cur;
+            tu_cs_emit(cs, 0);
+            uint32_t *body_start = cs->cur;
+
+            emit_fs_pc_update(ep.prog, draw_pc_va);
+            emit_aqe_pkt(ep.tmpl, slot_va, desc_va);
+
+            *dwords_ptr = static_cast<uint32_t>(cs->cur - body_start);
+         } else {
+            /* Load exec_key (0 if inactive, p+1 if active with IES pipeline p) */
+            tu_cs_reserve(cs, 8);
+            tu_cs_emit_pkt7(cs, CP_MEM_TO_REG, 3);
+            tu_cs_emit(cs, CP_MEM_TO_REG_0_REG(scratch_reg) |
+                           CP_MEM_TO_REG_0_CNT(1));
+            tu_cs_emit_qw(cs, active_va);
+            tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+
+            for (uint32_t p = 0; p < num_pipes; p++) {
+               const struct tu_dgc_mesh_exec_pipe &ep = pipes[p];
+               uint64_t desc_va = need_per_draw_tmpl
+                  ? (draw_scratch_va + ep.tmpl.desc_rel_off_bytes)
+                  : (ep.static_tmpl_iova + ep.tmpl.desc_rel_off_bytes);
+
+               uint32_t dyn_cnt = ep.gp ? util_bitcount(ep.gp->base.set_state_mask) : 0;
+               uint32_t est_dw = 12u + 24u + dyn_cnt * 4u + 6u + ep.tmpl.aqe_pkt_dw + 4u;
+               tu_cs_reserve(cs, est_dw);
+
+               tu_cs_emit_pkt7(cs, CP_COND_REG_EXEC, 3);
+               tu_cs_emit(cs, CP_COND_REG_EXEC_0_MODE(REG_COMPARE_IMM) |
+                              CP_COND_REG_EXEC_0_REG0(scratch_reg));
+               tu_cs_emit(cs, p + 1u);
+               uint32_t *dwords_ptr = cs->cur;
+               tu_cs_emit(cs, 0);
+               uint32_t *body_start = cs->cur;
+
+               if (ep.prog) {
+                  tu_cs_emit_state_ib(cs, ep.prog->config_state);
+                  tu_cs_emit_state_ib(cs, ep.prog->fs_state);
+                  tu_cs_emit_state_ib(cs, ep.prog->vpc_state);
+               }
+               if (ep.gp) {
+                  tu_cs_emit_state_ib(cs, ep.gp->base.prim_order.state_gmem);
+                  u_foreach_bit(i, ep.gp->base.set_state_mask) {
+                     if (i == TU_DYNAMIC_STATE_VERTEX_INPUT ||
+                         i == TU_DYNAMIC_STATE_VB_STRIDE ||
+                         i == TU_DYNAMIC_STATE_PATCH_CONTROL_POINTS)
+                        continue;
+                     tu_cs_emit_state_ib(cs, ep.gp->base.dynamic_state[i]);
+                  }
+               }
+               tu_cs_emit_state_ib(cs, ies_fs_consts[p]);
+               emit_fs_pc_update(ep.prog, draw_pc_va);
+               emit_aqe_pkt(ep.tmpl, slot_va, desc_va);
+
+               /* Clear scratch_reg so subsequent pipeline checks cannot match */
+               tu_cs_emit_pkt4(cs, scratch_reg, 1);
+               tu_cs_emit(cs, 0u);
+
+               *dwords_ptr = static_cast<uint32_t>(cs->cur - body_start);
+            }
+         }
       }
 
-      tu_dgc_free_mesh_template(&tmpl);
+      free(ies_fs_consts);
       cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS | TU_CMD_DIRTY_PROGRAM | TU_CMD_DIRTY_DRAW_STATE;
       trace_end_draw(&cmd->rp_trace, cs);
    }
@@ -14538,13 +14807,13 @@ TU_GENX(tu_dgc_emit_mesh_execute);
 template <chip CHIP>
 VkResult
 tu_dgc_capture_mesh_template(struct tu_cmd_buffer *cmd,
+                             const struct tu_program_state *prog,
                              struct tu_shader *ts,
                              struct tu_shader *ms,
                              struct tu_shader *fs,
                              const uint32_t *push_constants,
-                             uint64_t indirect_va_if_static,
                              bool per_seq_pc,
-                             bool is_preprocessed,
+                             bool need_draw_id_patch,
                              struct tu_dgc_mesh_template_info *out)
 {
    memset(out, 0, sizeof(*out));
@@ -14552,30 +14821,24 @@ tu_dgc_capture_mesh_template(struct tu_cmd_buffer *cmd,
       return VK_ERROR_FEATURE_NOT_PRESENT;
    } else {
       struct tu_device *dev = cmd->device;
+      const struct tu_program_state *saved_prog = cmd->state.program;
       struct tu_shader *saved_ts = cmd->state.shaders[MESA_SHADER_TASK];
       struct tu_shader *saved_ms = cmd->state.shaders[MESA_SHADER_MESH];
       struct tu_shader *saved_fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
       uint32_t saved_pc[MAX_PUSH_CONSTANTS_SIZE / 4];
-      uint64_t saved_sets[MAX_SETS];
       memcpy(saved_pc, cmd->push_constants, sizeof(saved_pc));
-      memcpy(saved_sets, cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS].set_iova, sizeof(saved_sets));
       struct tu_cs saved_sub_cs = cmd->sub_cs;
 
-      if (ts)
-         cmd->state.shaders[MESA_SHADER_TASK] = ts;
-      if (ms)
-         cmd->state.shaders[MESA_SHADER_MESH] = ms;
-      if (fs)
-         cmd->state.shaders[MESA_SHADER_FRAGMENT] = fs;
-
-      if (is_preprocessed) {
-         /* Zero out cmd set_iova only if user has none; note bindless_base_addrs
-          * inside tib/mib only reads set_iova when pipeline uses bindless array.
-          */
-      }
+      if (prog)
+         cmd->state.program = prog;
+      cmd->state.shaders[MESA_SHADER_TASK] = ts;
+      cmd->state.shaders[MESA_SHADER_MESH] = ms;
+      cmd->state.shaders[MESA_SHADER_FRAGMENT] = fs;
 
       const uint64_t magic1 = 0x123456789abcde00ull;
       const uint64_t magic2 = 0xfedcba9876543200ull;
+      const uint32_t did_a = need_draw_id_patch ? 0x1a2b3c4du : 0u;
+      const uint32_t did_b = need_draw_id_patch ? 0x5e6f7081u : 0u;
 
       struct tu_cs sub_a, sub_b, pkt_a, pkt_b;
       tu_cs_init(&sub_a, dev, TU_CS_MODE_SUB_STREAM, 4096, "dgc_mesh_a");
@@ -14587,7 +14850,7 @@ tu_dgc_capture_mesh_template(struct tu_cmd_buffer *cmd,
          cmd->push_constants[i] = per_seq_pc ? (0x4a5c0000u | i) : push_constants[i];
       cmd->sub_cs = sub_a;
       tu_cs_begin(&pkt_a);
-      tu_emit_mesh_aqe_dispatch<CHIP>(cmd, &pkt_a, 0, 0, false, true,
+      tu_emit_mesh_aqe_dispatch<CHIP>(cmd, &pkt_a, did_a, 0, false, true,
                                       magic1, 0, 0, 0);
       tu_cs_end(&pkt_a);
       sub_a = cmd->sub_cs;
@@ -14596,7 +14859,7 @@ tu_dgc_capture_mesh_template(struct tu_cmd_buffer *cmd,
          cmd->push_constants[i] = per_seq_pc ? (0x5b6d0000u | i) : push_constants[i];
       cmd->sub_cs = sub_b;
       tu_cs_begin(&pkt_b);
-      tu_emit_mesh_aqe_dispatch<CHIP>(cmd, &pkt_b, 0, 0, false, true,
+      tu_emit_mesh_aqe_dispatch<CHIP>(cmd, &pkt_b, did_b, 0, false, true,
                                       magic2, 0, 0, 0);
       tu_cs_end(&pkt_b);
       sub_b = cmd->sub_cs;
@@ -14604,7 +14867,7 @@ tu_dgc_capture_mesh_template(struct tu_cmd_buffer *cmd,
       /* Restore command buffer state */
       cmd->sub_cs = saved_sub_cs;
       memcpy(cmd->push_constants, saved_pc, sizeof(saved_pc));
-      memcpy(cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS].set_iova, saved_sets, sizeof(saved_sets));
+      cmd->state.program = saved_prog;
       cmd->state.shaders[MESA_SHADER_TASK] = saved_ts;
       cmd->state.shaders[MESA_SHADER_MESH] = saved_ms;
       cmd->state.shaders[MESA_SHADER_FRAGMENT] = saved_fs;
@@ -14654,6 +14917,7 @@ tu_dgc_capture_mesh_template(struct tu_cmd_buffer *cmd,
 
       const uint32_t *words_a = static_cast<const uint32_t *>(bo_a->map);
       const uint32_t *words_b = static_cast<const uint32_t *>(bo_b->map);
+      uint32_t *dst_w = static_cast<uint32_t *>(out->template_cpu_copy);
 
       /* Identify AQE packet descriptor & indirect address dwords */
       for (uint32_t k = 1; k + 1 < pkt_dw; k++) {
@@ -14670,19 +14934,42 @@ tu_dgc_capture_mesh_template(struct tu_cmd_buffer *cmd,
          }
       }
 
-      /* Identify pointers inside desc_mem referencing tib/mib inside the template */
-      uint32_t desc_dw_off = out->desc_rel_off_bytes / 4;
-      for (uint32_t k = 0; k + 1 < 26 && desc_dw_off + k + 1 < used_a; k++) {
-         uint64_t qa = words_a[desc_dw_off + k] | (static_cast<uint64_t>(words_a[desc_dw_off + k + 1]) << 32);
-         uint64_t qb = words_b[desc_dw_off + k] | (static_cast<uint64_t>(words_b[desc_dw_off + k + 1]) << 32);
+      /* Identify ALL internal template pointers across desc_mem, tib, and mib
+       * (including 49-bit UBO addresses with A6XX_UBO_1_SIZE packed in bits [17:31]
+       * of the hi dword such as driver_params_ubo and bindless_base_addrs_ubo).
+       */
+      const uint32_t hi_mask = A6XX_UBO_1_SIZE__MASK;
+      const uint64_t va_mask = 0xffffffffull | (static_cast<uint64_t>(~hi_mask) << 32);
+      for (uint32_t k = 0; k + 1 < used_a; k++) {
+         uint32_t hi_a = words_a[k + 1] & hi_mask;
+         uint32_t hi_b = words_b[k + 1] & hi_mask;
+         if (hi_a != hi_b)
+            continue;
+         uint64_t qa = (words_a[k] | (static_cast<uint64_t>(words_a[k + 1]) << 32)) & va_mask;
+         uint64_t qb = (words_b[k] | (static_cast<uint64_t>(words_b[k + 1]) << 32)) & va_mask;
          if (qa >= bo_iova_a && qa < bo_iova_a + used_bytes &&
              qb >= bo_iova_b && qb < bo_iova_b + used_bytes &&
              (qa - bo_iova_a) == (qb - bo_iova_b)) {
-            uint64_t rel = qa - bo_iova_a;
-            uint32_t *dst_w = static_cast<uint32_t *>(out->template_cpu_copy);
-            dst_w[desc_dw_off + k] = static_cast<uint32_t>(rel);
-            dst_w[desc_dw_off + k + 1] = static_cast<uint32_t>(rel >> 32);
-            out->desc_reloc_mask |= (1u << k);
+            if (out->reloc_count < ARRAY_SIZE(out->relocs)) {
+               out->relocs[out->reloc_count++] = {
+                  .dw_off = k,
+                  .rel_bytes = static_cast<uint32_t>(qa - bo_iova_a),
+                  .hi_bits = hi_a,
+                  ._pad = 0,
+               };
+            }
+            k++;
+         }
+      }
+
+      /* Identify gl_DrawID (driver_params_cs.work_dim) dwords inside dp_mem */
+      if (need_draw_id_patch) {
+         for (uint32_t i = 0; i < used_a; i++) {
+            if (words_a[i] == did_a && words_b[i] == did_b) {
+               if (out->draw_id_count < ARRAY_SIZE(out->draw_id_dw))
+                  out->draw_id_dw[out->draw_id_count++] = i;
+               dst_w[i] = 0u;
+            }
          }
       }
 
@@ -14690,7 +14977,6 @@ tu_dgc_capture_mesh_template(struct tu_cmd_buffer *cmd,
        * overwrite template with initial push_constants
        */
       if (per_seq_pc) {
-         uint32_t *dst_w = static_cast<uint32_t *>(out->template_cpu_copy);
          for (uint32_t i = 0; i < used_a; i++) {
             if ((words_a[i] ^ words_b[i]) == (0x4a5c0000u ^ 0x5b6d0000u) &&
                 (words_a[i] & 0xffff0000u) == 0x4a5c0000u) {
@@ -14728,12 +15014,16 @@ tu_dgc_pipeline_initiator_base(struct tu_graphics_pipeline *gp,
    uint32_t initiator = CP_DRAW_INDX_OFFSET_0_VIS_CULL(USE_VISIBILITY);
 
    bool dyn_pt = !BITSET_TEST(gp->base.static_state_mask,
+                              MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) &&
+                 !BITSET_TEST(gp->dynamic_state.set,
                               MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
    enum pc_di_primtype pt = DI_PT_TRILIST;
    if (!dyn_pt) {
       pt = tu6_primtype(static_cast<VkPrimitiveTopology>(gp->dynamic_state.ia.primitive_topology));
       if (pt == DI_PT_PATCHES0) {
          if (BITSET_TEST(gp->base.static_state_mask,
+                         MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS) ||
+             BITSET_TEST(gp->dynamic_state.set,
                          MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS)) {
             pt = static_cast<enum pc_di_primtype>(pt + gp->dynamic_state.ts.patch_control_points);
          } else {
@@ -14770,6 +15060,60 @@ tu_dgc_pipeline_initiator_base(struct tu_graphics_pipeline *gp,
       *is_dynamic_pt = dyn_pt;
    return initiator;
 }
+
+template <chip CHIP>
+void
+tu_dgc_fill_tess_info(struct tu_graphics_pipeline *gp,
+                      uint32_t *out_has_tess,
+                      uint32_t *out_ds_param_ul,
+                      uint32_t *out_ds_param_ll,
+                      uint32_t *out_domain_origin_static,
+                      uint32_t *out_subdraw_patches,
+                      uint32_t *out_static_patch_cp)
+{
+   *out_has_tess = 0;
+   *out_ds_param_ul = 0;
+   *out_ds_param_ll = 0;
+   *out_domain_origin_static = 0;
+   *out_subdraw_patches = 0;
+   *out_static_patch_cp = 0;
+
+   const struct tu_shader *tcs = gp->base.shaders[MESA_SHADER_TESS_CTRL];
+   const struct tu_shader *tes = gp->base.shaders[MESA_SHADER_TESS_EVAL];
+   if (!tes || !tes->variant)
+      return;
+
+   *out_has_tess = 1u;
+   *out_ds_param_ul = PC_DS_PARAM(CHIP,
+      .spacing = tes->tes.tess_spacing,
+      .output = tes->tes.tess_output_upper_left).value;
+   *out_ds_param_ll = PC_DS_PARAM(CHIP,
+      .spacing = tes->tes.tess_spacing,
+      .output = tes->tes.tess_output_lower_left).value;
+
+   if (BITSET_TEST(gp->base.static_state_mask, MESA_VK_DYNAMIC_TS_DOMAIN_ORIGIN) ||
+       BITSET_TEST(gp->dynamic_state.set, MESA_VK_DYNAMIC_TS_DOMAIN_ORIGIN)) {
+      *out_domain_origin_static =
+         (static_cast<VkTessellationDomainOrigin>(gp->dynamic_state.ts.domain_origin) ==
+          VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT) ? 1u : 2u;
+   }
+
+   if (tcs && tcs->variant && tcs->variant->output_size != 0) {
+      uint32_t patches = MIN2(
+         TU_TESS<CHIP>::FACTOR_SIZE /
+            ir3_tess_factor_stride(tes->variant->key.tessellation),
+         TU_TESS<CHIP>::PARAM_SIZE / (tcs->variant->output_size * 4));
+      if (CHIP >= A8XX)
+         patches /= 2;
+      *out_subdraw_patches = patches;
+   }
+
+   if (BITSET_TEST(gp->base.static_state_mask, MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS) ||
+       BITSET_TEST(gp->dynamic_state.set, MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS)) {
+      *out_static_patch_cp = gp->dynamic_state.ts.patch_control_points;
+   }
+}
+TU_GENX(tu_dgc_fill_tess_info);
 
 uint32_t
 tu_dgc_vs_params_dst_off(const struct tu_shader *vs)

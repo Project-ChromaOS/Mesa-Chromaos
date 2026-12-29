@@ -9,13 +9,17 @@
 
 #include "nir.h"
 #include "nir_builder.h"
+#include "compiler/nir/nir_serialize.h"
 #include "compiler/spirv/nir_spirv.h"
 #include <malloc.h>
+#include "util/blob.h"
 #include "util/mesa-blake3.h"
 #include "util/simple_mtx.h"
 #include "util/u_math.h"
 #include "vk_meta.h"
 #include "vk_pipeline.h"
+#include "vk_pipeline_cache.h"
+#include "vk_sampler.h"
 #include "vk_shader_module.h"
 
 #include "bvh/tu_bvh_defines.h"
@@ -171,17 +175,35 @@ tu_hash_rt_stage(VkPipelineCreateFlags2KHR pipeline_flags,
    blake3_hasher ctx;
    _mesa_blake3_init(&ctx);
 
-   blake3_hash mod_hash = {};
    if (stage_info->module != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(vk_shader_module, mod, stage_info->module);
-      memcpy(mod_hash, mod->hash, sizeof(mod_hash));
+      _mesa_blake3_update(&ctx, mod->hash, sizeof(mod->hash));
    } else {
       const VkShaderModuleCreateInfo *in_mod =
          vk_find_struct_const(stage_info->pNext, SHADER_MODULE_CREATE_INFO);
-      if (in_mod)
+      const VkPipelineShaderStageModuleIdentifierCreateInfoEXT *id_info =
+         vk_find_struct_const(stage_info->pNext,
+                              PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT);
+      if (in_mod) {
+         blake3_hash mod_hash = {};
          vk_shader_module_hash(in_mod, mod_hash);
+         _mesa_blake3_update(&ctx, mod_hash, sizeof(mod_hash));
+      } else if (id_info) {
+         if (id_info->identifierSize == sizeof(blake3_hash) && id_info->pIdentifier) {
+            _mesa_blake3_update(&ctx, id_info->pIdentifier, id_info->identifierSize);
+         } else {
+            const uint32_t nonstd_tag = 0x52544944u;
+            _mesa_blake3_update(&ctx, &nonstd_tag, sizeof(nonstd_tag));
+            _mesa_blake3_update(&ctx, &id_info->identifierSize,
+                                sizeof(id_info->identifierSize));
+            if (id_info->identifierSize > 0 && id_info->pIdentifier)
+               _mesa_blake3_update(&ctx, id_info->pIdentifier, id_info->identifierSize);
+         }
+      } else {
+         blake3_hash zero_hash = {};
+         _mesa_blake3_update(&ctx, zero_hash, sizeof(zero_hash));
+      }
    }
-   _mesa_blake3_update(&ctx, mod_hash, sizeof(mod_hash));
 
    uint32_t stage = stage_info->stage;
    _mesa_blake3_update(&ctx, &stage, sizeof(stage));
@@ -541,6 +563,8 @@ tu_preprocess_rt_stage(struct tu_device *dev,
 
    if (tinfo.uses_descriptor_heaps)
       *out_uses_heaps = true;
+   out_stage->embedded_samplers = tinfo.embedded_samplers;
+   out_stage->embedded_sampler_count = tinfo.embedded_sampler_count;
 
    nir_lower_constant_to_temp(nir);
    NIR_PASS(_, nir, nir_convert_address_format, nir_var_mem_constant,
@@ -1504,20 +1528,21 @@ tu_lower_monolithic_calls(struct tu_rt_mono_state *st, uint32_t stage_idx,
       if (intr->intrinsic == nir_intrinsic_ho_trace_ray) {
          nir_def *accel = intr->src[0].ssa;
          nir_def *rflags = intr->src[1].ssa;
-         nir_def *cmask = intr->src[2].ssa;
-         nir_def *sbt_off = intr->src[3].ssa;
-         nir_def *sbt_stride = intr->src[4].ssa;
-         nir_def *miss_idx = intr->src[5].ssa;
+         nir_def *cmask = nir_iand_imm(&rb, intr->src[2].ssa, 0xffu);
+         nir_def *sbt_off = nir_iand_imm(&rb, intr->src[3].ssa, 0xfu);
+         nir_def *sbt_stride = nir_iand_imm(&rb, intr->src[4].ssa, 0xfu);
+         nir_def *miss_idx = nir_iand_imm(&rb, intr->src[5].ssa, 0xffffu);
          nir_def *worig = intr->src[6].ssa;
          nir_def *tmin_v = intr->src[7].ssa;
          nir_def *wdir = intr->src[8].ssa;
          nir_def *tmax_v = intr->src[9].ssa;
          nir_def *payload_off = intr->src[10].ssa;
 
+         nir_def *trav_rflags = rflags;
          if (st->create_flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR)
-            rflags = nir_ior_imm(&rb, rflags, SpvRayFlagsSkipTrianglesKHRMask);
+            trav_rflags = nir_ior_imm(&rb, trav_rflags, SpvRayFlagsSkipTrianglesKHRMask);
          if (st->create_flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR)
-            rflags = nir_ior_imm(&rb, rflags, SpvRayFlagsSkipAABBsKHRMask);
+            trav_rflags = nir_ior_imm(&rb, trav_rflags, SpvRayFlagsSkipAABBsKHRMask);
 
          nir_store_var(&rb, st->trav_sbt_off, sbt_off, 0x1);
          nir_store_var(&rb, st->trav_sbt_stride, sbt_stride, 0x1);
@@ -1536,7 +1561,7 @@ tu_lower_monolithic_calls(struct tu_rt_mono_state *st, uint32_t stage_idx,
          cbs.run_intersection = tu_rt_cb_intersection;
          struct tu_rt_traversal_result trav = {};
          tu_nir_build_hw_ray_traversal(
-            &rb, nir_var_function_temp, accel, rflags, cmask, worig, tmin_v,
+            &rb, nir_var_function_temp, accel, trav_rflags, cmask, worig, tmin_v,
             wdir, tmax_v, &cbs, st, st->allow_omm, &trav, st->max_lds_size);
 
          nir_def *has_hit = nir_ine_imm(&rb, trav.committed_type, 0);
@@ -1678,20 +1703,15 @@ tu_lower_monolithic_calls(struct tu_rt_mono_state *st, uint32_t stage_idx,
       bool is_ho_trace = (intr->intrinsic == nir_intrinsic_rt_ho_trace_ray);
       nir_def *accel = intr->src[0].ssa;
       nir_def *rflags = intr->src[1].ssa;
-      nir_def *cmask = intr->src[2].ssa;
-      nir_def *sbt_off = intr->src[3].ssa;
-      nir_def *sbt_stride = intr->src[4].ssa;
-      nir_def *miss_idx = intr->src[5].ssa;
+      nir_def *cmask = nir_iand_imm(&rb, intr->src[2].ssa, 0xffu);
+      nir_def *sbt_off = nir_iand_imm(&rb, intr->src[3].ssa, 0xfu);
+      nir_def *sbt_stride = nir_iand_imm(&rb, intr->src[4].ssa, 0xfu);
+      nir_def *miss_idx = nir_iand_imm(&rb, intr->src[5].ssa, 0xffffu);
       nir_def *worig = intr->src[6].ssa;
       nir_def *tmin_v = intr->src[7].ssa;
       nir_def *wdir = intr->src[8].ssa;
       nir_def *tmax_v = intr->src[9].ssa;
       nir_def *payload_off = intr->src[10].ssa;
-
-      if (st->create_flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR)
-         rflags = nir_ior_imm(&rb, rflags, SpvRayFlagsSkipTrianglesKHRMask);
-      if (st->create_flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR)
-         rflags = nir_ior_imm(&rb, rflags, SpvRayFlagsSkipAABBsKHRMask);
 
       nir_store_var(&rb, st->trav_accel, accel, 0x1);
       nir_store_var(&rb, st->ray_flags, rflags, 0x1);
@@ -1744,10 +1764,12 @@ static simple_mtx_t tu_rt_compile_mtx = SIMPLE_MTX_INITIALIZER;
 
 static VkResult
 tu_compile_monolithic_rt_shader(struct tu_device *dev,
+                                  struct vk_pipeline_cache *cache,
                                   struct tu_ray_tracing_pipeline *pipeline,
                                   struct tu_pipeline_layout *layout,
                                   VkPipelineCreateFlags2KHR flags,
-                                  bool uses_heaps)
+                                  bool uses_heaps,
+                                  const uint8_t pipe_key[BLAKE3_KEY_LEN + 1])
 {
    struct tu_rt_mono_state st = {};
    st.pipeline = pipeline;
@@ -1975,6 +1997,11 @@ tu_compile_monolithic_rt_shader(struct tu_device *dev,
          {
             nir_def *accel = nir_load_var(&b, st.trav_accel);
             nir_def *rflags = nir_load_var(&b, st.ray_flags);
+            nir_def *trav_rflags = rflags;
+            if (st.create_flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_TRIANGLES_BIT_KHR)
+               trav_rflags = nir_ior_imm(&b, trav_rflags, SpvRayFlagsSkipTrianglesKHRMask);
+            if (st.create_flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR)
+               trav_rflags = nir_ior_imm(&b, trav_rflags, SpvRayFlagsSkipAABBsKHRMask);
             nir_def *cmask = nir_load_var(&b, st.cull_mask);
             nir_def *worig = nir_load_var(&b, st.world_origin);
             nir_def *tmin_v = nir_load_var(&b, st.tmin);
@@ -1993,7 +2020,7 @@ tu_compile_monolithic_rt_shader(struct tu_device *dev,
 
             struct tu_rt_traversal_result trav = {};
             tu_nir_build_hw_ray_traversal(
-               &b, nir_var_function_temp, accel, rflags, cmask, worig, tmin_v,
+               &b, nir_var_function_temp, accel, trav_rflags, cmask, worig, tmin_v,
                wdir, tmax_v, &cbs, &st, st.allow_omm, &trav, st.max_lds_size);
 
             nir_def *has_hit = nir_ine_imm(&b, trav.committed_type, 0);
@@ -2133,19 +2160,30 @@ tu_compile_monolithic_rt_shader(struct tu_device *dev,
    comp_key.version = dev->instance->drirc.misc.override_compute_shader_version;
    struct tu_shader_info comp_info = {};
    comp_info.uses_descriptor_heaps = uses_heaps;
+   uint32_t total_emb = 0;
+   for (uint32_t i = 0; i < pipeline->stage_count; i++)
+      total_emb += pipeline->stages[i].embedded_sampler_count;
+   if (total_emb > 0) {
+      comp_info.embedded_samplers = ralloc_array(cs, struct vk_sampler_state, total_emb);
+      comp_info.embedded_sampler_count = total_emb;
+      uint32_t off = 0;
+      for (uint32_t i = 0; i < pipeline->stage_count; i++) {
+         uint32_t cnt = pipeline->stages[i].embedded_sampler_count;
+         if (!cnt)
+            continue;
+         memcpy(&comp_info.embedded_samplers[off],
+                pipeline->stages[i].embedded_samplers,
+                cnt * sizeof(struct vk_sampler_state));
+         off += cnt;
+      }
+   }
    struct ir3_shader_key ir3_key = {};
 
-   blake3_hasher pctx;
-   _mesa_blake3_init(&pctx);
-   for (uint32_t i = 0; i < pipeline->stage_count; i++)
-      _mesa_blake3_update(&pctx, pipeline->stages[i].sha1_blake3, BLAKE3_KEY_LEN);
-   for (uint32_t g = 0; g < pipeline->group_count; g++)
-      _mesa_blake3_update(&pctx, &pipeline->groups[g].handle, sizeof(struct tu_rt_group_handle));
-   uint64_t f64 = flags;
-   _mesa_blake3_update(&pctx, &f64, sizeof(f64));
-   unsigned char pipe_blake3[BLAKE3_KEY_LEN + 1];
-   _mesa_blake3_final(&pctx, pipe_blake3);
-   pipe_blake3[BLAKE3_KEY_LEN] = MESA_SHADER_COMPUTE;
+   const bool executable_info =
+      (flags & VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR) != 0;
+   char *nir_initial_disasm = executable_info
+      ? nir_shader_as_str(cs, pipeline->base.executables_mem_ctx)
+      : NULL;
 
    NIR_PASS(_, cs, nir_lower_continue_constructs);
    NIR_PASS(_, cs, nir_lower_system_values);
@@ -2164,8 +2202,7 @@ tu_compile_monolithic_rt_shader(struct tu_device *dev,
    simple_mtx_lock(&tu_rt_compile_mtx);
    VkResult res = tu_shader_create(
       dev, &shader, cs, &comp_key, &comp_info, &ir3_key,
-      pipe_blake3, sizeof(pipe_blake3), layout,
-      (flags & VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR) != 0);
+      pipe_key, BLAKE3_KEY_LEN + 1, layout, executable_info);
    malloc_trim(0);
    simple_mtx_unlock(&tu_rt_compile_mtx);
    if (res != VK_SUCCESS)
@@ -2180,7 +2217,459 @@ tu_compile_monolithic_rt_shader(struct tu_device *dev,
    if (res != VK_SUCCESS)
       return res;
    tu6_emit_load_state(dev, &pipeline->base, layout);
+   tu_cs_trim_suballoc(&pipeline->base.cs, &dev->pipeline_suballoc,
+                       &dev->pipeline_mutex, &pipeline->base.bo);
+   tu_append_executable(&pipeline->base, shader->variant, nir_initial_disasm);
    return VK_SUCCESS;
+}
+
+#define TU_PIPELINE_BINARY_RT_MAGIC   0x54555254u
+#define TU_PIPELINE_BINARY_RT_VERSION 1u
+
+bool
+tu_rt_pipeline_serialize_binary(struct tu_ray_tracing_pipeline *pipeline,
+                                struct blob *blob)
+{
+   blob_write_uint32(blob, TU_PIPELINE_BINARY_RT_MAGIC);
+   blob_write_uint32(blob, TU_PIPELINE_BINARY_RT_VERSION);
+   blob_write_uint32(blob, pipeline->is_library ? 1u : 0u);
+   blob_write_uint32(blob, pipeline->uses_heaps ? 1u : 0u);
+   blob_write_uint32(blob, pipeline->max_recursion_depth);
+   blob_write_uint32(blob, pipeline->default_stack_size);
+   blob_write_uint32(blob, pipeline->stage_count);
+   blob_write_uint32(blob, pipeline->group_count);
+
+   for (uint32_t i = 0; i < pipeline->stage_count; i++) {
+      const struct tu_rt_stage_info *s = &pipeline->stages[i];
+      blob_write_uint64(blob, s->id);
+      blob_write_uint32(blob, static_cast<uint32_t>(s->stage));
+      blob_write_uint32(blob, s->stack_size);
+      blob_write_bytes(blob, s->sha1_blake3, BLAKE3_KEY_LEN);
+      if (pipeline->is_library) {
+         blob_write_uint8(blob, s->nir ? 1u : 0u);
+         if (s->nir)
+            nir_serialize(blob, s->nir, true);
+         blob_write_uint32(blob, s->num_resumes);
+         for (uint32_t r = 0; r < s->num_resumes; r++)
+            nir_serialize(blob, s->resume_nirs[r], true);
+         blob_write_uint32(blob, s->embedded_sampler_count);
+         if (s->embedded_sampler_count && s->embedded_samplers) {
+            blob_write_bytes(blob, s->embedded_samplers,
+                             s->embedded_sampler_count * sizeof(struct vk_sampler_state));
+         }
+      }
+   }
+
+   if (pipeline->group_count > 0) {
+      blob_write_bytes(blob, pipeline->groups,
+                       pipeline->group_count * sizeof(struct tu_rt_group_info));
+   }
+
+   if (!pipeline->is_library) {
+      if (!pipeline->shader)
+         return false;
+      uint32_t key_size = MIN2(pipeline->shader->base.key_size, BLAKE3_KEY_LEN + 1u);
+      blob_write_uint32(blob, key_size);
+      if (key_size > 0 && pipeline->shader->base.key_data)
+         blob_write_bytes(blob, pipeline->shader->base.key_data, key_size);
+      if (!tu_shader_ops.serialize(&pipeline->shader->base, blob))
+         return false;
+   }
+
+   return !blob->out_of_memory;
+}
+
+static bool
+tu_rt_pipeline_deserialize_binary(struct tu_device *dev,
+                                  struct vk_pipeline_cache *cache,
+                                  const void *data,
+                                  size_t size,
+                                  bool expect_library,
+                                  struct tu_ray_tracing_pipeline *pipeline)
+{
+   if (!data || size < 32)
+      return false;
+
+   struct blob_reader reader;
+   blob_reader_init(&reader, data, size);
+
+   uint32_t magic = blob_read_uint32(&reader);
+   uint32_t version = blob_read_uint32(&reader);
+   uint32_t is_lib = blob_read_uint32(&reader);
+   uint32_t uses_heaps = blob_read_uint32(&reader);
+   uint32_t max_rec = blob_read_uint32(&reader);
+   uint32_t def_stack = blob_read_uint32(&reader);
+   uint32_t stage_cnt = blob_read_uint32(&reader);
+   uint32_t group_cnt = blob_read_uint32(&reader);
+
+   if (reader.overrun || magic != TU_PIPELINE_BINARY_RT_MAGIC ||
+       version != TU_PIPELINE_BINARY_RT_VERSION ||
+       (is_lib != 0) != expect_library)
+      return false;
+
+   struct tu_rt_stage_info *stages = static_cast<struct tu_rt_stage_info *>(
+      calloc(MAX2(stage_cnt, 1u), sizeof(stages[0])));
+   struct tu_rt_group_info *groups = static_cast<struct tu_rt_group_info *>(
+      calloc(MAX2(group_cnt, 1u), sizeof(groups[0])));
+   if (!stages || !groups) {
+      free(stages);
+      free(groups);
+      return false;
+   }
+
+   const nir_shader_compiler_options *nir_opts = ir3_get_compiler_options(dev->compiler);
+   struct tu_shader *shader = NULL;
+   for (uint32_t i = 0; i < stage_cnt; i++) {
+      struct tu_rt_stage_info *s = &stages[i];
+      s->id = blob_read_uint64(&reader);
+      s->stage = static_cast<mesa_shader_stage>(blob_read_uint32(&reader));
+      s->stack_size = blob_read_uint32(&reader);
+      blob_copy_bytes(&reader, s->sha1_blake3, BLAKE3_KEY_LEN);
+      if (is_lib) {
+         uint8_t has_nir = blob_read_uint8(&reader);
+         if (reader.overrun)
+            goto fail;
+         if (has_nir) {
+            s->nir = nir_deserialize(pipeline->stages_mem_ctx, nir_opts, &reader);
+            if (!s->nir || reader.overrun)
+               goto fail;
+         }
+         s->num_resumes = blob_read_uint32(&reader);
+         if (reader.overrun)
+            goto fail;
+         if (s->num_resumes > 0) {
+            s->resume_nirs = ralloc_array(pipeline->stages_mem_ctx, nir_shader *, s->num_resumes);
+            for (uint32_t r = 0; r < s->num_resumes; r++) {
+               s->resume_nirs[r] = nir_deserialize(pipeline->stages_mem_ctx, nir_opts, &reader);
+               if (!s->resume_nirs[r] || reader.overrun)
+                  goto fail;
+            }
+         }
+         s->embedded_sampler_count = blob_read_uint32(&reader);
+         if (reader.overrun)
+            goto fail;
+         if (s->embedded_sampler_count > 0) {
+            s->embedded_samplers = ralloc_array(
+               pipeline->stages_mem_ctx, struct vk_sampler_state, s->embedded_sampler_count);
+            blob_copy_bytes(&reader, s->embedded_samplers,
+                            s->embedded_sampler_count * sizeof(struct vk_sampler_state));
+         }
+      }
+      if (reader.overrun)
+         goto fail;
+   }
+
+   if (group_cnt > 0) {
+      blob_copy_bytes(&reader, groups, group_cnt * sizeof(struct tu_rt_group_info));
+      if (reader.overrun)
+         goto fail;
+   }
+
+   if (!is_lib) {
+      uint32_t key_size = blob_read_uint32(&reader);
+      if (reader.overrun || key_size > BLAKE3_KEY_LEN + 1u)
+         goto fail;
+      uint8_t key_data[BLAKE3_KEY_LEN + 1] = {};
+      if (key_size > 0)
+         blob_copy_bytes(&reader, key_data, key_size);
+      if (reader.overrun)
+         goto fail;
+
+      struct vk_pipeline_cache *deser_cache = cache ? cache : dev->mem_cache;
+      struct vk_pipeline_cache_object *obj =
+         tu_shader_ops.deserialize(deser_cache, key_data, key_size, &reader);
+      if (!obj || reader.overrun) {
+         if (obj)
+            vk_pipeline_cache_object_unref(&dev->vk, obj);
+         goto fail;
+      }
+      shader = container_of(obj, struct tu_shader, base);
+   }
+
+   free(pipeline->stages);
+   free(pipeline->groups);
+   pipeline->stages = stages;
+   pipeline->groups = groups;
+   pipeline->stage_count = stage_cnt;
+   pipeline->group_count = group_cnt;
+   pipeline->uses_heaps = uses_heaps != 0;
+   pipeline->max_recursion_depth = max_rec;
+   pipeline->default_stack_size = def_stack;
+   if (shader) {
+      pipeline->shader = shader;
+      pipeline->base.shaders[MESA_SHADER_COMPUTE] = shader;
+      pipeline->base.active_desc_sets = shader->active_desc_sets;
+      pipeline->base.active_stages = VK_SHADER_STAGE_COMPUTE_BIT;
+   }
+   return true;
+
+fail:
+   free(stages);
+   free(groups);
+   return false;
+}
+
+struct tu_rt_lib_cache_obj {
+   struct vk_pipeline_cache_object base;
+   void *blob_data;
+   size_t blob_size;
+};
+
+static bool
+tu_rt_lib_cache_serialize(struct vk_pipeline_cache_object *object,
+                          struct blob *blob)
+{
+   struct tu_rt_lib_cache_obj *obj =
+      container_of(object, struct tu_rt_lib_cache_obj, base);
+   blob_write_uint64(blob, obj->blob_size);
+   if (obj->blob_size > 0)
+      blob_write_bytes(blob, obj->blob_data, obj->blob_size);
+   return !blob->out_of_memory;
+}
+
+static void
+tu_rt_lib_cache_destroy(struct vk_device *device,
+                        struct vk_pipeline_cache_object *object)
+{
+   struct tu_rt_lib_cache_obj *obj =
+      container_of(object, struct tu_rt_lib_cache_obj, base);
+   free(obj->blob_data);
+   vk_pipeline_cache_object_finish(&obj->base);
+   vk_free(&device->alloc, obj);
+}
+
+static struct vk_pipeline_cache_object *
+tu_rt_lib_cache_deserialize(struct vk_pipeline_cache *cache,
+                            const void *key_data,
+                            size_t key_size,
+                            struct blob_reader *blob);
+
+static const struct vk_pipeline_cache_object_ops tu_rt_lib_cache_ops = {
+   .serialize = tu_rt_lib_cache_serialize,
+   .deserialize = tu_rt_lib_cache_deserialize,
+   .destroy = tu_rt_lib_cache_destroy,
+};
+
+static struct tu_rt_lib_cache_obj *
+tu_rt_lib_cache_init(struct tu_device *dev, const void *key_data, size_t key_size,
+                     void *blob_data, size_t blob_size)
+{
+   VK_MULTIALLOC(ma);
+   VK_MULTIALLOC_DECL(&ma, struct tu_rt_lib_cache_obj, obj, 1);
+   VK_MULTIALLOC_DECL_SIZE(&ma, char, obj_key, key_size);
+   if (!vk_multialloc_zalloc(&ma, &dev->vk.alloc, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE))
+      return NULL;
+   memcpy(obj_key, key_data, key_size);
+   vk_pipeline_cache_object_init(&dev->vk, &obj->base,
+                                 &tu_rt_lib_cache_ops, obj_key, key_size);
+   obj->blob_data = blob_data;
+   obj->blob_size = blob_size;
+   return obj;
+}
+
+static struct vk_pipeline_cache_object *
+tu_rt_lib_cache_deserialize(struct vk_pipeline_cache *cache,
+                            const void *key_data,
+                            size_t key_size,
+                            struct blob_reader *blob)
+{
+   struct tu_device *dev = container_of(cache->base.device, struct tu_device, vk);
+   uint64_t sz = blob_read_uint64(blob);
+   if (blob->overrun)
+      return NULL;
+   void *data = sz > 0 ? malloc(sz) : NULL;
+   if (sz > 0) {
+      if (!data)
+         return NULL;
+      blob_copy_bytes(blob, data, sz);
+      if (blob->overrun) {
+         free(data);
+         return NULL;
+      }
+   }
+   struct tu_rt_lib_cache_obj *obj = tu_rt_lib_cache_init(dev, key_data, key_size, data, sz);
+   if (!obj) {
+      free(data);
+      return NULL;
+   }
+   return &obj->base;
+}
+
+static void
+tu_compute_rt_pipeline_key(struct tu_device *dev,
+                           const VkRayTracingPipelineCreateInfoKHR *pCreateInfo,
+                           const struct tu_pipeline_layout *layout,
+                           VkPipelineCreateFlags2KHR flags,
+                           const struct tu_rt_stage_info *stages,
+                           uint32_t stage_count,
+                           const struct tu_rt_group_info *groups,
+                           uint32_t group_count,
+                           bool uses_heaps,
+                           uint8_t tag,
+                           uint8_t out_key[BLAKE3_KEY_LEN + 1])
+{
+   blake3_hasher pctx;
+   _mesa_blake3_init(&pctx);
+   _mesa_blake3_update(&pctx, dev->physical_device->cache_uuid, VK_UUID_SIZE);
+   if (layout)
+      _mesa_blake3_update(&pctx, layout->blake3, sizeof(layout->blake3));
+
+   VkPipelineCreateFlags2KHR cache_flags =
+      flags & ~(VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR |
+                VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR |
+                VK_PIPELINE_CREATE_2_CAPTURE_STATISTICS_BIT_KHR |
+                VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR |
+                VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR);
+   _mesa_blake3_update(&pctx, &cache_flags, sizeof(cache_flags));
+   uint32_t max_rec = pCreateInfo->maxPipelineRayRecursionDepth;
+   _mesa_blake3_update(&pctx, &max_rec, sizeof(max_rec));
+   uint8_t heaps_u8 = uses_heaps ? 1u : 0u;
+   _mesa_blake3_update(&pctx, &heaps_u8, sizeof(heaps_u8));
+   _mesa_blake3_update(&pctx, &stage_count, sizeof(stage_count));
+   for (uint32_t i = 0; i < stage_count; i++) {
+      uint32_t st = static_cast<uint32_t>(stages[i].stage);
+      _mesa_blake3_update(&pctx, &st, sizeof(st));
+      _mesa_blake3_update(&pctx, stages[i].sha1_blake3, BLAKE3_KEY_LEN);
+   }
+   _mesa_blake3_update(&pctx, &group_count, sizeof(group_count));
+   for (uint32_t g = 0; g < group_count; g++) {
+      _mesa_blake3_update(&pctx, &groups[g].type, sizeof(groups[g].type));
+      _mesa_blake3_update(&pctx, &groups[g].handle, sizeof(struct tu_rt_group_handle));
+      _mesa_blake3_update(&pctx, &groups[g].general_shader, sizeof(uint32_t));
+      _mesa_blake3_update(&pctx, &groups[g].closest_hit_shader, sizeof(uint32_t));
+      _mesa_blake3_update(&pctx, &groups[g].any_hit_shader, sizeof(uint32_t));
+      _mesa_blake3_update(&pctx, &groups[g].intersection_shader, sizeof(uint32_t));
+   }
+   enum ir3_shader_debug ir3_debug_key = ir3_shader_debug_hash_key();
+   _mesa_blake3_update(&pctx, &ir3_debug_key, sizeof(ir3_debug_key));
+   _mesa_blake3_final(&pctx, out_key);
+   out_key[BLAKE3_KEY_LEN] = tag;
+}
+
+static void
+tu_populate_rt_meta_from_create_info(const VkRayTracingPipelineCreateInfoKHR *pCreateInfo,
+                                     VkPipelineCreateFlags2KHR flags,
+                                     struct tu_rt_stage_info *stages,
+                                     struct tu_rt_group_info *groups,
+                                     bool *out_uses_heaps)
+{
+   bool uses_heaps = (flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT) != 0;
+
+   for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
+      stages[i].stage = vk_to_mesa_shader_stage(pCreateInfo->pStages[i].stage);
+      stages[i].id = tu_hash_rt_stage(flags, &pCreateInfo->pStages[i],
+                                      stages[i].sha1_blake3);
+   }
+
+   for (uint32_t i = 0; i < pCreateInfo->groupCount; i++) {
+      const VkRayTracingShaderGroupCreateInfoKHR *src = &pCreateInfo->pGroups[i];
+      struct tu_rt_group_info *dst = &groups[i];
+      memset(dst, 0, sizeof(*dst));
+      dst->type = src->type;
+      dst->general_shader = src->generalShader;
+      dst->closest_hit_shader = src->closestHitShader;
+      dst->any_hit_shader = src->anyHitShader;
+      dst->intersection_shader = src->intersectionShader;
+      if (src->type == VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR) {
+         if (dst->general_shader != VK_SHADER_UNUSED_KHR)
+            dst->handle.recursive_id = stages[dst->general_shader].id;
+      } else {
+         if (dst->closest_hit_shader != VK_SHADER_UNUSED_KHR)
+            dst->handle.recursive_id = stages[dst->closest_hit_shader].id;
+         if (dst->any_hit_shader != VK_SHADER_UNUSED_KHR)
+            dst->handle.any_hit_id = stages[dst->any_hit_shader].id;
+         if (src->type == VK_RAY_TRACING_SHADER_GROUP_TYPE_PROCEDURAL_HIT_GROUP_KHR &&
+             dst->intersection_shader != VK_SHADER_UNUSED_KHR)
+            dst->handle.intersection_id = stages[dst->intersection_shader].id;
+      }
+      dst->handle.magic = TU_RT_GROUP_MAGIC;
+   }
+
+   uint32_t s_off = pCreateInfo->stageCount;
+   uint32_t g_off = pCreateInfo->groupCount;
+   if (pCreateInfo->pLibraryInfo) {
+      for (uint32_t l = 0; l < pCreateInfo->pLibraryInfo->libraryCount; l++) {
+         VK_FROM_HANDLE(tu_pipeline, lib_base, pCreateInfo->pLibraryInfo->pLibraries[l]);
+         struct tu_ray_tracing_pipeline *lib = tu_pipeline_to_ray_tracing(lib_base);
+         if (lib->uses_heaps)
+            uses_heaps = true;
+         for (uint32_t si = 0; si < lib->stage_count; si++) {
+            stages[s_off + si].id = lib->stages[si].id;
+            stages[s_off + si].stage = lib->stages[si].stage;
+            stages[s_off + si].stack_size = lib->stages[si].stack_size;
+            memcpy(stages[s_off + si].sha1_blake3, lib->stages[si].sha1_blake3, BLAKE3_KEY_LEN);
+         }
+         for (uint32_t gi = 0; gi < lib->group_count; gi++) {
+            groups[g_off + gi] = lib->groups[gi];
+            if (groups[g_off + gi].general_shader != VK_SHADER_UNUSED_KHR)
+               groups[g_off + gi].general_shader += s_off;
+            if (groups[g_off + gi].closest_hit_shader != VK_SHADER_UNUSED_KHR)
+               groups[g_off + gi].closest_hit_shader += s_off;
+            if (groups[g_off + gi].any_hit_shader != VK_SHADER_UNUSED_KHR)
+               groups[g_off + gi].any_hit_shader += s_off;
+            if (groups[g_off + gi].intersection_shader != VK_SHADER_UNUSED_KHR)
+               groups[g_off + gi].intersection_shader += s_off;
+         }
+         s_off += lib->stage_count;
+         g_off += lib->group_count;
+      }
+   }
+
+   *out_uses_heaps = uses_heaps;
+}
+
+void
+tu_hash_rt_pipeline_key(struct tu_device *dev,
+                        const VkRayTracingPipelineCreateInfoKHR *rt_info,
+                        uint8_t out_key[BLAKE3_KEY_LEN])
+{
+   VkPipelineCreateFlags2KHR flags = vk_rt_pipeline_create_flags(rt_info);
+   bool is_library = (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
+
+   uint32_t total_stages = rt_info->stageCount;
+   uint32_t total_groups = rt_info->groupCount;
+   if (rt_info->pLibraryInfo) {
+      for (uint32_t l = 0; l < rt_info->pLibraryInfo->libraryCount; l++) {
+         VK_FROM_HANDLE(tu_pipeline, lib_base, rt_info->pLibraryInfo->pLibraries[l]);
+         struct tu_ray_tracing_pipeline *lib = tu_pipeline_to_ray_tracing(lib_base);
+         total_stages += lib->stage_count;
+         total_groups += lib->group_count;
+      }
+   }
+
+   struct tu_rt_stage_info *stages = static_cast<struct tu_rt_stage_info *>(
+      calloc(MAX2(total_stages, 1u), sizeof(stages[0])));
+   struct tu_rt_group_info *groups = static_cast<struct tu_rt_group_info *>(
+      calloc(MAX2(total_groups, 1u), sizeof(groups[0])));
+   if (!stages || !groups) {
+      free(stages);
+      free(groups);
+      memset(out_key, 0, BLAKE3_KEY_LEN);
+      return;
+   }
+
+   bool uses_heaps = false;
+   tu_populate_rt_meta_from_create_info(rt_info, flags, stages, groups, &uses_heaps);
+
+   const struct tu_pipeline_layout *layout = NULL;
+   struct tu_pipeline_layout heap_layout = {};
+   if (!uses_heaps && rt_info->layout != VK_NULL_HANDLE) {
+      layout = tu_pipeline_layout_from_handle(rt_info->layout);
+   } else {
+      heap_layout.push_constant_size = MAX_PUSH_CONSTANTS_SIZE;
+      tu_pipeline_layout_init(&heap_layout);
+      layout = &heap_layout;
+   }
+
+   uint8_t full_key[BLAKE3_KEY_LEN + 1];
+   tu_compute_rt_pipeline_key(dev, rt_info, layout, flags, stages, total_stages,
+                              groups, total_groups, uses_heaps,
+                              is_library ? 0xFEu : static_cast<uint8_t>(MESA_SHADER_COMPUTE),
+                              full_key);
+   memcpy(out_key, full_key, BLAKE3_KEY_LEN);
+
+   free(stages);
+   free(groups);
 }
 
 static uint32_t
@@ -2222,13 +2711,17 @@ tu_compute_default_rt_stack_size(const struct tu_ray_tracing_pipeline *pipeline,
 
 static VkResult
 tu_create_rt_pipeline(struct tu_device *dev,
-                      VkPipelineCache cache,
+                      VkPipelineCache _cache,
                       const VkRayTracingPipelineCreateInfoKHR *pCreateInfo,
                       const VkAllocationCallbacks *pAllocator,
                       VkPipeline *pPipeline)
 {
    VkPipelineCreateFlags2KHR flags = vk_rt_pipeline_create_flags(pCreateInfo);
    bool is_library = (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
+   bool executable_info =
+      (flags & VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR) != 0;
+   struct vk_pipeline_cache *cache =
+      _cache ? vk_pipeline_cache_from_handle(_cache) : dev->mem_cache;
 
    struct tu_ray_tracing_pipeline *pipeline =
       static_cast<struct tu_ray_tracing_pipeline *>(vk_object_zalloc(
@@ -2237,9 +2730,57 @@ tu_create_rt_pipeline(struct tu_device *dev,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    pipeline->base.type = TU_PIPELINE_RAY_TRACING;
+   pipeline->base.executables_mem_ctx = ralloc_context(NULL);
+   util_dynarray_init(&pipeline->base.executables, pipeline->base.executables_mem_ctx);
    pipeline->is_library = is_library;
    pipeline->max_recursion_depth = pCreateInfo->maxPipelineRayRecursionDepth;
    pipeline->stages_mem_ctx = ralloc_context(NULL);
+
+   auto fail_cleanup = [&](VkResult err) -> VkResult {
+      if (pipeline->base.shaders[MESA_SHADER_COMPUTE])
+         vk_pipeline_cache_object_unref(&dev->vk, &pipeline->base.shaders[MESA_SHADER_COMPUTE]->base);
+      tu_cs_finish(&pipeline->base.cs);
+      mtx_lock(&dev->pipeline_mutex);
+      tu_suballoc_bo_free(&dev->pipeline_suballoc, &pipeline->base.bo);
+      mtx_unlock(&dev->pipeline_mutex);
+      ralloc_free(pipeline->base.executables_mem_ctx);
+      tu_ray_tracing_pipeline_destroy(dev, pipeline);
+      vk_object_free(&dev->vk, pAllocator, pipeline);
+      return err;
+   };
+
+   VkResult result = VK_SUCCESS;
+
+   /* 1. Try creating from VkPipelineBinaryInfoKHR (shader modules may already be destroyed). */
+   const VkPipelineBinaryInfoKHR *bin_info =
+      vk_find_struct_const(pCreateInfo->pNext, PIPELINE_BINARY_INFO_KHR);
+   if (!executable_info && bin_info && bin_info->binaryCount > 0) {
+      size_t bin_size = 0;
+      const void *bin_data =
+         tu_pipeline_binary_get_data(bin_info->pPipelineBinaries[0], &bin_size);
+      if (tu_rt_pipeline_deserialize_binary(dev, cache, bin_data, bin_size,
+                                            is_library, pipeline)) {
+         if (!is_library) {
+            VK_FROM_HANDLE(tu_pipeline_layout, layout, pCreateInfo->layout);
+            struct tu_pipeline_layout heap_layout = {};
+            if (pipeline->uses_heaps || !layout) {
+               heap_layout.push_constant_size = MAX_PUSH_CONSTANTS_SIZE;
+               tu_pipeline_layout_init(&heap_layout);
+               layout = &heap_layout;
+            }
+            result = tu_pipeline_allocate_cs(dev, &pipeline->base, layout, NULL,
+                                             pipeline->shader->variant);
+            if (result != VK_SUCCESS)
+               return fail_cleanup(result);
+            tu6_emit_load_state(dev, &pipeline->base, layout);
+            tu_cs_trim_suballoc(&pipeline->base.cs, &dev->pipeline_suballoc,
+                                &dev->pipeline_mutex, &pipeline->base.bo);
+            tu_append_executable(&pipeline->base, pipeline->shader->variant, NULL);
+         }
+         *pPipeline = tu_pipeline_to_handle(&pipeline->base);
+         return VK_SUCCESS;
+      }
+   }
 
    uint32_t total_stages = pCreateInfo->stageCount;
    uint32_t total_groups = pCreateInfo->groupCount;
@@ -2256,27 +2797,90 @@ tu_create_rt_pipeline(struct tu_device *dev,
       calloc(MAX2(total_stages, 1u), sizeof(pipeline->stages[0])));
    pipeline->groups = static_cast<struct tu_rt_group_info *>(
       calloc(MAX2(total_groups, 1u), sizeof(pipeline->groups[0])));
-   if (!pipeline->stages || !pipeline->groups) {
-      tu_ray_tracing_pipeline_destroy(dev, pipeline);
-      vk_object_free(&dev->vk, pAllocator, pipeline);
-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (!pipeline->stages || !pipeline->groups)
+      return fail_cleanup(vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY));
+
+   /* 2. Hash stages & populate group handles first without touching SPIR-V modules. */
+   bool uses_heaps = false;
+   tu_populate_rt_meta_from_create_info(pCreateInfo, flags,
+                                        pipeline->stages, pipeline->groups,
+                                        &uses_heaps);
+   pipeline->stage_count = total_stages;
+   pipeline->group_count = total_groups;
+   pipeline->uses_heaps = uses_heaps;
+
+   bool all_have_spirv = true;
+   for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
+      if (pCreateInfo->pStages[i].module == VK_NULL_HANDLE &&
+          !vk_find_struct_const(pCreateInfo->pStages[i].pNext, SHADER_MODULE_CREATE_INFO)) {
+         all_have_spirv = false;
+         break;
+      }
    }
 
-   uint32_t s_off = 0, g_off = 0;
-   bool uses_heaps = (flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT) != 0;
+   VK_FROM_HANDLE(tu_pipeline_layout, layout, pCreateInfo->layout);
+   struct tu_pipeline_layout heap_layout = {};
+   if (uses_heaps || !layout) {
+      heap_layout.push_constant_size = MAX_PUSH_CONSTANTS_SIZE;
+      tu_pipeline_layout_init(&heap_layout);
+      layout = &heap_layout;
+   }
 
-   /* Per Vulkan spec (and RADV), local pStages/pGroups occupy indices
-    * [0 .. stageCount-1] / [0 .. groupCount-1], followed by libraries from
-    * pLibraryInfo in order. */
+   uint8_t pipe_key[BLAKE3_KEY_LEN + 1];
+   tu_compute_rt_pipeline_key(dev, pCreateInfo, layout, flags,
+                              pipeline->stages, total_stages,
+                              pipeline->groups, total_groups, uses_heaps,
+                              is_library ? 0xFEu : 0xFDu,
+                              pipe_key);
+   memcpy(pipeline->base.pipeline_identifier, pipe_key, VK_UUID_SIZE);
+
+   /* 3. Pipeline cache lookup before compiling SPIR-V -> NIR -> IR3. */
+   if (!executable_info && !tu_cache_skip(cache)) {
+      struct vk_pipeline_cache_object *cached_obj =
+         vk_pipeline_cache_lookup_object(cache, pipe_key, sizeof(pipe_key),
+                                         &tu_rt_lib_cache_ops, NULL);
+      if (cached_obj) {
+         struct tu_rt_lib_cache_obj *lib_obj =
+            container_of(cached_obj, struct tu_rt_lib_cache_obj, base);
+         bool ok = tu_rt_pipeline_deserialize_binary(
+            dev, cache, lib_obj->blob_data, lib_obj->blob_size, is_library, pipeline);
+         vk_pipeline_cache_object_unref(&dev->vk, cached_obj);
+         if (ok) {
+            if (!is_library) {
+               if (pipeline->uses_heaps && layout != &heap_layout) {
+                  heap_layout.push_constant_size = MAX_PUSH_CONSTANTS_SIZE;
+                  tu_pipeline_layout_init(&heap_layout);
+                  layout = &heap_layout;
+               }
+               result = tu_pipeline_allocate_cs(dev, &pipeline->base, layout, NULL,
+                                                pipeline->shader->variant);
+               if (result != VK_SUCCESS)
+                  return fail_cleanup(result);
+               tu6_emit_load_state(dev, &pipeline->base, layout);
+               tu_cs_trim_suballoc(&pipeline->base.cs, &dev->pipeline_suballoc,
+                                   &dev->pipeline_mutex, &pipeline->base.bo);
+               tu_append_executable(&pipeline->base, pipeline->shader->variant, NULL);
+               ralloc_free(pipeline->stages_mem_ctx);
+               pipeline->stages_mem_ctx = NULL;
+            }
+            *pPipeline = tu_pipeline_to_handle(&pipeline->base);
+            return VK_SUCCESS;
+         }
+      }
+   }
+
+   /* 4. Cache miss: honor FAIL_ON_PIPELINE_COMPILE_REQUIRED or missing SPIR-V (module ID). */
+   if ((flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) ||
+       !all_have_spirv)
+      return fail_cleanup(VK_PIPELINE_COMPILE_REQUIRED);
+
+   /* 5. Compile local SPIR-V stages & link any libraries. */
    for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
-      VkResult res = tu_preprocess_rt_stage(
+      result = tu_preprocess_rt_stage(
          dev, pipeline->stages_mem_ctx, flags, &pCreateInfo->pStages[i],
          &pipeline->stages[i], &uses_heaps);
-      if (res != VK_SUCCESS) {
-         tu_ray_tracing_pipeline_destroy(dev, pipeline);
-         vk_object_free(&dev->vk, pAllocator, pipeline);
-         return res;
-      }
+      if (result != VK_SUCCESS)
+         return fail_cleanup(result);
    }
 
    for (uint32_t i = 0; i < pCreateInfo->groupCount; i++) {
@@ -2315,8 +2919,8 @@ tu_create_rt_pipeline(struct tu_device *dev,
       dst->handle.magic = TU_RT_GROUP_MAGIC;
    }
 
-   s_off = pCreateInfo->stageCount;
-   g_off = pCreateInfo->groupCount;
+   uint32_t s_off = pCreateInfo->stageCount;
+   uint32_t g_off = pCreateInfo->groupCount;
    if (pCreateInfo->pLibraryInfo) {
       for (uint32_t l = 0; l < pCreateInfo->pLibraryInfo->libraryCount; l++) {
          VK_FROM_HANDLE(tu_pipeline, lib_base, pCreateInfo->pLibraryInfo->pLibraries[l]);
@@ -2328,6 +2932,13 @@ tu_create_rt_pipeline(struct tu_device *dev,
             const struct tu_rt_stage_info *src = &lib->stages[si];
             *dst = *src;
             dst->nir = nir_shader_clone(pipeline->stages_mem_ctx, src->nir);
+            if (src->embedded_sampler_count && src->embedded_samplers) {
+               dst->embedded_samplers = ralloc_array(
+                  pipeline->stages_mem_ctx, struct vk_sampler_state,
+                  src->embedded_sampler_count);
+               memcpy(dst->embedded_samplers, src->embedded_samplers,
+                      src->embedded_sampler_count * sizeof(struct vk_sampler_state));
+            }
             if (src->num_resumes) {
                dst->resume_nirs = ralloc_array(pipeline->stages_mem_ctx, nir_shader *, src->num_resumes);
                for (uint32_t r = 0; r < src->num_resumes; r++)
@@ -2358,20 +2969,15 @@ tu_create_rt_pipeline(struct tu_device *dev,
       tu_compute_default_rt_stack_size(pipeline, pipeline->max_recursion_depth);
 
    if (!is_library) {
-      VK_FROM_HANDLE(tu_pipeline_layout, layout, pCreateInfo->layout);
-      struct tu_pipeline_layout heap_layout = {};
-      if (uses_heaps || !layout) {
+      if (uses_heaps && layout != &heap_layout) {
          heap_layout.push_constant_size = MAX_PUSH_CONSTANTS_SIZE;
          tu_pipeline_layout_init(&heap_layout);
          layout = &heap_layout;
       }
-      VkResult res = tu_compile_monolithic_rt_shader(dev, pipeline, layout,
-                                                     flags, uses_heaps);
-      if (res != VK_SUCCESS) {
-         tu_ray_tracing_pipeline_destroy(dev, pipeline);
-         vk_object_free(&dev->vk, pAllocator, pipeline);
-         return res;
-      }
+      result = tu_compile_monolithic_rt_shader(dev, cache, pipeline, layout,
+                                               flags, uses_heaps, pipe_key);
+      if (result != VK_SUCCESS)
+         return fail_cleanup(result);
       /* Non-library pipelines cannot be linked via pLibraryInfo; release stage NIRs now. */
       if (pipeline->stages_mem_ctx) {
          ralloc_free(pipeline->stages_mem_ctx);
@@ -2381,6 +2987,27 @@ tu_create_rt_pipeline(struct tu_device *dev,
             pipeline->stages[i].resume_nirs = NULL;
             pipeline->stages[i].num_resumes = 0;
          }
+      }
+   }
+
+   if (!tu_cache_skip(cache)) {
+      struct blob blob;
+      blob_init(&blob);
+      if (tu_rt_pipeline_serialize_binary(pipeline, &blob) && !blob.out_of_memory) {
+         void *bdata = NULL;
+         size_t bsize = 0;
+         blob_finish_get_buffer(&blob, &bdata, &bsize);
+         struct tu_rt_lib_cache_obj *lib_obj =
+            tu_rt_lib_cache_init(dev, pipe_key, sizeof(pipe_key), bdata, bsize);
+         if (lib_obj) {
+            struct vk_pipeline_cache_object *inserted =
+               vk_pipeline_cache_add_object(cache, &lib_obj->base);
+            vk_pipeline_cache_object_unref(&dev->vk, inserted);
+         } else {
+            free(bdata);
+         }
+      } else {
+         blob_finish(&blob);
       }
    }
 

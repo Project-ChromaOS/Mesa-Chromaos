@@ -33,6 +33,7 @@
 #define TU_DGC_FLAG_HAS_SEQ_COUNT     (1u << 5)
 #define TU_DGC_FLAG_HAS_VB_STRIDE_IB  (1u << 6)
 #define TU_DGC_FLAG_IS_MESH_PRE_PC    (1u << 7)
+#define TU_DGC_FLAG_TESS_UPPER_LEFT   (1u << 8)
 
 struct tu_dgc_pc_desc {
    uint32_t src_off;
@@ -70,6 +71,12 @@ struct tu_dgc_ies_gfx_entry {
    uint32_t vb_stride_size;
    uint64_t vb_stride_iova;
    int32_t bindless_ubo_idx[5]; /* VS, HS, DS, GS, FS */
+   uint32_t has_tess;
+   uint32_t tess_ds_param_ul;
+   uint32_t tess_ds_param_ll;
+   uint32_t tess_domain_origin_static; /* 0 = dynamic, 1 = UPPER_LEFT, 2 = LOWER_LEFT */
+   uint32_t tess_subdraw_patches;
+   uint32_t tess_static_patch_cp;
    uint32_t draw_states[TU_DGC_MAX_DRAW_STATE_DWORDS];
    uint32_t _pad;
 };
@@ -109,39 +116,65 @@ struct tu_dgc_prep_consts {
    uint32_t cs_wge_cntl;
    uint32_t cs_ndrange7;
    uint32_t usable_sets_vec4s;
+   uint32_t pc_ds_param_reg;
+   uint32_t cmd_patch_cp;
    uint32_t pad0;
 };
 static_assert(sizeof(struct tu_dgc_prep_consts) <= MAX_PUSH_CONSTANTS_SIZE);
 
-struct tu_dgc_mesh_consts {
+struct tu_dgc_mesh_prep_consts {
    uint64_t indirect_addr;
    uint64_t seq_count_addr;
    uint64_t preprocess_addr;
-   uint64_t template_addr;
    uint64_t token_table_addr;
-   uint64_t meta_addr;
 
    uint32_t indirect_stride;
    uint32_t max_seq_count;
    uint32_t max_draw_count;
-   uint32_t flags;
-   uint32_t ib3_offset_bytes;
-   uint32_t total_ib3_dwords;
-   uint32_t scratch_offset_bytes;
-   uint32_t template_bytes;
+   uint32_t total_max_draws;
 
-   uint32_t desc_rel_off_bytes;
-   uint32_t desc_reloc_mask;
-   uint32_t aqe_pkt_dw;
-   uint32_t aqe_desc_lo_dw;
-   uint32_t aqe_ind_lo_dw;
+   uint32_t flags;
+   uint32_t exec_slot_off;
+   uint32_t draw_meta_off;
+   uint32_t draw_meta_stride;
+
+   uint32_t scan_meta_off;
+   uint32_t ies_max_count;
+   uint32_t ies_token_off;
    uint32_t action_token_off;
+
    uint32_t pc_token_count;
-   uint32_t pc_patch_count;
-   uint32_t per_seq_pc;
-   uint32_t pad_;
+   uint32_t _pad;
 };
-static_assert(sizeof(struct tu_dgc_mesh_consts) <= MAX_PUSH_CONSTANTS_SIZE);
+static_assert(sizeof(struct tu_dgc_mesh_prep_consts) <= MAX_PUSH_CONSTANTS_SIZE);
+
+struct tu_dgc_mesh_pipe_gpu_entry {
+   uint64_t tmpl_gpu_va;
+   uint64_t relocs_gpu_va;
+   uint64_t pc_patch_gpu_va;
+   uint32_t tmpl_dwords;
+   uint32_t reloc_count;
+   uint32_t pc_patch_count;
+   uint32_t draw_id_count;
+   uint32_t draw_id_dw[4];
+   uint32_t _pad[2];
+};
+static_assert(sizeof(struct tu_dgc_mesh_pipe_gpu_entry) == 64);
+
+struct tu_dgc_mesh_exec_patch_consts {
+   uint64_t draw_meta_addr;
+   uint64_t pipe_table_addr;
+   uint64_t exec_scratch_addr;
+   uint64_t base_pc_addr;
+
+   uint32_t total_max_draws;
+   uint32_t draw_meta_stride;
+   uint32_t exec_slot_stride;
+   uint32_t pc_out_off;
+   uint32_t num_pipes;
+   uint32_t per_seq_pc;
+};
+static_assert(sizeof(struct tu_dgc_mesh_exec_patch_consts) <= MAX_PUSH_CONSTANTS_SIZE);
 
 struct tu_indirect_execution_set {
    struct vk_object_base base;
@@ -200,6 +233,7 @@ tu_dgc_gfx_seq_dwords(const struct tu_indirect_commands_layout *layout)
       dw += MAX_VBS * 2 + 2;               /* inline VB stride writes */
       dw += 5 * 6;                         /* up to 5 stages bindless_base_addrs_ubo */
       dw += 6;                             /* VS driver_params_ubo */
+      dw += 4;                             /* PC_DS_PARAM + CP_SET_SUBDRAW_SIZE */
    }
 
    dw += layout->total_pc_dwords;          /* 1 hdr + count dwords per PC/SI token */
@@ -340,6 +374,10 @@ tu_dgc_write_ies_gfx_slot(struct tu_device *dev,
    bool is_dyn_pt = false;
    e->draw_initiator_base = tu_dgc_pipeline_initiator_base(gp, &is_dyn_pt);
    e->initiator_is_dynamic_pt = is_dyn_pt ? 1u : 0u;
+   TU_CALLX(dev, tu_dgc_fill_tess_info)(
+      gp, &e->has_tess, &e->tess_ds_param_ul, &e->tess_ds_param_ll,
+      &e->tess_domain_origin_static, &e->tess_subdraw_patches,
+      &e->tess_static_patch_cp);
 
    const struct tu_shader *vs = gp->base.shaders[MESA_SHADER_VERTEX];
    if (vs && vs->variant) {
@@ -590,6 +628,8 @@ build_dgc_gfx_cs(const struct nir_shader_compiler_options *opts)
    nir_def *static_index_hw_size = PC32(static_index_hw_size);
    nir_def *vs_params_dst_off_pc = PC32(vs_params_dst_off);
    nir_def *usable_sets_vec4s = PC32(usable_sets_vec4s);
+   nir_def *pc_ds_param_reg = PC32(pc_ds_param_reg);
+   nir_def *cmd_patch_cp = PC32(cmd_patch_cp);
 
    nir_def *tid = nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
 
@@ -727,6 +767,36 @@ build_dgc_gfx_cs(const struct nir_shader_compiler_options *opts)
                                         nir_imm_int(b, SB6_VS_SHADER),
                                         e_vs_ubo, zero_vec4_addr,
                                         nir_imm_int(b, A6XX_UBO_1_SIZE(1)));
+            }
+            nir_pop_if(b, NULL);
+
+            /* Emit PC_DS_PARAM + CP_SET_SUBDRAW_SIZE for tessellation IES entries */
+            nir_def *e_has_tess = dgc_load_u32(
+               b, nir_iadd_imm(b, entry_va, offsetof(struct tu_dgc_ies_gfx_entry, has_tess)));
+            nir_push_if(b, nir_ine_imm(b, e_has_tess, 0));
+            {
+               nir_def *ds_ul = dgc_load_u32(
+                  b, nir_iadd_imm(b, entry_va, offsetof(struct tu_dgc_ies_gfx_entry, tess_ds_param_ul)));
+               nir_def *ds_ll = dgc_load_u32(
+                  b, nir_iadd_imm(b, entry_va, offsetof(struct tu_dgc_ies_gfx_entry, tess_ds_param_ll)));
+               nir_def *dom_st = dgc_load_u32(
+                  b, nir_iadd_imm(b, entry_va, offsetof(struct tu_dgc_ies_gfx_entry, tess_domain_origin_static)));
+               nir_def *cmd_ul = nir_ine_imm(b, nir_iand_imm(b, flags, TU_DGC_FLAG_TESS_UPPER_LEFT), 0);
+               nir_def *use_ul = nir_bcsel(
+                  b, nir_ieq_imm(b, dom_st, 0), cmd_ul,
+                  nir_ieq_imm(b, dom_st, 1));
+               nir_def *ds_param = nir_bcsel(b, use_ul, ds_ul, ds_ll);
+               dgc_emit_dw(b, cur_var, dgc_pkt4_hdr_nir(b, pc_ds_param_reg, nir_imm_int(b, 1)));
+               dgc_emit_dw(b, cur_var, ds_param);
+
+               nir_def *sub_patches = dgc_load_u32(
+                  b, nir_iadd_imm(b, entry_va, offsetof(struct tu_dgc_ies_gfx_entry, tess_subdraw_patches)));
+               nir_def *st_cp = dgc_load_u32(
+                  b, nir_iadd_imm(b, entry_va, offsetof(struct tu_dgc_ies_gfx_entry, tess_static_patch_cp)));
+               nir_def *eff_cp = nir_bcsel(b, nir_ine_imm(b, st_cp, 0), st_cp, cmd_patch_cp);
+               nir_def *subdraw_sz = nir_imul(b, sub_patches, eff_cp);
+               dgc_emit_dw(b, cur_var, nir_imm_int(b, pm4_pkt7_hdr(CP_SET_SUBDRAW_SIZE, 1)));
+               dgc_emit_dw(b, cur_var, subdraw_sz);
             }
             nir_pop_if(b, NULL);
          }
@@ -1118,24 +1188,28 @@ build_dgc_cs_cs(const struct nir_shader_compiler_options *opts)
 static nir_shader *
 build_dgc_mesh_scan_cs(const struct nir_shader_compiler_options *opts)
 {
-   nir_builder _b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, opts, "tu-dgc-mesh-scan");
+   nir_builder _b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, opts, "tu-dgc-mesh-scan-v2");
    nir_builder *b = &_b;
    b->shader->info.workgroup_size[0] = 1;
    b->shader->info.workgroup_size[1] = 1;
    b->shader->info.workgroup_size[2] = 1;
 
-   const uint32_t R = sizeof(struct tu_dgc_mesh_consts);
-   #define MC32(fld) dgc_load_pc32(b, offsetof(struct tu_dgc_mesh_consts, fld), R)
-   #define MC64(fld) dgc_load_pc64(b, offsetof(struct tu_dgc_mesh_consts, fld), R)
+   const uint32_t R = sizeof(struct tu_dgc_mesh_prep_consts);
+   #define MC32(fld) dgc_load_pc32(b, offsetof(struct tu_dgc_mesh_prep_consts, fld), R)
+   #define MC64(fld) dgc_load_pc64(b, offsetof(struct tu_dgc_mesh_prep_consts, fld), R)
 
    nir_def *indirect_addr = MC64(indirect_addr);
    nir_def *seq_count_addr = MC64(seq_count_addr);
-   nir_def *meta_addr = MC64(meta_addr);
+   nir_def *preprocess_addr = MC64(preprocess_addr);
    nir_def *indirect_stride = MC32(indirect_stride);
    nir_def *max_seq_count = MC32(max_seq_count);
    nir_def *max_draw_count = MC32(max_draw_count);
+   nir_def *total_max_draws = MC32(total_max_draws);
    nir_def *flags = MC32(flags);
+   nir_def *scan_meta_off = MC32(scan_meta_off);
    nir_def *action_token_off = MC32(action_token_off);
+
+   nir_def *meta_addr = nir_iadd(b, preprocess_addr, nir_u2u64(b, scan_meta_off));
 
    nir_def *has_seq = nir_ine_imm(b, nir_iand_imm(b, flags, TU_DGC_FLAG_HAS_SEQ_COUNT), 0);
    nir_variable *act_var = nir_local_variable_create(b->impl, glsl_uint_type(), "act");
@@ -1168,9 +1242,14 @@ build_dgc_mesh_scan_cs(const struct nir_shader_compiler_options *opts)
          nir_def *act_va = nir_iadd(b, in_va, nir_u2u64(b, action_token_off));
          nir_def *buf_va = dgc_load_u64(b, act_va);
          nir_def *raw_cnt = dgc_load_u32(b, nir_iadd_imm(b, act_va, 12));
-         nir_def *rem = nir_isub(b, max_draw_count, running);
+         /* Per Vulkan spec, maxDrawCount is the max number of draws per sequence,
+          * and total draws across all sequences cannot exceed total_max_draws
+          * (bounded by preprocessSize).
+          */
+         nir_def *rem = nir_isub(b, total_max_draws, running);
          nir_def *cnt = nir_bcsel(b, nir_ine_imm(b, buf_va, 0),
-                                  nir_umin(b, raw_cnt, rem), nir_imm_int(b, 0));
+                                  nir_umin(b, nir_umin(b, raw_cnt, max_draw_count), rem),
+                                  nir_imm_int(b, 0));
          nir_store_var(b, clamped_var, cnt, 1);
       }
       nir_pop_if(b, NULL);
@@ -1183,7 +1262,7 @@ build_dgc_mesh_scan_cs(const struct nir_shader_compiler_options *opts)
    }
    nir_pop_loop(b, loop);
 
-   /* Store total draw count at meta[max_seq_count].x */
+   /* Store total draw count at scan_meta[max_seq_count].x */
    nir_def *tot_va = nir_iadd(b, meta_addr, nir_imul_imm(b, nir_u2u64(b, max_seq_count), 8));
    nir_store_global(b, nir_load_var(b, run_var), tot_va, .write_mask = 0x1, .align_mul = 4);
 
@@ -1194,73 +1273,33 @@ build_dgc_mesh_scan_cs(const struct nir_shader_compiler_options *opts)
 }
 
 static void
-dgc_emit_mesh_one_slot(nir_builder *b,
-                       nir_def *slot_va,
-                       nir_def *template_addr,
-                       nir_def *dst_tmpl_va,
-                       nir_def *tmpl_bytes,
-                       nir_def *desc_rel_off,
-                       nir_def *desc_reloc_mask,
-                       nir_def *gx,
-                       nir_def *gy,
-                       nir_def *gz,
-                       nir_def *active,
-                       nir_def *per_seq_pc,
-                       nir_def *in_va,
-                       nir_def *tid,
-                       nir_def *pc_token_count,
-                       nir_def *pc_patch_count,
-                       nir_def *token_table_addr)
+dgc_emit_mesh_prep_one_slot(nir_builder *b,
+                            nir_def *slot_va,
+                            nir_def *meta_va,
+                            nir_def *gx,
+                            nir_def *gy,
+                            nir_def *gz,
+                            nir_def *draw_id,
+                            nir_def *ies_idx,
+                            nir_def *seq_idx,
+                            nir_def *active,
+                            nir_def *in_va,
+                            nir_def *pc_token_count,
+                            nir_def *token_table_addr)
 {
-   nir_store_global(b, nir_vec4(b, gx, gy, gz, active), slot_va,
+   nir_def *exec_key = nir_bcsel(b, nir_ine_imm(b, active, 0),
+                                 nir_iadd_imm(b, ies_idx, 1), nir_imm_int(b, 0));
+   nir_store_global(b, nir_vec4(b, gx, gy, gz, exec_key), slot_va,
+                    .write_mask = 0xf, .align_mul = 16);
+   nir_store_global(b, nir_vec4(b, draw_id, ies_idx, seq_idx, active), meta_va,
                     .write_mask = 0xf, .align_mul = 16);
 
-   /* Copy and patch mesh template (mib + tib + desc_mem) when per_seq_pc && active */
-   nir_push_if(b, nir_iand(b, nir_ine_imm(b, per_seq_pc, 0), nir_ine_imm(b, active, 0)));
+   nir_push_if(b, nir_iand(b, nir_ine_imm(b, pc_token_count, 0), nir_ine_imm(b, active, 0)));
    {
-      nir_def *tmpl_dw = nir_ushr_imm(b, tmpl_bytes, 2);
-      nir_variable *j_var = nir_local_variable_create(b->impl, glsl_uint_type(), "mj");
-      nir_store_var(b, j_var, nir_imm_int(b, 0), 1);
-      nir_loop *cp_loop = nir_push_loop(b);
-      {
-         nir_def *j = nir_load_var(b, j_var);
-         nir_break_if(b, nir_uge(b, j, tmpl_dw));
-         nir_def *off = nir_ishl_imm(b, nir_u2u64(b, j), 2);
-         nir_store_global(b, dgc_load_u32(b, nir_iadd(b, template_addr, off)),
-                          nir_iadd(b, dst_tmpl_va, off), .write_mask = 0x1, .align_mul = 4);
-         nir_store_var(b, j_var, nir_iadd_imm(b, j, 1), 1);
-      }
-      nir_pop_loop(b, cp_loop);
-
-      /* Relocate internal tib/mib pointers inside desc_mem */
-      nir_def *desc_va = nir_iadd(b, dst_tmpl_va, nir_u2u64(b, desc_rel_off));
-      nir_variable *rk_var = nir_local_variable_create(b->impl, glsl_uint_type(), "rk");
-      nir_store_var(b, rk_var, nir_imm_int(b, 0), 1);
-      nir_loop *rk_loop = nir_push_loop(b);
-      {
-         nir_def *k = nir_load_var(b, rk_var);
-         nir_break_if(b, nir_uge_imm(b, k, 25));
-         nir_def *bit = nir_ishl(b, nir_imm_int(b, 1), k);
-         nir_push_if(b, nir_ine_imm(b, nir_iand(b, desc_reloc_mask, bit), 0));
-         {
-            nir_def *p = nir_iadd(b, desc_va, nir_ishl_imm(b, nir_u2u64(b, k), 2));
-            nir_def *rel = dgc_load_u64(b, p);
-            nir_def *abs_va = nir_iadd(b, dst_tmpl_va, rel);
-            nir_store_global(b, nir_vec2(b, nir_unpack_64_2x32_split_x(b, abs_va),
-                                         nir_unpack_64_2x32_split_y(b, abs_va)),
-                             p, .write_mask = 0x3, .align_mul = 4);
-         }
-         nir_pop_if(b, NULL);
-         nir_store_var(b, rk_var, nir_iadd_imm(b, k, 1), 1);
-      }
-      nir_pop_loop(b, rk_loop);
-
-      /* Patch push constants inside tib/mib according to pc_patch table stored right
-       * after token_table + pc_token_count * 16: (ib_dw, pc_dw_idx) pairs.
-       */
-      nir_def *patch_tbl = nir_iadd(
-         b, token_table_addr,
-         nir_imul_imm(b, nir_u2u64(b, pc_token_count), sizeof(struct tu_dgc_pc_desc)));
+      nir_variable *m0_var = nir_local_variable_create(b->impl, glsl_uint_type(), "pcm0");
+      nir_variable *m1_var = nir_local_variable_create(b->impl, glsl_uint_type(), "pcm1");
+      nir_store_var(b, m0_var, nir_imm_int(b, 0), 1);
+      nir_store_var(b, m1_var, nir_imm_int(b, 0), 1);
 
       nir_variable *pi = nir_local_variable_create(b->impl, glsl_uint_type(), "pi");
       nir_store_var(b, pi, nir_imm_int(b, 0), 1);
@@ -1275,76 +1314,83 @@ dgc_emit_mesh_one_slot(nir_builder *b,
          nir_def *dw_cnt = dgc_load_u32(b, nir_iadd_imm(b, tva, 8));
          nir_def *is_seq = dgc_load_u32(b, nir_iadd_imm(b, tva, 12));
 
-         nir_variable *pj = nir_local_variable_create(b->impl, glsl_uint_type(), "pj");
-         nir_store_var(b, pj, nir_imm_int(b, 0), 1);
-         nir_loop *pj_loop = nir_push_loop(b);
+         nir_variable *pk = nir_local_variable_create(b->impl, glsl_uint_type(), "pk");
+         nir_store_var(b, pk, nir_imm_int(b, 0), 1);
+         nir_loop *pk_loop = nir_push_loop(b);
          {
-            nir_def *j = nir_load_var(b, pj);
-            nir_break_if(b, nir_uge(b, j, pc_patch_count));
-            nir_def *pva = nir_iadd(b, patch_tbl, nir_imul_imm(b, nir_u2u64(b, j), 8));
-            nir_def *ib_dw = dgc_load_u32(b, pva);
-            nir_def *pc_dw_idx = dgc_load_u32(b, nir_iadd_imm(b, pva, 4));
-
-            nir_def *in_range = nir_iand(b, nir_uge(b, pc_dw_idx, dst_dw),
-                                         nir_ult(b, pc_dw_idx, nir_iadd(b, dst_dw, dw_cnt)));
-            nir_push_if(b, in_range);
+            nir_def *k = nir_load_var(b, pk);
+            nir_break_if(b, nir_uge(b, k, dw_cnt));
+            nir_def *dw = nir_iadd(b, dst_dw, k);
+            nir_push_if(b, nir_ult_imm(b, dw, MAX_PUSH_CONSTANTS_SIZE / 4));
             {
-               nir_def *rel_dw = nir_isub(b, pc_dw_idx, dst_dw);
                nir_def *src = nir_iadd(b, in_va,
-                                       nir_u2u64(b, nir_iadd(b, src_off, nir_ishl_imm(b, rel_dw, 2))));
-               nir_def *val = nir_bcsel(b, nir_ine_imm(b, is_seq, 0), tid, dgc_load_u32(b, src));
-               nir_store_global(b, val, nir_iadd(b, dst_tmpl_va, nir_ishl_imm(b, nir_u2u64(b, ib_dw), 2)),
+                                       nir_u2u64(b, nir_iadd(b, src_off, nir_ishl_imm(b, k, 2))));
+               nir_def *val = nir_bcsel(b, nir_ine_imm(b, is_seq, 0), seq_idx, dgc_load_u32(b, src));
+               nir_store_global(b, val,
+                                nir_iadd(b, nir_iadd_imm(b, meta_va, 32), nir_ishl_imm(b, nir_u2u64(b, dw), 2)),
                                 .write_mask = 0x1, .align_mul = 4);
+               nir_def *bit = nir_ishl(b, nir_imm_int(b, 1), nir_iand_imm(b, dw, 31));
+               nir_push_if(b, nir_ult_imm(b, dw, 32));
+               {
+                  nir_store_var(b, m0_var, nir_ior(b, nir_load_var(b, m0_var), bit), 1);
+               }
+               nir_push_else(b, NULL);
+               {
+                  nir_store_var(b, m1_var, nir_ior(b, nir_load_var(b, m1_var), bit), 1);
+               }
+               nir_pop_if(b, NULL);
             }
             nir_pop_if(b, NULL);
-            nir_store_var(b, pj, nir_iadd_imm(b, j, 1), 1);
+            nir_store_var(b, pk, nir_iadd_imm(b, k, 1), 1);
          }
-         nir_pop_loop(b, pj_loop);
+         nir_pop_loop(b, pk_loop);
          nir_store_var(b, pi, nir_iadd_imm(b, i, 1), 1);
       }
       nir_pop_loop(b, pi_loop);
+
+      nir_store_global(b, nir_vec2(b, nir_load_var(b, m0_var), nir_load_var(b, m1_var)),
+                       nir_iadd_imm(b, meta_va, 16), .write_mask = 0x3, .align_mul = 8);
    }
    nir_pop_if(b, NULL);
 }
 
 static nir_shader *
-build_dgc_mesh_cs(const struct nir_shader_compiler_options *opts)
+build_dgc_mesh_prep_cs(const struct nir_shader_compiler_options *opts)
 {
-   nir_builder _b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, opts, "tu-dgc-mesh-v2");
+   nir_builder _b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, opts, "tu-dgc-mesh-prep-v3");
    nir_builder *b = &_b;
    b->shader->info.workgroup_size[0] = 64;
    b->shader->info.workgroup_size[1] = 1;
    b->shader->info.workgroup_size[2] = 1;
 
-   const uint32_t R = sizeof(struct tu_dgc_mesh_consts);
-   #define MC32(fld) dgc_load_pc32(b, offsetof(struct tu_dgc_mesh_consts, fld), R)
-   #define MC64(fld) dgc_load_pc64(b, offsetof(struct tu_dgc_mesh_consts, fld), R)
+   const uint32_t R = sizeof(struct tu_dgc_mesh_prep_consts);
+   #define MC32(fld) dgc_load_pc32(b, offsetof(struct tu_dgc_mesh_prep_consts, fld), R)
+   #define MC64(fld) dgc_load_pc64(b, offsetof(struct tu_dgc_mesh_prep_consts, fld), R)
 
    nir_def *indirect_addr = MC64(indirect_addr);
    nir_def *seq_count_addr = MC64(seq_count_addr);
    nir_def *preprocess_addr = MC64(preprocess_addr);
-   nir_def *template_addr = MC64(template_addr);
    nir_def *token_table_addr = MC64(token_table_addr);
-   nir_def *meta_addr = MC64(meta_addr);
 
    nir_def *indirect_stride = MC32(indirect_stride);
    nir_def *max_seq_count = MC32(max_seq_count);
-   nir_def *max_draw_count = MC32(max_draw_count);
+   nir_def *total_max_draws = MC32(total_max_draws);
    nir_def *flags = MC32(flags);
-   nir_def *exec_offset_bytes = MC32(ib3_offset_bytes);
-   nir_def *scratch_offset_bytes = MC32(scratch_offset_bytes);
-   nir_def *tmpl_bytes = MC32(template_bytes);
-   nir_def *desc_rel_off = MC32(desc_rel_off_bytes);
-   nir_def *desc_reloc_mask = MC32(desc_reloc_mask);
+   nir_def *exec_slot_off = MC32(exec_slot_off);
+   nir_def *draw_meta_off = MC32(draw_meta_off);
+   nir_def *draw_meta_stride = MC32(draw_meta_stride);
+   nir_def *scan_meta_off = MC32(scan_meta_off);
+   nir_def *ies_max_count = MC32(ies_max_count);
+   nir_def *ies_token_off = MC32(ies_token_off);
    nir_def *action_token_off = MC32(action_token_off);
    nir_def *pc_token_count = MC32(pc_token_count);
-   nir_def *pc_patch_count = MC32(pc_patch_count);
-   nir_def *per_seq_pc = MC32(per_seq_pc);
 
    nir_def *tid = nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
-   nir_def *exec_base = nir_iadd(b, preprocess_addr, nir_u2u64(b, exec_offset_bytes));
-   nir_def *scratch_base = nir_iadd(b, preprocess_addr, nir_u2u64(b, scratch_offset_bytes));
+   nir_def *exec_base = nir_iadd(b, preprocess_addr, nir_u2u64(b, exec_slot_off));
+   nir_def *draw_meta_base = nir_iadd(b, preprocess_addr, nir_u2u64(b, draw_meta_off));
+   nir_def *scan_meta_base = nir_iadd(b, preprocess_addr, nir_u2u64(b, scan_meta_off));
    nir_def *is_count = nir_ine_imm(b, nir_iand_imm(b, flags, TU_DGC_FLAG_DRAW_COUNT), 0);
+   nir_def *has_ies = nir_ine_imm(b, nir_iand_imm(b, flags, TU_DGC_FLAG_HAS_IES), 0);
 
    nir_push_if(b, nir_ult(b, tid, max_seq_count));
    {
@@ -1352,9 +1398,19 @@ build_dgc_mesh_cs(const struct nir_shader_compiler_options *opts)
                                 nir_imul(b, nir_u2u64(b, tid), nir_u2u64(b, indirect_stride)));
       nir_def *act_va = nir_iadd(b, in_va, nir_u2u64(b, action_token_off));
 
+      nir_variable *ies_var = nir_local_variable_create(b->impl, glsl_uint_type(), "ies_idx");
+      nir_store_var(b, ies_var, nir_imm_int(b, 0), 1);
+      nir_push_if(b, has_ies);
+      {
+         nir_def *raw_idx = dgc_load_u32(b, nir_iadd(b, in_va, nir_u2u64(b, ies_token_off)));
+         nir_store_var(b, ies_var, nir_umin(b, raw_idx, nir_iadd_imm(b, ies_max_count, -1)), 1);
+      }
+      nir_pop_if(b, NULL);
+      nir_def *ies_idx = nir_load_var(b, ies_var);
+
       nir_push_if(b, is_count);
       {
-         nir_def *mva = nir_iadd(b, meta_addr, nir_imul_imm(b, nir_u2u64(b, tid), 8));
+         nir_def *mva = nir_iadd(b, scan_meta_base, nir_imul_imm(b, nir_u2u64(b, tid), 8));
          nir_def *excl = dgc_load_u32(b, mva);
          nir_def *cnt = dgc_load_u32(b, nir_iadd_imm(b, mva, 4));
          nir_def *buf_va = dgc_load_u64(b, act_va);
@@ -1368,10 +1424,8 @@ build_dgc_mesh_cs(const struct nir_shader_compiler_options *opts)
             nir_break_if(b, nir_uge(b, d, cnt));
             nir_def *gdraw = nir_iadd(b, excl, d);
             nir_def *slot_va = nir_iadd(b, exec_base, nir_imul_imm(b, nir_u2u64(b, gdraw), 16u));
-            nir_def *dst_tmpl_va = nir_bcsel(
-               b, nir_ine_imm(b, per_seq_pc, 0),
-               nir_iadd(b, scratch_base, nir_imul_imm(b, nir_u2u64(b, gdraw), 4096u)),
-               template_addr);
+            nir_def *meta_va = nir_iadd(b, draw_meta_base,
+                                        nir_imul(b, nir_u2u64(b, gdraw), nir_u2u64(b, draw_meta_stride)));
             nir_def *d_va = nir_iadd(b, buf_va, nir_imul(b, nir_u2u64(b, d), nir_u2u64(b, buf_stride)));
             nir_def *gx = dgc_load_u32(b, d_va);
             nir_def *gy = dgc_load_u32(b, nir_iadd_imm(b, d_va, 4));
@@ -1381,10 +1435,9 @@ build_dgc_mesh_cs(const struct nir_shader_compiler_options *opts)
                nir_ine_imm(b, gz, 0));
             nir_def *active = nir_bcsel(b, nonzero, nir_imm_int(b, 1), nir_imm_int(b, 0));
 
-            dgc_emit_mesh_one_slot(b, slot_va, template_addr, dst_tmpl_va, tmpl_bytes,
-                                   desc_rel_off, desc_reloc_mask, gx, gy, gz, active,
-                                   per_seq_pc, in_va, tid,
-                                   pc_token_count, pc_patch_count, token_table_addr);
+            dgc_emit_mesh_prep_one_slot(b, slot_va, meta_va, gx, gy, gz,
+                                        d, ies_idx, tid, active,
+                                        in_va, pc_token_count, token_table_addr);
             nir_store_var(b, d_var, nir_iadd_imm(b, d, 1), 1);
          }
          nir_pop_loop(b, d_loop);
@@ -1402,10 +1455,8 @@ build_dgc_mesh_cs(const struct nir_shader_compiler_options *opts)
          nir_def *actual_cnt = nir_load_var(b, act_var);
 
          nir_def *slot_va = nir_iadd(b, exec_base, nir_imul_imm(b, nir_u2u64(b, tid), 16u));
-         nir_def *dst_tmpl_va = nir_bcsel(
-            b, nir_ine_imm(b, per_seq_pc, 0),
-            nir_iadd(b, scratch_base, nir_imul_imm(b, nir_u2u64(b, tid), 4096u)),
-            template_addr);
+         nir_def *meta_va = nir_iadd(b, draw_meta_base,
+                                     nir_imul(b, nir_u2u64(b, tid), nir_u2u64(b, draw_meta_stride)));
          nir_def *gx = dgc_load_u32(b, act_va);
          nir_def *gy = dgc_load_u32(b, nir_iadd_imm(b, act_va, 4));
          nir_def *gz = dgc_load_u32(b, nir_iadd_imm(b, act_va, 8));
@@ -1416,24 +1467,27 @@ build_dgc_mesh_cs(const struct nir_shader_compiler_options *opts)
             b, nir_iand(b, nir_ult(b, tid, actual_cnt), nonzero),
             nir_imm_int(b, 1), nir_imm_int(b, 0));
 
-         dgc_emit_mesh_one_slot(b, slot_va, template_addr, dst_tmpl_va, tmpl_bytes,
-                                desc_rel_off, desc_reloc_mask, gx, gy, gz, active,
-                                per_seq_pc, in_va, tid,
-                                pc_token_count, pc_patch_count, token_table_addr);
+         dgc_emit_mesh_prep_one_slot(b, slot_va, meta_va, gx, gy, gz,
+                                     nir_imm_int(b, 0), ies_idx, tid, active,
+                                     in_va, pc_token_count, token_table_addr);
       }
       nir_pop_if(b, NULL);
    }
    nir_pop_if(b, NULL);
 
-   /* For DRAW_MESH_TASKS_COUNT_EXT, mark trailing draw slots [tot_draws .. max_draw_count) inactive */
-   nir_push_if(b, nir_iand(b, is_count, nir_ult(b, tid, max_draw_count)));
+   /* For DRAW_MESH_TASKS_COUNT_EXT, mark trailing draw slots [tot_draws .. total_max_draws) inactive */
+   nir_push_if(b, nir_iand(b, is_count, nir_ult(b, tid, total_max_draws)));
    {
       nir_def *tot_draws = dgc_load_u32(
-         b, nir_iadd(b, meta_addr, nir_imul_imm(b, nir_u2u64(b, max_seq_count), 8)));
+         b, nir_iadd(b, scan_meta_base, nir_imul_imm(b, nir_u2u64(b, max_seq_count), 8)));
       nir_push_if(b, nir_uge(b, tid, tot_draws));
       {
          nir_def *slot_va = nir_iadd(b, exec_base, nir_imul_imm(b, nir_u2u64(b, tid), 16u));
+         nir_def *meta_va = nir_iadd(b, draw_meta_base,
+                                     nir_imul(b, nir_u2u64(b, tid), nir_u2u64(b, draw_meta_stride)));
          nir_store_global(b, nir_imm_ivec4(b, 0, 0, 0, 0), slot_va,
+                          .write_mask = 0xf, .align_mul = 16);
+         nir_store_global(b, nir_imm_ivec4(b, 0, 0, 0, 0), meta_va,
                           .write_mask = 0xf, .align_mul = 16);
       }
       nir_pop_if(b, NULL);
@@ -1442,6 +1496,174 @@ build_dgc_mesh_cs(const struct nir_shader_compiler_options *opts)
 
    #undef MC32
    #undef MC64
+   NIR_PASS(_, b->shader, nir_lower_vars_to_ssa);
+   return b->shader;
+}
+
+static nir_shader *
+build_dgc_mesh_exec_patch_cs(const struct nir_shader_compiler_options *opts)
+{
+   nir_builder _b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, opts, "tu-dgc-mesh-exec-patch");
+   nir_builder *b = &_b;
+   b->shader->info.workgroup_size[0] = 64;
+   b->shader->info.workgroup_size[1] = 1;
+   b->shader->info.workgroup_size[2] = 1;
+
+   const uint32_t R = sizeof(struct tu_dgc_mesh_exec_patch_consts);
+   #define EC32(fld) dgc_load_pc32(b, offsetof(struct tu_dgc_mesh_exec_patch_consts, fld), R)
+   #define EC64(fld) dgc_load_pc64(b, offsetof(struct tu_dgc_mesh_exec_patch_consts, fld), R)
+
+   nir_def *draw_meta_addr = EC64(draw_meta_addr);
+   nir_def *pipe_table_addr = EC64(pipe_table_addr);
+   nir_def *exec_scratch_addr = EC64(exec_scratch_addr);
+   nir_def *base_pc_addr = EC64(base_pc_addr);
+
+   nir_def *total_max_draws = EC32(total_max_draws);
+   nir_def *draw_meta_stride = EC32(draw_meta_stride);
+   nir_def *exec_slot_stride = EC32(exec_slot_stride);
+   nir_def *pc_out_off = EC32(pc_out_off);
+   nir_def *num_pipes = EC32(num_pipes);
+   nir_def *per_seq_pc = EC32(per_seq_pc);
+
+   nir_def *tid = nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
+
+   nir_push_if(b, nir_ult(b, tid, total_max_draws));
+   {
+      nir_def *meta_va = nir_iadd(b, draw_meta_addr,
+                                  nir_imul(b, nir_u2u64(b, tid), nir_u2u64(b, draw_meta_stride)));
+      nir_def *draw_id = dgc_load_u32(b, meta_va);
+      nir_def *raw_ies = dgc_load_u32(b, nir_iadd_imm(b, meta_va, 4));
+      nir_def *active = dgc_load_u32(b, nir_iadd_imm(b, meta_va, 12));
+
+      nir_push_if(b, nir_ine_imm(b, active, 0));
+      {
+         nir_def *pidx = nir_umin(b, raw_ies, nir_iadd_imm(b, num_pipes, -1));
+         nir_def *pva = nir_iadd(b, pipe_table_addr,
+                                 nir_imul_imm(b, nir_u2u64(b, pidx),
+                                              sizeof(struct tu_dgc_mesh_pipe_gpu_entry)));
+         nir_def *tmpl_va = dgc_load_u64(b, nir_iadd_imm(b, pva, offsetof(struct tu_dgc_mesh_pipe_gpu_entry, tmpl_gpu_va)));
+         nir_def *relocs_va = dgc_load_u64(b, nir_iadd_imm(b, pva, offsetof(struct tu_dgc_mesh_pipe_gpu_entry, relocs_gpu_va)));
+         nir_def *pc_patch_va = dgc_load_u64(b, nir_iadd_imm(b, pva, offsetof(struct tu_dgc_mesh_pipe_gpu_entry, pc_patch_gpu_va)));
+         nir_def *tmpl_dw = dgc_load_u32(b, nir_iadd_imm(b, pva, offsetof(struct tu_dgc_mesh_pipe_gpu_entry, tmpl_dwords)));
+         nir_def *reloc_cnt = dgc_load_u32(b, nir_iadd_imm(b, pva, offsetof(struct tu_dgc_mesh_pipe_gpu_entry, reloc_count)));
+         nir_def *pc_patch_cnt = dgc_load_u32(b, nir_iadd_imm(b, pva, offsetof(struct tu_dgc_mesh_pipe_gpu_entry, pc_patch_count)));
+         nir_def *did_cnt = dgc_load_u32(b, nir_iadd_imm(b, pva, offsetof(struct tu_dgc_mesh_pipe_gpu_entry, draw_id_count)));
+
+         nir_def *dst_base = nir_iadd(b, exec_scratch_addr,
+                                      nir_imul(b, nir_u2u64(b, tid), nir_u2u64(b, exec_slot_stride)));
+
+         /* 1. Copy template bytes */
+         nir_variable *j_var = nir_local_variable_create(b->impl, glsl_uint_type(), "cj");
+         nir_store_var(b, j_var, nir_imm_int(b, 0), 1);
+         nir_loop *cp_loop = nir_push_loop(b);
+         {
+            nir_def *j = nir_load_var(b, j_var);
+            nir_break_if(b, nir_uge(b, j, tmpl_dw));
+            nir_def *off = nir_ishl_imm(b, nir_u2u64(b, j), 2);
+            nir_store_global(b, dgc_load_u32(b, nir_iadd(b, tmpl_va, off)),
+                             nir_iadd(b, dst_base, off), .write_mask = 0x1, .align_mul = 4);
+            nir_store_var(b, j_var, nir_iadd_imm(b, j, 1), 1);
+         }
+         nir_pop_loop(b, cp_loop);
+
+         /* 2. Apply all internal pointer relocations (preserving A6XX_UBO_1_SIZE hi bits) */
+         nir_variable *r_var = nir_local_variable_create(b->impl, glsl_uint_type(), "rj");
+         nir_store_var(b, r_var, nir_imm_int(b, 0), 1);
+         nir_loop *r_loop = nir_push_loop(b);
+         {
+            nir_def *r = nir_load_var(b, r_var);
+            nir_break_if(b, nir_uge(b, r, reloc_cnt));
+            nir_def *rva = nir_iadd(b, relocs_va,
+                                    nir_imul_imm(b, nir_u2u64(b, r), sizeof(struct tu_dgc_mesh_reloc)));
+            nir_def *dw_off = dgc_load_u32(b, rva);
+            nir_def *rel_bytes = dgc_load_u32(b, nir_iadd_imm(b, rva, 4));
+            nir_def *hi_bits = dgc_load_u32(b, nir_iadd_imm(b, rva, 8));
+            nir_def *abs_va = nir_iadd(b, dst_base, nir_u2u64(b, rel_bytes));
+            nir_def *lo = nir_unpack_64_2x32_split_x(b, abs_va);
+            nir_def *hi = nir_ior(b, nir_unpack_64_2x32_split_y(b, abs_va), hi_bits);
+            nir_store_global(b, nir_vec2(b, lo, hi),
+                             nir_iadd(b, dst_base, nir_ishl_imm(b, nir_u2u64(b, dw_off), 2)),
+                             .write_mask = 0x3, .align_mul = 4);
+            nir_store_var(b, r_var, nir_iadd_imm(b, r, 1), 1);
+         }
+         nir_pop_loop(b, r_loop);
+
+         /* 3. Patch gl_DrawID (work_dim) inside task/mesh driver_params UBOs */
+         nir_variable *k_var = nir_local_variable_create(b->impl, glsl_uint_type(), "dk");
+         nir_store_var(b, k_var, nir_imm_int(b, 0), 1);
+         nir_loop *k_loop = nir_push_loop(b);
+         {
+            nir_def *k = nir_load_var(b, k_var);
+            nir_break_if(b, nir_uge(b, k, did_cnt));
+            nir_def *did_dw = dgc_load_u32(
+               b, nir_iadd(b, nir_iadd_imm(b, pva, offsetof(struct tu_dgc_mesh_pipe_gpu_entry, draw_id_dw)),
+                           nir_ishl_imm(b, nir_u2u64(b, k), 2)));
+            nir_store_global(b, draw_id,
+                             nir_iadd(b, dst_base, nir_ishl_imm(b, nir_u2u64(b, did_dw), 2)),
+                             .write_mask = 0x1, .align_mul = 4);
+            nir_store_var(b, k_var, nir_iadd_imm(b, k, 1), 1);
+         }
+         nir_pop_loop(b, k_loop);
+
+         /* 4. Patch per-sequence push constants in tib/mib and build merged PC block for FS */
+         nir_push_if(b, nir_ine_imm(b, per_seq_pc, 0));
+         {
+            nir_def *mask0 = dgc_load_u32(b, nir_iadd_imm(b, meta_va, 16));
+            nir_def *mask1 = dgc_load_u32(b, nir_iadd_imm(b, meta_va, 20));
+            nir_def *pc_vals_va = nir_iadd_imm(b, meta_va, 32);
+
+            nir_variable *pj_var = nir_local_variable_create(b->impl, glsl_uint_type(), "pj");
+            nir_store_var(b, pj_var, nir_imm_int(b, 0), 1);
+            nir_loop *pj_loop = nir_push_loop(b);
+            {
+               nir_def *pj = nir_load_var(b, pj_var);
+               nir_break_if(b, nir_uge(b, pj, pc_patch_cnt));
+               nir_def *pp_va = nir_iadd(b, pc_patch_va, nir_imul_imm(b, nir_u2u64(b, pj), 8));
+               nir_def *ib_dw = dgc_load_u32(b, pp_va);
+               nir_def *pc_idx = dgc_load_u32(b, nir_iadd_imm(b, pp_va, 4));
+               nir_def *mword = nir_bcsel(b, nir_ult_imm(b, pc_idx, 32), mask0, mask1);
+               nir_def *bit = nir_ishl(b, nir_imm_int(b, 1), nir_iand_imm(b, pc_idx, 31));
+               nir_push_if(b, nir_ine_imm(b, nir_iand(b, mword, bit), 0));
+               {
+                  nir_def *val = dgc_load_u32(
+                     b, nir_iadd(b, pc_vals_va, nir_ishl_imm(b, nir_u2u64(b, pc_idx), 2)));
+                  nir_store_global(b, val,
+                                   nir_iadd(b, dst_base, nir_ishl_imm(b, nir_u2u64(b, ib_dw), 2)),
+                                   .write_mask = 0x1, .align_mul = 4);
+               }
+               nir_pop_if(b, NULL);
+               nir_store_var(b, pj_var, nir_iadd_imm(b, pj, 1), 1);
+            }
+            nir_pop_loop(b, pj_loop);
+
+            nir_def *pc_dst_va = nir_iadd(b, dst_base, nir_u2u64(b, pc_out_off));
+            nir_variable *c_var = nir_local_variable_create(b->impl, glsl_uint_type(), "pc_c");
+            nir_store_var(b, c_var, nir_imm_int(b, 0), 1);
+            nir_loop *c_loop = nir_push_loop(b);
+            {
+               nir_def *c = nir_load_var(b, c_var);
+               nir_break_if(b, nir_uge_imm(b, c, MAX_PUSH_CONSTANTS_SIZE / 4));
+               nir_def *mword = nir_bcsel(b, nir_ult_imm(b, c, 32), mask0, mask1);
+               nir_def *bit = nir_ishl(b, nir_imm_int(b, 1), nir_iand_imm(b, c, 31));
+               nir_def *coff = nir_ishl_imm(b, nir_u2u64(b, c), 2);
+               nir_def *val = nir_bcsel(
+                  b, nir_ine_imm(b, nir_iand(b, mword, bit), 0),
+                  dgc_load_u32(b, nir_iadd(b, pc_vals_va, coff)),
+                  dgc_load_u32(b, nir_iadd(b, base_pc_addr, coff)));
+               nir_store_global(b, val, nir_iadd(b, pc_dst_va, coff),
+                                .write_mask = 0x1, .align_mul = 4);
+               nir_store_var(b, c_var, nir_iadd_imm(b, c, 1), 1);
+            }
+            nir_pop_loop(b, c_loop);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+
+   #undef EC32
+   #undef EC64
    NIR_PASS(_, b->shader, nir_lower_vars_to_ssa);
    return b->shader;
 }
@@ -1513,13 +1735,65 @@ dgc_resolve_pipeline(struct tu_cmd_buffer *cmd,
 }
 
 static uint32_t
+dgc_mesh_draw_meta_stride(const struct tu_indirect_commands_layout *layout)
+{
+   return layout->pc_token_count > 0 ? (32u + MAX_PUSH_CONSTANTS_SIZE) : 16u;
+}
+
+static void
+dgc_mesh_calc_layout(const struct tu_indirect_commands_layout *layout,
+                     uint32_t max_seq_count,
+                     uint32_t max_draw_count,
+                     uint64_t preprocess_size_limit,
+                     uint32_t *out_total_max_draws,
+                     uint32_t *out_exec_slot_off,
+                     uint32_t *out_draw_meta_off,
+                     uint32_t *out_scan_meta_off,
+                     uint64_t *out_total_size)
+{
+   bool is_count = (layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_COUNT_EXT);
+   uint64_t raw_draws = is_count
+      ? (static_cast<uint64_t>(max_seq_count) * static_cast<uint64_t>(max_draw_count))
+      : static_cast<uint64_t>(max_seq_count);
+   uint32_t draw_meta_stride = dgc_mesh_draw_meta_stride(layout);
+   uint32_t scan_meta_off = 64u;
+   uint32_t scan_meta_bytes = is_count
+      ? align((MAX2(max_seq_count, 1u) + 1u) * 8u, 64u)
+      : 0u;
+   uint32_t exec_slot_off = align(scan_meta_off + scan_meta_bytes, 64u);
+
+   if (preprocess_size_limit > 0 && raw_draws > 0) {
+      /* Never exceed the caller-provided preprocessSize buffer bounds */
+      uint64_t avail = (preprocess_size_limit > exec_slot_off)
+         ? (preprocess_size_limit - exec_slot_off) : 0ull;
+      uint64_t per_draw = 16ull + draw_meta_stride;
+      uint64_t fit = avail / per_draw;
+      while (fit > 0) {
+         uint64_t dm_off = align64(exec_slot_off + fit * 16ull, 64ull);
+         uint64_t end = align64(dm_off + fit * draw_meta_stride, 64ull);
+         if (end <= preprocess_size_limit)
+            break;
+         fit--;
+      }
+      if (raw_draws > fit)
+         raw_draws = fit;
+   }
+
+   uint32_t total_max_draws = static_cast<uint32_t>(MIN2(raw_draws, 65536ull));
+   uint32_t alloc_draws = MAX2(total_max_draws, 1u);
+   uint32_t draw_meta_off = align(exec_slot_off + alloc_draws * 16u, 64u);
+   uint64_t total_size = MAX2(align64(draw_meta_off + static_cast<uint64_t>(alloc_draws) * draw_meta_stride, 64ull), 64ull);
+
+   if (out_total_max_draws) *out_total_max_draws = total_max_draws;
+   if (out_exec_slot_off) *out_exec_slot_off = exec_slot_off;
+   if (out_draw_meta_off) *out_draw_meta_off = draw_meta_off;
+   if (out_scan_meta_off) *out_scan_meta_off = scan_meta_off;
+   if (out_total_size) *out_total_size = total_size;
+}
+
+static uint32_t
 dgc_calc_ib3_offset_bytes(const struct tu_indirect_commands_layout *layout)
 {
-   if (layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_EXT ||
-       layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_COUNT_EXT) {
-      /* Reserve header region (8 KB) for mesh template + token patch table + scan meta */
-      return 8192;
-   }
    return 64;
 }
 
@@ -1530,10 +1804,13 @@ dgc_calc_ib3_dwords(const struct tu_indirect_commands_layout *layout,
 {
    if (layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DISPATCH_EXT)
       return tu_dgc_cs_seq_dwords(layout) * max_seq_count;
-   if (layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_EXT)
-      return 4u * max_seq_count;
-   if (layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_COUNT_EXT)
-      return 4u * MAX2(max_draw_count, 1u);
+   if (layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_EXT ||
+       layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_COUNT_EXT) {
+      uint32_t total_draws = 0;
+      dgc_mesh_calc_layout(layout, max_seq_count, max_draw_count, 0, &total_draws,
+                           NULL, NULL, NULL, NULL);
+      return 4u * MAX2(total_draws, 1u);
+   }
    if (layout->has_action)
       return tu_dgc_gfx_seq_dwords(layout) * max_seq_count;
    return 2u * max_seq_count;
@@ -1809,25 +2086,23 @@ tu_GetGeneratedCommandsMemoryRequirementsEXT(
 {
    VK_FROM_HANDLE(tu_indirect_commands_layout, layout, pInfo->indirectCommandsLayout);
 
+   if (layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_EXT ||
+       layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_COUNT_EXT) {
+      uint64_t total_size = 64;
+      dgc_mesh_calc_layout(layout, pInfo->maxSequenceCount, pInfo->maxDrawCount, 0,
+                           NULL, NULL, NULL, NULL, &total_size);
+      pMemoryRequirements->memoryRequirements.size = total_size;
+      pMemoryRequirements->memoryRequirements.alignment = 64;
+      pMemoryRequirements->memoryRequirements.memoryTypeBits = 0x7;
+      return;
+   }
+
    uint32_t ib3_off = dgc_calc_ib3_offset_bytes(layout);
    uint32_t ib3_dw = dgc_calc_ib3_dwords(layout, pInfo->maxSequenceCount, pInfo->maxDrawCount);
    uint32_t scratch_bytes = 0;
 
    if (layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DISPATCH_EXT) {
       scratch_bytes = align(MAX2(pInfo->maxSequenceCount, 1u) * 16u, 64u);
-   } else if (layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_EXT ||
-              layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_COUNT_EXT) {
-      bool is_mcount = (layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_COUNT_EXT);
-      uint32_t max_draws = is_mcount ? MAX2(pInfo->maxDrawCount, 1u)
-                                     : MAX2(pInfo->maxSequenceCount, 1u);
-      if (layout->pc_token_count > 0 || layout->has_ies) {
-         /* Reserve up to 4096 bytes per draw for desc_mem + mib + tib */
-         scratch_bytes = max_draws * 4096u;
-      } else {
-         scratch_bytes = 64u;
-      }
-      /* Scan metadata buffer: 8 bytes per seq + 8 byte tail total */
-      scratch_bytes += align((MAX2(pInfo->maxSequenceCount, 1u) + 1u) * 8u, 64u);
    }
 
    uint64_t total_size = MAX2(align64(ib3_off + static_cast<uint64_t>(ib3_dw) * 4u, 64u) + scratch_bytes, 64ull);
@@ -1842,116 +2117,50 @@ static void
 tu_dgc_preprocess_mesh_impl(struct tu_cmd_buffer *cmd,
                             const VkGeneratedCommandsInfoEXT *pInfo,
                             const struct tu_indirect_commands_layout *layout,
-                            bool is_preprocessed)
+                            struct tu_indirect_execution_set *ies)
 {
    uint32_t max_seq = pInfo->maxSequenceCount;
-   if (max_seq == 0)
-      return;
-
-   struct tu_pipeline *explicit_pipe = dgc_resolve_pipeline(cmd, pInfo->pNext, VK_PIPELINE_BIND_POINT_GRAPHICS);
-   struct tu_graphics_pipeline *gp = explicit_pipe
-      ? container_of(explicit_pipe, struct tu_graphics_pipeline, base)
-      : NULL;
-
-   struct tu_shader *ts = gp ? gp->base.shaders[MESA_SHADER_TASK] : cmd->state.shaders[MESA_SHADER_TASK];
-   struct tu_shader *ms = gp ? gp->base.shaders[MESA_SHADER_MESH] : cmd->state.shaders[MESA_SHADER_MESH];
-   struct tu_shader *fs = gp ? gp->base.shaders[MESA_SHADER_FRAGMENT] : cmd->state.shaders[MESA_SHADER_FRAGMENT];
-
-   bool per_seq_pc = (layout->pc_token_count > 0);
-
-   struct tu_dgc_mesh_template_info tmpl = {};
-   VkResult res = tu_dgc_capture_mesh_template<CHIP>(
-      cmd, ts, ms, fs, cmd->push_constants, 0, per_seq_pc, is_preprocessed, &tmpl);
-   if (res != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd->vk, res);
-      return;
-   }
-
    bool is_count = (layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_COUNT_EXT);
-   uint32_t max_draws = is_count ? MAX2(pInfo->maxDrawCount, 1u) : max_seq;
-   uint32_t ib3_off = dgc_calc_ib3_offset_bytes(layout);
-   uint32_t total_ib3_dw = dgc_calc_ib3_dwords(layout, max_seq, pInfo->maxDrawCount);
-   uint32_t scratch_off = align(ib3_off + total_ib3_dw * 4u, 64u);
+   if (max_seq == 0 || (is_count && pInfo->maxDrawCount == 0))
+      return;
 
-   /* Pack static template bytes at preprocess_addr + 64,
-    * followed by pc_tokens[] + pc_patch table at preprocess_addr + 4096,
-    * exec draw slots (16B each) at exec_off, per-draw scratch at scratch_off,
-    * and scan metadata buffer after scratch!
-    */
-   assert(64u + tmpl.template_bytes <= 4096u);
-   assert(tmpl.template_bytes <= 4096u);
-   uint64_t tmpl_gpu_va = pInfo->preprocessAddress + 64u;
-   if (!per_seq_pc && tmpl.desc_reloc_mask) {
-      uint32_t *w = static_cast<uint32_t *>(tmpl.template_cpu_copy);
-      uint32_t desc_dw = tmpl.desc_rel_off_bytes / 4;
-      u_foreach_bit(k, tmpl.desc_reloc_mask) {
-         uint64_t rel = w[desc_dw + k] | (static_cast<uint64_t>(w[desc_dw + k + 1]) << 32);
-         uint64_t abs_va = tmpl_gpu_va + rel;
-         w[desc_dw + k] = static_cast<uint32_t>(abs_va);
-         w[desc_dw + k + 1] = static_cast<uint32_t>(abs_va >> 32);
-      }
-   }
-   tu_write_buffer_cp(tu_cmd_buffer_to_handle(cmd), tmpl_gpu_va, tmpl.template_cpu_copy, tmpl.template_bytes);
-
-   uint64_t token_tbl_gpu = pInfo->preprocessAddress + 4096u;
-   if (layout->pc_token_count) {
-      tu_write_buffer_cp(tu_cmd_buffer_to_handle(cmd), token_tbl_gpu,
-                         const_cast<void *>(static_cast<const void *>(layout->pc_tokens)),
-                         layout->pc_token_count * sizeof(struct tu_dgc_pc_desc));
-   }
-   if (per_seq_pc && tmpl.pc_patch_count) {
-      uint32_t patch_pairs[320];
-      for (uint32_t i = 0; i < tmpl.pc_patch_count; i++) {
-         patch_pairs[2 * i + 0] = tmpl.pc_patch_ib_dw[i];
-         patch_pairs[2 * i + 1] = tmpl.pc_patch_idx[i];
-      }
-      tu_write_buffer_cp(tu_cmd_buffer_to_handle(cmd),
-                         token_tbl_gpu + layout->pc_token_count * sizeof(struct tu_dgc_pc_desc),
-                         patch_pairs, tmpl.pc_patch_count * 8u);
-   }
-   tu_flush_buffer_write_cp(tu_cmd_buffer_to_handle(cmd));
-
-   uint32_t meta_off = scratch_off + (per_seq_pc ? max_draws * 4096u : 64u);
-   uint64_t meta_gpu_va = pInfo->preprocessAddress + meta_off;
+   uint32_t total_max_draws = 0, exec_slot_off = 0, draw_meta_off = 0, scan_meta_off = 0;
+   dgc_mesh_calc_layout(layout, max_seq, pInfo->maxDrawCount, pInfo->preprocessSize,
+                        &total_max_draws, &exec_slot_off, &draw_meta_off, &scan_meta_off, NULL);
+   if (total_max_draws == 0)
+      return;
 
    uint32_t dgc_flags =
-      (layout->has_ies ? TU_DGC_FLAG_HAS_IES : 0) |
+      ((layout->has_ies && ies) ? TU_DGC_FLAG_HAS_IES : 0) |
       (is_count ? TU_DGC_FLAG_DRAW_COUNT : 0) |
       (pInfo->sequenceCountAddress ? TU_DGC_FLAG_HAS_SEQ_COUNT : 0);
 
-   struct tu_dgc_mesh_consts mc = {
+   struct tu_dgc_mesh_prep_consts mc = {
       .indirect_addr = pInfo->indirectAddress,
       .seq_count_addr = pInfo->sequenceCountAddress,
       .preprocess_addr = pInfo->preprocessAddress,
-      .template_addr = tmpl_gpu_va,
-      .token_table_addr = token_tbl_gpu,
-      .meta_addr = meta_gpu_va,
+      .token_table_addr = layout->tokens_bo->iova,
       .indirect_stride = layout->indirect_stride,
       .max_seq_count = max_seq,
       .max_draw_count = pInfo->maxDrawCount,
+      .total_max_draws = total_max_draws,
       .flags = dgc_flags,
-      .ib3_offset_bytes = ib3_off,
-      .total_ib3_dwords = total_ib3_dw,
-      .scratch_offset_bytes = scratch_off,
-      .template_bytes = tmpl.template_bytes,
-      .desc_rel_off_bytes = tmpl.desc_rel_off_bytes,
-      .desc_reloc_mask = tmpl.desc_reloc_mask,
-      .aqe_pkt_dw = tmpl.aqe_pkt_dw,
-      .aqe_desc_lo_dw = tmpl.aqe_desc_lo_dw,
-      .aqe_ind_lo_dw = tmpl.aqe_ind_lo_dw,
+      .exec_slot_off = exec_slot_off,
+      .draw_meta_off = draw_meta_off,
+      .draw_meta_stride = dgc_mesh_draw_meta_stride(layout),
+      .scan_meta_off = scan_meta_off,
+      .ies_max_count = ies ? ies->max_count : 1u,
+      .ies_token_off = layout->ies_offset,
       .action_token_off = layout->action_offset,
       .pc_token_count = layout->pc_token_count,
-      .pc_patch_count = tmpl.pc_patch_count,
-      .per_seq_pc = per_seq_pc ? 1u : 0u,
    };
 
    if (is_count) {
       VkPipeline scan_pipe = VK_NULL_HANDLE;
-      res = get_dgc_pipeline(cmd->device, "tu-dgc-mesh-scan", sizeof(mc),
-                             build_dgc_mesh_scan_cs, &scan_pipe);
+      VkResult res = get_dgc_pipeline(cmd->device, "tu-dgc-mesh-scan-v2", sizeof(mc),
+                                      build_dgc_mesh_scan_cs, &scan_pipe);
       if (res != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd->vk, res);
-         tu_dgc_free_mesh_template(&tmpl);
          return;
       }
       struct tu_compute_pipeline *scan_cp = container_of(
@@ -1966,20 +2175,230 @@ tu_dgc_preprocess_mesh_impl(struct tu_cmd_buffer *cmd,
    }
 
    VkPipeline mesh_pipe = VK_NULL_HANDLE;
-   res = get_dgc_pipeline(cmd->device, "tu-dgc-mesh-v2", sizeof(mc),
-                          build_dgc_mesh_cs, &mesh_pipe);
+   VkResult res = get_dgc_pipeline(cmd->device, "tu-dgc-mesh-prep-v3", sizeof(mc),
+                                   build_dgc_mesh_prep_cs, &mesh_pipe);
    if (res != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, res);
-      tu_dgc_free_mesh_template(&tmpl);
       return;
    }
    struct tu_compute_pipeline *mesh_cp = container_of(
       tu_pipeline_from_handle(mesh_pipe), struct tu_compute_pipeline, base);
-   uint32_t dispatch_cnt = MAX2(max_seq, is_count ? pInfo->maxDrawCount : 0u);
+   uint32_t dispatch_cnt = MAX2(max_seq, total_max_draws);
    tu_dgc_dispatch_prep_cs<CHIP>(cmd, mesh_cp, &mc, sizeof(mc),
                                  DIV_ROUND_UP(dispatch_cnt, 64), 1, 1);
+}
 
-   tu_dgc_free_mesh_template(&tmpl);
+template <chip CHIP>
+static void
+tu_dgc_execute_mesh_impl(struct tu_cmd_buffer *cmd,
+                         const VkGeneratedCommandsInfoEXT *pInfo,
+                         const struct tu_indirect_commands_layout *layout,
+                         struct tu_indirect_execution_set *ies)
+{
+   uint32_t max_seq = pInfo->maxSequenceCount;
+   bool is_count = (layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_COUNT_EXT);
+   if (max_seq == 0 || (is_count && pInfo->maxDrawCount == 0))
+      return;
+
+   uint32_t total_max_draws = 0, exec_slot_off = 0, draw_meta_off = 0;
+   dgc_mesh_calc_layout(layout, max_seq, pInfo->maxDrawCount, pInfo->preprocessSize,
+                        &total_max_draws, &exec_slot_off, &draw_meta_off, NULL, NULL);
+   if (total_max_draws == 0)
+      return;
+
+   bool has_ies = (layout->has_ies && ies != NULL);
+   bool per_seq_pc = (layout->pc_token_count > 0);
+   bool need_per_draw_tmpl = per_seq_pc || is_count;
+
+   uint32_t num_pipes = has_ies ? ies->max_count : 1u;
+   struct tu_dgc_mesh_exec_pipe *pipes = static_cast<struct tu_dgc_mesh_exec_pipe *>(
+      calloc(num_pipes, sizeof(*pipes)));
+   if (!pipes) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   if (has_ies) {
+      for (uint32_t p = 0; p < num_pipes; p++) {
+         struct tu_pipeline *tp = ies->pipelines[p] ? ies->pipelines[p] : ies->initial_pipeline;
+         struct tu_graphics_pipeline *gp = container_of(tp, struct tu_graphics_pipeline, base);
+         pipes[p].gp = gp;
+         pipes[p].prog = &gp->base.program;
+         pipes[p].ts = gp->base.shaders[MESA_SHADER_TASK];
+         pipes[p].ms = gp->base.shaders[MESA_SHADER_MESH];
+         pipes[p].fs = gp->base.shaders[MESA_SHADER_FRAGMENT];
+      }
+   } else {
+      struct tu_pipeline *explicit_pipe = dgc_resolve_pipeline(
+         cmd, pInfo->pNext, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      if (!explicit_pipe && ies)
+         explicit_pipe = ies->initial_pipeline;
+      struct tu_graphics_pipeline *gp = explicit_pipe
+         ? container_of(explicit_pipe, struct tu_graphics_pipeline, base)
+         : NULL;
+      pipes[0].gp = gp;
+      pipes[0].prog = gp ? &gp->base.program : cmd->state.program;
+      pipes[0].ts = gp ? gp->base.shaders[MESA_SHADER_TASK] : cmd->state.shaders[MESA_SHADER_TASK];
+      pipes[0].ms = gp ? gp->base.shaders[MESA_SHADER_MESH] : cmd->state.shaders[MESA_SHADER_MESH];
+      pipes[0].fs = gp ? gp->base.shaders[MESA_SHADER_FRAGMENT] : cmd->state.shaders[MESA_SHADER_FRAGMENT];
+   }
+
+   uint32_t max_tmpl_bytes = 64u;
+   for (uint32_t p = 0; p < num_pipes; p++) {
+      if (!pipes[p].ms || !pipes[p].ms->variant) {
+         for (uint32_t q = 0; q < p; q++)
+            tu_dgc_free_mesh_template(&pipes[q].tmpl);
+         free(pipes);
+         return;
+      }
+      VkResult res = tu_dgc_capture_mesh_template<CHIP>(
+         cmd, pipes[p].prog, pipes[p].ts, pipes[p].ms, pipes[p].fs,
+         cmd->push_constants, per_seq_pc, is_count, &pipes[p].tmpl);
+      if (res != VK_SUCCESS) {
+         for (uint32_t q = 0; q < p; q++)
+            tu_dgc_free_mesh_template(&pipes[q].tmpl);
+         free(pipes);
+         vk_command_buffer_set_error(&cmd->vk, res);
+         return;
+      }
+      max_tmpl_bytes = MAX2(max_tmpl_bytes, align(pipes[p].tmpl.template_bytes, 64u));
+   }
+
+   uint64_t exec_scratch_iova = 0;
+   uint32_t exec_slot_stride = 0;
+   uint32_t exec_pc_off = max_tmpl_bytes;
+
+   if (!need_per_draw_tmpl) {
+      /* Static per-pipeline templates relocated on CPU into cmd->sub_cs */
+      for (uint32_t p = 0; p < num_pipes; p++) {
+         struct tu_dgc_mesh_template_info &t = pipes[p].tmpl;
+         struct tu_cs_memory mem;
+         VkResult res = tu_cs_alloc(&cmd->sub_cs, align(t.template_bytes, 64u) / 64u, 16, &mem);
+         if (res != VK_SUCCESS) {
+            for (uint32_t q = 0; q < num_pipes; q++)
+               tu_dgc_free_mesh_template(&pipes[q].tmpl);
+            free(pipes);
+            vk_command_buffer_set_error(&cmd->vk, res);
+            return;
+         }
+         memcpy(mem.map, t.template_cpu_copy, t.template_bytes);
+         uint32_t *w = mem.map;
+         for (uint32_t r = 0; r < t.reloc_count; r++) {
+            uint64_t abs_va = mem.iova + t.relocs[r].rel_bytes;
+            w[t.relocs[r].dw_off] = static_cast<uint32_t>(abs_va);
+            w[t.relocs[r].dw_off + 1] = static_cast<uint32_t>(abs_va >> 32) | t.relocs[r].hi_bits;
+         }
+         pipes[p].static_tmpl_iova = mem.iova;
+      }
+   } else {
+      exec_slot_stride = align(max_tmpl_bytes + (per_seq_pc ? MAX_PUSH_CONSTANTS_SIZE : 0u), 64u);
+
+      struct tu_cs_memory pipe_tbl_mem, base_pc_mem, exec_scratch_mem;
+      VkResult res = tu_cs_alloc(&cmd->sub_cs, num_pipes,
+                                 sizeof(struct tu_dgc_mesh_pipe_gpu_entry) / 4u, &pipe_tbl_mem);
+      if (res == VK_SUCCESS)
+         res = tu_cs_alloc(&cmd->sub_cs, MAX_PUSH_CONSTANTS_SIZE / 16u, 4, &base_pc_mem);
+      if (res == VK_SUCCESS) {
+         memcpy(base_pc_mem.map, cmd->push_constants, MAX_PUSH_CONSTANTS_SIZE);
+         auto *gpu_entries = reinterpret_cast<struct tu_dgc_mesh_pipe_gpu_entry *>(pipe_tbl_mem.map);
+         for (uint32_t p = 0; p < num_pipes && res == VK_SUCCESS; p++) {
+            struct tu_dgc_mesh_template_info &t = pipes[p].tmpl;
+            struct tu_cs_memory tmpl_mem, reloc_mem = {}, pc_patch_mem = {};
+            res = tu_cs_alloc(&cmd->sub_cs, align(t.template_bytes, 64u) / 64u, 16, &tmpl_mem);
+            if (res == VK_SUCCESS)
+               memcpy(tmpl_mem.map, t.template_cpu_copy, t.template_bytes);
+            if (res == VK_SUCCESS && t.reloc_count > 0) {
+               res = tu_cs_alloc(&cmd->sub_cs, t.reloc_count,
+                                 sizeof(struct tu_dgc_mesh_reloc) / 4u, &reloc_mem);
+               if (res == VK_SUCCESS)
+                  memcpy(reloc_mem.map, t.relocs, t.reloc_count * sizeof(struct tu_dgc_mesh_reloc));
+            }
+            if (res == VK_SUCCESS && t.pc_patch_count > 0) {
+               res = tu_cs_alloc(&cmd->sub_cs, t.pc_patch_count, 2, &pc_patch_mem);
+               if (res == VK_SUCCESS) {
+                  for (uint32_t j = 0; j < t.pc_patch_count; j++) {
+                     pc_patch_mem.map[2 * j + 0] = t.pc_patch_ib_dw[j];
+                     pc_patch_mem.map[2 * j + 1] = t.pc_patch_idx[j];
+                  }
+               }
+            }
+            if (res == VK_SUCCESS) {
+               gpu_entries[p] = {};
+               gpu_entries[p].tmpl_gpu_va = tmpl_mem.iova;
+               gpu_entries[p].relocs_gpu_va = reloc_mem.iova;
+               gpu_entries[p].pc_patch_gpu_va = pc_patch_mem.iova;
+               gpu_entries[p].tmpl_dwords = t.template_bytes / 4u;
+               gpu_entries[p].reloc_count = t.reloc_count;
+               gpu_entries[p].pc_patch_count = t.pc_patch_count;
+               gpu_entries[p].draw_id_count = t.draw_id_count;
+               for (uint32_t k = 0; k < t.draw_id_count && k < 4; k++)
+                  gpu_entries[p].draw_id_dw[k] = t.draw_id_dw[k];
+            }
+         }
+      }
+
+      if (res == VK_SUCCESS) {
+         tu_cs_set_writeable(&cmd->sub_cs, true);
+         res = tu_cs_alloc(&cmd->sub_cs, total_max_draws * (exec_slot_stride / 64u),
+                           16, &exec_scratch_mem);
+         tu_cs_set_writeable(&cmd->sub_cs, false);
+      }
+
+      if (res != VK_SUCCESS) {
+         for (uint32_t q = 0; q < num_pipes; q++)
+            tu_dgc_free_mesh_template(&pipes[q].tmpl);
+         free(pipes);
+         vk_command_buffer_set_error(&cmd->vk, res);
+         return;
+      }
+
+      exec_scratch_iova = exec_scratch_mem.iova;
+
+      struct tu_dgc_mesh_exec_patch_consts ec = {
+         .draw_meta_addr = pInfo->preprocessAddress + draw_meta_off,
+         .pipe_table_addr = pipe_tbl_mem.iova,
+         .exec_scratch_addr = exec_scratch_iova,
+         .base_pc_addr = base_pc_mem.iova,
+         .total_max_draws = total_max_draws,
+         .draw_meta_stride = dgc_mesh_draw_meta_stride(layout),
+         .exec_slot_stride = exec_slot_stride,
+         .pc_out_off = exec_pc_off,
+         .num_pipes = num_pipes,
+         .per_seq_pc = per_seq_pc ? 1u : 0u,
+      };
+
+      VkPipeline patch_pipe = VK_NULL_HANDLE;
+      res = get_dgc_pipeline(cmd->device, "tu-dgc-mesh-exec-patch", sizeof(ec),
+                             build_dgc_mesh_exec_patch_cs, &patch_pipe);
+      if (res != VK_SUCCESS) {
+         for (uint32_t q = 0; q < num_pipes; q++)
+            tu_dgc_free_mesh_template(&pipes[q].tmpl);
+         free(pipes);
+         vk_command_buffer_set_error(&cmd->vk, res);
+         return;
+      }
+      struct tu_compute_pipeline *patch_cp = container_of(
+         tu_pipeline_from_handle(patch_pipe), struct tu_compute_pipeline, base);
+      tu_dgc_dispatch_prep_cs<CHIP>(cmd, patch_cp, &ec, sizeof(ec),
+                                    DIV_ROUND_UP(total_max_draws, 64), 1, 1);
+
+      cmd->state.cache.flush_bits |=
+         TU_CMD_FLAG_WAIT_FOR_IDLE |
+         TU_CMD_FLAG_CACHE_CLEAN |
+         TU_CMD_FLAG_CCHE_INVALIDATE |
+         TU_CMD_FLAG_WAIT_MEM_WRITES |
+         TU_CMD_FLAG_WAIT_FOR_ME;
+      tu_emit_cache_flush<CHIP>(cmd);
+   }
+
+   tu_dgc_emit_mesh_execute<CHIP>(cmd, pipes, num_pipes, has_ies,
+                                  pInfo->preprocessAddress, exec_slot_off,
+                                  exec_scratch_iova, exec_slot_stride, exec_pc_off,
+                                  total_max_draws, need_per_draw_tmpl, per_seq_pc);
+
+   for (uint32_t p = 0; p < num_pipes; p++)
+      tu_dgc_free_mesh_template(&pipes[p].tmpl);
+   free(pipes);
 }
 
 template <chip CHIP>
@@ -1998,11 +2417,13 @@ tu_dgc_preprocess_common(struct tu_cmd_buffer *cmd,
                          uint32_t cs_ndrange0,
                          uint32_t cs_wge_cntl,
                          uint32_t cs_ndrange7,
-                         int32_t cs_drv_ubo_idx)
+                         int32_t cs_drv_ubo_idx,
+                         bool tess_upper_left,
+                         uint32_t cmd_patch_cp)
 {
    if (layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_EXT ||
        layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_COUNT_EXT) {
-      tu_dgc_preprocess_mesh_impl<CHIP>(cmd, pInfo, layout, is_preprocessed);
+      tu_dgc_preprocess_mesh_impl<CHIP>(cmd, pInfo, layout, ies);
       return;
    }
 
@@ -2058,7 +2479,8 @@ tu_dgc_preprocess_common(struct tu_cmd_buffer *cmd,
           ? TU_DGC_FLAG_INDEX_DXGI : 0) |
       (is_indexed ? TU_DGC_FLAG_INDEXED_DRAW : 0) |
       (is_count ? TU_DGC_FLAG_DRAW_COUNT : 0) |
-      (pInfo->sequenceCountAddress ? TU_DGC_FLAG_HAS_SEQ_COUNT : 0);
+      (pInfo->sequenceCountAddress ? TU_DGC_FLAG_HAS_SEQ_COUNT : 0) |
+      (tess_upper_left ? TU_DGC_FLAG_TESS_UPPER_LEFT : 0);
 
    uint32_t shared_reg = (CHIP >= A8XX)
       ? REG_A8XX_SP_SHARED_CONSTANT_GFX(0)
@@ -2066,6 +2488,9 @@ tu_dgc_preprocess_common(struct tu_cmd_buffer *cmd,
    uint32_t restart_reg = (CHIP >= A8XX)
       ? REG_A8XX_PC_RESTART_INDEX
       : REG_A6XX_PC_RESTART_INDEX;
+   uint32_t ds_param_reg = (CHIP >= A8XX)
+      ? REG_A8XX_PC_DS_PARAM
+      : REG_A6XX_PC_DS_PARAM;
 
    uint64_t global_dgc = override_global_dgc_addr
       ? override_global_dgc_addr
@@ -2107,6 +2532,8 @@ tu_dgc_preprocess_common(struct tu_cmd_buffer *cmd,
       .cs_wge_cntl = cs_wge_cntl,
       .cs_ndrange7 = cs_ndrange7,
       .usable_sets_vec4s = static_cast<uint32_t>(A6XX_UBO_1_SIZE(sets_vec4s)),
+      .pc_ds_param_reg = ds_param_reg,
+      .cmd_patch_cp = MAX2(cmd_patch_cp, 1u),
    };
 
    VkPipeline prep_pipe = VK_NULL_HANDLE;
@@ -2165,10 +2592,15 @@ tu_CmdPreprocessGeneratedCommandsEXT(
                                     &gfx_max_idx, &gfx_idx_sz);
    }
 
+   bool tess_ul =
+      static_cast<VkTessellationDomainOrigin>(meta_cmd->vk.dynamic_graphics_state.ts.domain_origin) ==
+      VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT;
+   uint32_t patch_cp = meta_cmd->vk.dynamic_graphics_state.ts.patch_control_points;
+
    tu_dgc_preprocess_common<CHIP>(
       cmd, pGeneratedCommandsInfo, layout, ies, true, 0,
       gfx_init, gfx_dst_off, gfx_idx_va, gfx_max_idx, gfx_idx_sz,
-      cs_nd0, cs_wge, cs_nd7, cs_drv);
+      cs_nd0, cs_wge, cs_nd7, cs_drv, tess_ul, patch_cp);
 
    cmd->state.cache.pending_flush_bits |=
       TU_CMD_FLAG_CACHE_CLEAN | TU_CMD_FLAG_ALL_INVALIDATE;
@@ -2235,10 +2667,15 @@ tu_CmdExecuteGeneratedCommandsEXT(
                                        &gfx_max_idx, &gfx_idx_sz);
       }
 
+      bool tess_ul =
+         static_cast<VkTessellationDomainOrigin>(cmd->vk.dynamic_graphics_state.ts.domain_origin) ==
+         VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT;
+      uint32_t patch_cp = cmd->vk.dynamic_graphics_state.ts.patch_control_points;
+
       tu_dgc_preprocess_common<CHIP>(
          cmd, pGeneratedCommandsInfo, layout, ies, false, per_call_bindless_iova,
          gfx_init, gfx_dst_off, gfx_idx_va, gfx_max_idx, gfx_idx_sz,
-         cs_nd0, cs_wge, cs_nd7, cs_drv);
+         cs_nd0, cs_wge, cs_nd7, cs_drv, tess_ul, patch_cp);
 
       /* Sync compute preprocess writes to CP + UCHE/CCHE reads before executing IB3 */
       cmd->state.cache.flush_bits |=
@@ -2260,21 +2697,7 @@ tu_CmdExecuteGeneratedCommandsEXT(
                                    ib3_iova, ib3_dwords,
                                    NULL, NULL, NULL, NULL);
    } else if (is_mesh) {
-      struct tu_pipeline *explicit_pipe = dgc_resolve_pipeline(
-         cmd, pGeneratedCommandsInfo->pNext, VK_PIPELINE_BIND_POINT_GRAPHICS);
-      struct tu_graphics_pipeline *gp = explicit_pipe
-         ? container_of(explicit_pipe, struct tu_graphics_pipeline, base)
-         : NULL;
-      struct tu_shader *ts = gp ? gp->base.shaders[MESA_SHADER_TASK] : cmd->state.shaders[MESA_SHADER_TASK];
-      struct tu_shader *ms = gp ? gp->base.shaders[MESA_SHADER_MESH] : cmd->state.shaders[MESA_SHADER_MESH];
-      struct tu_shader *fs = gp ? gp->base.shaders[MESA_SHADER_FRAGMENT] : cmd->state.shaders[MESA_SHADER_FRAGMENT];
-      bool is_count = (layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_COUNT_EXT);
-      uint32_t max_draws = is_count ? pGeneratedCommandsInfo->maxDrawCount : max_seq;
-      uint32_t scratch_off = align(ib3_off + ib3_dwords * 4u, 64u);
-      tu_dgc_emit_mesh_execute<CHIP>(cmd, ts, ms, fs,
-                                     pGeneratedCommandsInfo->preprocessAddress,
-                                     ib3_off, scratch_off, max_draws,
-                                     layout->pc_token_count > 0);
+      tu_dgc_execute_mesh_impl<CHIP>(cmd, pGeneratedCommandsInfo, layout, ies);
    } else if (layout->has_action) {
       bool indexed = layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_EXT ||
                      layout->action_type == VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_COUNT_EXT;

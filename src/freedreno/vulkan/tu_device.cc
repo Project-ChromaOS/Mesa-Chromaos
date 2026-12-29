@@ -1105,7 +1105,7 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->geometryStreams = pdevice->info->props.num_xfb_streams > 1;
 
    /* VK_EXT_fragment_density_map2 */
-   features->fragmentDensityMapDeferred = false;
+   features->fragmentDensityMapDeferred = true;
 
    /* VK_EXT_shader_split_barrier */
    features->shaderSplitBarrier = true;

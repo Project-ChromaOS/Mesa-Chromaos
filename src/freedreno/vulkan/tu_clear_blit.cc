@@ -167,7 +167,7 @@ tu_quantize_float32_for_unorm_depth(float val, int bits)
 static uint32_t
 tu_pack_float32_for_d32(float val)
 {
-   if (!(val > 0.0f) || val < 0x1p-126f)
+   if (isnan(val) || fabsf(val) < 0x1p-126f)
       return fui(0.0f);
 
    return fui(val);

@@ -4,6 +4,7 @@
  */
 
 #include "compiler/nir/nir_builder.h"
+#include "ir3/ir3_shader.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 
@@ -257,54 +258,13 @@ lower_mesh_producer(nir_shader *mesh,
                     const struct pv_slot_range *ranges, unsigned num_ranges,
                     unsigned id_smooth_slot, unsigned id_flat_slot)
 {
-   unsigned max_verts = MAX2(mesh->info.mesh.max_vertices_out, 1u);
-
-   nir_variable *id_smooth_var = nir_variable_create(
-      mesh, nir_var_shader_out, glsl_array_type(glsl_vec2_type(), max_verts, 0),
-      "bary_vtx_id_smooth");
-   id_smooth_var->data.location = id_smooth_slot;
-   id_smooth_var->data.interpolation = INTERP_MODE_SMOOTH;
-
-   nir_variable *id_flat_var = nir_variable_create(
-      mesh, nir_var_shader_out, glsl_array_type(glsl_uint_type(), max_verts, 0),
-      "bary_vtx_id_flat");
-   id_flat_var->data.location = id_flat_slot;
-   id_flat_var->data.interpolation = INTERP_MODE_FLAT;
-
-   nir_variable *hi_vars[NUM_TOTAL_VARYING_SLOTS] = {};
-   bool rewrite_16bit[NUM_TOTAL_VARYING_SLOTS] = {};
-
-   nir_foreach_shader_out_variable(var, mesh) {
-      if (var == id_smooth_var || var == id_flat_var || var->data.per_primitive)
-         continue;
-      unsigned loc = var->data.location;
-      if (loc >= NUM_TOTAL_VARYING_SLOTS)
-         continue;
-      unsigned ridx = find_pv_range_idx(ranges, num_ranges, loc);
-      if (ridx == UINT_MAX)
-         continue;
-
-      const struct pv_slot_range *r = &ranges[ridx];
-      var->data.interpolation = INTERP_MODE_SMOOTH;
-      var->data.precision = GLSL_PRECISION_HIGH;
-
-      if (glsl_type_is_16bit_leaf(var->type)) {
-         var->type = convert_glsl_type_to_float32(var->type);
-         rewrite_16bit[loc] = true;
-         clear_mediump_var_bit(mesh, loc, r->count);
-      } else if (r->has_hi) {
-         nir_variable *hi = nir_variable_clone(var, mesh);
-         hi->data.location = r->hi_base + (loc - r->orig_base);
-         hi->data.interpolation = INTERP_MODE_SMOOTH;
-         hi->data.precision = GLSL_PRECISION_HIGH;
-         nir_shader_add_variable(mesh, hi);
-         hi_vars[loc] = hi;
-         clear_mediump_var_bit(mesh, loc, r->count);
-         clear_mediump_var_bit(mesh, hi->data.location, r->count);
-      }
-   }
-
-   clear_mediump_var_bit(mesh, id_smooth_slot, 1);
+   /* Lower mesh shader_out derefs to per-vertex/per-primitive IO intrinsics
+    * with 64-bit types split into 32-bit slots (matching FS inputs and
+    * lower_mesh_shader's nir_lower_io pass) so 16-bit, 32-bit, and 64-bit
+    * (double/dvec/struct/array) outputs are all handled uniformly.
+    */
+   NIR_PASS(_, mesh, nir_lower_io, nir_var_shader_out, ir3_glsl_type_size,
+            nir_lower_io_lower_64bit_to_32);
 
    nir_function_impl *impl = nir_shader_get_entrypoint(mesh);
    nir_builder b = nir_builder_create(impl);
@@ -318,33 +278,37 @@ lower_mesh_producer(nir_shader *mesh,
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic == nir_intrinsic_store_deref)
+         if (intr->intrinsic == nir_intrinsic_store_per_vertex_output)
             util_dynarray_append(&stores, intr);
-         else if (intr->intrinsic == nir_intrinsic_load_deref)
+         else if (intr->intrinsic == nir_intrinsic_load_per_vertex_output)
             util_dynarray_append(&loads, intr);
       }
    }
 
    util_dynarray_foreach(&loads, nir_intrinsic_instr *, it) {
       nir_intrinsic_instr *intr = *it;
-      nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
-      nir_deref_instr *root = get_root_var_deref(d, NULL);
-      if (!root || root->var->data.mode != nir_var_shader_out)
+      nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+      unsigned ridx = find_pv_range_idx(ranges, num_ranges, sem.location);
+      if (ridx == UINT_MAX)
          continue;
-      unsigned loc = root->var->data.location;
-      if (loc >= NUM_TOTAL_VARYING_SLOTS)
-         continue;
-
-      if (rewrite_16bit[loc]) {
-         rewrite_deref_types_to_float32(d, root->var);
+      const struct pv_slot_range *r = &ranges[ridx];
+      if (intr->def.bit_size == 16) {
          b.cursor = nir_after_instr(&intr->instr);
          intr->def.bit_size = 32;
          nir_def *u16 = nir_u2u16(&b, nir_f2u32(&b, nir_fround_even(&b, &intr->def)));
          nir_def_rewrite_uses_after(&intr->def, u16);
-      } else if (hi_vars[loc]) {
+      } else if (r->has_hi) {
          b.cursor = nir_after_instr(&intr->instr);
-         nir_deref_instr *hi_d = clone_deref_for_var(&b, d, hi_vars[loc]);
-         nir_def *hi_f = nir_load_deref(&b, hi_d);
+         nir_io_semantics hi_sem = sem;
+         hi_sem.location = r->hi_base + (sem.location - r->orig_base);
+         hi_sem.medium_precision = 0;
+         nir_def *hi_f = nir_load_per_vertex_output(
+            &b, intr->def.num_components, 32,
+            intr->src[0].ssa, intr->src[1].ssa,
+            .base = 0,
+            .component = nir_intrinsic_component(intr),
+            .dest_type = nir_type_float32,
+            .io_semantics = hi_sem);
          nir_def *reconstructed = nir_ior(
             &b,
             nir_f2u32(&b, nir_fround_even(&b, &intr->def)),
@@ -355,52 +319,75 @@ lower_mesh_producer(nir_shader *mesh,
 
    util_dynarray_foreach(&stores, nir_intrinsic_instr *, it) {
       nir_intrinsic_instr *intr = *it;
-      nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
-      nir_deref_instr *outer_arr = NULL;
-      nir_deref_instr *root = get_root_var_deref(d, &outer_arr);
-      if (!root || root->var->data.mode != nir_var_shader_out)
-         continue;
-      unsigned loc = root->var->data.location;
-      if (loc >= NUM_TOTAL_VARYING_SLOTS)
-         continue;
+      nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
 
-      if (loc == VARYING_SLOT_POS && outer_arr &&
-          outer_arr->deref_type == nir_deref_type_array) {
+      if (sem.location == VARYING_SLOT_POS) {
          b.cursor = nir_before_instr(&intr->instr);
-         nir_def *vtx = nir_u2u32(&b, outer_arr->arr.index.ssa);
-         nir_deref_instr *ds =
-            nir_build_deref_array(&b, nir_build_deref_var(&b, id_smooth_var), vtx);
-         nir_deref_instr *df =
-            nir_build_deref_array(&b, nir_build_deref_var(&b, id_flat_var), vtx);
-         nir_store_deref(&b, ds, u32_to_u16_vec2_f32(&b, vtx), 0x3);
-         nir_store_deref(&b, df, vtx, 0x1);
+         nir_def *vtx = nir_u2u32(&b, intr->src[1].ssa);
+         nir_io_semantics smooth_sem = {};
+         smooth_sem.location = id_smooth_slot;
+         smooth_sem.num_slots = 1;
+         nir_store_per_vertex_output(
+            &b, u32_to_u16_vec2_f32(&b, vtx), vtx, nir_imm_int(&b, 0),
+            .base = 0, .write_mask = 0x3, .component = 0,
+            .src_type = nir_type_float32, .io_semantics = smooth_sem);
+
+         nir_io_semantics flat_sem = {};
+         flat_sem.location = id_flat_slot;
+         flat_sem.num_slots = 1;
+         nir_store_per_vertex_output(
+            &b, vtx, vtx, nir_imm_int(&b, 0),
+            .base = 0, .write_mask = 0x1, .component = 0,
+            .src_type = nir_type_uint32, .io_semantics = flat_sem);
          continue;
       }
 
-      if (root->var->data.per_primitive)
+      unsigned ridx = find_pv_range_idx(ranges, num_ranges, sem.location);
+      if (ridx == UINT_MAX)
          continue;
 
-      nir_def *val = intr->src[1].ssa;
-      if (rewrite_16bit[loc]) {
-         rewrite_deref_types_to_float32(d, root->var);
-         b.cursor = nir_before_instr(&intr->instr);
+      const struct pv_slot_range *r = &ranges[ridx];
+      nir_def *val = intr->src[0].ssa;
+      b.cursor = nir_before_instr(&intr->instr);
+
+      if (val->bit_size == 16) {
          nir_def *fval = nir_u2f32(&b, nir_u2u32(&b, val));
-         nir_src_rewrite(&intr->src[1], fval);
-      } else if (hi_vars[loc]) {
-         unsigned wmask = nir_intrinsic_write_mask(intr);
-         b.cursor = nir_before_instr(&intr->instr);
+         nir_src_rewrite(&intr->src[0], fval);
+         nir_intrinsic_set_src_type(intr, nir_type_float32);
+         sem.medium_precision = 0;
+         nir_intrinsic_set_io_semantics(intr, sem);
+         clear_mediump_var_bit(mesh, sem.location, sem.num_slots);
+      } else if (r->has_hi) {
          nir_def *lo = nir_u2f32(&b, nir_iand_imm(&b, val, 0xffff));
          nir_def *hi = nir_u2f32(&b, nir_ushr_imm(&b, val, 16));
-         nir_deref_instr *hi_d = clone_deref_for_var(&b, d, hi_vars[loc]);
-         nir_store_deref(&b, hi_d, hi, wmask);
-         nir_src_rewrite(&intr->src[1], lo);
+         nir_io_semantics hi_sem = sem;
+         hi_sem.location = r->hi_base + (sem.location - r->orig_base);
+         hi_sem.medium_precision = 0;
+
+         nir_store_per_vertex_output(
+            &b, hi, intr->src[1].ssa, intr->src[2].ssa,
+            .base = 0,
+            .write_mask = nir_intrinsic_write_mask(intr),
+            .component = nir_intrinsic_component(intr),
+            .src_type = nir_type_float32,
+            .io_semantics = hi_sem);
+
+         nir_src_rewrite(&intr->src[0], lo);
+         nir_intrinsic_set_src_type(intr, nir_type_float32);
+         sem.medium_precision = 0;
+         nir_intrinsic_set_io_semantics(intr, sem);
+         clear_mediump_var_bit(mesh, sem.location, sem.num_slots);
+         clear_mediump_var_bit(mesh, hi_sem.location, hi_sem.num_slots);
       }
    }
+
+   clear_mediump_var_bit(mesh, id_smooth_slot, 1);
 
    util_dynarray_fini(&stores);
    util_dynarray_fini(&loads);
 
    nir_progress(true, impl, nir_metadata_none);
+   nir_recompute_io_bases(mesh, nir_var_shader_out);
    nir_shader_gather_info(mesh, impl);
    return true;
 }

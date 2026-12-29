@@ -319,6 +319,8 @@ struct tu_rt_stage_info {
    uint32_t num_resumes;
    uint32_t stack_size;
    uint8_t sha1_blake3[BLAKE3_KEY_LEN];
+   struct vk_sampler_state *embedded_samplers;
+   uint32_t embedded_sampler_count;
 };
 
 struct tu_rt_group_info {
@@ -366,6 +368,35 @@ tu6_emit_load_state(struct tu_device *device,
 void
 tu_ray_tracing_pipeline_destroy(struct tu_device *dev,
                                 struct tu_ray_tracing_pipeline *pipeline);
+
+void
+tu_append_executable(struct tu_pipeline *pipeline,
+                     const struct ir3_shader_variant *variant,
+                     char *nir_from_spirv);
+
+bool
+tu_cache_skip(struct vk_pipeline_cache *cache);
+
+struct tu_shader *
+tu_pipeline_cache_lookup(struct vk_pipeline_cache *cache,
+                         const void *key_data, size_t key_size,
+                         bool *application_cache_hit);
+
+struct tu_shader *
+tu_pipeline_cache_insert(struct vk_pipeline_cache *cache,
+                         struct tu_shader *shader);
+
+const void *
+tu_pipeline_binary_get_data(VkPipelineBinaryKHR binary, size_t *out_size);
+
+void
+tu_hash_rt_pipeline_key(struct tu_device *dev,
+                        const VkRayTracingPipelineCreateInfoKHR *rt_info,
+                        uint8_t out_key[BLAKE3_KEY_LEN]);
+
+bool
+tu_rt_pipeline_serialize_binary(struct tu_ray_tracing_pipeline *pipeline,
+                                struct blob *blob);
 
 VkOffset2D tu_fdm_per_bin_offset(VkExtent2D frag_area, VkRect2D bin,
                                  VkOffset2D common_bin_offset);

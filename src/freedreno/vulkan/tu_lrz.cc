@@ -1324,10 +1324,15 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
 
    struct __GRAS_LRZ_CNTL gras_lrz_cntl = { 0 };
 
+   bool fs_depth_replacing =
+      fs->variant->writes_pos ||
+      (fs->variant->fs.depth_layout != FRAG_DEPTH_LAYOUT_NONE &&
+       fs->variant->fs.depth_layout != FRAG_DEPTH_LAYOUT_UNCHANGED);
+
    cmd->state.lrz.force_late_z =
-      fs->variant->writes_pos && !fs->variant->fs.early_fragment_tests &&
-      !fs->variant->fs.early_and_late_fragment_tests &&
-      !tu_fs_depth_direction_allows_early_z(cmd, fs, depth_compare_op);
+      fs_depth_replacing && !fs->variant->fs.early_fragment_tests &&
+      (fs->variant->fs.early_and_late_fragment_tests ||
+       !tu_fs_depth_direction_allows_early_z(cmd, fs, depth_compare_op));
 
    if (!cmd->state.lrz.valid) {
       return gras_lrz_cntl;
@@ -1384,14 +1389,14 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
     * make fragment to NOT pass with GREATER depth test. We just have to
     * enable late Z test.
     */
-   if (fs->variant->writes_pos && !fs->variant->fs.early_fragment_tests) {
-      if (!tu_fs_depth_direction_allows_early_z(cmd, fs, depth_compare_op))
+   if (fs_depth_replacing && !fs->variant->fs.early_fragment_tests) {
+      if (fs->variant->fs.early_and_late_fragment_tests ||
+          !tu_fs_depth_direction_allows_early_z(cmd, fs, depth_compare_op))
          disable_lrz_due_to_fs = true;
-      cmd->state.lrz.force_late_z =
-         disable_lrz_due_to_fs && !fs->variant->fs.early_and_late_fragment_tests;
+      cmd->state.lrz.force_late_z = disable_lrz_due_to_fs;
    } else if (fs->variant->fs.early_and_late_fragment_tests && fs->variant->writes_stencilref) {
       disable_lrz_due_to_fs = true;
-      cmd->state.lrz.force_late_z = false;
+      cmd->state.lrz.force_late_z = true;
    } else {
       cmd->state.lrz.force_late_z = false;
    }

@@ -634,6 +634,7 @@ struct tu_cmd_state
 
    bool tessfactor_addr_set;
    bool predication_active;
+   bool predication_inverted;
    bool msaa_disable;
    tu_lrz_blend_status lrz_blend_status;
    bool disable_fs;
@@ -1182,10 +1183,20 @@ tu_restore_compute_state(struct tu_cmd_buffer *cmd,
    }
 }
 
+struct tu_dgc_mesh_reloc {
+   uint32_t dw_off;
+   uint32_t rel_bytes;
+   uint32_t hi_bits;
+   uint32_t _pad;
+};
+
 struct tu_dgc_mesh_template_info {
    uint32_t template_bytes;
    uint32_t desc_rel_off_bytes;
-   uint32_t desc_reloc_mask;
+   uint32_t reloc_count;
+   struct tu_dgc_mesh_reloc relocs[32];
+   uint32_t draw_id_count;
+   uint32_t draw_id_dw[4];
    uint32_t aqe_pkt[40];
    uint32_t aqe_pkt_dw;
    uint32_t aqe_desc_lo_dw;
@@ -1194,6 +1205,16 @@ struct tu_dgc_mesh_template_info {
    uint32_t pc_patch_ib_dw[160];
    uint32_t pc_patch_idx[160];
    void *template_cpu_copy;
+};
+
+struct tu_dgc_mesh_exec_pipe {
+   struct tu_graphics_pipeline *gp;
+   const struct tu_program_state *prog;
+   struct tu_shader *ts;
+   struct tu_shader *ms;
+   struct tu_shader *fs;
+   struct tu_dgc_mesh_template_info tmpl;
+   uint64_t static_tmpl_iova;
 };
 
 template <chip CHIP>
@@ -1234,30 +1255,42 @@ void tu_dgc_emit_cs_execute(struct tu_cmd_buffer *cmd,
 
 template <chip CHIP>
 void tu_dgc_emit_mesh_execute(struct tu_cmd_buffer *cmd,
-                              struct tu_shader *ts,
-                              struct tu_shader *ms,
-                              struct tu_shader *fs,
+                              const struct tu_dgc_mesh_exec_pipe *pipes,
+                              uint32_t num_pipes,
+                              bool has_ies,
                               uint64_t preprocess_addr,
                               uint32_t exec_slot_offset_bytes,
-                              uint32_t scratch_offset_bytes,
-                              uint32_t max_draws,
+                              uint64_t exec_scratch_iova,
+                              uint32_t exec_slot_stride,
+                              uint32_t exec_pc_off,
+                              uint32_t total_max_draws,
+                              bool need_per_draw_tmpl,
                               bool per_seq_pc);
 
 template <chip CHIP>
 VkResult tu_dgc_capture_mesh_template(struct tu_cmd_buffer *cmd,
+                                      const struct tu_program_state *prog,
                                       struct tu_shader *ts,
                                       struct tu_shader *ms,
                                       struct tu_shader *fs,
                                       const uint32_t *push_constants,
-                                      uint64_t indirect_va_if_static,
                                       bool per_seq_pc,
-                                      bool is_preprocessed,
+                                      bool need_draw_id_patch,
                                       struct tu_dgc_mesh_template_info *out);
 
 void tu_dgc_free_mesh_template(struct tu_dgc_mesh_template_info *info);
 
 uint32_t tu_dgc_pipeline_initiator_base(struct tu_graphics_pipeline *gp,
                                         bool *is_dynamic_pt);
+
+template <chip CHIP>
+void tu_dgc_fill_tess_info(struct tu_graphics_pipeline *gp,
+                           uint32_t *out_has_tess,
+                           uint32_t *out_ds_param_ul,
+                           uint32_t *out_ds_param_ll,
+                           uint32_t *out_domain_origin_static,
+                           uint32_t *out_subdraw_patches,
+                           uint32_t *out_static_patch_cp);
 
 uint32_t tu_dgc_vs_params_dst_off(const struct tu_shader *vs);
 

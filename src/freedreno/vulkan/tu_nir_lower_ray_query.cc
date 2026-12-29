@@ -994,17 +994,24 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
       nir_def *tmax = rqi_load(b, closest, t);
 
       nir_def *raw_flags = rq_load(b, rq, flags);
-      nir_def *hw_flags = allow_omm ? nir_iand_imm(
+      nir_def *hw_flags = nir_iand_imm(
          b, raw_flags,
-         ~((SpvRayFlagsForceOpacityMicromap2StateKHRMask << 4) |
-           ((VK_GEOMETRY_INSTANCE_FORCE_OPACITY_MICROMAP_2_STATE_BIT_KHR |
-             VK_GEOMETRY_INSTANCE_DISABLE_OPACITY_MICROMAPS_BIT_KHR) << 24)))
-         : raw_flags;
+         ~((SpvRayFlagsSkipTrianglesKHRMask |
+            SpvRayFlagsSkipAABBsKHRMask) << 4));
       if (allow_omm) {
-         nir_def *in_blas_with_omm = nir_iand(
-            b, rq_load(b, rq, has_omm),
-            nir_ine(b, nir_pack_64_2x32(b, bvh_base),
-                    nir_pack_64_2x32(b, rq_load(b, rq, root_bvh_base))));
+         hw_flags = nir_iand_imm(
+            b, hw_flags,
+            ~((SpvRayFlagsForceOpacityMicromap2StateKHRMask << 4) |
+              ((VK_GEOMETRY_INSTANCE_FORCE_OPACITY_MICROMAP_2_STATE_BIT_KHR |
+                VK_GEOMETRY_INSTANCE_DISABLE_OPACITY_MICROMAPS_BIT_KHR) << 24)));
+         /* Mask opaque/cull HW flags at BOTH TLAS and BLAS levels whenever any
+          * instance in the TLAS has OMM: OMM triangles are marked non-opaque
+          * in the BLAS header, so leaving CULL_NO_OPAQUE/CULL_OPAQUE set at
+          * the TLAS level causes HW to cull entire OMM instances before
+          * software OMM evaluation (e.g. FORCE_2_STATE turning unknown-opaque
+          * into opaque).
+          */
+         nir_def *has_omm_tlas = rq_load(b, rq, has_omm);
          nir_def *omm_masked_flags = nir_iand_imm(
             b, hw_flags,
             ~(((SpvRayFlagsOpaqueKHRMask |
@@ -1012,7 +1019,7 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                 SpvRayFlagsCullOpaqueKHRMask |
                 SpvRayFlagsCullNoOpaqueKHRMask) << 4) |
               (VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR << 24)));
-         hw_flags = nir_bcsel(b, in_blas_with_omm, omm_masked_flags, hw_flags);
+         hw_flags = nir_bcsel(b, has_omm_tlas, omm_masked_flags, hw_flags);
       }
 
       nir_def *intrinsic_result =
@@ -1118,6 +1125,19 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
          nir_push_else(b, NULL);
          {
             /* AABB & triangle */
+            nir_def *leaf_raw_flags = rq_load(b, rq, flags);
+            nir_def *is_aabb_leaf = nir_test_mask(b, intersection_flags,
+                                                  TU_INTERSECTION_TYPE_AABB);
+            nir_def *skip_leaf = nir_bcsel(
+               b, is_aabb_leaf,
+               nir_test_mask(b, leaf_raw_flags, SpvRayFlagsSkipAABBsKHRMask << 4),
+               nir_test_mask(b, leaf_raw_flags, SpvRayFlagsSkipTrianglesKHRMask << 4));
+            nir_push_if(b, skip_leaf);
+            {
+               nir_jump(b, nir_jump_continue);
+            }
+            nir_pop_if(b, NULL);
+
             rqi_store(b, candidate, type_flags,
                       nir_iand_imm(b, intersection_flags,
                                    TU_INTERSECTION_TYPE_AABB |
@@ -1613,8 +1633,13 @@ build_ray_traversal(nir_builder *b, nir_deref_instr *rq,
                                            nir_iadd_imm(b, diff, -5)),
                                0x7);
 
+               /* diff is bit index in {10, 13, 16, 19, 22, 25, 28, 31} or -1
+                * if prev_node was not found (e.g. culled by updated tmax).
+                * Signed <= 10 handles both last-child (10) and not-found (-1)
+                * while continuing to diff - 5 for all earlier children (13..31).
+                */
                nir_def *next =
-                  nir_bcsel(b, nir_uge_imm(b, diff, 8 + 2),
+                  nir_bcsel(b, nir_ile_imm(b, diff, 8 + 2),
                             nir_imm_int(b, VK_BVH_INVALID_NODE),
                             nir_iadd(b, next_offset, intersection_id));
                rq_store(b, rq, current_node, next, 0x1);

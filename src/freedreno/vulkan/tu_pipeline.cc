@@ -1217,6 +1217,7 @@ tu6_emit_mesh_vpc(struct tu_cs *cs,
    }
 
    bool pt_pv_siv = (ms->mesh.prim_type == MESA_PRIM_POINTS);
+   uint8_t clip_cull_mask = ms->mesh.clip_dist_mask | ms->mesh.cull_dist_mask;
 
    struct { uint8_t pv_idx; uint8_t loc; uint8_t compmask; } active_pv[32];
    uint32_t out_cnt = 0;
@@ -1244,12 +1245,16 @@ tu6_emit_mesh_vpc(struct tu_cs *cs,
             }
          }
       }
+      if (slot == VARYING_SLOT_CLIP_DIST0)
+         compmask |= (clip_cull_mask & 0xf);
+      else if (slot == VARYING_SLOT_CLIP_DIST1)
+         compmask |= ((clip_cull_mask >> 4) & 0xf);
       if (loc == 255 &&
           (slot == VARYING_SLOT_POS || slot == VARYING_SLOT_PSIZ ||
            slot == VARYING_SLOT_CLIP_DIST0 || slot == VARYING_SLOT_CLIP_DIST1 ||
            slot == VARYING_SLOT_CULL_DIST0 || slot == VARYING_SLOT_CULL_DIST1)) {
          loc = next_vpc_loc;
-         next_vpc_loc += ms_comps;
+         next_vpc_loc += MAX2(ms_comps, (uint8_t)util_last_bit(compmask));
          max_vpc_loc = MAX2(max_vpc_loc, next_vpc_loc);
       } else if (loc < 255 && compmask) {
          uint32_t end_loc = (uint32_t)loc + util_last_bit(compmask);
@@ -1277,7 +1282,6 @@ tu6_emit_mesh_vpc(struct tu_cs *cs,
    (void)fs_view_loc;
 
    uint32_t prim_id_loc = fs ? ir3_find_input_loc(fs, VARYING_SLOT_PRIMITIVE_ID) : 255;
-   uint8_t clip_cull_mask = ms->mesh.clip_dist_mask | ms->mesh.cull_dist_mask;
    uint32_t stride_in_vpc = max_vpc_loc;
 
    tu6_emit_vpc_varying_modes<CHIP>(cs, fs, ms->variant);
@@ -1368,12 +1372,10 @@ tu6_emit_mesh_vpc(struct tu_cs *cs,
       .writes_layer = (layer_loc < 255),
       .writes_view = (view_loc < 255)));
    if (CHIP >= A7XX) {
-      /* A8xx VPC suppresses VPC_VS_CNTL.psizeloc when VPC_MESH_CNTL.meshshaderen is set. */
+      /* A8xx VPC suppresses VPC_VS_CNTL.psizeloc when VPC_MESH_CNTL.meshshaderen is set.
+       * Only POINTS use gl_PointSize; TRIANGLES/LINES should keep meshshaderen enabled. */
       bool mesh_sr_en = (sr_loc < 255);
-      bool vpc_mesh_en = pt_pv_siv
-         ? (pp_dwords > 0)
-         : ((pp_dwords > 0) || (layer_loc < 255) || (view_loc < 255) ||
-            mesh_sr_en || (psiz_loc == 255));
+      bool vpc_mesh_en = pt_pv_siv ? (pp_dwords > 0) : true;
       crb.add(VPC_MESH_CNTL(CHIP,
          .meshshaderen = vpc_mesh_en,
          .view = (!pt_pv_siv && view_loc < 255),
@@ -1718,6 +1720,65 @@ set_combined_state(struct tu_pipeline_builder *builder,
 
 #define TU6_EMIT_VERTEX_INPUT_MAX_DWORDS (MAX_VERTEX_ATTRIBS * 2 + 1)
 
+static bool
+tu_pipeline_needs_adv_blend_recompile(const struct tu_pipeline_builder *builder)
+{
+   if (builder->num_libraries == 0 || builder->rasterizer_discard ||
+       !builder->graphics_state.cb ||
+       BITSET_TEST(builder->graphics_state.dynamic,
+                   MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS))
+      return false;
+
+   bool has_lib_fs_without_fo = false;
+   for (unsigned i = 0; i < builder->num_libraries; i++) {
+      struct tu_graphics_lib_pipeline *lib = builder->libraries[i];
+      if ((lib->state & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) &&
+          !(lib->state & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)) {
+         has_lib_fs_without_fo = true;
+         break;
+      }
+   }
+   if (!has_lib_fs_without_fo)
+      return false;
+
+   const struct vk_color_blend_state *cb = builder->graphics_state.cb;
+   bool blend_enable_dyn =
+      BITSET_TEST(builder->graphics_state.dynamic,
+                  MESA_VK_DYNAMIC_CB_BLEND_ENABLES);
+   for (unsigned i = 0; i < MIN2(cb->attachment_count, MAX_RTS); i++) {
+      const struct vk_color_blend_attachment_state *att = &cb->attachments[i];
+      if (att->color_blend_op >= VK_BLEND_OP_ZERO_EXT &&
+          (blend_enable_dyn || att->blend_enable))
+         return true;
+   }
+   return false;
+}
+
+static bool
+tu_pipeline_needs_bary_recompile(const struct tu_pipeline_builder *builder)
+{
+   if (builder->num_libraries == 0)
+      return false;
+
+   bool has_separate_bary_fs = false;
+   bool has_pre_rast =
+      (builder->state &
+       VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT) != 0;
+   for (unsigned i = 0; i < builder->num_libraries; i++) {
+      struct tu_graphics_lib_pipeline *lib = builder->libraries[i];
+      if (lib->state &
+          VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT)
+         has_pre_rast = true;
+      if (lib->base.shaders[MESA_SHADER_FRAGMENT] &&
+          lib->base.shaders[MESA_SHADER_FRAGMENT]->fs.uses_barycentric &&
+          !(lib->state &
+            VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT)) {
+         has_separate_bary_fs = true;
+      }
+   }
+   return has_separate_bary_fs && has_pre_rast;
+}
+
 VkResult
 tu_pipeline_allocate_cs(struct tu_device *dev,
                         struct tu_pipeline *pipeline,
@@ -1734,7 +1795,9 @@ tu_pipeline_allocate_cs(struct tu_device *dev,
          size += TU6_EMIT_VERTEX_INPUT_MAX_DWORDS;
       }
 
-      if (set_combined_state(builder, pipeline,
+      if (tu_pipeline_needs_adv_blend_recompile(builder) ||
+          tu_pipeline_needs_bary_recompile(builder) ||
+          set_combined_state(builder, pipeline,
                              VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
                              VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)) {
          size += tu6_load_state_size(pipeline, layout);
@@ -1767,7 +1830,7 @@ tu_pipeline_allocate_cs(struct tu_device *dev,
    return VK_SUCCESS;
 }
 
-static void
+void
 tu_append_executable(struct tu_pipeline *pipeline,
                      const struct ir3_shader_variant *variant,
                      char *nir_from_spirv)
@@ -1993,12 +2056,56 @@ tu_create_pipeline_binary_from_shader(struct tu_device *dev,
    return VK_SUCCESS;
 }
 
+const void *
+tu_pipeline_binary_get_data(VkPipelineBinaryKHR _binary, size_t *out_size)
+{
+   VK_FROM_HANDLE(tu_pipeline_binary, bin, _binary);
+   if (!bin) {
+      if (out_size)
+         *out_size = 0;
+      return NULL;
+   }
+   if (out_size)
+      *out_size = bin->size;
+   return bin->data;
+}
+
 static VkResult
 tu_collect_pipeline_binaries_from_pipeline(struct tu_device *dev,
                                            const VkAllocationCallbacks *pAllocator,
                                            struct tu_pipeline *pipeline,
                                            struct util_dynarray *binaries)
 {
+   if (pipeline->type == TU_PIPELINE_RAY_TRACING) {
+      struct blob blob;
+      blob_init(&blob);
+      if (!tu_rt_pipeline_serialize_binary(tu_pipeline_to_ray_tracing(pipeline), &blob) ||
+          blob.out_of_memory) {
+         blob_finish(&blob);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      blake3_hash key;
+      blake3_hasher ctx;
+      _mesa_blake3_init(&ctx);
+      _mesa_blake3_update(&ctx, blob.data, blob.size);
+      _mesa_blake3_final(&ctx, key);
+
+      void *data = NULL;
+      size_t data_size = 0;
+      blob_finish_get_buffer(&blob, &data, &data_size);
+
+      struct tu_pipeline_binary *bin = NULL;
+      VkResult res = tu_create_pipeline_binary_obj(dev, pAllocator, key, data,
+                                                   data_size, &bin);
+      if (res != VK_SUCCESS) {
+         free(data);
+         return res;
+      }
+      util_dynarray_append(binaries, bin);
+      return VK_SUCCESS;
+   }
+
    for (unsigned i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
       struct tu_shader *shader = pipeline->shaders[i];
       if (!shader || !shader->variant || shader->base.key_size == 0)
@@ -2012,7 +2119,7 @@ tu_collect_pipeline_binaries_from_pipeline(struct tu_device *dev,
    return VK_SUCCESS;
 }
 
-static bool
+bool
 tu_cache_skip(struct vk_pipeline_cache *cache)
 {
    if (!cache)
@@ -2022,7 +2129,7 @@ tu_cache_skip(struct vk_pipeline_cache *cache)
    return cache == dev->mem_cache && dev->vk.disable_internal_cache;
 }
 
-static struct tu_shader *
+struct tu_shader *
 tu_pipeline_cache_lookup(struct vk_pipeline_cache *cache,
                          const void *key_data, size_t key_size,
                          bool *application_cache_hit)
@@ -2041,7 +2148,7 @@ tu_pipeline_cache_lookup(struct vk_pipeline_cache *cache,
       return NULL;
 }
 
-static struct tu_shader *
+struct tu_shader *
 tu_pipeline_cache_insert(struct vk_pipeline_cache *cache,
                          struct tu_shader *shader)
 {
@@ -2219,9 +2326,23 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       builder->create_flags &
       VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
 
+   bool has_pre =
+      (builder->state &
+       VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT) != 0;
+   bool has_fs =
+      (builder->state &
+       VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) != 0;
+   bool has_fo =
+      (builder->state &
+       VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) != 0;
    bool retain_nir =
-      builder->create_flags &
-      VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
+      (builder->create_flags &
+       VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT) ||
+      (pipeline->type == TU_PIPELINE_GRAPHICS_LIB &&
+       ((has_fs && !has_fo &&
+         builder->device->vk.enabled_extensions.EXT_blend_operation_advanced) ||
+        ((has_pre != has_fs) &&
+         builder->device->vk.enabled_extensions.KHR_fragment_shader_barycentric)));
 
    int64_t pipeline_start = os_time_get_nano();
 
@@ -2351,13 +2472,29 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       }
    }
 
-   if (builder->create_flags &
-       VK_PIPELINE_CREATE_2_LINK_TIME_OPTIMIZATION_BIT_EXT) {
+   bool needs_adv_blend_fs_recompile =
+      tu_pipeline_needs_adv_blend_recompile(builder);
+   bool needs_bary_recompile =
+      tu_pipeline_needs_bary_recompile(builder) ||
+      (builder->device->vk.enabled_extensions.KHR_fragment_shader_barycentric &&
+       stage_infos[MESA_SHADER_FRAGMENT] &&
+       !(builder->state &
+         VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT));
+
+   if ((builder->create_flags &
+        VK_PIPELINE_CREATE_2_LINK_TIME_OPTIMIZATION_BIT_EXT) ||
+       needs_bary_recompile ||
+       (needs_adv_blend_fs_recompile && !stage_infos[MESA_SHADER_FRAGMENT])) {
       for (unsigned i = 0; i < builder->num_libraries; i++) {
          struct tu_graphics_lib_pipeline *library = builder->libraries[i];
 
          for (unsigned j = 0; j < ARRAY_SIZE(library->shaders); j++) {
-            if (library->shaders[j].nir.data) {
+            if (!(builder->create_flags &
+                  VK_PIPELINE_CREATE_2_LINK_TIME_OPTIMIZATION_BIT_EXT) &&
+                !needs_bary_recompile &&
+                j != MESA_SHADER_FRAGMENT)
+               continue;
+            if (!stage_infos[j] && library->shaders[j].nir.data) {
                assert(!nir[j]);
                nir[j] = tu_deserialize_nir(builder->mem_ctx, builder->device,
                                            &library->shaders[j].nir);
@@ -2402,21 +2539,26 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       keys[last_pre_rast_stage].fdm_per_layer = builder->fdm_per_layer;
    }
 
-   if (builder->state & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) {
+   if ((builder->state & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) ||
+       nir[MESA_SHADER_FRAGMENT]) {
       bool has_mesh = (builder->active_stages & VK_SHADER_STAGE_MESH_BIT_EXT) ||
                       (pipeline->active_stages & VK_SHADER_STAGE_MESH_BIT_EXT) ||
                       nir[MESA_SHADER_MESH] || stage_infos[MESA_SHADER_MESH];
-      keys[MESA_SHADER_FRAGMENT].multiview_mask =
-         builder->graphics_state.mv->view_mask;
-      keys[MESA_SHADER_FRAGMENT].mesh_multiview =
-         has_mesh && (builder->graphics_state.mv->view_mask != 0);
-      keys[MESA_SHADER_FRAGMENT].fragment_density_map =
-         builder->fragment_density_map;
-      keys[MESA_SHADER_FRAGMENT].fdm_per_layer =
-         builder->fdm_per_layer;
-      keys[MESA_SHADER_FRAGMENT].max_fdm_layers = builder->max_fdm_layers;
-      keys[MESA_SHADER_FRAGMENT].unscaled_input_fragcoord =
-         builder->unscaled_input_fragcoord;
+      if (builder->graphics_state.mv) {
+         keys[MESA_SHADER_FRAGMENT].multiview_mask =
+            builder->graphics_state.mv->view_mask;
+         keys[MESA_SHADER_FRAGMENT].mesh_multiview =
+            has_mesh && (builder->graphics_state.mv->view_mask != 0);
+      }
+      if (builder->state & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) {
+         keys[MESA_SHADER_FRAGMENT].fragment_density_map =
+            builder->fragment_density_map;
+         keys[MESA_SHADER_FRAGMENT].fdm_per_layer =
+            builder->fdm_per_layer;
+         keys[MESA_SHADER_FRAGMENT].max_fdm_layers = builder->max_fdm_layers;
+         keys[MESA_SHADER_FRAGMENT].unscaled_input_fragcoord =
+            builder->unscaled_input_fragcoord;
+      }
 
       const VkPipelineMultisampleStateCreateInfo *msaa_info =
          builder->create_info->pMultisampleState;
@@ -2445,8 +2587,10 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
        * just checked in tu6_emit_fs_inputs.  We will also copy the value to
        * tu_shader_key::force_sample_interp in a bit.
        */
-      keys[MESA_SHADER_FRAGMENT].force_sample_interp =
-         !builder->rasterizer_discard && msaa_info && msaa_info->sampleShadingEnable;
+      if (builder->state & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) {
+         keys[MESA_SHADER_FRAGMENT].force_sample_interp =
+            !builder->rasterizer_discard && msaa_info && msaa_info->sampleShadingEnable;
+      }
 
       if (!builder->rasterizer_discard &&
           builder->device->vk.enabled_extensions.EXT_shader_tile_image) {
@@ -2608,9 +2752,7 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
        * successful cache hit. If we only have a "partial" cache hit, then we
        * still need to recompile in order to get the NIR.
        */
-      if (cache_hit &&
-          (builder->create_flags &
-           VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT)) {
+      if (cache_hit && retain_nir) {
          bool nir_application_cache_hit = false;
          nir_shaders =
             tu_nir_cache_lookup(builder->cache, &nir_blake3,
@@ -2772,7 +2914,8 @@ done:
       }
    }
 
-   if (pipeline_contains_all_shader_state(pipeline)) {
+   if (pipeline->type != TU_PIPELINE_GRAPHICS_LIB &&
+       pipeline_contains_all_shader_state(pipeline)) {
       /* It doesn't make much sense to use RETAIN_LINK_TIME_OPTIMIZATION_INFO
        * when compiling all stages, but make sure we don't leak.
        */
@@ -2793,6 +2936,9 @@ done:
 
    for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
         stage < ARRAY_SIZE(shaders); stage = static_cast<mesa_shader_stage>(stage + 1)) {
+      if (pipeline->shaders[stage])
+         vk_pipeline_cache_object_unref(&builder->device->vk,
+                                        &pipeline->shaders[stage]->base);
       pipeline->shaders[stage] = shaders[stage];
       if (shaders[stage])
          pipeline->active_desc_sets |= shaders[stage]->active_desc_sets;
@@ -3159,6 +3305,9 @@ tu6_emit_vertex_input(struct tu_cs *cs,
 
          enum pipe_format pipe_format = vk_format_to_pipe_format(attr->format);
          const struct tu_native_format format = tu6_format_vtx(pipe_format);
+         bool is_raw_64b_float =
+            pipe_format == PIPE_FORMAT_R64_FLOAT ||
+            pipe_format == PIPE_FORMAT_R64G64_FLOAT;
          tu_cs_emit(cs, A6XX_VFD_FETCH_INSTR_INSTR(0,
                           .idx = attr->binding,
                           .offset = attr->offset,
@@ -3166,7 +3315,7 @@ tu6_emit_vertex_input(struct tu_cs *cs,
                           .format = format.fmt,
                           .swap = format.swap,
                           .unk30 = 1,
-                          ._float = !util_format_is_pure_integer(pipe_format)).value);
+                          ._float = !util_format_is_pure_integer(pipe_format) && !is_raw_64b_float).value);
          tu_cs_emit(cs, A6XX_VFD_FETCH_INSTR_STEP_RATE(0, binding->divisor).value);
       } else {
          tu_cs_emit(cs, 0);
@@ -4592,7 +4741,8 @@ tu6_fragment_shading_rate_size(struct tu_device *dev,
                                const vk_fragment_shading_rate_state *fsr,
                                bool enable_att_fsr,
                                bool enable_prim_fsr,
-                               bool fs_reads_fsr)
+                               bool fs_reads_fsr,
+                               bool force_1x1)
 {
    return 6;
 }
@@ -4603,8 +4753,35 @@ tu6_emit_fragment_shading_rate(struct tu_cs *cs,
                                const vk_fragment_shading_rate_state *fsr,
                                bool enable_att_fsr,
                                bool enable_prim_fsr,
-                               bool fs_reads_fsr)
+                               bool fs_reads_fsr,
+                               bool force_1x1)
 {
+   /* Per VK_KHR_fragment_shading_rate + VK_EXT_fragment_shader_interlock,
+    * shaders using interlock must execute at 1x1 shading rate.
+    */
+   if (force_1x1) {
+      if (fs_reads_fsr) {
+         tu_cs_emit_regs(
+            cs,
+            A6XX_RB_VRS_CONFIG(.unk2 = true, .pipeline_fsr_enable = true));
+         tu_cs_emit_regs(
+            cs, SP_VRS_CONFIG(CHIP, .pipeline_fsr_enable = true));
+         tu_cs_emit_regs(
+            cs, GRAS_VRS_CONFIG(CHIP,
+                      .pipeline_fsr_enable = true,
+                      .frag_size_x = 0,
+                      .frag_size_y = 0,
+                      .combiner_op_1 = static_cast<a6xx_fsr_combiner>(VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR),
+                      .combiner_op_2 = static_cast<a6xx_fsr_combiner>(VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR),
+                      .combiner_clamp_mode = (CHIP >= A8XX) ? FSR_COMBINER_CLAMP_16_SAMP : FSR_COMBINER_CLAMP_4x4));
+      } else {
+         tu_cs_emit_regs(cs, A6XX_RB_VRS_CONFIG());
+         tu_cs_emit_regs(cs, SP_VRS_CONFIG(CHIP));
+         tu_cs_emit_regs(cs, GRAS_VRS_CONFIG(CHIP));
+      }
+      return;
+   }
+
    /* gl_ShadingRateEXT don't read 1x1 value with null config, so
     * if it is read - we have to emit the config.
     */
@@ -4884,7 +5061,8 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
                       builder->graphics_state.fsr,
                       has_fsr_att,
                       pipeline->program.writes_shading_rate,
-                      pipeline->program.reads_shading_rate);
+                      pipeline->program.reads_shading_rate,
+                      fs && fs->fs.uses_interlock);
    }
 #undef DRAW_STATE
 #undef DRAW_STATE_COND
@@ -4925,6 +5103,22 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
    BITSET_SET(keep, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT);
    BITSET_SET(keep, MESA_VK_DYNAMIC_VP_SCISSORS);
 #endif
+
+   /* When EXT_blend_operation_advanced is enabled on a fragment output
+    * interface library without the fragment shader, preserve blend equation
+    * and enable states in library->graphics_state so final pipeline link can
+    * detect advanced blend ops and recompile the fragment shader.
+    */
+   if (builder->device->vk.enabled_extensions.EXT_blend_operation_advanced &&
+       pipeline->type == TU_PIPELINE_GRAPHICS_LIB &&
+       (builder->state &
+        VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) &&
+       !(builder->state &
+         VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)) {
+      BITSET_SET(keep, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS);
+      BITSET_SET(keep, MESA_VK_DYNAMIC_CB_BLEND_ENABLES);
+      BITSET_SET(keep, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED);
+   }
 
    /* Remove state which has been emitted and we no longer need to set when
     * binding the pipeline by making it "dynamic".
@@ -5095,11 +5289,13 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
    if (cmd->device->physical_device->info->props.has_attachment_shading_rate) {
       DRAW_STATE_COND(fragment_shading_rate,
                TU_DYNAMIC_STATE_A7XX_FRAGMENT_SHADING_RATE,
-               cmd->state.dirty & (TU_CMD_DIRTY_SUBPASS | TU_CMD_DIRTY_SHADING_RATE),
+               cmd->state.dirty & (TU_CMD_DIRTY_SUBPASS | TU_CMD_DIRTY_SHADING_RATE | TU_CMD_DIRTY_FS),
                &cmd->vk.dynamic_graphics_state.fsr,
                cmd->state.subpass->fsr_attachment != VK_ATTACHMENT_UNUSED,
                cmd->state.program->writes_shading_rate,
-               cmd->state.program->reads_shading_rate);
+               cmd->state.program->reads_shading_rate,
+               cmd->state.shaders[MESA_SHADER_FRAGMENT] &&
+                  cmd->state.shaders[MESA_SHADER_FRAGMENT]->fs.uses_interlock);
    }
    /* For SW multiview (no HW multiview), don't enable HW multiview
     * registers -- the driver handles multiview via draw duplication.
@@ -5365,8 +5561,12 @@ tu_pipeline_builder_build(struct tu_pipeline_builder *builder,
    for (unsigned i = 0; i < builder->num_libraries; i++)
       (*pipeline)->active_stages |= builder->libraries[i]->base.active_stages;
 
+   bool force_shader_recompile =
+      tu_pipeline_needs_adv_blend_recompile(builder) ||
+      tu_pipeline_needs_bary_recompile(builder);
+
    /* Compile and upload shaders unless a library has already done that. */
-   if ((*pipeline)->program.vs_state.size == 0) {
+   if ((*pipeline)->program.vs_state.size == 0 || force_shader_recompile) {
       tu_pipeline_builder_parse_layout(builder, *pipeline);
 
       result = tu_pipeline_builder_compile_shaders(builder, *pipeline);
@@ -5389,7 +5589,8 @@ tu_pipeline_builder_build(struct tu_pipeline_builder *builder,
                                     &builder->layout, builder, NULL);
 
 
-   if (set_combined_state(builder, *pipeline,
+   if (force_shader_recompile ||
+       set_combined_state(builder, *pipeline,
                           VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
                           VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)) {
       if (result != VK_SUCCESS) {
@@ -5417,7 +5618,8 @@ tu_pipeline_builder_build(struct tu_pipeline_builder *builder,
       tu_pipeline_builder_parse_multisample_and_color_blend(builder, *pipeline);
    }
 
-   if (set_combined_state(builder, *pipeline,
+   if (force_shader_recompile ||
+       set_combined_state(builder, *pipeline,
                           VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT |
                           VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT)) {
       tu_pipeline_builder_parse_rasterization_order<CHIP>(builder, *pipeline);
@@ -5864,6 +6066,10 @@ tu_compute_pipeline_create(VkDevice device,
       nir_shader *nir = tu_spirv_to_nir(dev, pipeline_mem_ctx, flags,
                                         stage_info, &key, MESA_SHADER_COMPUTE,
                                         &info);
+      if (!nir) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto fail;
+      }
 
       unsigned orig_rq = nir->info.ray_queries;
       bool orig_wg_var = nir->info.workgroup_size_variable;
@@ -6117,6 +6323,14 @@ tu_GetPipelineKeyKHR(VkDevice _device,
       return VK_SUCCESS;
    }
 
+   const VkRayTracingPipelineCreateInfoKHR *rt_info =
+      vk_find_struct_const(pPipelineCreateInfo->pNext,
+                           RAY_TRACING_PIPELINE_CREATE_INFO_KHR);
+   if (rt_info) {
+      tu_hash_rt_pipeline_key(dev, rt_info, pPipelineKey->key);
+      return VK_SUCCESS;
+   }
+
    memset(pPipelineKey->key, 0, BLAKE3_KEY_LEN);
    return VK_SUCCESS;
 }
@@ -6170,6 +6384,9 @@ tu_CreatePipelineBinariesKHR(VkDevice _device,
       const VkGraphicsPipelineCreateInfo *gfx_info =
          vk_find_struct_const(pCreateInfo->pPipelineCreateInfo->pNext,
                               GRAPHICS_PIPELINE_CREATE_INFO);
+      const VkRayTracingPipelineCreateInfoKHR *rt_info =
+         vk_find_struct_const(pCreateInfo->pPipelineCreateInfo->pNext,
+                              RAY_TRACING_PIPELINE_CREATE_INFO_KHR);
 
       VkPipeline tmp_pipeline_h = VK_NULL_HANDLE;
       if (compute_info) {
@@ -6179,6 +6396,10 @@ tu_CreatePipelineBinariesKHR(VkDevice _device,
       } else if (gfx_info) {
          result = dev->vk.dispatch_table.CreateGraphicsPipelines(
             _device, VK_NULL_HANDLE, 1, gfx_info, pAllocator,
+            &tmp_pipeline_h);
+      } else if (rt_info) {
+         result = dev->vk.dispatch_table.CreateRayTracingPipelinesKHR(
+            _device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, rt_info, pAllocator,
             &tmp_pipeline_h);
       }
 

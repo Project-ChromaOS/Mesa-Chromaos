@@ -265,6 +265,7 @@ static const struct fd6_format formats[PIPE_FORMAT_COUNT] = {
    V__(R32G32_SSCALED, 32_32_SINT,              WZYX),
    VTC(R32G32_FLOAT,   32_32_FLOAT,             WZYX),
    V__(R32G32_FIXED,   32_32_FIXED,             WZYX),
+   V__(R64_FLOAT,      32_32_UINT,              WZYX),
 
    _T_(L32A32_UINT,    32_32_UINT,              WZYX),
    _T_(L32A32_SINT,    32_32_SINT,              WZYX),
@@ -292,6 +293,7 @@ static const struct fd6_format formats[PIPE_FORMAT_COUNT] = {
    VTC(R32G32B32A32_FLOAT,   32_32_32_32_FLOAT, WZYX),
    _TC(R32G32B32X32_FLOAT,   32_32_32_32_FLOAT, WZYX),
    V__(R32G32B32A32_FIXED,   32_32_32_32_FIXED, WZYX),
+   V__(R64G64_FLOAT,         32_32_32_32_UINT,  WZYX),
 
    /* compressed */
    _T_(ETC1_RGB8, ETC1,                         WZYX),

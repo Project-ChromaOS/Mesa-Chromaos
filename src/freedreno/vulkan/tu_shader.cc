@@ -348,6 +348,7 @@ tu_spirv_to_nir_library(struct tu_device *dev,
    NIR_PASS(_, nir, nir_opt_dce);
 
    NIR_PASS(_, nir, nir_lower_var_copies);
+   NIR_PASS(_, nir, nir_lower_memcpy);
 
    NIR_PASS(_, nir, nir_lower_mediump_vars, nir_var_function_temp);
    NIR_PASS(_, nir, nir_opt_copy_prop_vars);
@@ -433,11 +434,29 @@ tu_nir_lower_ffma_instr(nir_builder *b, nir_alu_instr *alu, void *data)
    nir_def *bb = nir_ssa_for_alu_src(b, alu, 1);
    nir_def *c = nir_ssa_for_alu_src(b, alu, 2);
 
+   bool ftz = nir_is_denorm_flush_to_zero(
+      b->shader->info.float_controls_execution_mode, bit_size);
+   auto flush_denorm = [&](nir_def *v) -> nir_def * {
+      if (!ftz)
+         return v;
+      if (bit_size == 32) {
+         nir_def *abs_u = nir_iand_imm(b, v, 0x7fffffffu);
+         nir_def *is_sub = nir_ult_imm(b, abs_u, 0x00800000u);
+         nir_def *zero = nir_iand_imm(b, v, 0x80000000u);
+         return nir_bcsel(b, is_sub, zero, v);
+      } else {
+         nir_def *abs_u = nir_iand_imm(b, v, 0x7fffu);
+         nir_def *is_sub = nir_ult_imm(b, abs_u, 0x0400u);
+         nir_def *zero = nir_iand_imm(b, v, 0x8000u);
+         return nir_bcsel(b, is_sub, zero, v);
+      }
+   };
+
    nir_def *out[NIR_MAX_VEC_COMPONENTS];
    for (unsigned i = 0; i < ncomp; i++) {
-      nir_def *ai = ncomp > 1 ? nir_channel(b, a, i) : a;
-      nir_def *bi = ncomp > 1 ? nir_channel(b, bb, i) : bb;
-      nir_def *ci = ncomp > 1 ? nir_channel(b, c, i) : c;
+      nir_def *ai = flush_denorm(ncomp > 1 ? nir_channel(b, a, i) : a);
+      nir_def *bi = flush_denorm(ncomp > 1 ? nir_channel(b, bb, i) : bb);
+      nir_def *ci = flush_denorm(ncomp > 1 ? nir_channel(b, c, i) : c);
 
       nir_def *a32 = bit_size == 16 ? nir_f2f32(b, ai) : ai;
       nir_def *b32 = bit_size == 16 ? nir_f2f32(b, bi) : bi;
@@ -475,7 +494,7 @@ tu_nir_lower_ffma_instr(nir_builder *b, nir_alu_instr *alu, void *data)
                    nir_iadd_imm(b, su, -1));
       nir_def *s_rto = nir_bcsel(b, do_adj, su_adj, su);
       nir_def *res32 = nir_f2f32(b, s_rto);
-      out[i] = bit_size == 16 ? nir_f2f16(b, res32) : res32;
+      out[i] = flush_denorm(bit_size == 16 ? nir_f2f16(b, res32) : res32);
    }
 
    nir_def *res = ncomp > 1 ? nir_vec(b, out, ncomp) : out[0];
@@ -949,10 +968,179 @@ tu_nir_lower_softfloat32(struct tu_device *dev, nir_shader *nir)
    ir3_optimize_loop(dev->compiler, &optimize_options, nir);
 }
 
+static bool
+tu_nir_lower_fp64_small_int_conv_instr(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   unsigned src_bs = nir_src_bit_size(alu->src[0].src);
+   unsigned dst_bs = alu->def.bit_size;
+
+   if ((alu->op == nir_op_f2i8 || alu->op == nir_op_f2u8 ||
+        alu->op == nir_op_f2i16 || alu->op == nir_op_f2u16) &&
+       src_bs == 64) {
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *res;
+      if (alu->op == nir_op_f2i8)
+         res = nir_i2i8(b, nir_f2i32(b, src));
+      else if (alu->op == nir_op_f2u8)
+         res = nir_u2u8(b, nir_f2u32(b, src));
+      else if (alu->op == nir_op_f2i16)
+         res = nir_i2i16(b, nir_f2i32(b, src));
+      else
+         res = nir_u2u16(b, nir_f2u32(b, src));
+      nir_def_replace(&alu->def, res);
+      return true;
+   }
+
+   if ((alu->op == nir_op_i2f64 || alu->op == nir_op_u2f64) &&
+       (src_bs == 8 || src_bs == 16) && dst_bs == 64) {
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *res = (alu->op == nir_op_i2f64) ?
+         nir_i2f64(b, nir_i2i32(b, src)) :
+         nir_u2f64(b, nir_u2u32(b, src));
+      nir_def_replace(&alu->def, res);
+      return true;
+   }
+
+   if ((alu->op == nir_op_f2f16 || alu->op == nir_op_f2f16_rtne ||
+        alu->op == nir_op_f2f16_rtz) &&
+       src_bs == 64) {
+      b->cursor = nir_before_instr(&alu->instr);
+      bool rtz = alu->op == nir_op_f2f16_rtz ||
+                 (alu->op == nir_op_f2f16 &&
+                  nir_is_rounding_mode_rtz(b->shader->info.float_controls_execution_mode, 16));
+      nir_def *bits = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *sign16 = nir_iand_imm(b, nir_u2u32(b, nir_ushr_imm(b, bits, 48)), 0x8000u);
+      nir_def *exp64 = nir_iand_imm(b, nir_u2u32(b, nir_ushr_imm(b, bits, 52)), 0x7ffu);
+      nir_def *frac64 = nir_iand_imm(b, bits, 0x000fffffffffffffull);
+
+      /* NaN / Inf (exp64 == 0x7ff) */
+      nir_def *is_nan = nir_ine_imm(b, frac64, 0);
+      nir_def *nan_payload = nir_u2u32(b, nir_ushr_imm(b, frac64, 42));
+      nir_def *nan_inf_val = nir_bcsel(b, is_nan,
+                                       nir_ior_imm(b, nan_payload, 0x7e00u),
+                                       nir_imm_int(b, 0x7c00u));
+
+      /* Overflow (exp64 > 1038) */
+      nir_def *ovf_val = nir_imm_int(b, rtz ? 0x7bffu : 0x7c00u);
+
+      /* Normal (1009 <= exp64 <= 1038) */
+      nir_def *norm_exp = nir_isub(b, exp64, nir_imm_int(b, 1008));
+      nir_def *norm_mant = nir_u2u32(b, nir_ushr_imm(b, frac64, 42));
+      nir_def *norm_res;
+      if (rtz) {
+         norm_res = nir_iadd(b, nir_ishl_imm(b, norm_exp, 10), norm_mant);
+      } else {
+         nir_def *norm_rem = nir_iand_imm(b, frac64, (1ull << 42) - 1);
+         nir_def *norm_half = nir_imm_int64(b, 1ull << 41);
+         nir_def *norm_odd = nir_ine_imm(b, nir_iand_imm(b, norm_mant, 1u), 0);
+         nir_def *norm_up = nir_ior(b, nir_ult(b, norm_half, norm_rem),
+                                    nir_iand(b, nir_ieq(b, norm_rem, norm_half), norm_odd));
+         norm_res = nir_iadd(b, nir_iadd(b, nir_ishl_imm(b, norm_exp, 10), norm_mant),
+                             nir_b2i32(b, norm_up));
+      }
+
+      /* Subnormal (998 <= exp64 <= 1008) */
+      nir_def *sub_exp = nir_umin(b, nir_umax(b, exp64, nir_imm_int(b, 998)),
+                                  nir_imm_int(b, 1008));
+      nir_def *sub_shift = nir_isub(b, nir_imm_int(b, 1051), sub_exp);
+      nir_def *full_sig = nir_ior_imm(b, frac64, 1ull << 52);
+      nir_def *sub_mant = nir_u2u32(b, nir_ushr(b, full_sig, sub_shift));
+      nir_def *sub_res;
+      if (rtz) {
+         sub_res = sub_mant;
+      } else {
+         nir_def *sub_half = nir_ishl(b, nir_imm_int64(b, 1),
+                                      nir_iadd_imm(b, sub_shift, -1));
+         nir_def *sub_mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int64(b, 1), sub_shift), -1);
+         nir_def *sub_rem = nir_iand(b, full_sig, sub_mask);
+         nir_def *sub_odd = nir_ine_imm(b, nir_iand_imm(b, sub_mant, 1u), 0);
+         nir_def *sub_up = nir_ior(b, nir_ult(b, sub_half, sub_rem),
+                                   nir_iand(b, nir_ieq(b, sub_rem, sub_half), sub_odd));
+         sub_res = nir_iadd(b, sub_mant, nir_b2i32(b, sub_up));
+      }
+
+      nir_def *mag = nir_bcsel(
+         b, nir_ieq_imm(b, exp64, 0x7ffu), nan_inf_val,
+         nir_bcsel(b, nir_uge_imm(b, exp64, 1039u), ovf_val,
+                   nir_bcsel(b, nir_uge_imm(b, exp64, 1009u), norm_res,
+                             nir_bcsel(b, nir_uge_imm(b, exp64, 998u), sub_res,
+                                       nir_imm_int(b, 0)))));
+      nir_def *res = nir_u2u16(b, nir_ior(b, sign16, mag));
+      nir_def_replace(&alu->def, res);
+      return true;
+   }
+
+   if (alu->op == nir_op_f2f64 && src_bs == 16 && dst_bs == 64) {
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *res = nir_f2f64(b, nir_f2f32(b, src));
+      nir_def_replace(&alu->def, res);
+      return true;
+   }
+
+   return false;
+}
+
+static bool
+tu_nir_lower_fp64_small_int_conv(nir_shader *nir)
+{
+   return nir_shader_alu_pass(nir, tu_nir_lower_fp64_small_int_conv_instr,
+                              nir_metadata_control_flow, NULL);
+}
+
+static bool
+tu_nir_fp64_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_vote_feq:
+      return nir_src_bit_size(intr->src[0]) == 64;
+   case nir_intrinsic_reduce:
+   case nir_intrinsic_inclusive_scan:
+   case nir_intrinsic_exclusive_scan:
+   case nir_intrinsic_partitioned_reduce:
+   case nir_intrinsic_partitioned_inclusive_scan:
+   case nir_intrinsic_partitioned_exclusive_scan:
+      break;
+   default:
+      return false;
+   }
+   if (intr->def.bit_size != 64)
+      return false;
+   nir_op red_op = static_cast<nir_op>(nir_intrinsic_reduction_op(intr));
+   return red_op == nir_op_fadd || red_op == nir_op_fmul ||
+          red_op == nir_op_fmin || red_op == nir_op_fmax;
+}
+
 static void
 tu_nir_lower_softfloat64(struct tu_device *dev, nir_shader *nir)
 {
    tu_init_softfloat64(dev);
+
+   /* Lower 64-bit float subgroup reductions/scans/votes before softfloat64 so
+    * the generated fadd/fmul/fmin/fmax/feq on doubles are lowered to software fp64.
+    */
+   unsigned max_sg = nir->info.max_subgroup_size
+      ? nir->info.max_subgroup_size
+      : dev->physical_device->info->threadsize_base *
+           (dev->physical_device->expose_double_threadsize ? 2 : 1);
+   unsigned sg_size = nir->info.api_subgroup_size
+      ? nir->info.api_subgroup_size
+      : max_sg;
+   nir_lower_subgroups_options fp64_sg_opts = {};
+   fp64_sg_opts.subgroup_size = sg_size;
+   fp64_sg_opts.ballot_bit_size = 32;
+   fp64_sg_opts.ballot_components = MAX2(1u, DIV_ROUND_UP(max_sg, 32));
+   fp64_sg_opts.lower_to_scalar = true;
+   fp64_sg_opts.lower_vote_feq = true;
+   fp64_sg_opts.lower_reduce = true;
+   fp64_sg_opts.lower_partitioned = true;
+   fp64_sg_opts.filter = tu_nir_fp64_subgroup_filter;
+   NIR_PASS(_, nir, nir_lower_subgroups, &fp64_sg_opts);
+
+   /* nir_lower_doubles does not handle 8-bit/16-bit integer <-> fp64 casts. */
+   NIR_PASS(_, nir, tu_nir_lower_fp64_small_int_conv);
 
    NIR_PASS(_, nir, nir_lower_doubles, dev->float64_shader,
             nir_lower_fp64_full_software);
@@ -1093,6 +1281,7 @@ tu_spirv_to_nir(struct tu_device *dev,
    }
 
    NIR_PASS(_, nir, nir_lower_var_copies);
+   NIR_PASS(_, nir, nir_lower_memcpy);
 
    NIR_PASS(_, nir, nir_lower_mediump_vars,
             nir_var_function_temp | nir_var_shader_temp | nir_var_mem_shared);
@@ -2577,8 +2766,17 @@ tu_lower_io(nir_shader *shader, struct tu_device *dev,
 
          if (binding->type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
             continue;
-         if (!(binding->shader_stages &
-               mesa_to_vk_shader_stage(shader->info.stage)))
+         VkShaderStageFlags stage_mask =
+            mesa_to_vk_shader_stage(shader->info.stage);
+         if (shader->info.stage == MESA_SHADER_COMPUTE) {
+            stage_mask |= VK_SHADER_STAGE_RAYGEN_BIT_KHR |
+                          VK_SHADER_STAGE_ANY_HIT_BIT_KHR |
+                          VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR |
+                          VK_SHADER_STAGE_MISS_BIT_KHR |
+                          VK_SHADER_STAGE_INTERSECTION_BIT_KHR |
+                          VK_SHADER_STAGE_CALLABLE_BIT_KHR;
+         }
+         if (!(binding->shader_stages & stage_mask))
             continue;
 
          if (binding->size == 0)
@@ -5533,6 +5731,8 @@ tu_compile_shaders(struct tu_device *device,
    struct tu_shader_info info[MESA_SHADER_MESH_STAGES] = {};
    VkResult result = VK_SUCCESS;
    void *mem_ctx = ralloc_context(NULL);
+   bool fs_uses_bary = false;
+   nir_shader *last_geom = NULL;
 
    for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_MESH_STAGES;
         stage = static_cast<mesa_shader_stage>(stage + 1)) {
@@ -5597,10 +5797,7 @@ tu_compile_shaders(struct tu_device *device,
       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
    }
 
-   tu_link_shaders(device, nir, MESA_SHADER_MESH_STAGES);
-
    if (nir[MESA_SHADER_FRAGMENT]) {
-      nir_shader *last_geom = NULL;
       if (nir[MESA_SHADER_MESH])
          last_geom = nir[MESA_SHADER_MESH];
       else if (nir[MESA_SHADER_GEOMETRY])
@@ -5609,14 +5806,39 @@ tu_compile_shaders(struct tu_device *device,
          last_geom = nir[MESA_SHADER_TESS_EVAL];
       else if (nir[MESA_SHADER_VERTEX])
          last_geom = nir[MESA_SHADER_VERTEX];
+   }
 
-      tu_nir_lower_barycentric(last_geom, nir[MESA_SHADER_FRAGMENT]);
+   /* If retaining NIR for a GPL FS library without its pre-rasterization
+    * producer, snapshot FS NIR before lowering barycentrics so final link
+    * can lower last_geom + FS together with real vertex IDs.
+    */
+   if (nir_out && nir[MESA_SHADER_FRAGMENT] && !last_geom) {
+      nir_out[MESA_SHADER_FRAGMENT] =
+         nir_shader_clone(NULL, nir[MESA_SHADER_FRAGMENT]);
+   }
+
+   /* Lower barycentric / PerVertexKHR before tu_link_shaders. Note that
+    * nir_opt_varyings does not support either unlowered load_input_vertex or
+    * constant-coord load_interpolated_input emitted by barycentric lowering,
+    * so when FS uses barycentric we link only pre-FS stages and recompute IO
+    * bases directly for FS.
+    */
+   if (nir[MESA_SHADER_FRAGMENT]) {
+      fs_uses_bary = tu_nir_lower_barycentric(last_geom, nir[MESA_SHADER_FRAGMENT]);
+   }
+
+   if (fs_uses_bary) {
+      tu_link_shaders(device, nir, MESA_SHADER_FRAGMENT);
+      NIR_PASS(_, nir[MESA_SHADER_FRAGMENT], nir_recompute_io_bases,
+               nir_var_shader_in | nir_var_shader_out);
+   } else {
+      tu_link_shaders(device, nir, MESA_SHADER_MESH_STAGES);
    }
 
    if (nir_out) {
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
            stage < MESA_SHADER_MESH_STAGES; stage = static_cast<mesa_shader_stage>(stage + 1)) {
-         if (!nir[stage])
+         if (!nir[stage] || nir_out[stage])
             continue;
 
          nir_out[stage] = nir_shader_clone(NULL, nir[stage]);
@@ -5720,6 +5942,9 @@ tu_compile_shaders(struct tu_device *device,
       if (result != VK_SUCCESS) {
          goto fail;
       }
+
+      if (stage == MESA_SHADER_FRAGMENT && fs_uses_bary)
+         shaders[stage]->fs.uses_barycentric = true;
 
       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
    }

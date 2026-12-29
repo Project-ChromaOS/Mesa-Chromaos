@@ -130,6 +130,7 @@ struct tu_shader
          bool uses_fbfetch_output;
          bool fbfetch_coherent;
          bool uses_interlock;
+         bool uses_barycentric;
 
          struct {
             uint32_t status;

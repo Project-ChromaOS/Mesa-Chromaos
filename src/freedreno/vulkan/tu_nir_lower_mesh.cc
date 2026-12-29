@@ -520,7 +520,8 @@ lower_mesh_shader(nir_shader *nir,
    shader->mesh.shading_rate_attr = -1;
    shader->mesh.writes_shading_rate = false;
    shader->mesh.clip_dist_mask = BITFIELD_MASK(nir->info.clip_distance_array_size);
-   shader->mesh.cull_dist_mask = BITFIELD_MASK(nir->info.cull_distance_array_size);
+   shader->mesh.cull_dist_mask =
+      BITFIELD_MASK(nir->info.cull_distance_array_size) << nir->info.clip_distance_array_size;
    shader->mesh.writes_clip_dist =
       (shader->mesh.clip_dist_mask | shader->mesh.cull_dist_mask) != 0;
 
@@ -673,9 +674,13 @@ lower_mesh_shader(nir_shader *nir,
                }
             } else {
                vr->used = true;
-               for (unsigned s = 0; s < MAX2(vr->num_slots, 1u) &&
+               vr->base_slot = sem.location;
+               vr->num_slots = MAX2(vr->num_slots, MAX2(sem.num_slots, 1u));
+               for (unsigned s = 0; s < vr->num_slots &&
                                     sem.location + s < NUM_TOTAL_VARYING_SLOTS; s++) {
                   tbl[sem.location + s].used = true;
+                  tbl[sem.location + s].slot = sem.location + s;
+                  tbl[sem.location + s].per_primitive = is_pp;
                   tbl[sem.location + s].multi_slot = true;
                   tbl[sem.location + s].compmask = 0xf;
                   tbl[sem.location + s].components = 4;
@@ -728,7 +733,9 @@ lower_mesh_shader(nir_shader *nir,
       if (s != VARYING_SLOT_POS && pv_slots[s].used)
          add_pv_slot(s);
    }
-   shader->mesh.vertex_stride = vtx_bytes;
+   /* A8xx AQE advances VBE per mesh by max_vertices_out * VFD_VERTEX_BUFFER_STRIDE,
+    * so align vertex_stride to 16B and make vbe_mesh_stride exact with no tail gap. */
+   shader->mesh.vertex_stride = vtx_bytes > 0 ? align(vtx_bytes, 16) : 0;
 
    /* Pack PP slots into SPV (PRIMITIVE_VARYING_BASE).
     * When key->mesh_pp.pp_count > 0, custom per-primitive attributes match FS
@@ -831,10 +838,10 @@ lower_mesh_shader(nir_shader *nir,
    uint32_t siv_off = (prim_type == MESA_PRIM_TRIANGLES) ? 6 : 4;
    uint32_t idx_prim_bytes =
       prim_type == MESA_PRIM_TRIANGLES ? 8 :
-      (prim_type == MESA_PRIM_LINES ? (has_siv ? 6 : 4) : 2);
+      (prim_type == MESA_PRIM_LINES ? 6 : 2);
    uint32_t index_mesh_stride = align(MAX2(max_prims, 1u) * idx_prim_bytes, 16);
    uint32_t vbe_mesh_stride =
-      vtx_bytes > 0 ? align(MAX2(max_verts, 1u) * vtx_bytes, 16) : 0;
+      shader->mesh.vertex_stride > 0 ? MAX2(max_verts, 1u) * shader->mesh.vertex_stride : 0;
    uint32_t spv_mesh_stride =
       pp_dwords > 0 ? align(MAX2(max_prims, 1u) * pp_dwords * 4, 16) : 0;
 
@@ -1016,6 +1023,11 @@ lower_mesh_shader(nir_shader *nir,
                   nir_def *v1 = nir_iand_imm(&b, nir_u2u32(&b, nir_channel(&b, data, 1)), 0xffff);
                   nir_store_global_offset(&b, nir_ior(&b, v0, nir_ishl_imm(&b, v1, 16)),
                                           wg_base, prim_off, .align_mul = 4);
+                  if (!has_siv) {
+                     nir_store_global_offset(&b, nir_imm_intN_t(&b, 0, 16), wg_base,
+                                             nir_iadd_imm(&b, prim_off, 4),
+                                             .align_mul = 2);
+                  }
                } else {
                   u_foreach_bit(c, wmask) {
                      unsigned ic = comp + c;
@@ -1029,6 +1041,10 @@ lower_mesh_shader(nir_shader *nir,
                   if (prim_type == MESA_PRIM_TRIANGLES && !has_siv) {
                      nir_store_global_offset(&b, nir_imm_intN_t(&b, 0, 16), wg_base,
                                              nir_iadd_imm(&b, prim_off, 6),
+                                             .align_mul = 2);
+                  } else if (prim_type == MESA_PRIM_LINES && !has_siv) {
+                     nir_store_global_offset(&b, nir_imm_intN_t(&b, 0, 16), wg_base,
+                                             nir_iadd_imm(&b, prim_off, 4),
                                              .align_mul = 2);
                   }
                }

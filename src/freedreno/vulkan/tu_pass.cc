@@ -673,22 +673,25 @@ tu_render_pass_opt_resolve_unresolve(struct tu_render_pass *pass)
                   subpass->color_attachments[j].attachment;
             struct tu_render_pass_attachment *dst_att = 
                &pass->attachments[dst_att_idx];
-            if (i == src_att->first_subpass_idx &&
-                !src_att->load && !src_att->load_stencil) {
-               /* Transfer the clear to the (in-tile-memory) multisample
-                * attachment.
+            if (i == src_att->first_subpass_idx) {
+               /* Transfer any clear (including mixed depth-load/stencil-clear
+                * or depth-clear/stencil-load on D/S attachments) to the
+                * multisample attachment, which clears after unresolve in both
+                * GMEM and sysmem paths.
                 */
                if (src_att->clear_mask) {
-                  dst_att->clear_mask = src_att->clear_mask;
-                  dst_att->used_views = src_att->used_views;
+                  dst_att->clear_mask |= src_att->clear_mask;
+                  dst_att->used_views |= src_att->used_views;
                   src_att->remapped_clear_att = dst_att_idx;
                   src_att->clear_mask = 0;
                   src_att->used_views = 0;
                }
 
-               /* Delete the unresolve. */
-               subpass->unresolve_attachments[j].attachment =
-                  VK_ATTACHMENT_UNUSED;
+               /* Delete the unresolve only if neither aspect needs loading. */
+               if (!src_att->load && !src_att->load_stencil) {
+                  subpass->unresolve_attachments[j].attachment =
+                     VK_ATTACHMENT_UNUSED;
+               }
             }
          }
       }
@@ -1277,7 +1280,7 @@ tu_CreateRenderPass2(VkDevice _device,
    }
 
    if (subpass_attachment_count) {
-      pass->subpass_attachments = static_cast<struct tu_subpass_attachment *>(vk_alloc2(
+      pass->subpass_attachments = static_cast<struct tu_subpass_attachment *>(vk_zalloc2(
          &device->vk.alloc, pAllocator,
          subpass_attachment_count * sizeof(struct tu_subpass_attachment), 8,
          VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
@@ -1440,10 +1443,12 @@ tu_CreateRenderPass2(VkDevice _device,
          subpass->resolve_attachments[subpass->resolve_count - 1].resolve_aspect_mask =
             resolve_aspects;
 
-         if (resolve_aspects)
+         if (resolve_aspects) {
+            pass->attachments[a].resolved_aspects |= resolve_aspects;
             tu_subpass_resolve_attachment(pass, i, a, src_a, false);
-         else
+         } else {
             subpass->resolve_depth_stencil = false;
+         }
       }
 
       uint32_t a = desc->pDepthStencilAttachment ?
@@ -1460,8 +1465,19 @@ tu_CreateRenderPass2(VkDevice _device,
                &pass->attachments[msrtss_att_idx],
                msrtss->rasterizationSamples);
             tu_subpass_resolve_attachment(pass, i, a, msrtss_att_idx, false);
+            VkImageAspectFlags msrtss_ds_aspects = 0;
+            if (ds_resolve) {
+               if (ds_resolve->depthResolveMode != VK_RESOLVE_MODE_NONE &&
+                   ds_resolve->depthResolveMode != VK_RESOLVE_MODE_CUSTOM_BIT_EXT)
+                  msrtss_ds_aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+               if (ds_resolve->stencilResolveMode != VK_RESOLVE_MODE_NONE &&
+                   ds_resolve->stencilResolveMode != VK_RESOLVE_MODE_CUSTOM_BIT_EXT)
+                  msrtss_ds_aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            }
             subpass->resolve_attachments[subpass->resolve_count - 1].attachment = a;
             subpass->resolve_attachments[subpass->resolve_count - 1].resolve_skip_transfer_function = false;
+            subpass->resolve_attachments[subpass->resolve_count - 1].resolve_aspect_mask =
+               msrtss_ds_aspects;
             subpass->unresolve_attachments[subpass->resolve_count - 1].attachment = a;
             subpass->depth_stencil_attachment.attachment = a = msrtss_att_idx++;
             subpass->resolve_depth_stencil = true;
@@ -1497,7 +1513,18 @@ tu_CreateRenderPass2(VkDevice _device,
    for (uint32_t i = 0; i < pass->attachment_count; i++) {
       struct tu_render_pass_attachment *att = &pass->attachments[i];
       if (!att->gmem) {
-         att->clear_mask = 0;
+         /* If a depth/stencil resolve-only attachment resolves only one aspect
+          * (e.g. depthResolveMode == NONE or stencilResolveMode == NONE), its
+          * loadOp/stencilLoadOp == CLEAR on the unresolved aspect must still
+          * execute across the renderArea.
+          */
+         if (att->resolved_aspects && vk_format_is_depth_or_stencil(att->format)) {
+            att->clear_mask &= ~att->resolved_aspects;
+            if (att->clear_mask)
+               att->used_views |= att->resolve_views;
+         } else {
+            att->clear_mask = 0;
+         }
          att->load = false;
          att->load_stencil = false;
       }

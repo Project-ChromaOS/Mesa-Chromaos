@@ -109,6 +109,7 @@ struct tu_render_pass_attachment
    VkSampleCountFlagBits samples;
    uint32_t cpp;
    VkImageAspectFlags clear_mask;
+   VkImageAspectFlags resolved_aspects;
 
    /* All views that are used with the attachment in all subpasses. Used to
     * determine which views to apply loadOp/storeOp to.
