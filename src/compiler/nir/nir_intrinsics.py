@@ -379,10 +379,6 @@ index("unsigned", "submat_b")
 index("unsigned", "systolic_depth")
 index("unsigned", "repeat_count")
 
-# For Intel convert_cmat_intel intrinsic.
-index("struct glsl_cmat_description", "dst_cmat_desc", size = 2)
-index("struct glsl_cmat_description", "src_cmat_desc", size = 2)
-
 # For an AGX tilebuffer intrinsics, whether the coordinates are implicit or
 # explicit. Implicit coordinates are used in fragment shaders, explicit
 # coordinates in compute.
@@ -2927,8 +2923,10 @@ intrinsic("load_reloc_const_intel", dest_comp=1, bit_sizes=[32],
 intrinsic("store_render_target_intel", [1, 4, 4, 1, 1, 1, 1], indices=[TARGET], bit_sizes=[64, 32, 32, 32, 32, 32, 32])
 
 # Shuffle with an offset in bytes instead of a lane index.
+# With a multi-component payload, the offset assumes components are laid out
+# sequentially across the subgroup.
 # src[] = { payload, lane offset in bytes }
-intrinsic("shuffle_intel", src_comp=[1, 1], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)
+intrinsic("shuffle_intel", src_comp=[-1, 1], dest_comp=1, bit_sizes=src0, flags=SUBGROUP_FLAGS)
 
 # NIR has vec16 but not vec32. Therefore, Jay's subgroup lowering uses opaque
 # convergent "handles" representing a convergent SIMD-width vector (vec32 for
@@ -3176,9 +3174,27 @@ intrinsic("dpas_intel", dest_comp=0, src_comp=[0, -1, -1],
           indices=[DEST_BASE_TYPE, SRC_BASE_TYPE, SATURATE, SYSTOLIC_DEPTH, REPEAT_COUNT],
           flags=[CAN_ELIMINATE])
 
-intrinsic("convert_cmat_intel", dest_comp=0, src_comp=[-1],
-          indices=[DST_CMAT_DESC, SRC_CMAT_DESC],
-          flags=[CAN_ELIMINATE])
+# Repack component-major subgroup elements between packed 32-bit words
+# and vectors of 8/16-bit elements.  For subgroup size S and packing P,
+# unpacked[c][lane] = packed[(c*S + lane)/P][(c*S + lane)%P].
+# slice_pack_intel packs a P-component vector into one 32-bit dword;
+# slice_unpack_intel performs the inverse mapping.  The API subgroup size must
+# match the dispatch width.  Inactive source lanes are undefined.
+intrinsic("slice_pack_intel", dest_comp=1, src_comp=[0],
+          bit_sizes=[32], flags=SUBGROUP_FLAGS)
+intrinsic("slice_unpack_intel", dest_comp=0, src_comp=[1],
+          bit_sizes=[8, 16], flags=SUBGROUP_FLAGS)
+
+# 16-bit VNNI register relayout for Intel cooperative matrix B slices.
+# src0 and src1 supply the 32-bit source slice components, CLUSTER_SIZE is
+# the B-slice column width, and OFFSET0/OFFSET1 give the source byte offsets
+# within src0/src1.  The API subgroup size must match the dispatch width.
+intrinsic("slice_to_vnni_intel", dest_comp=1, src_comp=[1, 1],
+          bit_sizes=[32], indices=[CLUSTER_SIZE, OFFSET0, OFFSET1],
+          flags=SUBGROUP_FLAGS)
+intrinsic("slice_from_vnni_intel", dest_comp=1, src_comp=[1, 1],
+          bit_sizes=[32], indices=[CLUSTER_SIZE, OFFSET0, OFFSET1],
+          flags=SUBGROUP_FLAGS)
 
 # Counter intrinsic for divergent barrier workaround.
 #

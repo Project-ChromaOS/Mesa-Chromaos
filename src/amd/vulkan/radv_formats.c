@@ -644,6 +644,25 @@ static const struct ac_modifier_options radv_modifier_options = {
    .dcc_retile = true,
 };
 
+static const struct ac_modifier_options radv_modifier_options_hide_bit31 = {
+   .dcc = true,
+   .dcc_retile = true,
+   .wa_hide_bit31 = true,
+};
+
+bool
+radv_get_supported_modifiers(const struct radv_physical_device *pdev, VkFormat vkformat, unsigned *mod_count,
+                             uint64_t *mods)
+{
+   const struct ac_modifier_options *options = &radv_modifier_options;
+
+   if (pdev->drirc.debug.hide_modifiers_bit31)
+      options = &radv_modifier_options_hide_bit31;
+
+   return ac_get_supported_modifiers(&pdev->info, options, radv_format_to_pipe_format(vkformat),
+                                     mod_count, mods);
+}
+
 static VkFormatFeatureFlags2
 radv_get_modifier_flags(struct radv_physical_device *pdev, VkFormat format, uint64_t modifier,
                         const VkFormatProperties3 *props)
@@ -709,8 +728,7 @@ radv_list_drm_format_modifiers(struct radv_physical_device *pdev, VkFormat forma
    VK_OUTARRAY_MAKE_TYPED(VkDrmFormatModifierPropertiesEXT, out, mod_list->pDrmFormatModifierProperties,
                           &mod_list->drmFormatModifierCount);
 
-   ac_get_supported_modifiers(&pdev->info, &radv_modifier_options, radv_format_to_pipe_format(format), &mod_count,
-                              NULL);
+   radv_get_supported_modifiers(pdev, format, &mod_count, NULL);
 
    uint64_t *mods = malloc(mod_count * sizeof(uint64_t));
    if (!mods) {
@@ -718,8 +736,7 @@ radv_list_drm_format_modifiers(struct radv_physical_device *pdev, VkFormat forma
       mod_list->drmFormatModifierCount = 0;
       return;
    }
-   ac_get_supported_modifiers(&pdev->info, &radv_modifier_options, radv_format_to_pipe_format(format), &mod_count,
-                              mods);
+   radv_get_supported_modifiers(pdev, format, &mod_count, mods);
 
    for (unsigned i = 0; i < mod_count; ++i) {
       VkFormatFeatureFlags2 features = radv_get_modifier_flags(pdev, format, mods[i], format_props);
@@ -766,8 +783,7 @@ radv_list_drm_format_modifiers_2(struct radv_physical_device *pdev, VkFormat for
    VK_OUTARRAY_MAKE_TYPED(VkDrmFormatModifierProperties2EXT, out, mod_list->pDrmFormatModifierProperties,
                           &mod_list->drmFormatModifierCount);
 
-   ac_get_supported_modifiers(&pdev->info, &radv_modifier_options, radv_format_to_pipe_format(format), &mod_count,
-                              NULL);
+   radv_get_supported_modifiers(pdev, format, &mod_count, NULL);
 
    uint64_t *mods = malloc(mod_count * sizeof(uint64_t));
    if (!mods) {
@@ -775,8 +791,7 @@ radv_list_drm_format_modifiers_2(struct radv_physical_device *pdev, VkFormat for
       mod_list->drmFormatModifierCount = 0;
       return;
    }
-   ac_get_supported_modifiers(&pdev->info, &radv_modifier_options, radv_format_to_pipe_format(format), &mod_count,
-                              mods);
+   radv_get_supported_modifiers(pdev, format, &mod_count, mods);
 
    for (unsigned i = 0; i < mod_count; ++i) {
       VkFormatFeatureFlags2 features = radv_get_modifier_flags(pdev, format, mods[i], format_props);
