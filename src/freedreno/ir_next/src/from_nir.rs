@@ -2986,6 +2986,41 @@ impl<'a> LowerCtx<'a> {
                 let ssa = self.ensure_scalar_sysval(SYSTEM_VALUE_SAMPLE_MASK_IN as u8);
                 self.set_def(&intr.def, NirVal::Scalars(vec![ssa]));
             }
+            nir_intrinsic_load_frag_shading_rate => {
+                self.shader.reads_shading_rate = true;
+                let ssa = self.ensure_scalar_sysval(SYSTEM_VALUE_FRAG_SHADING_RATE as u8);
+                self.set_def(&intr.def, NirVal::Scalars(vec![ssa]));
+            }
+            nir_intrinsic_load_core_id | nir_intrinsic_load_sm_id_nv => {
+                let dst = self.shader.new_ssa(RegFile::Full, 1);
+                self.emit(Instr::new(Dst::Ssa(dst), Op::GetSpId));
+                self.set_def(&intr.def, NirVal::Scalars(vec![dst]));
+            }
+            nir_intrinsic_load_warp_id_arm | nir_intrinsic_load_warp_id_nv => {
+                let dst = self.shader.new_ssa(RegFile::Full, 1);
+                self.emit(Instr::new(Dst::Ssa(dst), Op::GetWId));
+                self.set_def(&intr.def, NirVal::Scalars(vec![dst]));
+            }
+            nir_intrinsic_load_core_count_arm | nir_intrinsic_load_sm_count_nv => {
+                let cnt = unsafe { (*self.compiler.info).__bindgen_anon_1.num_sp_cores };
+                let dst = self.emit_imm_u32(cnt);
+                self.set_def(&intr.def, NirVal::Scalars(vec![dst]));
+            }
+            nir_intrinsic_load_core_max_id_arm => {
+                let cnt = unsafe { (*self.compiler.info).__bindgen_anon_1.num_sp_cores };
+                let dst = self.emit_imm_u32(cnt.saturating_sub(1));
+                self.set_def(&intr.def, NirVal::Scalars(vec![dst]));
+            }
+            nir_intrinsic_load_warps_per_sm_nv => {
+                let w = unsafe { (*self.compiler.info).max_waves };
+                let dst = self.emit_imm_u32(w);
+                self.set_def(&intr.def, NirVal::Scalars(vec![dst]));
+            }
+            nir_intrinsic_load_warp_max_id_arm => {
+                let w = unsafe { (*self.compiler.info).max_waves };
+                let dst = self.emit_imm_u32(w.saturating_sub(1));
+                self.set_def(&intr.def, NirVal::Scalars(vec![dst]));
+            }
             nir_intrinsic_load_barycentric_pixel
             | nir_intrinsic_load_barycentric_centroid
             | nir_intrinsic_load_barycentric_sample => {
@@ -3179,6 +3214,7 @@ impl<'a> LowerCtx<'a> {
                             | VARYING_SLOT_CLIP_DIST1
                             | VARYING_SLOT_LAYER
                             | VARYING_SLOT_VIEWPORT
+                            | VARYING_SLOT_PRIMITIVE_SHADING_RATE
                     );
                     if self.binning_pass && !is_binning_slot {
                         // Binning VS strips non-position varyings automatically!
@@ -3188,6 +3224,7 @@ impl<'a> LowerCtx<'a> {
                         VARYING_SLOT_POS => self.shader.writes_pos = true,
                         VARYING_SLOT_PSIZ => self.shader.writes_psize = true,
                         VARYING_SLOT_VIEWPORT => self.shader.writes_viewport = true,
+                        VARYING_SLOT_PRIMITIVE_SHADING_RATE => self.shader.writes_shading_rate = true,
                         _ => {}
                     }
                 } else if self.stage == MESA_SHADER_FRAGMENT {

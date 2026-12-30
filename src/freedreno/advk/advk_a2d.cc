@@ -1630,10 +1630,51 @@ advk_a2d_clear_color_iview_hw(struct advk_cmd_buffer *cmd,
    uint32_t clear_dw[4];
    advk_pack_a2d_clear_color(pfmt, dfmt.ifmt, color, clear_dw);
    uint32_t dpitch = fdl_pitch(l, mip);
+   uint32_t base_cpp = util_format_get_blocksize(pfmt);
    uint32_t dx0 = (uint32_t)rect->offset.x * nr;
    uint32_t dx1 = ((uint32_t)rect->offset.x + rect->extent.width) * nr - 1;
    uint32_t dy0 = (uint32_t)rect->offset.y;
    uint32_t dy1 = (uint32_t)rect->offset.y + rect->extent.height - 1;
+
+   /* In Adreno TILE6_3 macrotiling, MSAA samples are packed contiguously per
+    * pixel with cpp = base_cpp * nr_samples; A2D clear does not support
+    * RB_A2D_DEST_BUFFER_INFO.samples > MSAA_ONE, so reinterpret tiled MSAA
+    * surfaces as single-sample (base_cpp * nr) raw uint pixels! */
+   if (nr > 1 && dtile != TILE6_LINEAR && base_cpp * nr <= 16u &&
+       (base_cpp == 1 || base_cpp == 2 || base_cpp == 4 || base_cpp == 8)) {
+      uint8_t px[16] = {};
+      if (util_format_is_pure_uint(pfmt))
+         util_format_pack_rgba(pfmt, px, color->uint32, 1);
+      else if (util_format_is_pure_sint(pfmt))
+         util_format_pack_rgba(pfmt, px, color->int32, 1);
+      else
+         util_format_pack_rgba(pfmt, px, color->float32, 1);
+      if (dfmt.swap != WZYX && base_cpp == 4) {
+         uint8_t b0 = px[0], b1 = px[1], b2 = px[2], b3 = px[3];
+         if (dfmt.swap == ZYXW) {
+            px[0] = b2; px[2] = b0;
+         } else if (dfmt.swap == XYZW) {
+            px[0] = b3; px[1] = b2; px[2] = b1; px[3] = b0;
+         } else if (dfmt.swap == WXYZ) {
+            px[0] = b2; px[1] = b1; px[2] = b0; px[3] = b3;
+         }
+      }
+      uint8_t rep[16] = {};
+      for (uint32_t s = 0; s < nr; s++)
+         memcpy(rep + s * base_cpp, px, base_cpp);
+      uint32_t total_cpp = base_cpp * nr;
+      dfmt = advk_a2d_raw_copy_fmt(total_cpp);
+      memset(clear_dw, 0, sizeof(clear_dw));
+      if (total_cpp == 2) {
+         uint16_t v16;
+         memcpy(&v16, rep, 2);
+         clear_dw[0] = v16;
+      } else {
+         memcpy(clear_dw, rep, total_cpp);
+      }
+      dx0 = (uint32_t)rect->offset.x;
+      dx1 = (uint32_t)rect->offset.x + rect->extent.width - 1;
+   }
 
    if (flush)
       advk_a2d_flush_before<CHIP>(cmd);
@@ -1714,11 +1755,34 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
    enum adreno_rb_blend_factor c_src = FACTOR_ZERO, c_dst = FACTOR_ZERO;
    enum adreno_rb_blend_factor a_src = FACTOR_ZERO, a_dst = FACTOR_ZERO;
 
+   auto make_msaa_raw_clear = [&](uint32_t base_cpp, uint32_t sample_val,
+                                  struct advk_a2d_fmt *out_fmt, uint32_t out_dw[4]) {
+      uint32_t total_cpp = base_cpp * nr;
+      *out_fmt = advk_a2d_raw_copy_fmt(total_cpp);
+      memset(out_dw, 0, 16);
+      if (base_cpp == 4) {
+         for (uint32_t s = 0; s < nr; s++)
+            out_dw[s] = sample_val;
+      } else if (base_cpp == 2) {
+         uint32_t pair = (sample_val & 0xffffu) | ((sample_val & 0xffffu) << 16);
+         out_dw[0] = pair;
+         if (nr >= 4)
+            out_dw[1] = pair;
+      } else if (base_cpp == 1) {
+         uint32_t b = sample_val & 0xffu;
+         out_dw[0] = (nr >= 4) ? (b * 0x01010101u) : (b | (b << 8));
+      }
+   };
+
    dfmt.swap = WZYX;
    if (pfmt == PIPE_FORMAT_Z16_UNORM) {
       if (!clear_depth)
          return;
-      if (fdl_ubwc_enabled(l, mip)) {
+      if (nr > 1 && dtile != TILE6_LINEAR) {
+         make_msaa_raw_clear(2, advk_pack_unorm_depth(depth, 16), &dfmt, clear_dw);
+         dx0 = (uint32_t)rect->offset.x;
+         dx1 = (uint32_t)rect->offset.x + rect->extent.width - 1;
+      } else if (fdl_ubwc_enabled(l, mip)) {
          dfmt = advk_a2d_color_fmt(PIPE_FORMAT_R16_UNORM, (enum a6xx_tile_mode)l->tile_mode, false, l->is_mutable);
          clear_dw[0] = fui(CLAMP(depth, 0.0f, 1.0f));
       } else {
@@ -1728,7 +1792,11 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
    } else if (pfmt == PIPE_FORMAT_Z32_FLOAT) {
       if (!clear_depth)
          return;
-      if (fdl_ubwc_enabled(l, mip)) {
+      if (nr > 1 && dtile != TILE6_LINEAR) {
+         make_msaa_raw_clear(4, fui(depth), &dfmt, clear_dw);
+         dx0 = (uint32_t)rect->offset.x;
+         dx1 = (uint32_t)rect->offset.x + rect->extent.width - 1;
+      } else if (fdl_ubwc_enabled(l, mip)) {
          dfmt = {
             .pfmt = PIPE_FORMAT_R32_FLOAT,
             .hw_fmt = FMT6_32_FLOAT,
@@ -1736,53 +1804,70 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
             .ifmt = R2D_FLOAT32,
             .out_type = OUTPUT_IFMT_2D_FLOAT,
          };
+         clear_dw[0] = fui(depth);
       } else {
          dfmt = advk_a2d_raw_copy_fmt(4);
+         clear_dw[0] = fui(depth);
       }
-      clear_dw[0] = fui(depth);
    } else if (pfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT || pfmt == PIPE_FORMAT_Z24X8_UNORM) {
-      dfmt = {
-         .pfmt = PIPE_FORMAT_R8G8B8A8_UNORM,
-         .hw_fmt = fdl_ubwc_enabled(l, mip) ? FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 : FMT6_8_8_8_8_UNORM,
-         .swap = WZYX,
-         .ifmt = R2D_UNORM8,
-         .out_type = OUTPUT_IFMT_2D_FLOAT,
-      };
       uint32_t z24 = advk_pack_unorm_depth(depth, 24);
-      clear_dw[0] = z24 & 0xffu;
-      clear_dw[1] = (z24 >> 8) & 0xffu;
-      clear_dw[2] = (z24 >> 16) & 0xffu;
-      clear_dw[3] = stencil & 0xffu;
-      if (pfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
-         if (clear_depth && !clear_stencil) {
-            pixel_op = PIXEL_OP_BLENDING;
-            c_src = FACTOR_ONE;
-            a_dst = FACTOR_ONE;
-         } else if (!clear_depth && clear_stencil) {
-            pixel_op = PIXEL_OP_BLENDING;
-            c_dst = FACTOR_ONE;
-            a_src = FACTOR_ONE;
+      if (nr > 1 && dtile != TILE6_LINEAR &&
+          (pfmt == PIPE_FORMAT_Z24X8_UNORM || (clear_depth && clear_stencil))) {
+         uint32_t packed = (z24 & 0xffffffu) | ((stencil & 0xffu) << 24);
+         make_msaa_raw_clear(4, packed, &dfmt, clear_dw);
+         dx0 = (uint32_t)rect->offset.x;
+         dx1 = (uint32_t)rect->offset.x + rect->extent.width - 1;
+      } else {
+         dfmt = {
+            .pfmt = PIPE_FORMAT_R8G8B8A8_UNORM,
+            .hw_fmt = fdl_ubwc_enabled(l, mip) ? FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 : FMT6_8_8_8_8_UNORM,
+            .swap = WZYX,
+            .ifmt = R2D_UNORM8,
+            .out_type = OUTPUT_IFMT_2D_FLOAT,
+         };
+         clear_dw[0] = z24 & 0xffu;
+         clear_dw[1] = (z24 >> 8) & 0xffu;
+         clear_dw[2] = (z24 >> 16) & 0xffu;
+         clear_dw[3] = stencil & 0xffu;
+         if (pfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
+            if (clear_depth && !clear_stencil) {
+               pixel_op = PIXEL_OP_BLENDING;
+               c_src = FACTOR_ONE;
+               a_dst = FACTOR_ONE;
+            } else if (!clear_depth && clear_stencil) {
+               pixel_op = PIXEL_OP_BLENDING;
+               c_dst = FACTOR_ONE;
+               a_src = FACTOR_ONE;
+            }
          }
       }
    } else if (pfmt == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
       if (flush)
          advk_a2d_flush_before<CHIP>(cmd);
       if (clear_depth) {
-         struct advk_a2d_fmt zfmt = fdl_ubwc_enabled(l, mip)
-            ? (struct advk_a2d_fmt){
-                 .pfmt = PIPE_FORMAT_R32_FLOAT,
-                 .hw_fmt = FMT6_32_FLOAT,
-                 .swap = WZYX,
-                 .ifmt = R2D_FLOAT32,
-                 .out_type = OUTPUT_IFMT_2D_FLOAT,
-              }
-            : advk_a2d_raw_copy_fmt(4);
+         struct advk_a2d_fmt zfmt = {};
          uint32_t zdw[4] = { fui(depth), 0, 0, 0 };
+         uint32_t zdx0 = dx0, zdx1 = dx1;
+         if (nr > 1 && dtile != TILE6_LINEAR) {
+            make_msaa_raw_clear(4, fui(depth), &zfmt, zdw);
+            zdx0 = (uint32_t)rect->offset.x;
+            zdx1 = (uint32_t)rect->offset.x + rect->extent.width - 1;
+         } else if (fdl_ubwc_enabled(l, mip)) {
+            zfmt = (struct advk_a2d_fmt){
+               .pfmt = PIPE_FORMAT_R32_FLOAT,
+               .hw_fmt = FMT6_32_FLOAT,
+               .swap = WZYX,
+               .ifmt = R2D_FLOAT32,
+               .out_type = OUTPUT_IFMT_2D_FLOAT,
+            };
+         } else {
+            zfmt = advk_a2d_raw_copy_fmt(4);
+         }
          auto emit_z = [&](uint32_t slice) {
             struct advk_a2d_ubwc z_ubwc = advk_a2d_ubwc_for(img, l, 0, mip, slice);
             advk_a2d_emit_clear_2d<CHIP>(
                cmd, img->iova + fdl_surface_offset(l, mip, slice),
-               dpitch, dtile, &zfmt, dx0, dy0, dx1, dy1, zdw,
+               dpitch, dtile, &zfmt, zdx0, dy0, zdx1, dy1, zdw,
                PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
                z_ubwc);
          };
@@ -1800,10 +1885,16 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
          uint32_t sdw[4] = { stencil & 0xffu, 0, 0, 0 };
          enum a6xx_tile_mode stile = (enum a6xx_tile_mode)fdl_tile_mode(sl, mip);
          uint32_t spitch = fdl_pitch(sl, mip);
+         uint32_t sdx0 = dx0, sdx1 = dx1;
+         if (nr > 1 && stile != TILE6_LINEAR) {
+            make_msaa_raw_clear(1, stencil & 0xffu, &sfmt, sdw);
+            sdx0 = (uint32_t)rect->offset.x;
+            sdx1 = (uint32_t)rect->offset.x + rect->extent.width - 1;
+         }
          auto emit_s = [&](uint32_t slice) {
             advk_a2d_emit_clear_2d<CHIP>(
                cmd, img->iova + img->plane_offset[1] + fdl_surface_offset(sl, mip, slice),
-               spitch, stile, &sfmt, dx0, dy0, dx1, dy1, sdw);
+               spitch, stile, &sfmt, sdx0, dy0, sdx1, dy1, sdw);
          };
          if (view_mask) {
             u_foreach_bit(v, view_mask)
@@ -1819,8 +1910,14 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
    } else if (pfmt == PIPE_FORMAT_S8_UINT) {
       if (!clear_stencil)
          return;
-      dfmt = advk_a2d_raw_copy_fmt(1);
-      clear_dw[0] = stencil & 0xffu;
+      if (nr > 1 && dtile != TILE6_LINEAR) {
+         make_msaa_raw_clear(1, stencil & 0xffu, &dfmt, clear_dw);
+         dx0 = (uint32_t)rect->offset.x;
+         dx1 = (uint32_t)rect->offset.x + rect->extent.width - 1;
+      } else {
+         dfmt = advk_a2d_raw_copy_fmt(1);
+         clear_dw[0] = stencil & 0xffu;
+      }
    } else {
       return;
    }

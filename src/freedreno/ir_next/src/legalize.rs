@@ -1134,6 +1134,8 @@ pub fn legalize_and_schedule(
                     | Op::Stsc { .. }
                     | Op::ResinfoB { .. }
                     | Op::GetFiberId
+                    | Op::GetSpId
+                    | Op::GetWId
                     | Op::Shfl { .. }
             );
 
@@ -1513,6 +1515,7 @@ pub fn legalize_and_schedule(
             let mut needs_helpers = RfHalfMask::default();
             let mut any_helper_op = false;
             let mut last_helper_idx: Option<usize> = None;
+            let mut last_cat5_helper_idx: Option<usize> = None;
 
             for idx in (0..end_idx).rev() {
                 let ins = &out[idx];
@@ -1573,7 +1576,9 @@ pub fn legalize_and_schedule(
                     break;
                 }
 
-                // Implicit-derivative Cat5 ops require helpers while computing their coords.
+                // Implicit-derivative Cat5 ops require helpers while computing their coords,
+                // and `dsx`/`dsy`/`dsxpp.1`/`dsypp.1` need helpers active when they execute
+                // (especially when reading preloaded sysval regs like `gl_FragCoord`!).
                 if let Op::Cat5 {
                     op:
                         op @ (Cat5Op::Sam
@@ -1591,6 +1596,12 @@ pub fn legalize_and_schedule(
                 } = &ins.op
                 {
                     any_helper_op = true;
+                    if matches!(
+                        op,
+                        Cat5Op::Dsx | Cat5Op::Dsy | Cat5Op::Dsxpp1 | Cat5Op::Dsypp1
+                    ) {
+                        last_cat5_helper_idx = Some(last_cat5_helper_idx.map_or(idx, |p| p.max(idx)));
+                    }
                     let ncoords: u16 = match op {
                         Cat5Op::Sam | Cat5Op::Samb | Cat5Op::Getlod => {
                             if *is_3d { 3 } else { 2 }
@@ -1607,6 +1618,10 @@ pub fn legalize_and_schedule(
                         needs_helpers.mark_reg(r, ncoords, true);
                     }
                 }
+            }
+
+            if let Some(c5) = last_cat5_helper_idx {
+                last_helper_idx = Some(last_helper_idx.map_or(c5, |p| p.max(c5)));
             }
 
             if !any_helper_op {

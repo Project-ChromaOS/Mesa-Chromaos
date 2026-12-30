@@ -370,6 +370,7 @@ advk_spirv_options(struct advk_physical_device *pdev,
    struct spirv_to_nir_options opts = {};
    opts.environment = NIR_SPIRV_VULKAN;
    opts.create_library = false;
+   opts.amd_trinary_minmax = true;
    opts.capabilities = caps;
    opts.ubo_addr_format = nir_address_format_32bit_index_offset;
    opts.ssbo_addr_format = nir_address_format_32bit_index_offset;
@@ -686,11 +687,22 @@ advk_lower_and_compile_nir(struct advk_device *dev,
    /* Vectorize adjacent aligned UBO / SSBO / push-constant / global accesses
     * now that bindless resource handles are canonicalized and CSE'd, then
     * sink/move cheap defs closer to uses without pulling UBO loads out of the
-    * entry block (preserving IR-Next Early Preamble hoisting). */
+    * entry block (preserving IR-Next Early Preamble hoisting).
+    * When robustBufferAccess2 / pipelineRobustness is enabled, do not merge
+    * adjacent SSBO accesses across potential buffer bounds (Adreno ldib/stib
+    * bounds-checks the whole vectorized instruction rather than per-lane). */
+   bool strict_ssbo_robust =
+      dev->vk.enabled_features.robustBufferAccess2 ||
+      dev->vk.enabled_features.pipelineRobustness;
+   nir_variable_mode vec_modes = static_cast<nir_variable_mode>(
+      nir_var_mem_ubo | nir_var_mem_push_const | nir_var_mem_global |
+      (strict_ssbo_robust ? 0 : nir_var_mem_ssbo));
    const nir_load_store_vectorize_options vec_opts = {
       .callback = advk_should_vectorize_mem,
-      .modes = static_cast<nir_variable_mode>(
-         nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_push_const | nir_var_mem_global),
+      .modes = vec_modes,
+      .robust_modes = static_cast<nir_variable_mode>(
+         (dev->vk.enabled_features.robustBufferAccess || strict_ssbo_robust)
+            ? (nir_var_mem_ubo | nir_var_mem_ssbo) : 0),
    };
    bool vec_progress = false;
    NIR_PASS(vec_progress, nir, nir_opt_load_store_vectorize, &vec_opts);

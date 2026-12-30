@@ -273,6 +273,16 @@ pub extern "C" fn irn_compile_shader(
         }
     };
 
+    if cfg.dump_disasm {
+        let mut s = format!("[IR-Next] === Linear (stage={} max_reg={} max_half={} inputs={:?}) ===\n",
+            stage, shader.max_full_reg, shader.max_half_reg, shader.sysval_inputs);
+        for (idx, ins) in linear.instrs.iter().enumerate() {
+            s.push_str(&format!("  {:4}: {:?} {:?} = {:?} (br={})\n",
+                idx, ins.flags, ins.dst, ins.op, linear.branch_offsets[idx]));
+        }
+        log_info(&s);
+    }
+
     // 8. XML-Generated A7xx/A8xx ISA Binary Encoding & Variant Population.
     let stats = match encode::encode_variant(
         &shader,

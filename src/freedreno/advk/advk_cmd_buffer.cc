@@ -7,6 +7,7 @@
  */
 
 #include "advk_private.h"
+#include "common/freedreno_vrs.h"
 #include "vk_render_pass.h"
 
 static VkResult
@@ -28,6 +29,7 @@ advk_cmd_buffer_create(struct vk_command_pool *pool,
 
    cmd->device = dev;
    cmd->vk.dynamic_graphics_state.vi = &cmd->vi_state;
+   cmd->vk.dynamic_graphics_state.ms.sample_locations = &cmd->sample_locations;
    advk_cs_init(&cmd->cs, dev, 65536);
    advk_cs_init(&cmd->sub_cs, dev, 65536);
    advk_cs_init(&cmd->draw_cs, dev, 65536);
@@ -103,10 +105,12 @@ advk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
    cmd->active_external_queries = 0;
    memset(&cmd->render, 0, sizeof(cmd->render));
    memset(&cmd->vi_state, 0, sizeof(cmd->vi_state));
+   memset(&cmd->sample_locations, 0, sizeof(cmd->sample_locations));
    memset(cmd->vbs, 0, sizeof(cmd->vbs));
    cmd->index_iova = 0;
    cmd->index_size = 0;
    cmd->vk.dynamic_graphics_state.vi = &cmd->vi_state;
+   cmd->vk.dynamic_graphics_state.ms.sample_locations = &cmd->sample_locations;
 }
 
 static void
@@ -343,6 +347,7 @@ advk_emit_init_hw_cs(struct advk_device *dev, struct advk_cs *cs)
          .gs = true, .fs = true, .cs = true,
       ),
       SP_GFX_USIZE(CHIP, 0),
+      A6XX_TPL1_PS_ROTATION_CNTL(0),
       A6XX_TPL1_PS_SWIZZLE_CNTL(0),
       A6XX_SP_MODE_CNTL(
          .constant_demotion_enable = true,
@@ -365,6 +370,12 @@ advk_emit_init_hw_cs(struct advk_device *dev, struct advk_cs *cs)
       SP_VS_CONST_CONFIG(CHIP, .constlen = 8, .enabled = true),
       VPC_MESH_CNTL(CHIP, 0),
    );
+
+   if (pdev->info->props.has_attachment_shading_rate) {
+      for (int i = 0; i < 2; i++) {
+         advk_cs_emit_regs(cs, GRAS_LRZ_QUALITY_LOOKUP_TABLE_REG(CHIP, i, fd_gras_shading_rate_lut(i)));
+      }
+   }
 
    if constexpr (CHIP >= A8XX) {
       advk_cs_emit_regs(cs,

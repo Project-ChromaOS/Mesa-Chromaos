@@ -762,6 +762,10 @@ pub enum Op {
     },
     /// Subgroup invocation ID (`getfiberid.u32`).
     GetFiberId,
+    /// Shader processor / core ID (`getspid.u32`).
+    GetSpId,
+    /// Hardware wavefront / warp ID (`getwid.u32`).
+    GetWId,
     /// Subgroup shuffle (`shfl.{xor,up,down,rup,rdown}`).
     Shfl {
         mode: ShflMode,
@@ -844,6 +848,8 @@ impl Instr {
             | Op::Ldlv { .. }
             | Op::Stsc { .. }
             | Op::GetFiberId
+            | Op::GetSpId
+            | Op::GetWId
             | Op::Bar { .. }
             | Op::Fence { .. } => {}
             Op::Phi(srcs) => {
@@ -972,6 +978,8 @@ impl Instr {
             | Op::Ldlv { .. }
             | Op::Stsc { .. }
             | Op::GetFiberId
+            | Op::GetSpId
+            | Op::GetWId
             | Op::Bar { .. }
             | Op::Fence { .. } => {}
             Op::Phi(srcs) => {
@@ -1139,6 +1147,8 @@ impl Instr {
                 | Op::AtomicL { .. }
                 | Op::ResinfoB { .. }
                 | Op::GetFiberId
+                | Op::GetSpId
+                | Op::GetWId
                 | Op::Shfl { .. }
                 | Op::MovMsk { .. }
                 | Op::Ballot { .. }
@@ -1244,8 +1254,10 @@ pub struct Shader {
     pub writes_smask: bool,
     pub writes_viewport: bool,
     pub writes_stencilref: bool,
+    pub writes_shading_rate: bool,
     pub frag_face: bool,
     pub reads_primid: bool,
+    pub reads_shading_rate: bool,
     pub fragcoord_compmask: u8,
     pub total_in: u32,
     pub varying_in: u32,
@@ -1300,8 +1312,10 @@ impl Shader {
             writes_smask: false,
             writes_viewport: false,
             writes_stencilref: false,
+            writes_shading_rate: false,
             frag_face: false,
             reads_primid: false,
+            reads_shading_rate: false,
             fragcoord_compmask: 0,
             total_in: 0,
             varying_in: 0,

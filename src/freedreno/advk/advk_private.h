@@ -278,6 +278,7 @@ struct advk_device_memory {
    struct advk_bo *bo;
    void *placed_map;
    uint64_t placed_size;
+   float priority;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(advk_device_memory, vk.base, VkDeviceMemory,
@@ -617,6 +618,7 @@ struct advk_cmd_buffer {
 
    struct advk_render_state render;
    struct vk_vertex_input_state vi_state;
+   struct vk_sample_locations_state sample_locations;
    struct advk_vertex_buffer_binding vbs[ADVK_MAX_VBS];
    uint64_t index_iova;
    uint32_t index_size;
@@ -648,7 +650,8 @@ VkResult advk_bo_alloc(struct advk_device *dev,
                        uint32_t msm_flags,
                        const char *name,
                        struct advk_bo **out_bo,
-                       bool implicit_sync = false);
+                       bool implicit_sync = false,
+                       uint64_t align = 4096);
 VkResult advk_bo_import_dmabuf(struct advk_device *dev,
                                int prime_fd,
                                uint64_t size,

@@ -1490,6 +1490,24 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
         }
         .encode()),
 
+        Op::GetSpId => Ok(isa::EncGetspid {
+            dst: enc_reg_gpr(dst_reg(ins)?),
+            ty: HwType::U32 as u32,
+            jp: f.jp,
+            sy: f.sy,
+            ..Default::default()
+        }
+        .encode()),
+
+        Op::GetWId => Ok(isa::EncGetwid {
+            dst: enc_reg_gpr(dst_reg(ins)?),
+            ty: HwType::U32 as u32,
+            jp: f.jp,
+            sy: f.sy,
+            ..Default::default()
+        }
+        .encode()),
+
         Op::Shfl {
             mode,
             ty,
@@ -1801,8 +1819,10 @@ pub fn encode_variant(
     v.writes_smask = shader.writes_smask;
     v.writes_viewport = shader.writes_viewport;
     v.writes_stencilref = shader.writes_stencilref;
+    v.writes_shading_rate = shader.writes_shading_rate;
     v.frag_face = shader.frag_face;
     v.reads_primid = shader.reads_primid;
+    v.reads_shading_rate = shader.reads_shading_rate;
     v.fragcoord_compmask = shader.fragcoord_compmask;
     v.total_in = shader.total_in;
     v.varying_in = shader.varying_in;

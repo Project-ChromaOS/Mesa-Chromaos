@@ -332,11 +332,12 @@ advk_msm_queue_finish(struct advk_device *dev, struct advk_queue *queue)
 }
 
 static VkResult
-advk_bo_bind_iova(struct advk_device *dev, struct advk_bo *bo)
+advk_bo_bind_iova(struct advk_device *dev, struct advk_bo *bo, uint64_t align = 4096)
 {
    if (dev->pdev->has_vm_bind || dev->pdev->has_set_iova) {
+      align = MAX2(align, UINT64_C(4096));
       simple_mtx_lock(&dev->vma_mtx);
-      bo->iova = util_vma_heap_alloc(&dev->vma, bo->size, 4096);
+      bo->iova = util_vma_heap_alloc(&dev->vma, bo->size, align);
       simple_mtx_unlock(&dev->vma_mtx);
       if (!bo->iova)
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -383,8 +384,10 @@ advk_bo_alloc(struct advk_device *dev,
               uint32_t msm_flags,
               const char *name,
               struct advk_bo **out_bo,
-              bool implicit_sync)
+              bool implicit_sync,
+              uint64_t align)
 {
+   align = MAX2(align, UINT64_C(4096));
    size = align64(MAX2(size, UINT64_C(4096)), 4096);
    uint32_t handle = 0;
    if (msm_common_gem_new(dev->fd, size, msm_flags, &handle) != 0)
@@ -407,7 +410,7 @@ advk_bo_alloc(struct advk_device *dev,
    bo->implicit_sync = implicit_sync;
    bo->refcnt = 1;
 
-   VkResult res = advk_bo_bind_iova(dev, bo);
+   VkResult res = advk_bo_bind_iova(dev, bo, align);
    if (res != VK_SUCCESS) {
       msm_common_gem_close(dev->fd, handle);
       vk_free(&dev->vk.alloc, bo);

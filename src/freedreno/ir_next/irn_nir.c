@@ -11,11 +11,44 @@
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "common/freedreno_vrs.h"
 #include "util/format/u_format.h"
 #include "util/log.h"
 #include "util/ralloc.h"
 
 #include "irn_bindings.h"
+
+static bool
+irn_lower_frag_shading_rate_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_load_frag_shading_rate)
+      return false;
+   b->cursor = nir_after_instr(&intr->instr);
+   /* HW rate is (w_log2 << 2) | h_log2; Vulkan is (h_log2 << 2) | w_log2. */
+   nir_def *hw = &intr->def;
+   nir_def *w = nir_iand_imm(b, nir_ushr_imm(b, hw, 2), 3);
+   nir_def *h = nir_iand_imm(b, hw, 3);
+   nir_def *vk = nir_ior(b, nir_ishl_imm(b, h, 2), w);
+   nir_def_rewrite_uses_after(&intr->def, vk);
+   return true;
+}
+
+static bool
+irn_lower_prim_shading_rate_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_PRIMITIVE_SHADING_RATE)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *vk = intr->src[0].ssa;
+   nir_def *w = nir_iand_imm(b, vk, 3);
+   nir_def *h = nir_iand_imm(b, nir_ushr_imm(b, vk, 2), 3);
+   nir_def *hw = nir_ior(b, nir_ishl_imm(b, w, 2), h);
+   nir_src_rewrite(&intr->src[0], hw);
+   return true;
+}
 
 static bool
 irn_atomic_supported(const nir_instr *instr, const void *data)
@@ -357,6 +390,7 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
       v->fs.depth_layout = nir->info.fs.depth_layout;
       v->sample_shading = nir->info.fs.uses_sample_shading;
       v->dual_src_blend = nir->info.fs.color_is_dual_source;
+      v->post_depth_coverage = nir->info.fs.post_depth_coverage;
    }
 
    /* Clean core NIR lowering sequence (keeps pure SSA + 1-bit bools!). */
@@ -383,6 +417,19 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
    }
 
    NIR_PASS(_, nir, nir_lower_system_values);
+
+   /* Convert between Adreno HW shading rate ((h_log2 << 2) | w_log2 on A7xx/A830)
+    * and SPIR-V ShadingRateKHR / PrimitiveShadingRateKHR ((w_log2 << 2) | h_log2).
+    * Must run AFTER nir_lower_system_values so load_frag_shading_rate exists! */
+   if (!compiler->info->props.shading_rate_matches_vk) {
+      if (stage == MESA_SHADER_FRAGMENT) {
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                  irn_lower_frag_shading_rate_cb, nir_metadata_control_flow, NULL);
+      } else if (stage == MESA_SHADER_VERTEX) {
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                  irn_lower_prim_shading_rate_cb, nir_metadata_control_flow, NULL);
+      }
+   }
 
    if (stage == MESA_SHADER_COMPUTE) {
       NIR_PASS(_, nir, nir_shader_lower_instructions,
@@ -580,6 +627,7 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
          v->fs.depth_layout = nir->info.fs.depth_layout;
          v->sample_shading = nir->info.fs.uses_sample_shading;
          v->dual_src_blend = nir->info.fs.color_is_dual_source;
+         v->post_depth_coverage = nir->info.fs.post_depth_coverage;
       }
    }
 
@@ -881,6 +929,9 @@ static const nir_shader_compiler_options irn_base_nir_options = {
    .lower_wpos_pntc = true,
    .lower_hadd = true,
    .lower_hadd64 = true,
+   .lower_uadd_sat = true,
+   .lower_usub_sat = true,
+   .lower_iadd_sat = true,
    .lower_fisnormal = true,
    .lower_bfloat16_conversions = true,
    .lower_device_index_to_zero = true,

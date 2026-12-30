@@ -3401,10 +3401,12 @@ advk_emit_prog_body(struct advk_cmd_buffer *cmd,
    uint32_t psize_loc = 255;
    uint32_t clip0_loc = 255;
    uint32_t clip1_loc = 255;
+   uint32_t shadingrate_loc = 255;
    uint32_t stride_in_vpc = max_nonpos_loc;
    uint8_t clip_cull_mask = vs->clip_mask | vs->cull_mask;
    bool vs_writes_layer = false;
    bool vs_writes_viewport = false;
+   bool vs_writes_shading_rate = false;
 
    for (unsigned o = 0; o < vs->outputs_count; o++) {
       if (vs->outputs[o].slot == VARYING_SLOT_POS && entry_cnt < ARRAY_SIZE(entries)) {
@@ -3436,6 +3438,17 @@ advk_emit_prog_body(struct advk_cmd_buffer *cmd,
          if (view_loc == 255 && entry_cnt < ARRAY_SIZE(entries)) {
             view_loc = stride_in_vpc;
             entries[entry_cnt++] = { vs->outputs[o].regid, 0x1, (uint8_t)view_loc };
+            stride_in_vpc += 1;
+         }
+         break;
+      }
+   }
+   for (unsigned o = 0; o < vs->outputs_count; o++) {
+      if (vs->outputs[o].slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE) {
+         vs_writes_shading_rate = true;
+         if (entry_cnt < ARRAY_SIZE(entries)) {
+            shadingrate_loc = stride_in_vpc;
+            entries[entry_cnt++] = { vs->outputs[o].regid, 0x1, (uint8_t)shadingrate_loc };
             stride_in_vpc += 1;
          }
          break;
@@ -3580,7 +3593,7 @@ advk_emit_prog_body(struct advk_cmd_buffer *cmd,
       VPC_VS_SIV_CNTL(CHIP,
          .layerloc = layer_loc,
          .viewloc = view_loc,
-         .shadingrateloc = 255,
+         .shadingrateloc = shadingrate_loc,
       ),
       VPC_GS_CNTL(CHIP, .stride_in_vpc = 0, .positionloc = 255, .psizeloc = 255),
       VPC_DS_CNTL(CHIP, .stride_in_vpc = 0, .positionloc = 255, .psizeloc = 255),
@@ -3604,6 +3617,7 @@ advk_emit_prog_body(struct advk_cmd_buffer *cmd,
          .layer = vs_writes_layer,
          .view = vs_writes_viewport,
          .clip_mask = clip_cull_mask,
+         .shadingrate = vs_writes_shading_rate,
       ),
       PC_GS_CNTL(CHIP, 0),
       PC_HS_CNTL(CHIP, 0),
@@ -3633,7 +3647,7 @@ advk_emit_prog_body(struct advk_cmd_buffer *cmd,
          VPC_VS_SIV_CNTL_V2(CHIP,
             .layerloc = layer_loc,
             .viewloc = view_loc,
-            .shadingrateloc = 255,
+            .shadingrateloc = shadingrate_loc,
          ),
       );
    }
@@ -3675,6 +3689,7 @@ advk_emit_prog_body(struct advk_cmd_buffer *cmd,
    uint32_t face_reg = advk_find_sysval_regid(fs, SYSTEM_VALUE_FRONT_FACE);
    uint32_t samp_id_reg = advk_find_sysval_regid(fs, SYSTEM_VALUE_SAMPLE_ID);
    uint32_t smask_reg = advk_find_sysval_regid(fs, SYSTEM_VALUE_SAMPLE_MASK_IN);
+   uint32_t fsr_reg = advk_find_sysval_regid(fs, SYSTEM_VALUE_FRAG_SHADING_RATE);
    uint32_t pos_reg = regid(63, 0);
    uint32_t zw_reg = regid(63, 0);
    uint32_t fragcoord_mask = fs->fragcoord_compmask;
@@ -3688,7 +3703,7 @@ advk_emit_prog_body(struct advk_cmd_buffer *cmd,
       case SYSTEM_VALUE_FRAG_COORD:
          pos_reg = fs->inputs[i].regid;
          fragcoord_mask |= fs->inputs[i].compmask;
-         if (pos_reg != regid(63, 0))
+         if (pos_reg != regid(63, 0) && (fragcoord_mask & 0xc))
             zw_reg = pos_reg + 2;
          break;
       case SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL:    ij[IJ_PERSP_PIXEL] = fs->inputs[i].regid; break;
@@ -3711,6 +3726,7 @@ advk_emit_prog_body(struct advk_cmd_buffer *cmd,
    if (face_reg != regid(63, 0))    sysval_regs += 1;
    if (samp_id_reg != regid(63, 0)) sysval_regs += 1;
    if (smask_reg != regid(63, 0))   sysval_regs += 1;
+   if (fsr_reg != regid(63, 0))     sysval_regs += 1;
    if (pos_reg != regid(63, 0))     sysval_regs += 2;
    if (zw_reg != regid(63, 0))      sysval_regs += 2;
 
@@ -3844,14 +3860,16 @@ advk_emit_prog_body(struct advk_cmd_buffer *cmd,
       ),
       SP_REG_PROG_ID_3(CHIP,
          .linelengthregid = 0xfc,
-         .foveationqualityregid = regid(63, 0),
+         .foveationqualityregid = fsr_reg,
       ),
       A6XX_RB_PS_INPUT_CNTL(
          .samplemask = (smask_reg != regid(63, 0)),
+         .postdepthcoverage = fs->post_depth_coverage,
          .faceness = (face_reg != regid(63, 0)),
          .sampleid = (samp_id_reg != regid(63, 0)),
          .fragcoordsamplemode = fc_mode,
          .centerrhw = (ij[IJ_PERSP_CENTER_RHW] != regid(63, 0)),
+         .foveation = (fsr_reg != regid(63, 0)),
       ),
       A6XX_RB_PS_SAMPLEFREQ_CNTL(.per_samp_mode = sample_shading),
       GRAS_LRZ_PS_INPUT_CNTL(CHIP,
@@ -4302,7 +4320,9 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE) ||
       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS) ||
       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_LINE_WIDTH) ||
-      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_LINE_MODE);
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_LINE_MODE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_CONSERVATIVE_MODE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE);
 
    if (rs_dirty) {
       enum a6xx_polygon_mode pmode = advk_polygon_mode(dyn->rs.polygon_mode);
@@ -4392,8 +4412,19 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
             .stream = 0,
             .discard = dyn->rs.rasterizer_discard_enable,
          ),
-         PC_DGEN_SU_CONSERVATIVE_RAS_CNTL(CHIP, 0),
-         GRAS_SU_CONSERVATIVE_RAS_CNTL(CHIP, 0),
+         PC_DGEN_SU_CONSERVATIVE_RAS_CNTL(CHIP,
+            .conservativerasen = (dyn->rs.conservative_mode ==
+                                  VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT),
+         ),
+         GRAS_SU_CONSERVATIVE_RAS_CNTL(CHIP,
+            .conservativerasen = (dyn->rs.conservative_mode ==
+                                  VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT),
+            .shiftamount = (dyn->rs.conservative_mode ==
+                            VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT)
+                              ? ((dyn->rs.extra_primitive_overestimation_size >= 0.5f)
+                                    ? FULL_PIXEL_SHIFT : HALF_PIXEL_SHIFT)
+                              : NO_SHIFT,
+         ),
          PC_CNTL(CHIP,
             .primitive_restart = dyn->ia.primitive_restart_enable,
             .provoking_vtx_last = prov_last,
@@ -4426,7 +4457,9 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
       cmd->index_type_dirty = false;
    }
 
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)) {
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS_ENABLE) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS)) {
       uint32_t eff_s = cmd->render.samples > 1
                           ? cmd->render.samples
                           : MAX2((uint32_t)dyn->ms.rasterization_samples, 1u);
@@ -4438,6 +4471,93 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
          GRAS_SC_DEST_MSAA_CNTL(CHIP, .samples = msaa, .msaa_disable = (msaa == MSAA_ONE)),
          A6XX_RB_RAS_MSAA_CNTL(.samples = msaa),
          A6XX_RB_DEST_MSAA_CNTL(.samples = msaa, .msaa_disable = (msaa == MSAA_ONE)),
+      );
+
+      bool sl_en = dyn->ms.sample_locations_enable && dyn->ms.sample_locations;
+      if (sl_en) {
+         uint32_t packed = 0;
+         uint32_t nloc = MIN2((uint32_t)dyn->ms.sample_locations->per_pixel, 4u);
+         for (uint32_t i = 0; i < nloc; i++) {
+            float sx = CLAMP(dyn->ms.sample_locations->locations[i].x, 0.0f, 0.9375f);
+            float sy = CLAMP(dyn->ms.sample_locations->locations[i].y, 0.0f, 0.9375f);
+            packed |= (A6XX_RB_PROGRAMMABLE_MSAA_POS_0_SAMPLE_0_X(sx) |
+                       A6XX_RB_PROGRAMMABLE_MSAA_POS_0_SAMPLE_0_Y(sy)) << (i * 8);
+         }
+         advk_cs_emit_regs(cs,
+            GRAS_SC_MSAA_SAMPLE_POS_CNTL(CHIP, .location_enable = true),
+            GRAS_SC_PROGRAMMABLE_MSAA_POS_0(CHIP, .dword = packed),
+            A6XX_RB_MSAA_SAMPLE_POS_CNTL(.location_enable = true),
+            A6XX_RB_PROGRAMMABLE_MSAA_POS_0(.dword = packed),
+         );
+         if constexpr (CHIP <= A7XX) {
+            advk_cs_emit_regs(cs,
+               TPL1_MSAA_SAMPLE_POS_CNTL(CHIP, .location_enable = true),
+               TPL1_PROGRAMMABLE_MSAA_POS_0(CHIP, .dword = packed),
+            );
+         }
+      } else {
+         advk_cs_emit_regs(cs,
+            GRAS_SC_MSAA_SAMPLE_POS_CNTL(CHIP, .location_enable = false),
+            A6XX_RB_MSAA_SAMPLE_POS_CNTL(.location_enable = false),
+         );
+         if constexpr (CHIP <= A7XX) {
+            advk_cs_emit_regs(cs, TPL1_MSAA_SAMPLE_POS_CNTL(CHIP, .location_enable = false));
+         }
+      }
+   }
+
+   /* Fragment Shading Rate (VK_KHR_fragment_shading_rate) */
+   if (pipe_changed ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_FSR) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)) {
+      const struct ir3_shader_variant *vs_v =
+         (cmd->graphics_pipeline && cmd->graphics_pipeline->vs)
+            ? cmd->graphics_pipeline->vs->variant : NULL;
+      const struct ir3_shader_variant *fs_v =
+         (cmd->graphics_pipeline && cmd->graphics_pipeline->fs)
+            ? cmd->graphics_pipeline->fs->variant : NULL;
+      bool prim_fsr = vs_v && vs_v->writes_shading_rate;
+      uint32_t fx = CLAMP(dyn->fsr.fragment_size.width, 1u, 4u);
+      uint32_t fy = CLAMP(dyn->fsr.fragment_size.height, 1u, 4u);
+      bool pipe_fsr = (fx > 1u || fy > 1u || prim_fsr || (fs_v && fs_v->reads_shading_rate));
+      auto fsr_comb = [](VkFragmentShadingRateCombinerOpKHR op) -> enum a6xx_fsr_combiner {
+         switch (op) {
+         case VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR: return FSR_COMBINER_OP_REPLACE;
+         case VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MIN_KHR:     return FSR_COMBINER_OP_MIN;
+         case VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MAX_KHR:     return FSR_COMBINER_OP_MAX;
+         case VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MUL_KHR:     return FSR_COMBINER_OP_MUL;
+         default:                                                return FSR_COMBINER_OP_KEEP;
+         }
+      };
+      uint32_t eff_s = cmd->render.samples > 1
+                          ? cmd->render.samples
+                          : MAX2((uint32_t)dyn->ms.rasterization_samples, 1u);
+      enum a6xx_fsr_combiner_clamp_mode clamp_mode =
+         (CHIP >= A8XX) ? FSR_COMBINER_CLAMP_16_SAMP
+                        : ((eff_s > 1) ? FSR_COMBINER_CLAMP_2x2
+                                       : static_cast<enum a6xx_fsr_combiner_clamp_mode>(0));
+      advk_cs_emit_regs(cs,
+         GRAS_VRS_CONFIG(CHIP,
+            .pipeline_fsr_enable = pipe_fsr,
+            .frag_size_x = util_logbase2(fx),
+            .frag_size_y = util_logbase2(fy),
+            .combiner_op_1 = fsr_comb(dyn->fsr.combiner_ops[0]),
+            .combiner_op_2 = fsr_comb(dyn->fsr.combiner_ops[1]),
+            .combiner_clamp_mode = clamp_mode,
+            .attachment_fsr_enable = false,
+            .primitive_fsr_enable = prim_fsr,
+         ),
+         A6XX_RB_VRS_CONFIG(
+            .unk2 = (CHIP >= A8XX) && pipe_fsr,
+            .pipeline_fsr_enable = pipe_fsr,
+            .attachment_fsr_enable = false,
+            .primitive_fsr_enable = prim_fsr,
+         ),
+         SP_VRS_CONFIG(CHIP,
+            .pipeline_fsr_enable = pipe_fsr,
+            .attachment_fsr_enable = false,
+            .primitive_fsr_enable = prim_fsr,
+         ),
       );
    }
 
@@ -4496,8 +4616,9 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
                fs_writes_sref = true;
          }
       }
-      bool force_early_z = cmd->graphics_pipeline->fs &&
-                           cmd->graphics_pipeline->fs->early_fragment_tests;
+      bool force_early_z = (cmd->graphics_pipeline->fs &&
+                            cmd->graphics_pipeline->fs->early_fragment_tests) ||
+                           (fs && fs->post_depth_coverage);
       bool has_stencil = (cmd->render.stencil_format != VK_FORMAT_UNDEFINED);
       bool s_test = has_stencil && dyn->ds.stencil.test_enable;
 

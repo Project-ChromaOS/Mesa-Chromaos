@@ -7,6 +7,7 @@
 
 #include "advk_private.h"
 
+#include "vk_debug_utils.h"
 #include "util/os_time.h"
 #include <sched.h>
 #include <stdio.h>
@@ -270,8 +271,19 @@ advk_AllocateMemory(VkDevice _device,
    if (!mem)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   const VkMemoryPriorityAllocateInfoEXT *prio_info =
+      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_PRIORITY_ALLOCATE_INFO_EXT);
+   mem->priority = prio_info ? prio_info->priority : 0.5f;
+
+   const VkBufferDeviceAddressAlignmentAllocateInfoVALVE *bda_align =
+      vk_find_struct_const(pAllocateInfo->pNext,
+                           BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE);
+   uint64_t bo_align = (bda_align && bda_align->alignment > 4096u)
+                          ? (uint64_t)bda_align->alignment : UINT64_C(4096);
+
+   bool is_import = mem->vk.import_handle_type != 0;
    VkResult res;
-   if (mem->vk.import_handle_type) {
+   if (is_import) {
       const VkImportMemoryFdInfoKHR *fd_info =
          vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
       if (!fd_info) {
@@ -291,17 +303,38 @@ advk_AllocateMemory(VkDevice _device,
             ? MSM_BO_CACHED_COHERENT
             : MSM_BO_WC;
       res = advk_bo_alloc(dev, pAllocateInfo->allocationSize, msm_flags, "advk_mem",
-                          &mem->bo, implicit_sync);
+                          &mem->bo, implicit_sync, bo_align);
    }
 
    if (res != VK_SUCCESS) {
+      vk_device_memory_report_emit(&dev->vk, res, true, is_import, 0,
+                                   pAllocateInfo->allocationSize,
+                                   VK_OBJECT_TYPE_DEVICE_MEMORY, 0, 0);
       vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
       return vk_error(dev, res);
    }
 
    p_atomic_add(&advk_total_mem_usage, mem->bo->size);
-   *pMemory = advk_device_memory_to_handle(mem);
+   VkDeviceMemory handle = advk_device_memory_to_handle(mem);
+   vk_device_memory_report_emit(&dev->vk, VK_SUCCESS, true, is_import,
+                                mem->bo->gem_handle, mem->bo->size,
+                                VK_OBJECT_TYPE_DEVICE_MEMORY,
+                                (uint64_t)(uintptr_t)handle, 0);
+   vk_address_binding_report(&dev->instance->vk, &mem->vk.base,
+                             mem->bo->iova, mem->bo->size,
+                             VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
+   *pMemory = handle;
    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_SetDeviceMemoryPriorityEXT(VkDevice _device,
+                                VkDeviceMemory _memory,
+                                float priority)
+{
+   VK_FROM_HANDLE(advk_device_memory, mem, _memory);
+   if (mem)
+      mem->priority = priority;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -319,8 +352,17 @@ advk_FreeMemory(VkDevice _device,
       mem->placed_map = NULL;
       mem->placed_size = 0;
    }
-   if (mem->bo)
+   if (mem->bo) {
+      vk_address_binding_report(&dev->instance->vk, &mem->vk.base,
+                                mem->bo->iova, mem->bo->size,
+                                VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
+      vk_device_memory_report_emit(&dev->vk, VK_SUCCESS, false,
+                                   mem->vk.import_handle_type != 0,
+                                   mem->bo->gem_handle, mem->bo->size,
+                                   VK_OBJECT_TYPE_DEVICE_MEMORY,
+                                   (uint64_t)(uintptr_t)_mem, 0);
       __atomic_sub_fetch(&advk_total_mem_usage, mem->bo->size, __ATOMIC_RELAXED);
+   }
    advk_bo_unref(dev, mem->bo);
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
 }

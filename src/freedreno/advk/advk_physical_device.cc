@@ -117,6 +117,9 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->KHR_shader_subgroup_uniform_control_flow = true;
    ext->KHR_shader_terminate_invocation = true;
    ext->KHR_spirv_1_4 = true;
+   ext->KHR_fragment_shading_rate = true;
+   ext->KHR_shader_constant_data = true;
+   ext->KHR_shader_untyped_pointers = true;
    ext->KHR_storage_buffer_storage_class = true;
    ext->KHR_synchronization2 = true;
    ext->KHR_timeline_semaphore = true;
@@ -135,6 +138,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_calibrated_timestamps = true;
    ext->EXT_color_write_enable = true;
    ext->EXT_conditional_rendering = true;
+   ext->EXT_conservative_rasterization = true;
    ext->EXT_custom_border_color = true;
    ext->EXT_debug_marker = true;
    ext->EXT_depth_bias_control = true;
@@ -144,7 +148,9 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_depth_clip_enable = true;
    ext->EXT_depth_range_unrestricted = true;
    ext->EXT_descriptor_indexing = true;
+   ext->EXT_device_address_binding_report = true;
    ext->EXT_device_fault = true;
+   ext->EXT_device_memory_report = true;
    ext->EXT_dynamic_rendering_unused_attachments = true;
    ext->EXT_extended_dynamic_state = true;
    ext->EXT_extended_dynamic_state2 = true;
@@ -177,12 +183,14 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_mutable_descriptor_type = true;
    ext->EXT_nested_command_buffer = true;
    ext->EXT_non_seamless_cube_map = true;
+   ext->EXT_pageable_device_local_memory = true;
    ext->EXT_physical_device_drm = true;
    ext->EXT_pipeline_creation_cache_control = true;
    ext->EXT_pipeline_creation_feedback = true;
    ext->EXT_pipeline_properties = true;
    ext->EXT_pipeline_protected_access = true;
    ext->EXT_pipeline_robustness = true;
+   ext->EXT_post_depth_coverage = true;
    ext->EXT_primitive_restart_index = true;
    ext->EXT_primitive_topology_list_restart = true;
    ext->EXT_primitives_generated_query = true;
@@ -191,6 +199,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_queue_family_foreign = true;
    ext->EXT_rasterization_order_attachment_access = true;
    ext->EXT_robustness2 = true;
+   ext->EXT_sample_locations = true;
    ext->EXT_sampler_filter_minmax = true;
    ext->EXT_scalar_block_layout = true;
    ext->EXT_separate_stencil_usage = true;
@@ -198,11 +207,15 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_shader_atomic_float2 = true;
    ext->EXT_shader_demote_to_helper_invocation = true;
    ext->EXT_shader_early_and_late_fragment_tests = true;
+   ext->EXT_shader_long_vector = true;
    ext->EXT_shader_module_identifier = true;
    ext->EXT_shader_replicated_composites = true;
+   ext->EXT_shader_split_barrier = true;
    ext->EXT_shader_stencil_export = true;
    ext->EXT_shader_subgroup_ballot = true;
+   ext->EXT_shader_subgroup_partitioned = true;
    ext->EXT_shader_subgroup_vote = true;
+   ext->EXT_shader_uniform_buffer_unsized_array = true;
    ext->EXT_shader_viewport_index_layer = true;
    ext->EXT_subgroup_size_control = true;
    ext->EXT_subpass_merge_feedback = true;
@@ -219,20 +232,31 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->AMD_gcn_shader = true;
    ext->AMD_gpu_shader_half_float = true;
    ext->AMD_gpu_shader_int16 = true;
+   ext->AMD_memory_overallocation_behavior = true;
    ext->AMD_shader_ballot = true;
+   ext->AMD_shader_core_properties = true;
+   ext->AMD_shader_core_properties2 = true;
    ext->AMD_shader_early_and_late_fragment_tests = true;
+   ext->AMD_shader_trinary_minmax = true;
    ext->ARM_rasterization_order_attachment_access = true;
+   ext->ARM_shader_core_builtins = true;
+   ext->ARM_shader_core_properties = true;
    ext->GOOGLE_decorate_string = true;
    ext->GOOGLE_hlsl_functionality1 = true;
    ext->GOOGLE_user_type = true;
    ext->IMG_filter_cubic = true;
+   ext->INTEL_shader_integer_functions2 = true;
    ext->MESA_image_alignment_control = true;
    ext->NV_compute_shader_derivatives = true;
+   ext->NV_raw_access_chains = true;
+   ext->NV_shader_sm_builtins = true;
+   ext->NV_shader_subgroup_partitioned = true;
    ext->QCOM_multiview_per_view_render_areas = true;
    ext->QCOM_multiview_per_view_viewports = true;
    ext->QCOM_render_pass_store_ops = true;
    ext->QCOM_rotated_copy_commands = true;
    ext->QCOM_tile_properties = true;
+   ext->VALVE_buffer_device_address_allocation_alignment = true;
    ext->VALVE_mutable_descriptor_type = true;
 }
 
@@ -482,6 +506,23 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->legacyVertexAttributes = true;
    f->vertexAttributeRobustness = true;
    f->memoryPriority = true;
+   f->pageableDeviceLocalMemory = true;
+   f->deviceMemoryReport = true;
+   f->reportAddressBinding = true;
+   f->bufferDeviceAddressAllocationAlignment = true;
+   f->shaderUntypedPointers = true;
+   f->shaderRawAccessChains = true;
+   f->shaderUniformBufferUnsizedArray = true;
+   f->longVector = true;
+   f->shaderConstantData = true;
+   f->shaderSplitBarrier = true;
+   f->shaderIntegerFunctions2 = true;
+   f->shaderSubgroupPartitioned = true;
+   f->shaderCoreBuiltins = true;
+   f->shaderSMBuiltins = true;
+   f->pipelineFragmentShadingRate = true;
+   f->primitiveFragmentShadingRate = true;
+   f->attachmentFragmentShadingRate = false;
    f->zeroInitializeDeviceMemory = true;
    f->tileProperties = true;
 #ifdef ADVK_USE_WSI_PLATFORM
@@ -630,6 +671,7 @@ advk_get_properties(const struct advk_physical_device *pdev,
       VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
       VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
       VK_SUBGROUP_FEATURE_QUAD_BIT |
+      VK_SUBGROUP_FEATURE_PARTITIONED_BIT_EXT |
       VK_SUBGROUP_FEATURE_ROTATE_BIT |
       VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT;
    p->subgroupQuadOperationsInAllStages = true;
@@ -781,6 +823,78 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->graphicsPipelineLibraryFastLinking = true;
    p->graphicsPipelineLibraryIndependentInterpolationDecoration = true;
    p->maxDeviceFaultCount = 1;
+
+   /* Wave 5A: Shader Core/SM, Long Vector, Conservative Ras, Sample Locations, FSR, BDA Align */
+   p->maxVectorComponents = 1024;
+   p->maxBufferDeviceAddressAllocationAlignment = 1u << 20;
+
+   /* VK_AMD_shader_core_properties(2), VK_ARM_shader_core_properties/builtins, VK_NV_shader_sm_builtins */
+   uint32_t sp_cores = MAX2(pdev->info->num_sp_cores, 1u);
+   uint32_t max_waves = MAX2(pdev->info->max_waves, 1u);
+   p->shaderEngineCount = MAX2(pdev->info->num_slices, 1u);
+   p->shaderArraysPerEngineCount = 1;
+   p->computeUnitsPerShaderArray = MAX2(sp_cores / p->shaderEngineCount, 1u);
+   p->simdPerComputeUnit = 1;
+   p->wavefrontsPerSimd = max_waves;
+   p->wavefrontSize = pdev->info->threadsize_base;
+   p->sgprsPerSimd = 32;
+   p->minSgprAllocation = 1;
+   p->maxSgprAllocation = 32;
+   p->sgprAllocationGranularity = 1;
+   p->vgprsPerSimd = pdev->info->props.reg_size_vec4 * 4;
+   p->minVgprAllocation = 4;
+   p->maxVgprAllocation = 192;
+   p->vgprAllocationGranularity = 4;
+   p->shaderCoreFeatures = 0;
+   p->activeComputeUnitCount = sp_cores;
+   p->pixelRate = sp_cores * 4;
+   p->texelRate = sp_cores * 8;
+   p->fmaRate = sp_cores * pdev->info->threadsize_base;
+   p->shaderCoreMask = (sp_cores < 64) ? ((1ull << sp_cores) - 1ull) : ~0ull;
+   p->shaderCoreCount = sp_cores;
+   p->shaderWarpsPerCore = max_waves;
+   p->shaderSMCount = sp_cores;
+   p->shaderWarpsPerSM = max_waves;
+
+   /* VK_EXT_conservative_rasterization */
+   p->primitiveOverestimationSize = 0.5f + 1.0f / 256.0f;
+   p->maxExtraPrimitiveOverestimationSize = 0.5f;
+   p->extraPrimitiveOverestimationSizeGranularity = 0.5f;
+   p->primitiveUnderestimation = false;
+   p->conservativePointAndLineRasterization = false;
+   p->degenerateTrianglesRasterized = true;
+   p->degenerateLinesRasterized = false;
+   p->fullyCoveredFragmentShaderInputVariable = false;
+   p->conservativeRasterizationPostDepthCoverage = false;
+
+   /* VK_EXT_sample_locations */
+   p->sampleLocationSampleCounts =
+      VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+   p->maxSampleLocationGridSize = (VkExtent2D){ 1, 1 };
+   p->sampleLocationCoordinateRange[0] = 0.0f;
+   p->sampleLocationCoordinateRange[1] = 0.9375f;
+   p->sampleLocationSubPixelBits = 4;
+   p->variableSampleLocations = true;
+
+   /* VK_KHR_fragment_shading_rate */
+   p->minFragmentShadingRateAttachmentTexelSize = (VkExtent2D){ 0, 0 };
+   p->maxFragmentShadingRateAttachmentTexelSize = (VkExtent2D){ 0, 0 };
+   p->maxFragmentShadingRateAttachmentTexelSizeAspectRatio = 0;
+   p->primitiveFragmentShadingRateWithMultipleViewports = true;
+   p->layeredShadingRateAttachments = false;
+   p->fragmentShadingRateNonTrivialCombinerOps = true;
+   p->maxFragmentSize = (VkExtent2D){ 4, 4 };
+   p->maxFragmentSizeAspectRatio = 4;
+   p->maxFragmentShadingRateCoverageSamples = 16;
+   p->maxFragmentShadingRateRasterizationSamples = VK_SAMPLE_COUNT_4_BIT;
+   p->fragmentShadingRateWithShaderDepthStencilWrites = true;
+   p->fragmentShadingRateWithSampleMask = true;
+   p->fragmentShadingRateWithShaderSampleMask = true;
+   p->fragmentShadingRateWithConservativeRasterization = true;
+   p->fragmentShadingRateWithFragmentShaderInterlock = false;
+   p->fragmentShadingRateWithCustomSampleLocations = true;
+   p->fragmentShadingRateStrictMultiplyCombiner = true;
+   p->fragmentShadingRateClampCombinerInputs = true;
 
    /* DRM properties */
    p->drmHasRender = true;
@@ -1339,4 +1453,55 @@ advk_GetPhysicalDeviceExternalBufferProperties(
       .exportFromImportedHandleTypes = compat,
       .compatibleHandleTypes = compat,
    };
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_GetPhysicalDeviceMultisamplePropertiesEXT(
+   VkPhysicalDevice physicalDevice,
+   VkSampleCountFlagBits samples,
+   VkMultisamplePropertiesEXT *pMultisampleProperties)
+{
+   if (samples == VK_SAMPLE_COUNT_1_BIT ||
+       samples == VK_SAMPLE_COUNT_2_BIT ||
+       samples == VK_SAMPLE_COUNT_4_BIT) {
+      pMultisampleProperties->maxSampleLocationGridSize = (VkExtent2D){ 1, 1 };
+   } else {
+      pMultisampleProperties->maxSampleLocationGridSize = (VkExtent2D){ 0, 0 };
+   }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_GetPhysicalDeviceFragmentShadingRatesKHR(
+   VkPhysicalDevice physicalDevice,
+   uint32_t *pFragmentShadingRateCount,
+   VkPhysicalDeviceFragmentShadingRateKHR *pFragmentShadingRates)
+{
+   static const VkPhysicalDeviceFragmentShadingRateKHR rates[] = {
+      { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,
+        VK_SAMPLE_COUNT_1_BIT, { 4, 4 } },
+      { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,
+        VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT, { 4, 2 } },
+      { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,
+        VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT, { 4, 1 } },
+      { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,
+        VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT, { 2, 4 } },
+      { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,
+        VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT, { 2, 2 } },
+      { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,
+        VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT, { 2, 1 } },
+      { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,
+        VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT, { 1, 4 } },
+      { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,
+        VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT, { 1, 2 } },
+      { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,
+        ~0u, { 1, 1 } },
+   };
+   VK_OUTARRAY_MAKE_TYPED(VkPhysicalDeviceFragmentShadingRateKHR, out,
+                          pFragmentShadingRates, pFragmentShadingRateCount);
+   for (uint32_t i = 0; i < ARRAY_SIZE(rates); i++) {
+      vk_outarray_append_typed(VkPhysicalDeviceFragmentShadingRateKHR, &out, r) {
+         *r = rates[i];
+      }
+   }
+   return vk_outarray_status(&out);
 }
