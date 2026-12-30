@@ -232,6 +232,9 @@ advk_CreateImageView(VkDevice _device,
       } else {
          view_pfmt = PIPE_FORMAT_Z32_FLOAT;
       }
+   } else if (iview->vk.format == VK_FORMAT_D24_UNORM_S8_UINT &&
+              iview->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT) {
+      view_pfmt = PIPE_FORMAT_X24S8_UINT;
    }
 
    struct fdl_view_args args = {
