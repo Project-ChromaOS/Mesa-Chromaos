@@ -349,20 +349,42 @@ advk_type_size_vec4(const struct glsl_type *type, bool bindless)
    return (unsigned)glsl_count_attribute_slots(type, false);
 }
 
-VkResult
-advk_compile_stage(struct advk_device *dev,
-                   VkPipelineCreateFlags2KHR pipeline_flags,
-                   const VkPipelineShaderStageCreateInfo *stage_info,
-                   const struct vk_pipeline_layout *layout,
-                   const uint32_t dynamic_slot_base[ADVK_MAX_SETS],
-                   uint32_t push_constant_size,
-                   struct advk_shader **out_shader)
+static void
+advk_run_nir_opt_loop(nir_shader *nir)
+{
+   bool loop_progress;
+   unsigned loop_iter = 0;
+   do {
+      loop_progress = false;
+      NIR_PASS(loop_progress, nir, nir_opt_copy_prop);
+      NIR_PASS(loop_progress, nir, nir_opt_constant_folding);
+      NIR_PASS(loop_progress, nir, nir_opt_algebraic);
+      NIR_PASS(loop_progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      NIR_PASS(loop_progress, nir, nir_opt_dead_cf);
+      NIR_PASS(loop_progress, nir, nir_opt_remove_phis);
+      static const nir_opt_peephole_select_options peep_opts = {
+         .limit = 8,
+         .indirect_load_ok = false,
+         .expensive_alu_ok = true,
+         .discard_ok = false,
+      };
+      NIR_PASS(loop_progress, nir, nir_opt_peephole_select, &peep_opts);
+      NIR_PASS(loop_progress, nir, nir_opt_cse);
+      NIR_PASS(loop_progress, nir, nir_opt_undef);
+      NIR_PASS(loop_progress, nir, nir_opt_dce);
+      NIR_PASS(loop_progress, nir, nir_opt_loop_unroll);
+      loop_iter++;
+   } while (loop_progress && loop_iter < 8);
+}
+
+static VkResult
+advk_parse_stage_to_nir(struct advk_device *dev,
+                        VkPipelineCreateFlags2KHR pipeline_flags,
+                        const VkPipelineShaderStageCreateInfo *stage_info,
+                        void *mem_ctx,
+                        nir_shader **out_nir)
 {
    struct advk_physical_device *pdev = dev->pdev;
-   void *mem_ctx = ralloc_context(NULL);
-   if (!mem_ctx)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-
    struct spirv_capabilities spirv_caps =
       vk_physical_device_get_spirv_capabilities(&pdev->vk);
    struct spirv_to_nir_options spirv_opts = advk_spirv_options(pdev, &spirv_caps);
@@ -370,10 +392,8 @@ advk_compile_stage(struct advk_device *dev,
    VkResult res = vk_pipeline_shader_stage_to_nir(
       &dev->vk, pipeline_flags, stage_info, &spirv_opts,
       &pdev->compiler.nir_options, mem_ctx, &nir);
-   if (res != VK_SUCCESS) {
-      ralloc_free(mem_ctx);
+   if (res != VK_SUCCESS)
       return res;
-   }
 
    /* Configure subgroup width (A7xx/A8xx wave64 / wave128). */
    uint32_t base_sg = pdev->info->threadsize_base;
@@ -389,9 +409,6 @@ advk_compile_stage(struct advk_device *dev,
       NIR_PASS(_, nir, nir_lower_input_attachments, &ia_opts);
    }
 
-   /* Lower graphics stage I/O variables to temporaries -> SSA -> load_input /
-    * load_interpolated_input / store_output with exact io_semantics.location
-    * expected by IR-Next (ensures conditional output writes merge via SSA phi!). */
    if (nir->info.stage == MESA_SHADER_VERTEX ||
        nir->info.stage == MESA_SHADER_FRAGMENT) {
       NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
@@ -400,7 +417,32 @@ advk_compile_stage(struct advk_device *dev,
       NIR_PASS(_, nir, nir_lower_var_copies);
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_remove_dead_variables,
+               static_cast<nir_variable_mode>(nir_var_shader_in | nir_var_shader_out |
+                                              nir_var_function_temp),
+               NULL);
+   }
 
+   *out_nir = nir;
+   return VK_SUCCESS;
+}
+
+static VkResult
+advk_lower_and_compile_nir(struct advk_device *dev,
+                           nir_shader *nir,
+                           const struct vk_pipeline_layout *layout,
+                           const uint32_t dynamic_slot_base[ADVK_MAX_SETS],
+                           uint32_t push_constant_size,
+                           struct advk_shader **out_shader,
+                           bool binning_pass,
+                           struct advk_shader *nonbinning_vs)
+{
+   struct advk_physical_device *pdev = dev->pdev;
+
+   /* Lower graphics stage I/O variables to load_input / load_interpolated_input /
+    * store_output with exact io_semantics.location expected by IR-Next. */
+   if (nir->info.stage == MESA_SHADER_VERTEX ||
+       nir->info.stage == MESA_SHADER_FRAGMENT) {
       nir_foreach_shader_in_variable(var, nir)
          var->data.driver_location = var->data.location;
       nir_foreach_shader_out_variable(var, nir)
@@ -429,25 +471,15 @@ advk_compile_stage(struct advk_device *dev,
             nir_var_mem_global,
             nir_address_format_64bit_global);
 
-   /* Unroll small constant loops (e.g. push-constant array loops) so constant
-    * offsets fold cleanly for IR-Next's direct constant-file load_push_constant. */
-   bool loop_progress;
-   do {
-      loop_progress = false;
-      NIR_PASS(loop_progress, nir, nir_opt_copy_prop);
-      NIR_PASS(loop_progress, nir, nir_opt_constant_folding);
-      NIR_PASS(loop_progress, nir, nir_opt_algebraic);
-      NIR_PASS(loop_progress, nir, nir_opt_dce);
-      NIR_PASS(loop_progress, nir, nir_opt_loop_unroll);
-   } while (loop_progress);
+   advk_run_nir_opt_loop(nir);
+   NIR_PASS(_, nir, nir_opt_shrink_vectors, false);
+   NIR_PASS(_, nir, nir_opt_dce);
 
    struct advk_shader *shader = static_cast<struct advk_shader *>(
       vk_zalloc(&dev->vk.alloc, sizeof(*shader), 8,
                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
-   if (!shader) {
-      ralloc_free(mem_ctx);
+   if (!shader)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   }
 
    shader->stage = nir->info.stage;
    shader->early_fragment_tests =
@@ -455,7 +487,6 @@ advk_compile_stage(struct advk_device *dev,
    shader->variant = rzalloc(NULL, struct ir3_shader_variant);
    if (!shader->variant) {
       vk_free(&dev->vk.alloc, shader);
-      ralloc_free(mem_ctx);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
@@ -490,6 +521,8 @@ advk_compile_stage(struct advk_device *dev,
    nir_shader_instructions_pass(nir, advk_lower_desc_instr,
                                 nir_metadata_control_flow, &dctx);
    NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_cse);
    NIR_PASS(_, nir, nir_opt_dce);
 
    if (pdev->compiler.options.storage_8bit) {
@@ -503,6 +536,11 @@ advk_compile_stage(struct advk_device *dev,
    v->type = nir->info.stage;
    v->const_state = cstate;
    v->mergedregs = true;
+   v->binning_pass = binning_pass;
+   if (binning_pass && nonbinning_vs) {
+      shader->const_state = nonbinning_vs->const_state;
+      v->nonbinning = nonbinning_vs->variant;
+   }
 
    struct ir3_shader_options ir3_opts = {};
    ir3_opts.api_wavesize = IR3_SINGLE_OR_DOUBLE;
@@ -516,12 +554,12 @@ advk_compile_stage(struct advk_device *dev,
       mesa_loge("ADVK: IR-Next failed to compile stage=%d '%s' (ret=%d)",
                 (int)nir->info.stage, nir->info.name ? nir->info.name : "unnamed", ret);
       advk_shader_destroy(dev, shader);
-      ralloc_free(mem_ctx);
       return VK_ERROR_UNKNOWN;
    }
 
    if (dev->instance->debug_flags & ADVK_DEBUG_SHADER) {
-      mesa_logi("ADVK: IR-Next compiled stage=%d '%s': %u bytes, constlen=%u, full=%d, half=%d, pvt=%u",
+      mesa_logi("ADVK: IR-Next compiled %sstage=%d '%s': %u bytes, constlen=%u, full=%d, half=%d, pvt=%u",
+                binning_pass ? "BVS " : "",
                 (int)v->type, nir->info.name ? nir->info.name : "unnamed",
                 v->info.size, v->constlen, v->info.max_reg + 1,
                 v->info.max_half_reg + 1, v->pvtmem_size);
@@ -532,17 +570,15 @@ advk_compile_stage(struct advk_device *dev,
    uint32_t cdata_size = nir->constant_data_size;
    uint32_t bo_size = align(bin_aligned + align(cdata_size, 16u), 4096u);
 
-   res = advk_bo_alloc(dev, bo_size, MSM_BO_WC, "advk_shader", &shader->bo);
+   VkResult res = advk_bo_alloc(dev, bo_size, MSM_BO_WC, "advk_shader", &shader->bo);
    if (res != VK_SUCCESS) {
       advk_shader_destroy(dev, shader);
-      ralloc_free(mem_ctx);
       return res;
    }
 
    uint8_t *dst = static_cast<uint8_t *>(advk_bo_map(dev, shader->bo));
    if (!dst) {
       advk_shader_destroy(dev, shader);
-      ralloc_free(mem_ctx);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
@@ -554,9 +590,112 @@ advk_compile_stage(struct advk_device *dev,
    }
    shader->binary_iova = shader->bo->iova;
 
-   ralloc_free(mem_ctx);
    *out_shader = shader;
    return VK_SUCCESS;
+}
+
+VkResult
+advk_compile_stage(struct advk_device *dev,
+                   VkPipelineCreateFlags2KHR pipeline_flags,
+                   const VkPipelineShaderStageCreateInfo *stage_info,
+                   const struct vk_pipeline_layout *layout,
+                   const uint32_t dynamic_slot_base[ADVK_MAX_SETS],
+                   uint32_t push_constant_size,
+                   struct advk_shader **out_shader,
+                   bool binning_pass,
+                   struct advk_shader *nonbinning_vs)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   if (!mem_ctx)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   nir_shader *nir = NULL;
+   VkResult res = advk_parse_stage_to_nir(dev, pipeline_flags, stage_info, mem_ctx, &nir);
+   if (res == VK_SUCCESS) {
+      res = advk_lower_and_compile_nir(dev, nir, layout, dynamic_slot_base,
+                                       push_constant_size, out_shader,
+                                       binning_pass, nonbinning_vs);
+   }
+   ralloc_free(mem_ctx);
+   return res;
+}
+
+VkResult
+advk_compile_graphics_stages(struct advk_device *dev,
+                             VkPipelineCreateFlags2KHR pipeline_flags,
+                             const VkPipelineShaderStageCreateInfo *vs_info,
+                             const VkPipelineShaderStageCreateInfo *fs_info,
+                             const struct vk_pipeline_layout *layout,
+                             const uint32_t dynamic_slot_base[ADVK_MAX_SETS],
+                             uint32_t push_constant_size,
+                             struct advk_shader **out_vs,
+                             struct advk_shader **out_bs,
+                             struct advk_shader **out_fs)
+{
+   *out_vs = NULL;
+   *out_bs = NULL;
+   *out_fs = NULL;
+
+   void *mem_ctx = ralloc_context(NULL);
+   if (!mem_ctx)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   nir_shader *vs_nir = NULL;
+   nir_shader *fs_nir = NULL;
+   VkResult res = advk_parse_stage_to_nir(dev, pipeline_flags, vs_info, mem_ctx, &vs_nir);
+   if (res != VK_SUCCESS) {
+      ralloc_free(mem_ctx);
+      return res;
+   }
+
+   if (fs_info) {
+      res = advk_parse_stage_to_nir(dev, pipeline_flags, fs_info, mem_ctx, &fs_nir);
+      if (res != VK_SUCCESS) {
+         ralloc_free(mem_ctx);
+         return res;
+      }
+
+      /* Cross-stage VS -> FS varying elimination & tight VPC component packing:
+       * strips dead VS outputs, propagates constants across VS->FS, and packs
+       * vec2/vec3 varyings into contiguous slots so IR-Next emits vectorized
+       * `(rpt3)bary.f` and minimizes VPC local-memory traffic on Adreno 830! */
+      NIR_PASS(_, vs_nir, nir_opt_dce);
+      NIR_PASS(_, fs_nir, nir_opt_dce);
+      nir_remove_unused_varyings(vs_nir, fs_nir);
+      nir_link_opt_varyings(vs_nir, fs_nir);
+      nir_compact_varyings(vs_nir, fs_nir, true);
+      NIR_PASS(_, vs_nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
+      NIR_PASS(_, fs_nir, nir_remove_dead_variables, nir_var_shader_in, NULL);
+   }
+
+   /* Clone linked VS NIR before lowering so Binning VS skips duplicate SPIR-V parsing! */
+   nir_shader *bs_nir = NULL;
+   if (!(dev->instance->debug_flags & ADVK_DEBUG_NOBIN))
+      bs_nir = nir_shader_clone(mem_ctx, vs_nir);
+
+   res = advk_lower_and_compile_nir(dev, vs_nir, layout, dynamic_slot_base,
+                                    push_constant_size, out_vs, false, NULL);
+   if (res == VK_SUCCESS && bs_nir) {
+      struct advk_shader *bs = NULL;
+      if (advk_lower_and_compile_nir(dev, bs_nir, layout, dynamic_slot_base,
+                                     push_constant_size, &bs, true, *out_vs) == VK_SUCCESS) {
+         *out_bs = bs;
+      }
+   }
+   if (res == VK_SUCCESS && fs_nir) {
+      res = advk_lower_and_compile_nir(dev, fs_nir, layout, dynamic_slot_base,
+                                       push_constant_size, out_fs, false, NULL);
+   }
+
+   if (res != VK_SUCCESS) {
+      advk_shader_destroy(dev, *out_bs);
+      advk_shader_destroy(dev, *out_vs);
+      advk_shader_destroy(dev, *out_fs);
+      *out_vs = *out_bs = *out_fs = NULL;
+   }
+
+   ralloc_free(mem_ctx);
+   return res;
 }
 
 uint32_t
@@ -646,6 +785,7 @@ advk_DestroyPipeline(VkDevice _device,
       return;
 
    advk_shader_destroy(dev, pipe->cs);
+   advk_shader_destroy(dev, pipe->bs);
    advk_shader_destroy(dev, pipe->vs);
    advk_shader_destroy(dev, pipe->fs);
    vk_object_free(&dev->vk, pAllocator, pipe);

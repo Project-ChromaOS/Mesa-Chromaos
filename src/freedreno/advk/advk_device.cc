@@ -62,6 +62,7 @@ advk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->instance = pdev->instance;
    dev->fd = -1;
    simple_mtx_init(&dev->bcolor_mtx, mtx_plain);
+   simple_mtx_init(&dev->vsc_mtx, mtx_plain);
 
    struct vk_device_dispatch_table dispatch_table;
    vk_device_dispatch_table_from_entrypoints(&dispatch_table,
@@ -118,10 +119,59 @@ fail_bos:
 fail_msm:
    advk_msm_device_finish(dev);
 fail_device:
+   simple_mtx_destroy(&dev->vsc_mtx);
    simple_mtx_destroy(&dev->bcolor_mtx);
    vk_device_finish(&dev->vk);
    vk_free(&dev->vk.alloc, dev);
    return res;
+}
+
+VkResult
+advk_device_get_vsc_bos(struct advk_device *dev,
+                        struct advk_cmd_buffer *cmd,
+                        uint32_t draw_bytes,
+                        uint32_t prim_bytes,
+                        uint64_t *out_draw_iova,
+                        uint64_t *out_prim_iova)
+{
+   draw_bytes = align(MAX2(draw_bytes, 256u * 1024u), 65536u);
+   prim_bytes = align(MAX2(prim_bytes, 1024u * 1024u), 65536u);
+
+   simple_mtx_lock(&dev->vsc_mtx);
+
+   if (!dev->vsc_draw_bo || dev->vsc_draw_bo_size < draw_bytes) {
+      struct advk_bo *new_bo = NULL;
+      VkResult res = advk_bo_alloc(dev, draw_bytes, MSM_BO_WC, "advk_vsc_draw", &new_bo);
+      if (res != VK_SUCCESS) {
+         simple_mtx_unlock(&dev->vsc_mtx);
+         return res;
+      }
+      if (dev->vsc_draw_bo)
+         advk_bo_unref(dev, dev->vsc_draw_bo);
+      dev->vsc_draw_bo = new_bo;
+      dev->vsc_draw_bo_size = draw_bytes;
+   }
+
+   if (!dev->vsc_prim_bo || dev->vsc_prim_bo_size < prim_bytes) {
+      struct advk_bo *new_bo = NULL;
+      VkResult res = advk_bo_alloc(dev, prim_bytes, MSM_BO_WC, "advk_vsc_prim", &new_bo);
+      if (res != VK_SUCCESS) {
+         simple_mtx_unlock(&dev->vsc_mtx);
+         return res;
+      }
+      if (dev->vsc_prim_bo)
+         advk_bo_unref(dev, dev->vsc_prim_bo);
+      dev->vsc_prim_bo = new_bo;
+      dev->vsc_prim_bo_size = prim_bytes;
+   }
+
+   advk_cmd_ref_bo(cmd, dev->vsc_draw_bo);
+   advk_cmd_ref_bo(cmd, dev->vsc_prim_bo);
+   *out_draw_iova = dev->vsc_draw_bo->iova;
+   *out_prim_iova = dev->vsc_prim_bo->iova;
+
+   simple_mtx_unlock(&dev->vsc_mtx);
+   return VK_SUCCESS;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -131,6 +181,10 @@ advk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (!dev)
       return;
 
+   if (dev->vsc_draw_bo)
+      advk_bo_unref(dev, dev->vsc_draw_bo);
+   if (dev->vsc_prim_bo)
+      advk_bo_unref(dev, dev->vsc_prim_bo);
    advk_bo_unref(dev, dev->pvtmem_bo);
    advk_bo_unref(dev, dev->global_bo);
    if (dev->queue.device) {
@@ -138,6 +192,7 @@ advk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       vk_queue_finish(&dev->queue.vk);
    }
    advk_msm_device_finish(dev);
+   simple_mtx_destroy(&dev->vsc_mtx);
    simple_mtx_destroy(&dev->bcolor_mtx);
    vk_device_finish(&dev->vk);
    vk_free(&dev->vk.alloc, dev);
@@ -170,8 +225,8 @@ advk_AllocateMemory(VkDevice _device,
    } else {
       const struct wsi_memory_allocate_info *wsi_mem =
          vk_find_struct_const(pAllocateInfo->pNext, WSI_MEMORY_ALLOCATE_INFO_MESA);
-      bool implicit_sync = (wsi_mem && wsi_mem->implicit_sync) ||
-                           (mem->vk.export_handle_types != 0);
+      bool implicit_sync = wsi_mem ? wsi_mem->implicit_sync
+                                   : (mem->vk.export_handle_types != 0);
       uint32_t msm_flags =
          (pAllocateInfo->memoryTypeIndex == 1 && dev->pdev->has_cached_coherent)
             ? MSM_BO_CACHED_COHERENT

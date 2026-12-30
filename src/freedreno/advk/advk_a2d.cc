@@ -160,18 +160,21 @@ static void
 advk_a2d_flush_before(struct advk_cmd_buffer *cmd)
 {
    uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
-   bool switched_ccu = (cmd->ccu_mode != ADVK_CCU_SYSMEM);
+   enum advk_ccu_mode prev = cmd->ccu_mode;
+   bool was_gmem = (prev == ADVK_CCU_GMEM);
    if (cmd->need_cache_flush) {
       advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_CLEAN);
       advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_CLEAN_COLOR);
       advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_CLEAN_DEPTH);
    }
-   if (switched_ccu) {
+   if (prev != ADVK_CCU_SYSMEM) {
       advk_emit_ccu_config(cmd, false);
-      advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
-      advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_INVALIDATE_DEPTH);
+      if (was_gmem) {
+         advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
+         advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_INVALIDATE_DEPTH);
+      }
    }
-   if (cmd->need_cache_flush || switched_ccu) {
+   if (cmd->need_cache_flush || was_gmem) {
       advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_INVALIDATE);
       advk_cs_emit_wfi(&cmd->cs);
    }
@@ -406,13 +409,22 @@ static void
 advk_a2d_flush_after(struct advk_cmd_buffer *cmd)
 {
    uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
-   advk_cs_emit_wfi(&cmd->cs);
    advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_CLEAN_COLOR);
    advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_CLEAN);
    advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_INVALIDATE);
    advk_cs_emit_wfi(&cmd->cs);
-   advk_cs_emit_pkt7(&cmd->cs, CP_WAIT_MEM_WRITES, 0);
-   advk_cs_emit_wfm(&cmd->cs);
+}
+
+void
+advk_a2d_flush_before_cmd(struct advk_cmd_buffer *cmd)
+{
+   ADVK_CALLX(cmd->device, advk_a2d_flush_before)(cmd);
+}
+
+void
+advk_a2d_flush_after_cmd(struct advk_cmd_buffer *cmd)
+{
+   ADVK_CALLX(cmd->device, advk_a2d_flush_after)(cmd);
 }
 
 template <chip CHIP>
@@ -577,7 +589,6 @@ advk_a2d_emit_clear_2d(struct advk_cmd_buffer *cmd,
 
    advk_cs_emit_marker<CHIP>(cs, RM6_BLIT2DSCALE, false);
 
-   bool is_z24s8_dst = (dst_fmt->hw_fmt == FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8);
    enum a6xx_format sp_out_fmt =
       (dst_fmt->hw_fmt == FMT6_10_10_10_2_UNORM_DEST)
          ? FMT6_16_16_16_16_FLOAT
@@ -587,7 +598,7 @@ advk_a2d_emit_clear_2d(struct advk_cmd_buffer *cmd,
       GRAS_A2D_BLT_CNTL(CHIP,
          .solid_color = true,
          .color_format = dst_fmt->hw_fmt,
-         .is_src_yuv = is_z24s8_dst,
+         .is_src_yuv = false,
          .mask = 0xf,
          .ifmt = dst_fmt->ifmt,
          .raster_mode = TYPE_TILED,
@@ -595,7 +606,7 @@ advk_a2d_emit_clear_2d(struct advk_cmd_buffer *cmd,
       A6XX_RB_A2D_BLT_CNTL(
          .solid_color = true,
          .color_format = dst_fmt->hw_fmt,
-         .is_src_yuv = is_z24s8_dst,
+         .is_src_yuv = false,
          .mask = 0xf,
          .ifmt = dst_fmt->ifmt,
          .raster_mode = TYPE_TILED,
@@ -855,7 +866,12 @@ advk_copy_buffer_to_image_hw(struct advk_cmd_buffer *cmd,
                   stage.iova + (uint64_t)y * aligned_pitch,
                   copy_row_bytes);
             }
-            advk_a2d_flush_before<CHIP>(cmd);
+            advk_cs_emit_pkt7(&cmd->cs, CP_WAIT_MEM_WRITES, 0);
+            advk_cs_emit_wfm(&cmd->cs);
+            advk_cs_emit_event<CHIP>(&cmd->cs,
+                                     advk_global_iova(cmd->device, seqno_dummy),
+                                     FD_CACHE_INVALIDATE);
+            advk_cs_emit_wfi(&cmd->cs);
 
             advk_a2d_emit_copy_2d<CHIP>(
                cmd,
@@ -1002,6 +1018,8 @@ advk_copy_image_to_buffer_hw(struct advk_cmd_buffer *cmd,
                PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
                ROTATE_0, src_ubwc, {});
             advk_a2d_flush_after<CHIP>(cmd);
+            advk_cs_emit_pkt7(&cmd->cs, CP_WAIT_MEM_WRITES, 0);
+            advk_cs_emit_wfm(&cmd->cs);
 
             for (uint32_t y = 0; y < h; y++) {
                advk_a2d_copy_linear_bytes<CHIP>(
@@ -1385,7 +1403,7 @@ advk_clear_color_image_hw(struct advk_cmd_buffer *cmd,
    }
 
    advk_a2d_flush_after<CHIP>(cmd);
-   cmd->need_cache_flush = true;
+   cmd->need_cache_flush = false;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1438,7 +1456,8 @@ static void
 advk_a2d_clear_color_iview_hw(struct advk_cmd_buffer *cmd,
                               struct advk_image_view *iview,
                               const VkClearColorValue *color,
-                              const VkRect2D *rect)
+                              const VkRect2D *rect,
+                              bool flush)
 {
    if (!iview || !iview->image || rect->extent.width == 0 || rect->extent.height == 0)
       return;
@@ -1454,7 +1473,8 @@ advk_a2d_clear_color_iview_hw(struct advk_cmd_buffer *cmd,
    advk_pack_a2d_clear_color(pfmt, dfmt.ifmt, color, clear_dw);
    uint32_t dpitch = fdl_pitch(l, mip);
 
-   advk_a2d_flush_before<CHIP>(cmd);
+   if (flush)
+      advk_a2d_flush_before<CHIP>(cmd);
    for (uint32_t s = 0; s < iview->vk.layer_count; s++) {
       uint32_t slice = iview->vk.base_array_layer + s;
       struct advk_a2d_ubwc dst_ubwc = advk_a2d_ubwc_for(img, l, 0, mip, slice);
@@ -1469,16 +1489,18 @@ advk_a2d_clear_color_iview_hw(struct advk_cmd_buffer *cmd,
          PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
          dst_ubwc);
    }
-   advk_a2d_flush_after<CHIP>(cmd);
+   if (flush)
+      advk_a2d_flush_after<CHIP>(cmd);
 }
 
 void
 advk_a2d_clear_color_iview(struct advk_cmd_buffer *cmd,
                            struct advk_image_view *iview,
                            const VkClearColorValue *color,
-                           const VkRect2D *rect)
+                           const VkRect2D *rect,
+                           bool flush)
 {
-   ADVK_CALLX(cmd->device, advk_a2d_clear_color_iview_hw)(cmd, iview, color, rect);
+   ADVK_CALLX(cmd->device, advk_a2d_clear_color_iview_hw)(cmd, iview, color, rect, flush);
 }
 
 static uint32_t
@@ -1500,7 +1522,8 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
                               uint32_t stencil,
                               bool clear_depth,
                               bool clear_stencil,
-                              const VkRect2D *rect)
+                              const VkRect2D *rect,
+                              bool flush)
 {
    if (!iview || !iview->image || rect->extent.width == 0 || rect->extent.height == 0)
       return;
@@ -1568,7 +1591,8 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
          }
       }
    } else if (pfmt == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
-      advk_a2d_flush_before<CHIP>(cmd);
+      if (flush)
+         advk_a2d_flush_before<CHIP>(cmd);
       if (clear_depth) {
          struct advk_a2d_fmt zfmt = fdl_ubwc_enabled(l, mip)
             ? (struct advk_a2d_fmt){
@@ -1609,7 +1633,8 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
                (uint32_t)rect->offset.y + rect->extent.height - 1, sdw);
          }
       }
-      advk_a2d_flush_after<CHIP>(cmd);
+      if (flush)
+         advk_a2d_flush_after<CHIP>(cmd);
       return;
    } else if (pfmt == PIPE_FORMAT_S8_UINT) {
       if (!clear_stencil)
@@ -1620,7 +1645,8 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
       return;
    }
 
-   advk_a2d_flush_before<CHIP>(cmd);
+   if (flush)
+      advk_a2d_flush_before<CHIP>(cmd);
    for (uint32_t s = 0; s < iview->vk.layer_count; s++) {
       uint32_t slice = iview->vk.base_array_layer + s;
       struct advk_a2d_ubwc dst_ubwc = advk_a2d_ubwc_for(img, l, 0, mip, slice);
@@ -1633,7 +1659,8 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
          (uint32_t)rect->offset.y + rect->extent.height - 1,
          clear_dw, pixel_op, c_src, c_dst, a_src, a_dst, dst_ubwc);
    }
-   advk_a2d_flush_after<CHIP>(cmd);
+   if (flush)
+      advk_a2d_flush_after<CHIP>(cmd);
 }
 
 void
@@ -1643,10 +1670,11 @@ advk_a2d_clear_depth_iview(struct advk_cmd_buffer *cmd,
                            uint32_t stencil,
                            bool clear_depth,
                            bool clear_stencil,
-                           const VkRect2D *rect)
+                           const VkRect2D *rect,
+                           bool flush)
 {
    ADVK_CALLX(cmd->device, advk_a2d_clear_depth_iview_hw)(
-      cmd, iview, depth, stencil, clear_depth, clear_stencil, rect);
+      cmd, iview, depth, stencil, clear_depth, clear_stencil, rect, flush);
 }
 
 template <chip CHIP>
@@ -1800,7 +1828,7 @@ advk_clear_depth_stencil_image_hw(struct advk_cmd_buffer *cmd,
       }
       advk_a2d_flush_after<CHIP>(cmd);
    }
-   cmd->need_cache_flush = true;
+   cmd->need_cache_flush = false;
 }
 
 VKAPI_ATTR void VKAPI_CALL

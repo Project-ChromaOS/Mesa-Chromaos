@@ -110,6 +110,17 @@ advk_image_ubwc_possible(const struct advk_physical_device *pdev,
    return true;
 }
 
+template <chip CHIP>
+static void
+advk_init_lrz_layout_hw(struct fdl_lrz_layout *lrz_layout,
+                        struct fdl_layout *layout,
+                        const struct fd_dev_info *info,
+                        uint32_t lrz_offset,
+                        uint32_t array_layers)
+{
+   fdl6_lrz_layout_init<CHIP>(lrz_layout, layout, 0, 0, info, lrz_offset, array_layers);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 advk_CreateImage(VkDevice _device,
                  const VkImageCreateInfo *pCreateInfo,
@@ -219,6 +230,34 @@ advk_CreateImage(VkDevice _device,
       img->plane_offset[1] = align64(total, s_align);
       total = img->plane_offset[1] + img->layout[1].size;
       align_req = MAX2(align_req, s_align);
+   }
+
+   /* Allocate A7xx/A8xx LRZ early-Z buffer + fast-clear metadata for tiled 2D
+    * single-sample depth images. */
+   bool has_depth_aspect =
+      (pCreateInfo->format == VK_FORMAT_D32_SFLOAT_S8_UINT) ||
+      (pfmt != PIPE_FORMAT_S8_UINT && util_format_has_depth(util_format_description(pfmt)) &&
+       fd6_pipe2depth(pfmt) != (enum a6xx_depth_format)~0);
+   if (has_depth_aspect && !linear &&
+       !(pdev->instance->debug_flags & ADVK_DEBUG_NOLRZ) &&
+       pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
+       pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
+       pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT &&
+       (pCreateInfo->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+       pdev->info->props.enable_lrz_fast_clear &&
+       total < (UINT32_MAX - (16u << 20))) {
+      uint32_t lrz_off = (uint32_t)align64(total, 4096);
+      ADVK_CALLX(dev, advk_init_lrz_layout_hw)(
+         &img->lrz_layout, &img->layout[0], pdev->info, lrz_off,
+         pCreateInfo->arrayLayers);
+      if (img->lrz_layout.lrz_total_size > 0 &&
+          fdl6_lrz_fc_fully_covered(&img->lrz_layout)) {
+         img->lrz_enabled = true;
+         total = (uint64_t)lrz_off + img->lrz_layout.lrz_total_size;
+      } else {
+         memset(&img->lrz_layout, 0, sizeof(img->lrz_layout));
+         img->lrz_enabled = false;
+      }
    }
 
    img->total_size = align64(MAX2(total, UINT64_C(4096)), 4096);

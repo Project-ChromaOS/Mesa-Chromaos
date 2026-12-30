@@ -35,12 +35,45 @@ advk_cmd_buffer_create(struct vk_command_pool *pool,
    return VK_SUCCESS;
 }
 
+void
+advk_cmd_ref_bo(struct advk_cmd_buffer *cmd, struct advk_bo *bo)
+{
+   if (!bo)
+      return;
+   for (uint32_t i = 0; i < cmd->ref_bo_count; i++) {
+      if (cmd->ref_bos[i] == bo)
+         return;
+   }
+   if (cmd->ref_bo_count == cmd->ref_bo_capacity) {
+      uint32_t new_cap = MAX2(cmd->ref_bo_capacity * 2, 4u);
+      auto **nb = static_cast<struct advk_bo **>(
+         vk_realloc(&cmd->device->vk.alloc, cmd->ref_bos,
+                    new_cap * sizeof(*cmd->ref_bos), 8,
+                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
+      if (!nb)
+         return;
+      cmd->ref_bos = nb;
+      cmd->ref_bo_capacity = new_cap;
+   }
+   p_atomic_inc(&bo->refcnt);
+   cmd->ref_bos[cmd->ref_bo_count++] = bo;
+}
+
+static void
+advk_cmd_release_ref_bos(struct advk_cmd_buffer *cmd)
+{
+   for (uint32_t i = 0; i < cmd->ref_bo_count; i++)
+      advk_bo_unref(cmd->device, cmd->ref_bos[i]);
+   cmd->ref_bo_count = 0;
+}
+
 static void
 advk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
                       VkCommandBufferResetFlags flags)
 {
    struct advk_cmd_buffer *cmd = container_of(vk_cmd, struct advk_cmd_buffer, vk);
    vk_command_buffer_reset(&cmd->vk);
+   advk_cmd_release_ref_bos(cmd);
    advk_cs_reset(&cmd->cs);
    advk_cs_reset(&cmd->sub_cs);
    advk_cs_reset(&cmd->draw_cs);
@@ -51,6 +84,7 @@ advk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
    cmd->graphics_pipeline = NULL;
    memset(&cmd->compute_desc, 0, sizeof(cmd->compute_desc));
    memset(&cmd->graphics_desc, 0, sizeof(cmd->graphics_desc));
+   cmd->last_gfx_desc_valid = false;
    memset(cmd->push_constants, 0, sizeof(cmd->push_constants));
    cmd->compute_pipeline_dirty = false;
    cmd->compute_push_dirty = false;
@@ -71,6 +105,8 @@ static void
 advk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
 {
    struct advk_cmd_buffer *cmd = container_of(vk_cmd, struct advk_cmd_buffer, vk);
+   advk_cmd_release_ref_bos(cmd);
+   vk_free(&cmd->device->vk.alloc, cmd->ref_bos);
    advk_cs_finish(&cmd->cs);
    advk_cs_finish(&cmd->sub_cs);
    advk_cs_finish(&cmd->draw_cs);
@@ -97,8 +133,9 @@ advk_emit_ccu_config_hw(struct advk_cmd_buffer *cmd, bool gmem, bool in_both_thr
    if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       return;
 
+   enum advk_ccu_mode prev = cmd->ccu_mode;
    enum advk_ccu_mode target = gmem ? ADVK_CCU_GMEM : ADVK_CCU_SYSMEM;
-   if (cmd->ccu_mode == target)
+   if (prev == target)
       return;
    cmd->ccu_mode = target;
 
@@ -106,7 +143,7 @@ advk_emit_ccu_config_hw(struct advk_cmd_buffer *cmd, bool gmem, bool in_both_thr
    const struct fd6_gmem_config *cfg = gmem ? &pdev->config_gmem : &pdev->config_sysmem;
    struct advk_cs *cs = &cmd->cs;
 
-   if (!in_both_thread)
+   if (!in_both_thread && prev != ADVK_CCU_UNKNOWN)
       advk_cs_emit_wfi(cs);
 
    if constexpr (CHIP >= A8XX) {
@@ -177,11 +214,28 @@ advk_init_hw(struct advk_cmd_buffer *cmd)
    advk_cs_emit_thread_control(cs, CP_SET_THREAD_BOTH, false);
 
    /* Clear residual context caches cleanly. */
+   if constexpr (CHIP >= A8XX) {
+      advk_cs_emit_regs(cs,
+         GRAS_LRZ_CNTL(CHIP, .enable = true),
+         GRAS_LRZ_CNTL2(CHIP, .disable_on_wrong_dir = true, .fc_enable = true),
+         RB_LRZ_CNTL2(CHIP),
+      );
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_LRZ_FLUSH);
+      advk_cs_emit_regs(cs,
+         GRAS_LRZ_CNTL(CHIP),
+         GRAS_LRZ_CNTL2(CHIP),
+         A6XX_RB_LRZ_CNTL(),
+         RB_LRZ_CNTL2(CHIP),
+      );
+   }
    advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
    advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_DEPTH);
-   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_LRZ_INVALIDATE);
+   if constexpr (CHIP >= A8XX) {
+      advk_cs_emit_pkt7(cs, CP_CCHE_INVALIDATE, 0);
+   } else {
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_LRZ_INVALIDATE);
+   }
    advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_INVALIDATE);
-   advk_cs_emit_wfi(cs);
 
    if constexpr (CHIP >= A8XX) {
       advk_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
@@ -202,8 +256,7 @@ advk_init_hw(struct advk_cmd_buffer *cmd)
    if constexpr (CHIP == A7XX) {
       advk_cs_emit_regs(cs, RB_CCU_CNTL(A7XX,
          .gmem_fast_clear_disable = !pdev->info->props.has_gmem_fast_clear,
-         .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_DISABLED,
-         .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_DISABLED,
+         .concurrent_resolve = pdev->info->props.concurrent_resolve,
       ));
    }
 
@@ -280,9 +333,8 @@ advk_init_hw(struct advk_cmd_buffer *cmd)
       );
    }
 
-   bool init_gmem = (pdev->usable_gmem_size >= 65536) &&
-                    !(dev->instance->debug_flags & ADVK_DEBUG_SYSMEM);
-   advk_emit_ccu_config_hw<CHIP>(cmd, init_gmem, true);
+   /* Leave cmd->ccu_mode = ADVK_CCU_UNKNOWN so the first render pass or A2D
+    * transfer configures CCU lazily without paying a GMEM -> SYSMEM switch! */
 
    /* Disable all residual CP draw state groups and IB2 skipping. */
    advk_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
@@ -431,24 +483,35 @@ advk_CmdBindDescriptorSets2(VkCommandBuffer commandBuffer,
    for (uint32_t t = 0; t < target_count; t++) {
       struct advk_descriptor_state *ds = targets[t];
       uint32_t dyn_cursor = 0;
+      bool changed = false;
       for (uint32_t i = 0; i < pBindDescriptorSetsInfo->descriptorSetCount; i++) {
          uint32_t set_idx = pBindDescriptorSetsInfo->firstSet + i;
          if (set_idx >= ADVK_MAX_SETS)
             continue;
          VK_FROM_HANDLE(advk_descriptor_set, set,
                         pBindDescriptorSetsInfo->pDescriptorSets[i]);
-         ds->sets[set_idx] = set;
+         if (ds->sets[set_idx] != set) {
+            ds->sets[set_idx] = set;
+            changed = true;
+         }
          uint32_t n_dyn = set ? set->layout->dynamic_count : 0;
          n_dyn = MIN2(n_dyn, (uint32_t)ADVK_MAX_DYNAMIC_BUFFERS);
-         ds->dynamic_offset_count[set_idx] = n_dyn;
+         if (ds->dynamic_offset_count[set_idx] != n_dyn) {
+            ds->dynamic_offset_count[set_idx] = n_dyn;
+            changed = true;
+         }
          for (uint32_t d = 0; d < n_dyn; d++) {
-            ds->dynamic_offsets[set_idx][d] =
-               (dyn_cursor < pBindDescriptorSetsInfo->dynamicOffsetCount)
-                  ? pBindDescriptorSetsInfo->pDynamicOffsets[dyn_cursor++]
-                  : 0;
+            uint32_t new_off = (dyn_cursor < pBindDescriptorSetsInfo->dynamicOffsetCount)
+                                  ? pBindDescriptorSetsInfo->pDynamicOffsets[dyn_cursor++]
+                                  : 0;
+            if (ds->dynamic_offsets[set_idx][d] != new_off) {
+               ds->dynamic_offsets[set_idx][d] = new_off;
+               changed = true;
+            }
          }
       }
-      ds->dirty = true;
+      if (changed)
+         ds->dirty = true;
    }
 }
 

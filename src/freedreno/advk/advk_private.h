@@ -16,6 +16,7 @@
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_icd.h>
 
+#include "util/compiler.h"
 #include "util/list.h"
 #include "util/log.h"
 #include "util/macros.h"
@@ -59,6 +60,7 @@
 #include "common/freedreno_gpu_event.h"
 #include "fdl/fd6_format_table.h"
 #include "fdl/freedreno_layout.h"
+#include "fdl/freedreno_lrz_layout.h"
 #include "ir3/ir3_compiler.h"
 #include "ir3/ir3_shader.h"
 #include "ir_next/irn.h"
@@ -89,6 +91,16 @@ enum advk_debug_flags {
    ADVK_DEBUG_SYNC    = 1u << 3,
    ADVK_DEBUG_SYSMEM  = 1u << 4,
    ADVK_DEBUG_NOUBWC  = 1u << 5,
+   ADVK_DEBUG_NOLRZ   = 1u << 6,
+   ADVK_DEBUG_NOBIN   = 1u << 7,
+   ADVK_DEBUG_GMEM    = 1u << 8,
+};
+
+enum advk_draw_state_group {
+   ADVK_SDS_PROG_BINNING = 0,
+   ADVK_SDS_PROG_RENDER  = 1,
+   ADVK_SDS_VFD_BINNING  = 2,
+   ADVK_SDS_VFD_RENDER   = 3,
 };
 
 struct advk_instance {
@@ -134,7 +146,8 @@ static_assert(sizeof(struct advk_bcolor_entry) == 128, "");
 
 struct advk_global_bo_layout {
    uint32_t seqno_dummy;
-   uint32_t _pad[31]; /* 128-byte align bcolor table (TPL1_*_BORDER_COLOR_BASE) */
+   uint32_t vsc_overflow;
+   uint32_t _pad[30]; /* 128-byte align bcolor table (TPL1_*_BORDER_COLOR_BASE) */
    struct advk_bcolor_entry bcolor_builtin[ADVK_BUILTIN_BCOLOR_COUNT];
    struct advk_bcolor_entry bcolor_custom[ADVK_CUSTOM_BCOLOR_COUNT];
    uint32_t cs_scratch[64];
@@ -235,6 +248,13 @@ struct advk_device {
    uint32_t pvtmem_per_fiber_size;
    uint32_t pvtmem_per_sp_size;
 
+   /* Cached VSC visibility stream BOs for A7xx/A8xx hardware binning. */
+   simple_mtx_t vsc_mtx;
+   struct advk_bo *vsc_draw_bo;
+   struct advk_bo *vsc_prim_bo;
+   uint32_t vsc_draw_bo_size;
+   uint32_t vsc_prim_bo_size;
+
    struct advk_queue queue;
 };
 
@@ -269,12 +289,14 @@ struct advk_image {
    struct vk_image vk;
    struct fdl_layout layout[3];
    uint64_t plane_offset[3];
+   struct fdl_lrz_layout lrz_layout;
    uint64_t total_size;
    uint32_t alignment;
    struct advk_bo *bo;
    uint64_t iova;
    uint64_t drm_modifier;
    bool ubwc_enabled;
+   bool lrz_enabled;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(advk_image, vk.base, VkImage,
@@ -372,6 +394,7 @@ struct advk_pipeline {
    VkPipelineBindPoint bind_point;
    struct advk_shader *cs;
    struct advk_shader *vs;
+   struct advk_shader *bs; /* Position-only binning VS compiled via IR-Next */
    struct advk_shader *fs;
    uint32_t push_constant_size;
    uint32_t dynamic_slot_base[ADVK_MAX_SETS];
@@ -418,12 +441,26 @@ struct advk_gmem_clear_op {
    VkRect2D rect;
 };
 
+enum advk_lrz_dir {
+   ADVK_LRZ_DIR_UNKNOWN = 0,
+   ADVK_LRZ_DIR_LESS    = 1,
+   ADVK_LRZ_DIR_GREATER = 2,
+};
+
 struct advk_render_state {
    bool active;
    bool use_gmem;
    bool inherited;
    bool force_sysmem;
    bool had_prior_work;
+   bool lrz_enabled;
+   bool lrz_valid;
+   enum advk_lrz_dir lrz_dir;
+   bool can_hw_bin;
+   bool draw_cs_uses_sds;
+   bool any_blend;
+   uint32_t vsc_draw_count;
+   uint64_t vsc_prim_count;
    VkRect2D render_area;
    uint32_t layer_count;
    uint32_t color_count;
@@ -459,8 +496,13 @@ struct advk_cmd_buffer {
    struct advk_device *device;
 
    struct advk_cs cs;      /* Primary IB1 command stream */
-   struct advk_cs sub_cs;  /* Inline constant / dynamic descriptor data stream */
+   struct advk_cs sub_cs;  /* Inline constant / dynamic descriptor / SDS data stream */
    struct advk_cs draw_cs; /* Per-renderpass draw stream replayed across GMEM tiles */
+
+   /* Extra BOs referenced by this CB (e.g. VSC visibility buffers). */
+   struct advk_bo **ref_bos;
+   uint32_t ref_bo_count;
+   uint32_t ref_bo_capacity;
 
    bool hw_initialized;
    enum advk_ccu_mode ccu_mode;
@@ -468,6 +510,8 @@ struct advk_cmd_buffer {
    struct advk_pipeline *graphics_pipeline;
    struct advk_descriptor_state compute_desc;
    struct advk_descriptor_state graphics_desc;
+   uint64_t last_gfx_desc_va[ADVK_TOTAL_BINDLESS_SETS];
+   bool last_gfx_desc_valid;
    uint8_t push_constants[ADVK_MAX_PUSH_CONSTANTS];
    bool compute_pipeline_dirty;
    bool compute_push_dirty;
@@ -537,7 +581,19 @@ VkResult advk_compile_stage(struct advk_device *dev,
                             const struct vk_pipeline_layout *layout,
                             const uint32_t dynamic_slot_base[ADVK_MAX_SETS],
                             uint32_t push_constant_size,
-                            struct advk_shader **out_shader);
+                            struct advk_shader **out_shader,
+                            bool binning_pass = false,
+                            struct advk_shader *nonbinning_vs = NULL);
+VkResult advk_compile_graphics_stages(struct advk_device *dev,
+                                      VkPipelineCreateFlags2KHR pipeline_flags,
+                                      const VkPipelineShaderStageCreateInfo *vs_info,
+                                      const VkPipelineShaderStageCreateInfo *fs_info,
+                                      const struct vk_pipeline_layout *layout,
+                                      const uint32_t dynamic_slot_base[ADVK_MAX_SETS],
+                                      uint32_t push_constant_size,
+                                      struct advk_shader **out_vs,
+                                      struct advk_shader **out_bs,
+                                      struct advk_shader **out_fs);
 uint32_t advk_compute_push_constant_size(const struct vk_pipeline_layout *layout);
 uint32_t advk_compute_dynamic_slot_layout(const struct vk_pipeline_layout *layout,
                                           uint32_t dynamic_slot_base[ADVK_MAX_SETS]);
@@ -558,21 +614,32 @@ void advk_a2d_copy_buffer(struct advk_cmd_buffer *cmd,
                           uint64_t src_va,
                           uint64_t dst_va,
                           uint64_t bytes);
+void advk_a2d_flush_before_cmd(struct advk_cmd_buffer *cmd);
+void advk_a2d_flush_after_cmd(struct advk_cmd_buffer *cmd);
 void advk_a2d_clear_color_iview(struct advk_cmd_buffer *cmd,
                                 struct advk_image_view *iview,
                                 const VkClearColorValue *color,
-                                const VkRect2D *rect);
+                                const VkRect2D *rect,
+                                bool flush = true);
 void advk_a2d_clear_depth_iview(struct advk_cmd_buffer *cmd,
                                 struct advk_image_view *iview,
                                 float depth,
                                 uint32_t stencil,
                                 bool clear_depth,
                                 bool clear_stencil,
-                                const VkRect2D *rect);
+                                const VkRect2D *rect,
+                                bool flush = true);
 
 /* Command buffer ops & helpers (advk_cmd_buffer.cc). */
 extern const struct vk_command_buffer_ops advk_cmd_buffer_ops;
 void advk_emit_ccu_config(struct advk_cmd_buffer *cmd, bool gmem);
+void advk_cmd_ref_bo(struct advk_cmd_buffer *cmd, struct advk_bo *bo);
+VkResult advk_device_get_vsc_bos(struct advk_device *dev,
+                                 struct advk_cmd_buffer *cmd,
+                                 uint32_t draw_bytes,
+                                 uint32_t prim_bytes,
+                                 uint64_t *out_draw_iova,
+                                 uint64_t *out_prim_iova);
 void advk_init_ubwc_flag_buffer(struct advk_cmd_buffer *cmd,
                                 struct advk_image *img,
                                 uint32_t base_layer,
