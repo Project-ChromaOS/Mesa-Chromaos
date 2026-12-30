@@ -22,6 +22,7 @@ struct advk_desc_lower_ctx {
    uint32_t dynamic_slot_base[ADVK_MAX_SETS];
    bool has_consts_ubo;
    int32_t consts_ubo_idx;
+   bool is_multiview;
 };
 
 static struct advk_descriptor_set_layout *
@@ -252,9 +253,10 @@ advk_lower_desc_instr(nir_builder *b, nir_instr *instr, void *cb_data)
    case nir_intrinsic_load_depth_input_attachment_coord:
    case nir_intrinsic_load_stencil_input_attachment_coord: {
       nir_def *fc = nir_f2i32(b, nir_load_frag_coord(b));
+      nir_def *layer = ctx->is_multiview ? nir_load_view_index(b) : nir_imm_int(b, 0);
       nir_def *coord = nir_vec3(b, nir_channel(b, fc, 0),
                                    nir_channel(b, fc, 1),
-                                   nir_imm_int(b, 0));
+                                   layer);
       nir_def_replace(&intr->def, coord);
       return true;
    }
@@ -480,16 +482,28 @@ advk_lower_and_compile_nir(struct advk_device *dev,
                            uint32_t push_constant_size,
                            struct advk_shader **out_shader,
                            bool binning_pass,
-                           struct advk_shader *nonbinning_vs)
+                           struct advk_shader *nonbinning_vs,
+                           bool is_multiview = false)
 {
    struct advk_physical_device *pdev = dev->pdev;
+
+   uint32_t vs_int_input_mask = 0;
 
    /* Lower graphics stage I/O variables to load_input / load_interpolated_input /
     * store_output with exact io_semantics.location expected by IR-Next. */
    if (nir->info.stage == MESA_SHADER_VERTEX ||
        nir->info.stage == MESA_SHADER_FRAGMENT) {
-      nir_foreach_shader_in_variable(var, nir)
+      nir_foreach_shader_in_variable(var, nir) {
          var->data.driver_location = var->data.location;
+         if (nir->info.stage == MESA_SHADER_VERTEX &&
+             var->data.location >= VERT_ATTRIB_GENERIC0 &&
+             glsl_type_is_integer(glsl_without_array(var->type))) {
+            uint32_t base_loc = (uint32_t)(var->data.location - VERT_ATTRIB_GENERIC0);
+            uint32_t slots = MAX2(1u, (uint32_t)glsl_count_attribute_slots(var->type, false));
+            for (uint32_t s = 0; s < slots && base_loc + s < 32u; s++)
+               vs_int_input_mask |= BITFIELD_BIT(base_loc + s);
+         }
+      }
       nir_foreach_shader_out_variable(var, nir)
          var->data.driver_location = var->data.location;
       NIR_PASS(_, nir, nir_lower_io,
@@ -527,6 +541,7 @@ advk_lower_and_compile_nir(struct advk_device *dev,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    shader->stage = nir->info.stage;
+   shader->vs_int_input_mask = vs_int_input_mask;
    shader->early_fragment_tests =
       (nir->info.stage == MESA_SHADER_FRAGMENT) && nir->info.fs.early_fragment_tests;
    shader->variant = rzalloc(NULL, struct ir3_shader_variant);
@@ -589,6 +604,7 @@ advk_lower_and_compile_nir(struct advk_device *dev,
    struct advk_desc_lower_ctx dctx = {};
    dctx.pdev = pdev;
    dctx.layout = layout;
+   dctx.is_multiview = is_multiview;
    memcpy(dctx.dynamic_slot_base, dynamic_slot_base, sizeof(dctx.dynamic_slot_base));
 
    if (nir->constant_data_size > 0) {
@@ -735,7 +751,8 @@ advk_compile_graphics_stages(struct advk_device *dev,
                              uint32_t push_constant_size,
                              struct advk_shader **out_vs,
                              struct advk_shader **out_bs,
-                             struct advk_shader **out_fs)
+                             struct advk_shader **out_fs,
+                             bool is_multiview)
 {
    *out_vs = NULL;
    *out_bs = NULL;
@@ -787,17 +804,17 @@ advk_compile_graphics_stages(struct advk_device *dev,
       bs_nir = nir_shader_clone(mem_ctx, vs_nir);
 
    res = advk_lower_and_compile_nir(dev, vs_nir, layout, dynamic_slot_base,
-                                    push_constant_size, out_vs, false, NULL);
+                                    push_constant_size, out_vs, false, NULL, is_multiview);
    if (res == VK_SUCCESS && bs_nir) {
       struct advk_shader *bs = NULL;
       if (advk_lower_and_compile_nir(dev, bs_nir, layout, dynamic_slot_base,
-                                     push_constant_size, &bs, true, *out_vs) == VK_SUCCESS) {
+                                     push_constant_size, &bs, true, *out_vs, is_multiview) == VK_SUCCESS) {
          *out_bs = bs;
       }
    }
    if (res == VK_SUCCESS && fs_nir) {
       res = advk_lower_and_compile_nir(dev, fs_nir, layout, dynamic_slot_base,
-                                       push_constant_size, out_fs, false, NULL);
+                                       push_constant_size, out_fs, false, NULL, is_multiview);
    }
 
    if (res != VK_SUCCESS) {

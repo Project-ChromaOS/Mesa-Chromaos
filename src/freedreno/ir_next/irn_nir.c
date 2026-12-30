@@ -337,9 +337,8 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
           v->key.ucp_enables != 0 || v->key.sw_multiview)
          return -ENOTSUP;
    } else if (stage == MESA_SHADER_FRAGMENT) {
-      if (v->key.rasterflat || v->key.msaa || v->fs.uses_fbfetch_output ||
-          v->key.force_dual_color_blend || v->key.ucp_enables != 0 ||
-          nir->info.fs.uses_sample_shading || nir->info.fs.color_is_dual_source)
+      if (v->key.rasterflat || v->fs.uses_fbfetch_output ||
+          v->key.force_dual_color_blend || v->key.ucp_enables != 0)
          return -ENOTSUP;
    }
 
@@ -357,6 +356,7 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
    } else if (stage == MESA_SHADER_FRAGMENT) {
       v->fs.depth_layout = nir->info.fs.depth_layout;
       v->sample_shading = nir->info.fs.uses_sample_shading;
+      v->dual_src_blend = nir->info.fs.color_is_dual_source;
    }
 
    /* Clean core NIR lowering sequence (keeps pure SSA + 1-bit bools!). */
@@ -576,6 +576,11 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
       v->clip_mask = MASK(nir->info.clip_distance_array_size);
       v->cull_mask = MASK(nir->info.cull_distance_array_size)
                      << nir->info.clip_distance_array_size;
+      if (stage == MESA_SHADER_FRAGMENT) {
+         v->fs.depth_layout = nir->info.fs.depth_layout;
+         v->sample_shading = nir->info.fs.uses_sample_shading;
+         v->dual_src_blend = nir->info.fs.color_is_dual_source;
+      }
    }
 
    nir_function_impl *entry = nir_shader_get_entrypoint(nir);

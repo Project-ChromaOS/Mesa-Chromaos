@@ -78,6 +78,8 @@ advk_image_ubwc_possible(const struct advk_physical_device *pdev,
       return false;
    if (ci->imageType == VK_IMAGE_TYPE_3D && ci->mipLevels > 1)
       return false;
+   if (ci->samples > VK_SAMPLE_COUNT_1_BIT)
+      return false;
    if (ci->extent.width < 16)
       return false;
    if (!advk_format_supports_ubwc(pdev, ci->format))
@@ -515,6 +517,8 @@ advk_tex_clamp(VkSamplerAddressMode m)
 static enum a6xx_tex_filter
 advk_tex_filter(VkFilter f, unsigned aniso)
 {
+   if (f == VK_FILTER_CUBIC_EXT)
+      return A6XX_TEX_CUBIC;
    if (aniso > 0)
       return A6XX_TEX_ANISO;
    return f == VK_FILTER_LINEAR ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST;

@@ -427,6 +427,17 @@ advk_a2d_flush_after_cmd(struct advk_cmd_buffer *cmd)
    ADVK_CALLX(cmd->device, advk_a2d_flush_after)(cmd);
 }
 
+static inline enum a3xx_msaa_samples
+advk_a2d_msaa_samples(uint32_t samples)
+{
+   switch (samples) {
+   case 2:  return MSAA_TWO;
+   case 4:  return MSAA_FOUR;
+   case 8:  return MSAA_EIGHT;
+   default: return MSAA_ONE;
+   }
+}
+
 template <chip CHIP>
 static void
 advk_a2d_emit_copy_2d(struct advk_cmd_buffer *cmd,
@@ -451,7 +462,9 @@ advk_a2d_emit_copy_2d(struct advk_cmd_buffer *cmd,
                       enum adreno_rb_blend_factor a_dst = FACTOR_ZERO,
                       enum a6xx_rotation rotate = ROTATE_0,
                       struct advk_a2d_ubwc src_ubwc = {},
-                      struct advk_a2d_ubwc dst_ubwc = {})
+                      struct advk_a2d_ubwc dst_ubwc = {},
+                      enum a3xx_msaa_samples src_samples = MSAA_ONE,
+                      bool samples_average = false)
 {
    struct advk_cs *cs = &cmd->cs;
 
@@ -517,8 +530,9 @@ advk_a2d_emit_copy_2d(struct advk_cmd_buffer *cmd,
          .color_swap = src_fmt->swap,
          .flags = src_ubwc.enabled,
          .srgb = src_fmt->srgb,
-         .samples = MSAA_ONE,
+         .samples = src_samples,
          .filter = filter_linear,
+         .samples_average = samples_average,
          .unk20 = true,
          .unk22 = true,
          .mutableen = src_ubwc.is_mutable,
@@ -1130,6 +1144,14 @@ advk_copy_image_hw(struct advk_cmd_buffer *cmd, const VkCopyImageInfo2 *info)
       uint32_t dx = r->dstOffset.x / dbw;
       uint32_t dy = r->dstOffset.y / dbh;
 
+      if (src->vk.samples > VK_SAMPLE_COUNT_1_BIT && src->vk.samples == dst->vk.samples) {
+         uint32_t nr = (uint32_t)src->vk.samples;
+         w *= nr;
+         sx *= nr;
+         dx *= nr;
+         sw *= nr;
+      }
+
       uint32_t cpp = (s_stencil || d_stencil) ? 1u
                      : ((src_d32s8 || dst_d32s8) ? 4u : util_format_get_blocksize(spfmt));
       bool is_3comp = (!src_d32s8 && !dst_d32s8 &&
@@ -1436,6 +1458,7 @@ advk_clear_color_image_hw(struct advk_cmd_buffer *cmd,
          advk_pack_a2d_clear_color(pfmt, dfmt.ifmt, color, clear_dw);
          uint32_t dpitch = fdl_pitch(l, mip);
 
+         uint32_t nr = MAX2((uint32_t)img->vk.samples, 1u);
          for (uint32_t s = 0; s < slices; s++) {
             uint32_t slice = (img->vk.image_type == VK_IMAGE_TYPE_3D)
                                 ? s
@@ -1445,7 +1468,7 @@ advk_clear_color_image_hw(struct advk_cmd_buffer *cmd,
                cmd,
                img->iova + fdl_surface_offset(l, mip, slice),
                dpitch, dtile, &dfmt,
-               0, 0, w - 1, h - 1, clear_dw,
+               0, 0, w * nr - 1, h - 1, clear_dw,
                PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
                dst_ubwc);
          }
@@ -1507,7 +1530,8 @@ advk_a2d_clear_color_iview_hw(struct advk_cmd_buffer *cmd,
                               struct advk_image_view *iview,
                               const VkClearColorValue *color,
                               const VkRect2D *rect,
-                              bool flush)
+                              bool flush,
+                              uint32_t view_mask)
 {
    if (!iview || !iview->image || rect->extent.width == 0 || rect->extent.height == 0)
       return;
@@ -1515,6 +1539,7 @@ advk_a2d_clear_color_iview_hw(struct advk_cmd_buffer *cmd,
    const struct fdl_layout *l = &img->layout[0];
    enum pipe_format pfmt = vk_format_to_pipe_format(iview->vk.format);
    uint32_t mip = iview->vk.base_mip_level;
+   uint32_t nr = MAX2((uint32_t)img->vk.samples, 1u);
 
    enum a6xx_tile_mode dtile = (enum a6xx_tile_mode)fdl_tile_mode(l, mip);
    struct advk_a2d_fmt dfmt =
@@ -1522,22 +1547,30 @@ advk_a2d_clear_color_iview_hw(struct advk_cmd_buffer *cmd,
    uint32_t clear_dw[4];
    advk_pack_a2d_clear_color(pfmt, dfmt.ifmt, color, clear_dw);
    uint32_t dpitch = fdl_pitch(l, mip);
+   uint32_t dx0 = (uint32_t)rect->offset.x * nr;
+   uint32_t dx1 = ((uint32_t)rect->offset.x + rect->extent.width) * nr - 1;
+   uint32_t dy0 = (uint32_t)rect->offset.y;
+   uint32_t dy1 = (uint32_t)rect->offset.y + rect->extent.height - 1;
 
    if (flush)
       advk_a2d_flush_before<CHIP>(cmd);
-   for (uint32_t s = 0; s < iview->vk.layer_count; s++) {
-      uint32_t slice = iview->vk.base_array_layer + s;
+   auto emit_slice = [&](uint32_t slice) {
       struct advk_a2d_ubwc dst_ubwc = advk_a2d_ubwc_for(img, l, 0, mip, slice);
       advk_a2d_emit_clear_2d<CHIP>(
          cmd,
          img->iova + fdl_surface_offset(l, mip, slice),
          dpitch, dtile, &dfmt,
-         (uint32_t)rect->offset.x, (uint32_t)rect->offset.y,
-         (uint32_t)rect->offset.x + rect->extent.width - 1,
-         (uint32_t)rect->offset.y + rect->extent.height - 1,
+         dx0, dy0, dx1, dy1,
          clear_dw,
          PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
          dst_ubwc);
+   };
+   if (view_mask) {
+      u_foreach_bit(v, view_mask)
+         emit_slice(iview->vk.base_array_layer + v);
+   } else {
+      for (uint32_t s = 0; s < iview->vk.layer_count; s++)
+         emit_slice(iview->vk.base_array_layer + s);
    }
    if (flush)
       advk_a2d_flush_after<CHIP>(cmd);
@@ -1548,9 +1581,11 @@ advk_a2d_clear_color_iview(struct advk_cmd_buffer *cmd,
                            struct advk_image_view *iview,
                            const VkClearColorValue *color,
                            const VkRect2D *rect,
-                           bool flush)
+                           bool flush,
+                           uint32_t view_mask)
 {
-   ADVK_CALLX(cmd->device, advk_a2d_clear_color_iview_hw)(cmd, iview, color, rect, flush);
+   ADVK_CALLX(cmd->device, advk_a2d_clear_color_iview_hw)(
+      cmd, iview, color, rect, flush, view_mask);
 }
 
 static uint32_t
@@ -1573,7 +1608,8 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
                               bool clear_depth,
                               bool clear_stencil,
                               const VkRect2D *rect,
-                              bool flush)
+                              bool flush,
+                              uint32_t view_mask)
 {
    if (!iview || !iview->image || rect->extent.width == 0 || rect->extent.height == 0)
       return;
@@ -1581,8 +1617,13 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
    const struct fdl_layout *l = &img->layout[0];
    enum pipe_format pfmt = vk_format_to_pipe_format(iview->vk.format);
    uint32_t mip = iview->vk.base_mip_level;
+   uint32_t nr = MAX2((uint32_t)img->vk.samples, 1u);
    enum a6xx_tile_mode dtile = (enum a6xx_tile_mode)fdl_tile_mode(l, mip);
    uint32_t dpitch = fdl_pitch(l, mip);
+   uint32_t dx0 = (uint32_t)rect->offset.x * nr;
+   uint32_t dx1 = ((uint32_t)rect->offset.x + rect->extent.width) * nr - 1;
+   uint32_t dy0 = (uint32_t)rect->offset.y;
+   uint32_t dy1 = (uint32_t)rect->offset.y + rect->extent.height - 1;
 
    uint32_t clear_dw[4] = {};
    struct advk_a2d_fmt dfmt = {};
@@ -1654,17 +1695,20 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
               }
             : advk_a2d_raw_copy_fmt(4);
          uint32_t zdw[4] = { fui(depth), 0, 0, 0 };
-         for (uint32_t s = 0; s < iview->vk.layer_count; s++) {
-            uint32_t slice = iview->vk.base_array_layer + s;
+         auto emit_z = [&](uint32_t slice) {
             struct advk_a2d_ubwc z_ubwc = advk_a2d_ubwc_for(img, l, 0, mip, slice);
             advk_a2d_emit_clear_2d<CHIP>(
                cmd, img->iova + fdl_surface_offset(l, mip, slice),
-               dpitch, dtile, &zfmt,
-               (uint32_t)rect->offset.x, (uint32_t)rect->offset.y,
-               (uint32_t)rect->offset.x + rect->extent.width - 1,
-               (uint32_t)rect->offset.y + rect->extent.height - 1, zdw,
+               dpitch, dtile, &zfmt, dx0, dy0, dx1, dy1, zdw,
                PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
                z_ubwc);
+         };
+         if (view_mask) {
+            u_foreach_bit(v, view_mask)
+               emit_z(iview->vk.base_array_layer + v);
+         } else {
+            for (uint32_t s = 0; s < iview->vk.layer_count; s++)
+               emit_z(iview->vk.base_array_layer + s);
          }
       }
       if (clear_stencil) {
@@ -1673,14 +1717,17 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
          uint32_t sdw[4] = { stencil & 0xffu, 0, 0, 0 };
          enum a6xx_tile_mode stile = (enum a6xx_tile_mode)fdl_tile_mode(sl, mip);
          uint32_t spitch = fdl_pitch(sl, mip);
-         for (uint32_t s = 0; s < iview->vk.layer_count; s++) {
-            uint32_t slice = iview->vk.base_array_layer + s;
+         auto emit_s = [&](uint32_t slice) {
             advk_a2d_emit_clear_2d<CHIP>(
                cmd, img->iova + img->plane_offset[1] + fdl_surface_offset(sl, mip, slice),
-               spitch, stile, &sfmt,
-               (uint32_t)rect->offset.x, (uint32_t)rect->offset.y,
-               (uint32_t)rect->offset.x + rect->extent.width - 1,
-               (uint32_t)rect->offset.y + rect->extent.height - 1, sdw);
+               spitch, stile, &sfmt, dx0, dy0, dx1, dy1, sdw);
+         };
+         if (view_mask) {
+            u_foreach_bit(v, view_mask)
+               emit_s(iview->vk.base_array_layer + v);
+         } else {
+            for (uint32_t s = 0; s < iview->vk.layer_count; s++)
+               emit_s(iview->vk.base_array_layer + s);
          }
       }
       if (flush)
@@ -1697,17 +1744,21 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
 
    if (flush)
       advk_a2d_flush_before<CHIP>(cmd);
-   for (uint32_t s = 0; s < iview->vk.layer_count; s++) {
-      uint32_t slice = iview->vk.base_array_layer + s;
+   auto emit_ds = [&](uint32_t slice) {
       struct advk_a2d_ubwc dst_ubwc = advk_a2d_ubwc_for(img, l, 0, mip, slice);
       advk_a2d_emit_clear_2d<CHIP>(
          cmd,
          img->iova + fdl_surface_offset(l, mip, slice),
          dpitch, dtile, &dfmt,
-         (uint32_t)rect->offset.x, (uint32_t)rect->offset.y,
-         (uint32_t)rect->offset.x + rect->extent.width - 1,
-         (uint32_t)rect->offset.y + rect->extent.height - 1,
+         dx0, dy0, dx1, dy1,
          clear_dw, pixel_op, c_src, c_dst, a_src, a_dst, dst_ubwc);
+   };
+   if (view_mask) {
+      u_foreach_bit(v, view_mask)
+         emit_ds(iview->vk.base_array_layer + v);
+   } else {
+      for (uint32_t s = 0; s < iview->vk.layer_count; s++)
+         emit_ds(iview->vk.base_array_layer + s);
    }
    if (flush)
       advk_a2d_flush_after<CHIP>(cmd);
@@ -1721,10 +1772,11 @@ advk_a2d_clear_depth_iview(struct advk_cmd_buffer *cmd,
                            bool clear_depth,
                            bool clear_stencil,
                            const VkRect2D *rect,
-                           bool flush)
+                           bool flush,
+                           uint32_t view_mask)
 {
    ADVK_CALLX(cmd->device, advk_a2d_clear_depth_iview_hw)(
-      cmd, iview, depth, stencil, clear_depth, clear_stencil, rect, flush);
+      cmd, iview, depth, stencil, clear_depth, clear_stencil, rect, flush, view_mask);
 }
 
 template <chip CHIP>
@@ -1801,13 +1853,14 @@ advk_clear_depth_stencil_image_hw(struct advk_cmd_buffer *cmd,
                        .out_type = OUTPUT_IFMT_2D_FLOAT,
                     }
                   : advk_a2d_raw_copy_fmt(4);
+               uint32_t nr = MAX2((uint32_t)img->vk.samples, 1u);
                for (uint32_t s = 0; s < lyr_cnt; s++) {
                   uint32_t slice = r->baseArrayLayer + s;
                   struct advk_a2d_ubwc z_ubwc = advk_a2d_ubwc_for(img, l, 0, mip, slice);
                   advk_a2d_emit_clear_2d<CHIP>(
                      cmd, img->iova + fdl_surface_offset(l, mip, slice),
                      fdl_pitch(l, mip), (enum a6xx_tile_mode)fdl_tile_mode(l, mip), &zfmt,
-                     0, 0, w - 1, h - 1, zdw,
+                     0, 0, w * nr - 1, h - 1, zdw,
                      PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
                      z_ubwc);
                }
@@ -1817,6 +1870,7 @@ advk_clear_depth_stencil_image_hw(struct advk_cmd_buffer *cmd,
             const struct fdl_layout *sl = &img->layout[1];
             struct advk_a2d_fmt sfmt = advk_a2d_raw_copy_fmt(1);
             uint32_t sdw[4] = { pDS->stencil & 0xffu, 0, 0, 0 };
+            uint32_t nr = MAX2((uint32_t)img->vk.samples, 1u);
             for (uint32_t m = 0; m < lvl_cnt; m++) {
                uint32_t mip = r->baseMipLevel + m;
                uint32_t w = u_minify(img->vk.extent.width, mip);
@@ -1825,7 +1879,7 @@ advk_clear_depth_stencil_image_hw(struct advk_cmd_buffer *cmd,
                   advk_a2d_emit_clear_2d<CHIP>(
                      cmd, img->iova + img->plane_offset[1] + fdl_surface_offset(sl, mip, r->baseArrayLayer + s),
                      fdl_pitch(sl, mip), (enum a6xx_tile_mode)fdl_tile_mode(sl, mip), &sfmt,
-                     0, 0, w - 1, h - 1, sdw);
+                     0, 0, w * nr - 1, h - 1, sdw);
                }
             }
          }
@@ -1865,6 +1919,7 @@ advk_clear_depth_stencil_image_hw(struct advk_cmd_buffer *cmd,
                m_clear_dw[0] = fui(CLAMP(pDS->depth, 0.0f, 1.0f));
             }
          }
+         uint32_t nr = MAX2((uint32_t)img->vk.samples, 1u);
          for (uint32_t s = 0; s < lyr_cnt; s++) {
             uint32_t slice = r->baseArrayLayer + s;
             struct advk_a2d_ubwc dst_ubwc = advk_a2d_ubwc_for(img, l, 0, mip, slice);
@@ -1872,7 +1927,7 @@ advk_clear_depth_stencil_image_hw(struct advk_cmd_buffer *cmd,
                cmd,
                img->iova + fdl_surface_offset(l, mip, slice),
                dpitch, dtile, &m_dfmt,
-               0, 0, w - 1, h - 1,
+               0, 0, w * nr - 1, h - 1,
                m_clear_dw, pixel_op, c_src, c_dst, a_src, a_dst, dst_ubwc);
          }
       }
@@ -1897,47 +1952,258 @@ advk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer,
       cmd, img, pDepthStencil, rangeCount, pRanges);
 }
 
+template <chip CHIP>
+static void
+advk_a2d_resolve_slice(struct advk_cmd_buffer *cmd,
+                       struct advk_image *src,
+                       VkFormat src_vk_fmt,
+                       uint32_t smip,
+                       uint32_t s_slice,
+                       int32_t sx0, int32_t sy0,
+                       struct advk_image *dst,
+                       VkFormat dst_vk_fmt,
+                       uint32_t dmip,
+                       uint32_t d_slice,
+                       uint32_t dx0, uint32_t dy0,
+                       uint32_t w, uint32_t h,
+                       VkResolveModeFlagBits resolve_mode,
+                       VkImageAspectFlags aspects)
+{
+   if (w == 0 || h == 0)
+      return;
+   enum pipe_format spfmt = vk_format_to_pipe_format(src_vk_fmt);
+   enum pipe_format dpfmt = vk_format_to_pipe_format(dst_vk_fmt);
+   enum a3xx_msaa_samples src_samples = advk_a2d_msaa_samples(src->vk.samples);
+   uint32_t sw = u_minify(src->vk.extent.width, smip);
+   uint32_t sh = u_minify(src->vk.extent.height, smip);
+
+   bool is_zs = util_format_is_depth_or_stencil(spfmt);
+   if (is_zs) {
+      bool res_d = (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+      bool res_s = (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+      if (src->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+         if (res_d) {
+            const struct fdl_layout *sl = &src->layout[0];
+            const struct fdl_layout *dl = &dst->layout[0];
+            struct advk_a2d_fmt zfmt = {
+               .pfmt = PIPE_FORMAT_R32_FLOAT,
+               .hw_fmt = FMT6_32_FLOAT,
+               .swap = WZYX,
+               .ifmt = R2D_FLOAT32,
+               .out_type = OUTPUT_IFMT_2D_FLOAT,
+            };
+            advk_a2d_emit_copy_2d<CHIP>(
+               cmd,
+               src->iova + fdl_surface_offset(sl, smip, s_slice),
+               fdl_pitch(sl, smip), sw, sh, (enum a6xx_tile_mode)fdl_tile_mode(sl, smip), &zfmt,
+               sx0, sy0, sx0 + (int32_t)w - 1, sy0 + (int32_t)h - 1,
+               dst->iova + fdl_surface_offset(dl, dmip, d_slice),
+               fdl_pitch(dl, dmip), (enum a6xx_tile_mode)fdl_tile_mode(dl, dmip), &zfmt,
+               dx0, dy0, dx0 + w - 1, dy0 + h - 1,
+               false, false,
+               PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
+               ROTATE_0, advk_a2d_ubwc_for(src, sl, 0, smip, s_slice),
+               advk_a2d_ubwc_for(dst, dl, 0, dmip, d_slice),
+               src_samples, false);
+         }
+         if (res_s) {
+            const struct fdl_layout *sl = &src->layout[1];
+            const struct fdl_layout *dl = &dst->layout[1];
+            struct advk_a2d_fmt sfmt = advk_a2d_raw_copy_fmt(1);
+            advk_a2d_emit_copy_2d<CHIP>(
+               cmd,
+               src->iova + src->plane_offset[1] + fdl_surface_offset(sl, smip, s_slice),
+               fdl_pitch(sl, smip), sw, sh, (enum a6xx_tile_mode)fdl_tile_mode(sl, smip), &sfmt,
+               sx0, sy0, sx0 + (int32_t)w - 1, sy0 + (int32_t)h - 1,
+               dst->iova + dst->plane_offset[1] + fdl_surface_offset(dl, dmip, d_slice),
+               fdl_pitch(dl, dmip), (enum a6xx_tile_mode)fdl_tile_mode(dl, dmip), &sfmt,
+               dx0, dy0, dx0 + w - 1, dy0 + h - 1,
+               false, false,
+               PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
+               ROTATE_0, {}, {}, src_samples, false);
+         }
+         return;
+      }
+
+      const struct fdl_layout *sl = &src->layout[0];
+      const struct fdl_layout *dl = &dst->layout[0];
+      struct advk_a2d_fmt sfmt = {};
+      struct advk_a2d_fmt dfmt = {};
+      enum a6xx_a2d_pixel_op pop = PIXEL_OP_DISABLED;
+      enum adreno_rb_blend_factor c_src = FACTOR_ZERO, c_dst = FACTOR_ZERO;
+      enum adreno_rb_blend_factor a_src = FACTOR_ZERO, a_dst = FACTOR_ZERO;
+
+      if (spfmt == PIPE_FORMAT_Z16_UNORM) {
+         sfmt = advk_a2d_color_fmt(PIPE_FORMAT_R16_UNORM, (enum a6xx_tile_mode)sl->tile_mode, true, false);
+         dfmt = advk_a2d_color_fmt(PIPE_FORMAT_R16_UNORM, (enum a6xx_tile_mode)dl->tile_mode, false, false);
+      } else if (spfmt == PIPE_FORMAT_Z32_FLOAT) {
+         sfmt = (struct advk_a2d_fmt){
+            .pfmt = PIPE_FORMAT_R32_FLOAT, .hw_fmt = FMT6_32_FLOAT, .swap = WZYX,
+            .ifmt = R2D_FLOAT32, .out_type = OUTPUT_IFMT_2D_FLOAT,
+         };
+         dfmt = sfmt;
+      } else if (spfmt == PIPE_FORMAT_S8_UINT) {
+         sfmt = advk_a2d_raw_copy_fmt(1);
+         dfmt = sfmt;
+      } else {
+         /* Packed Z24_UNORM_S8_UINT / Z24X8_UNORM */
+         sfmt = (struct advk_a2d_fmt){
+            .pfmt = PIPE_FORMAT_R8G8B8A8_UNORM,
+            .hw_fmt = fdl_ubwc_enabled(sl, smip) ? FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 : FMT6_8_8_8_8_UNORM,
+            .swap = WZYX, .ifmt = R2D_UNORM8, .out_type = OUTPUT_IFMT_2D_FLOAT,
+         };
+         dfmt = sfmt;
+         dfmt.hw_fmt = fdl_ubwc_enabled(dl, dmip) ? FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 : FMT6_8_8_8_8_UNORM;
+         if (spfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
+            if (res_d && !res_s) {
+               pop = PIXEL_OP_BLENDING;
+               c_src = FACTOR_ONE;
+               a_dst = FACTOR_ONE;
+            } else if (!res_d && res_s) {
+               pop = PIXEL_OP_BLENDING;
+               c_dst = FACTOR_ONE;
+               a_src = FACTOR_ONE;
+            }
+         }
+      }
+      advk_a2d_emit_copy_2d<CHIP>(
+         cmd,
+         src->iova + fdl_surface_offset(sl, smip, s_slice),
+         fdl_pitch(sl, smip), sw, sh, (enum a6xx_tile_mode)fdl_tile_mode(sl, smip), &sfmt,
+         sx0, sy0, sx0 + (int32_t)w - 1, sy0 + (int32_t)h - 1,
+         dst->iova + fdl_surface_offset(dl, dmip, d_slice),
+         fdl_pitch(dl, dmip), (enum a6xx_tile_mode)fdl_tile_mode(dl, dmip), &dfmt,
+         dx0, dy0, dx0 + w - 1, dy0 + h - 1,
+         false, false, pop, c_src, c_dst, a_src, a_dst,
+         ROTATE_0, advk_a2d_ubwc_for(src, sl, 0, smip, s_slice),
+         advk_a2d_ubwc_for(dst, dl, 0, dmip, d_slice),
+         src_samples, false);
+      return;
+   }
+
+   const struct fdl_layout *sl = &src->layout[0];
+   const struct fdl_layout *dl = &dst->layout[0];
+   struct advk_a2d_fmt sfmt =
+      advk_a2d_color_fmt(spfmt, (enum a6xx_tile_mode)sl->tile_mode, true, sl->is_mutable);
+   struct advk_a2d_fmt dfmt =
+      advk_a2d_color_fmt(dpfmt, (enum a6xx_tile_mode)dl->tile_mode, false, dl->is_mutable);
+   bool avg = (src_samples > MSAA_ONE) &&
+              (resolve_mode == VK_RESOLVE_MODE_AVERAGE_BIT) &&
+              !util_format_is_pure_integer(spfmt);
+
+   advk_a2d_emit_copy_2d<CHIP>(
+      cmd,
+      src->iova + fdl_surface_offset(sl, smip, s_slice),
+      fdl_pitch(sl, smip), sw, sh, (enum a6xx_tile_mode)fdl_tile_mode(sl, smip), &sfmt,
+      sx0, sy0, sx0 + (int32_t)w - 1, sy0 + (int32_t)h - 1,
+      dst->iova + fdl_surface_offset(dl, dmip, d_slice),
+      fdl_pitch(dl, dmip), (enum a6xx_tile_mode)fdl_tile_mode(dl, dmip), &dfmt,
+      dx0, dy0, dx0 + w - 1, dy0 + h - 1,
+      false, false,
+      PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
+      ROTATE_0, advk_a2d_ubwc_for(src, sl, 0, smip, s_slice),
+      advk_a2d_ubwc_for(dst, dl, 0, dmip, d_slice),
+      src_samples, avg);
+}
+
+template <chip CHIP>
+static void
+advk_a2d_resolve_iview_hw(struct advk_cmd_buffer *cmd,
+                          struct advk_image_view *src_iview,
+                          struct advk_image_view *dst_iview,
+                          VkResolveModeFlagBits resolve_mode,
+                          VkImageAspectFlags aspects,
+                          const VkRect2D *rect,
+                          uint32_t view_mask,
+                          bool flush)
+{
+   if (!src_iview || !src_iview->image || !dst_iview || !dst_iview->image ||
+       rect->extent.width == 0 || rect->extent.height == 0)
+      return;
+   if (flush)
+      advk_a2d_flush_before<CHIP>(cmd);
+   if (dst_iview->image->ubwc_needs_init && dst_iview->image->ubwc_enabled) {
+      advk_init_ubwc_flag_buffer(cmd, dst_iview->image, 0, dst_iview->image->vk.array_layers);
+      advk_cs_emit_event<CHIP>(&cmd->cs, advk_global_iova(cmd->device, seqno_dummy), FD_CACHE_INVALIDATE);
+      advk_cs_emit_wfi(&cmd->cs);
+      dst_iview->image->ubwc_needs_init = false;
+   }
+   auto do_layer = [&](uint32_t idx) {
+      advk_a2d_resolve_slice<CHIP>(
+         cmd,
+         src_iview->image, src_iview->vk.format, src_iview->vk.base_mip_level,
+         src_iview->vk.base_array_layer + idx, rect->offset.x, rect->offset.y,
+         dst_iview->image, dst_iview->vk.format, dst_iview->vk.base_mip_level,
+         dst_iview->vk.base_array_layer + idx, (uint32_t)rect->offset.x, (uint32_t)rect->offset.y,
+         rect->extent.width, rect->extent.height, resolve_mode, aspects);
+   };
+   if (view_mask) {
+      u_foreach_bit(v, view_mask)
+         do_layer(v);
+   } else {
+      uint32_t layers = MIN2(src_iview->vk.layer_count, dst_iview->vk.layer_count);
+      for (uint32_t s = 0; s < layers; s++)
+         do_layer(s);
+   }
+   if (flush)
+      advk_a2d_flush_after<CHIP>(cmd);
+}
+
+void
+advk_a2d_resolve_iview(struct advk_cmd_buffer *cmd,
+                       struct advk_image_view *src_iview,
+                       struct advk_image_view *dst_iview,
+                       VkResolveModeFlagBits resolve_mode,
+                       VkImageAspectFlags aspects,
+                       const VkRect2D *rect,
+                       uint32_t view_mask,
+                       bool flush)
+{
+   ADVK_CALLX(cmd->device, advk_a2d_resolve_iview_hw)(
+      cmd, src_iview, dst_iview, resolve_mode, aspects, rect, view_mask, flush);
+}
+
+template <chip CHIP>
+static void
+advk_resolve_image_hw(struct advk_cmd_buffer *cmd,
+                      const VkResolveImageInfo2 *info)
+{
+   VK_FROM_HANDLE(advk_image, src, info->srcImage);
+   VK_FROM_HANDLE(advk_image, dst, info->dstImage);
+   if (!src || !dst || info->regionCount == 0)
+      return;
+
+   advk_a2d_flush_before<CHIP>(cmd);
+   if (dst->ubwc_needs_init && dst->ubwc_enabled) {
+      advk_init_ubwc_flag_buffer(cmd, dst, 0, dst->vk.array_layers);
+      advk_cs_emit_event<CHIP>(&cmd->cs, advk_global_iova(cmd->device, seqno_dummy), FD_CACHE_INVALIDATE);
+      advk_cs_emit_wfi(&cmd->cs);
+      dst->ubwc_needs_init = false;
+   }
+
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkImageResolve2 *r = &info->pRegions[i];
+      uint32_t layers = vk_image_subresource_layer_count(&src->vk, &r->srcSubresource);
+      for (uint32_t lyr = 0; lyr < layers; lyr++) {
+         advk_a2d_resolve_slice<CHIP>(
+            cmd,
+            src, src->vk.format, r->srcSubresource.mipLevel,
+            r->srcSubresource.baseArrayLayer + lyr, r->srcOffset.x, r->srcOffset.y,
+            dst, dst->vk.format, r->dstSubresource.mipLevel,
+            r->dstSubresource.baseArrayLayer + lyr, (uint32_t)r->dstOffset.x, (uint32_t)r->dstOffset.y,
+            r->extent.width, r->extent.height,
+            VK_RESOLVE_MODE_AVERAGE_BIT, r->srcSubresource.aspectMask);
+      }
+   }
+
+   advk_a2d_flush_after<CHIP>(cmd);
+   cmd->need_cache_flush = false;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 advk_CmdResolveImage2(VkCommandBuffer commandBuffer,
                       const VkResolveImageInfo2 *pResolveImageInfo)
 {
    VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(advk_image, src, pResolveImageInfo->srcImage);
-   VK_FROM_HANDLE(advk_image, dst, pResolveImageInfo->dstImage);
-   if (!src || !dst || pResolveImageInfo->regionCount == 0)
-      return;
-
-   VkImageBlit2 regions[16];
-   uint32_t count = MIN2(pResolveImageInfo->regionCount, (uint32_t)ARRAY_SIZE(regions));
-   for (uint32_t i = 0; i < count; i++) {
-      const VkImageResolve2 *r = &pResolveImageInfo->pRegions[i];
-      regions[i] = (VkImageBlit2){
-         .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
-         .srcSubresource = r->srcSubresource,
-         .srcOffsets = {
-            r->srcOffset,
-            { r->srcOffset.x + (int32_t)r->extent.width,
-              r->srcOffset.y + (int32_t)r->extent.height,
-              r->srcOffset.z + (int32_t)r->extent.depth },
-         },
-         .dstSubresource = r->dstSubresource,
-         .dstOffsets = {
-            r->dstOffset,
-            { r->dstOffset.x + (int32_t)r->extent.width,
-              r->dstOffset.y + (int32_t)r->extent.height,
-              r->dstOffset.z + (int32_t)r->extent.depth },
-         },
-      };
-   }
-   VkBlitImageInfo2 blit_info = {
-      .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
-      .srcImage = pResolveImageInfo->srcImage,
-      .srcImageLayout = pResolveImageInfo->srcImageLayout,
-      .dstImage = pResolveImageInfo->dstImage,
-      .dstImageLayout = pResolveImageInfo->dstImageLayout,
-      .regionCount = count,
-      .pRegions = regions,
-      .filter = VK_FILTER_NEAREST,
-   };
-   advk_CmdBlitImage2(commandBuffer, &blit_info);
+   ADVK_CALLX(cmd->device, advk_resolve_image_hw)(cmd, pResolveImageInfo);
 }

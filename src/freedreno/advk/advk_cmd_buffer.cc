@@ -7,6 +7,7 @@
  */
 
 #include "advk_private.h"
+#include "vk_render_pass.h"
 
 static VkResult
 advk_cmd_buffer_create(struct vk_command_pool *pool,
@@ -96,6 +97,9 @@ advk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
    cmd->vfd_dirty = true;
    cmd->index_type_dirty = true;
    cmd->need_cache_flush = false;
+   cmd->cond_render_active = false;
+   cmd->cond_render_inverted = false;
+   cmd->cond_render_iova = 0;
    memset(&cmd->render, 0, sizeof(cmd->render));
    memset(&cmd->vi_state, 0, sizeof(cmd->vi_state));
    memset(cmd->vbs, 0, sizeof(cmd->vbs));
@@ -386,10 +390,15 @@ advk_emit_init_hw_cs(struct advk_device *dev, struct advk_cs *cs)
             .destdatatypeoverride = true,
             .clamp_disable = true,
          ),
+         TPL1_BICUBIC_WEIGHTS_TABLE_REG(CHIP, 0, 0),
+         TPL1_BICUBIC_WEIGHTS_TABLE_REG(CHIP, 1, 0x3fe05ff4),
+         TPL1_BICUBIC_WEIGHTS_TABLE_REG(CHIP, 2, 0x3fa0ebee),
+         TPL1_BICUBIC_WEIGHTS_TABLE_REG(CHIP, 3, 0x3f5193ed),
+         TPL1_BICUBIC_WEIGHTS_TABLE_REG(CHIP, 4, 0x3f0243f0),
       );
    }
 
-   /* Disable all residual CP draw state groups and IB2 skipping on both pipes. */
+   /* Disable all residual CP draw state groups, IB2 skipping, and draw predication. */
    advk_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
    advk_cs_emit(cs, CP_SET_DRAW_STATE__0_COUNT(0) |
                     CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS |
@@ -397,6 +406,12 @@ advk_emit_init_hw_cs(struct advk_device *dev, struct advk_cs *cs)
    advk_cs_emit_qw(cs, 0);
 
    advk_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
+   advk_cs_emit(cs, 0);
+
+   advk_cs_emit_pkt7(cs, CP_DRAW_PRED_ENABLE_GLOBAL, 1);
+   advk_cs_emit(cs, 0);
+
+   advk_cs_emit_pkt7(cs, CP_DRAW_PRED_ENABLE_LOCAL, 1);
    advk_cs_emit(cs, 0);
 
    /* Default execution thread is BR (keeping concurrent binning enabled unless NOCONCB). */
@@ -452,15 +467,16 @@ advk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    } else if ((pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) &&
               pBeginInfo->pInheritanceInfo) {
       const VkCommandBufferInheritanceRenderingInfo *iri =
-         vk_find_struct_const(pBeginInfo->pInheritanceInfo->pNext,
-                              COMMAND_BUFFER_INHERITANCE_RENDERING_INFO);
+         vk_get_command_buffer_inheritance_rendering_info(cmd->vk.level, pBeginInfo);
       if (iri) {
          struct advk_render_state *rs = &cmd->render;
          memset(rs, 0, sizeof(*rs));
          rs->active = true;
          rs->use_gmem = false;
          rs->inherited = true;
-         rs->layer_count = 1;
+         rs->view_mask = iri->viewMask;
+         rs->samples = MAX2((uint32_t)iri->rasterizationSamples, 1u);
+         rs->layer_count = rs->view_mask ? (uint32_t)util_last_bit(rs->view_mask) : 1u;
          rs->color_count = MIN2(iri->colorAttachmentCount, (uint32_t)ADVK_MAX_RTS);
          for (uint32_t i = 0; i < rs->color_count; i++) {
             rs->color_formats[i] = iri->pColorAttachmentFormats
@@ -470,6 +486,15 @@ advk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
          rs->depth_format = iri->depthAttachmentFormat;
          rs->stencil_format = iri->stencilAttachmentFormat;
       }
+      const VkRenderingAttachmentLocationInfo *rli =
+         vk_get_command_buffer_rendering_attachment_location_info(cmd->vk.level, pBeginInfo);
+      if (rli)
+         vk_cmd_set_rendering_attachment_locations(&cmd->vk, rli);
+      const VkCommandBufferInheritanceConditionalRenderingInfoEXT *cri =
+         vk_find_struct_const(pBeginInfo->pInheritanceInfo->pNext,
+                              COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT);
+      if (cri && cri->conditionalRenderingEnable)
+         cmd->cond_render_active = true;
    }
 
    return VK_SUCCESS;
@@ -1297,20 +1322,76 @@ advk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
 
    /* Secondary CBs only run Sysmem/A2D/compute and cannot issue
     * CP_SET_THREAD_CONTROL inside IB2; ensure Sysmem CCU in primary IB1. */
-   if (!cmd->render.active)
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cmd->render.active)
       advk_emit_ccu_config(cmd, false);
 
-   struct advk_cs *cs = advk_draw_cs(cmd);
+   /* For VK_EXT_nested_command_buffer: flatten secondary-in-secondary into
+    * flat cs.entries[] so primary execution only ever issues 1-level IB1->IB2
+    * on both A7xx and A8xx (arbitrary nesting depth, zero IB2->IB2 faults!). */
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+      advk_cs_end_entry(&cmd->cs);
+      for (uint32_t i = 0; i < commandBufferCount; i++) {
+         VK_FROM_HANDLE(advk_cmd_buffer, sec, pCommandBuffers[i]);
+         if (!sec)
+            continue;
+         uint32_t base_entry = cmd->cs.entry_count;
+         for (uint32_t e = 0; e < sec->cs.entry_count; e++) {
+            const struct advk_cs_entry *ent = &sec->cs.entries[e];
+            if (!ent->bo || ent->size == 0)
+               continue;
+            advk_cs_append_entry(&cmd->cs, ent);
+            advk_cmd_ref_bo(cmd, ent->bo);
+         }
+         for (uint32_t b = 0; b < sec->ref_bo_count; b++)
+            advk_cmd_ref_bo(cmd, sec->ref_bos[b]);
+         if (sec->render.inherited && cmd->render.inherited) {
+            for (uint32_t c = 0; c < sec->render.gmem_clear_count; c++) {
+               if (cmd->render.gmem_clear_count < ADVK_MAX_GMEM_CLEARS) {
+                  struct advk_gmem_clear_op cop = sec->render.gmem_clears[c];
+                  cop.draw_cs_end_entry += base_entry;
+                  cmd->render.gmem_clears[cmd->render.gmem_clear_count++] = cop;
+               }
+            }
+         }
+         if (sec->need_cache_flush)
+            cmd->need_cache_flush = true;
+      }
+   } else {
+      struct advk_cs *cs = advk_draw_cs(cmd);
 
-   for (uint32_t i = 0; i < commandBufferCount; i++) {
-      VK_FROM_HANDLE(advk_cmd_buffer, sec, pCommandBuffers[i]);
-      if (!sec)
-         continue;
-      uint32_t cur_entry = 0;
-      uint32_t clear_cnt = sec->render.inherited ? sec->render.gmem_clear_count : 0u;
-      for (uint32_t c = 0; c < clear_cnt; c++) {
-         const struct advk_gmem_clear_op *cop = &sec->render.gmem_clears[c];
-         for (uint32_t e = cur_entry; e < cop->draw_cs_end_entry && e < sec->cs.entry_count; e++) {
+      for (uint32_t i = 0; i < commandBufferCount; i++) {
+         VK_FROM_HANDLE(advk_cmd_buffer, sec, pCommandBuffers[i]);
+         if (!sec)
+            continue;
+         for (uint32_t b = 0; b < sec->ref_bo_count; b++)
+            advk_cmd_ref_bo(cmd, sec->ref_bos[b]);
+         uint32_t cur_entry = 0;
+         uint32_t clear_cnt = sec->render.inherited ? sec->render.gmem_clear_count : 0u;
+         for (uint32_t c = 0; c < clear_cnt; c++) {
+            const struct advk_gmem_clear_op *cop = &sec->render.gmem_clears[c];
+            for (uint32_t e = cur_entry; e < cop->draw_cs_end_entry && e < sec->cs.entry_count; e++) {
+               const struct advk_cs_entry *ent = &sec->cs.entries[e];
+               if (!ent->bo || ent->size == 0)
+                  continue;
+               advk_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
+               advk_cs_emit_qw(cs, ent->bo->iova + ent->offset);
+               advk_cs_emit(cs, ent->size / 4u);
+            }
+            cur_entry = cop->draw_cs_end_entry;
+
+            VkClearAttachment att = {
+               .aspectMask = cop->aspect_mask,
+               .colorAttachment = cop->color_attachment,
+               .clearValue = cop->clear_value,
+            };
+            VkClearRect rect = {
+               .rect = cop->rect,
+               .baseArrayLayer = 0,
+               .layerCount = 1,
+            };
+            advk_CmdClearAttachments(commandBuffer, 1, &att, 1, &rect);
+         }
+         for (uint32_t e = cur_entry; e < sec->cs.entry_count; e++) {
             const struct advk_cs_entry *ent = &sec->cs.entries[e];
             if (!ent->bo || ent->size == 0)
                continue;
@@ -1318,30 +1399,9 @@ advk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
             advk_cs_emit_qw(cs, ent->bo->iova + ent->offset);
             advk_cs_emit(cs, ent->size / 4u);
          }
-         cur_entry = cop->draw_cs_end_entry;
-
-         VkClearAttachment att = {
-            .aspectMask = cop->aspect_mask,
-            .colorAttachment = cop->color_attachment,
-            .clearValue = cop->clear_value,
-         };
-         VkClearRect rect = {
-            .rect = cop->rect,
-            .baseArrayLayer = 0,
-            .layerCount = 1,
-         };
-         advk_CmdClearAttachments(commandBuffer, 1, &att, 1, &rect);
+         if (sec->need_cache_flush)
+            cmd->need_cache_flush = true;
       }
-      for (uint32_t e = cur_entry; e < sec->cs.entry_count; e++) {
-         const struct advk_cs_entry *ent = &sec->cs.entries[e];
-         if (!ent->bo || ent->size == 0)
-            continue;
-         advk_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
-         advk_cs_emit_qw(cs, ent->bo->iova + ent->offset);
-         advk_cs_emit(cs, ent->size / 4u);
-      }
-      if (sec->need_cache_flush)
-         cmd->need_cache_flush = true;
    }
 
    /* Secondary command buffers clobber GPU state; force primary re-emission. */
@@ -1355,6 +1415,143 @@ advk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
    cmd->compute_desc.dirty = true;
    cmd->compute_push_dirty = true;
    vk_dynamic_graphics_state_dirty_all(&cmd->vk.dynamic_graphics_state);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdBeginConditionalRenderingEXT(
+   VkCommandBuffer commandBuffer,
+   const VkConditionalRenderingBeginInfoEXT *pConditionalRenderingBegin)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_buffer, buf, pConditionalRenderingBegin->buffer);
+   if (!buf)
+      return;
+
+   if (cmd->render.active && cmd->render.use_gmem)
+      cmd->render.force_sysmem = true;
+
+   bool inverted =
+      (pConditionalRenderingBegin->flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT) != 0;
+   uint64_t src_va = buf->iova + pConditionalRenderingBegin->offset;
+   uint64_t scratch_va = advk_global_iova(cmd->device, cs_scratch[0]);
+   struct advk_cs *cs = advk_draw_cs(cmd);
+
+   /* Zero-extend the 32-bit Vulkan predicate dword into a 64-bit slot for
+    * Adreno's native 64-bit CP_SET_DRAW_PREDICATE(PRED_SRC_MEM). */
+   advk_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
+   advk_cs_emit_qw(cs, scratch_va);
+   advk_cs_emit(cs, 0);
+   advk_cs_emit(cs, 0);
+
+   advk_cs_emit_pkt7(cs, CP_MEMCPY, 5);
+   advk_cs_emit(cs, 1);
+   advk_cs_emit_qw(cs, src_va);
+   advk_cs_emit_qw(cs, scratch_va);
+
+   advk_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+   advk_cs_emit_wfm(cs);
+
+   /* CP_DRAW_PRED_ENABLE_GLOBAL(1) resets the internal predicate to passing
+    * and sets local enable=1, so it MUST precede CP_SET_DRAW_PREDICATE! */
+   advk_cs_emit_pkt7(cs, CP_DRAW_PRED_ENABLE_GLOBAL, 1);
+   advk_cs_emit(cs, 1);
+
+   advk_cs_emit_pkt7(cs, CP_SET_DRAW_PREDICATE, 3);
+   advk_cs_emit(cs, CP_SET_DRAW_PREDICATE_0_SRC(PRED_SRC_MEM) |
+                    CP_SET_DRAW_PREDICATE_0_TEST(inverted ? EQ_0_PASS : NE_0_PASS));
+   advk_cs_emit_qw(cs, scratch_va);
+
+   advk_cs_emit_pkt7(cs, CP_DRAW_PRED_ENABLE_LOCAL, 1);
+   advk_cs_emit(cs, 1);
+
+   cmd->cond_render_active = true;
+   cmd->cond_render_inverted = inverted;
+   cmd->cond_render_iova = src_va;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   struct advk_cs *cs = advk_draw_cs(cmd);
+   advk_cs_emit_pkt7(cs, CP_DRAW_PRED_ENABLE_LOCAL, 1);
+   advk_cs_emit(cs, 0);
+   advk_cs_emit_pkt7(cs, CP_DRAW_PRED_ENABLE_GLOBAL, 1);
+   advk_cs_emit(cs, 0);
+   cmd->cond_render_active = false;
+   cmd->cond_render_inverted = false;
+   cmd->cond_render_iova = 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdSetEvent2(VkCommandBuffer commandBuffer,
+                  VkEvent _event,
+                  const VkDependencyInfo *pDependencyInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_event, ev, _event);
+   (void)pDependencyInfo;
+   if (!ev)
+      return;
+   if (cmd->need_cache_flush) {
+      ADVK_CALLX(cmd->device, advk_emit_barrier_hw)(cmd, true, false, true, false);
+      cmd->need_cache_flush = false;
+   }
+   struct advk_cs *cs = advk_draw_cs(cmd);
+   advk_cmd_ref_bo(cmd, ev->bo);
+   advk_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
+   advk_cs_emit_qw(cs, ev->iova);
+   advk_cs_emit(cs, 1);
+   advk_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdResetEvent2(VkCommandBuffer commandBuffer,
+                    VkEvent _event,
+                    VkPipelineStageFlags2 stageMask)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_event, ev, _event);
+   (void)stageMask;
+   if (!ev)
+      return;
+   if (cmd->need_cache_flush) {
+      ADVK_CALLX(cmd->device, advk_emit_barrier_hw)(cmd, true, false, true, false);
+      cmd->need_cache_flush = false;
+   }
+   struct advk_cs *cs = advk_draw_cs(cmd);
+   advk_cmd_ref_bo(cmd, ev->bo);
+   advk_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
+   advk_cs_emit_qw(cs, ev->iova);
+   advk_cs_emit(cs, 0);
+   advk_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdWaitEvents2(VkCommandBuffer commandBuffer,
+                    uint32_t eventCount,
+                    const VkEvent *pEvents,
+                    const VkDependencyInfo *pDependencyInfos)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   (void)pDependencyInfos;
+   struct advk_cs *cs = advk_draw_cs(cmd);
+   for (uint32_t i = 0; i < eventCount; i++) {
+      VK_FROM_HANDLE(advk_event, ev, pEvents[i]);
+      if (!ev)
+         continue;
+      advk_cmd_ref_bo(cmd, ev->bo);
+      advk_cs_emit_pkt7(cs, CP_WAIT_REG_MEM, 6);
+      advk_cs_emit(cs, CP_WAIT_REG_MEM_0_FUNCTION(WRITE_EQ) |
+                       CP_WAIT_REG_MEM_0_POLL(POLL_MEMORY));
+      advk_cs_emit_qw(cs, ev->iova);
+      advk_cs_emit(cs, 1);
+      advk_cs_emit(cs, ~0u);
+      advk_cs_emit(cs, 16);
+   }
+   ADVK_CALLX(cmd->device, advk_emit_barrier_hw)(cmd, true, true, true, true);
+   if (!cmd->render.active)
+      cmd->need_cache_flush = false;
 }
 
 VKAPI_ATTR void VKAPI_CALL

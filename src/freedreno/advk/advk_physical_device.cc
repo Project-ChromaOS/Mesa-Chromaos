@@ -52,11 +52,14 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->KHR_dedicated_allocation = true;
    ext->KHR_deferred_host_operations = true;
    ext->KHR_depth_clamp_zero_one = true;
+   ext->KHR_depth_stencil_resolve = true;
    ext->KHR_descriptor_update_template = true;
    ext->KHR_device_group = true;
    ext->KHR_draw_indirect_count = true;
    ext->KHR_driver_properties = true;
    ext->KHR_dynamic_rendering = true;
+   ext->KHR_dynamic_rendering_local_read = true;
+   ext->KHR_extended_flags = true;
    ext->KHR_external_fence = true;
    ext->KHR_external_fence_fd = true;
    ext->KHR_external_memory = true;
@@ -69,6 +72,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->KHR_image_format_list = true;
    ext->KHR_imageless_framebuffer = true;
    ext->KHR_index_type_uint8 = true;
+   ext->KHR_internally_synchronized_queues = true;
    ext->KHR_line_rasterization = true;
    ext->KHR_load_store_op_none = true;
    ext->KHR_maintenance1 = true;
@@ -80,7 +84,11 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->KHR_maintenance7 = true;
    ext->KHR_maintenance8 = true;
    ext->KHR_maintenance9 = true;
+   ext->KHR_maintenance10 = true;
+   ext->KHR_maintenance11 = true;
+   ext->KHR_maintenance12 = true;
    ext->KHR_map_memory2 = true;
+   ext->KHR_multiview = true;
    ext->KHR_pipeline_library = true;
    ext->KHR_push_descriptor = true;
    ext->KHR_relaxed_block_layout = true;
@@ -115,10 +123,16 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->KHR_workgroup_memory_explicit_layout = true;
    ext->KHR_zero_initialize_workgroup_memory = true;
    ext->EXT_4444_formats = true;
+   ext->EXT_attachment_feedback_loop_dynamic_state = true;
+   ext->EXT_attachment_feedback_loop_layout = true;
    ext->EXT_border_color_swizzle = true;
    ext->EXT_buffer_device_address = true;
    ext->EXT_color_write_enable = true;
+   ext->EXT_conditional_rendering = true;
    ext->EXT_custom_border_color = true;
+   ext->EXT_debug_marker = true;
+   ext->EXT_depth_bias_control = true;
+   ext->EXT_depth_clamp_control = true;
    ext->EXT_depth_clamp_zero_one = true;
    ext->EXT_depth_clip_control = true;
    ext->EXT_depth_clip_enable = true;
@@ -127,8 +141,10 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_dynamic_rendering_unused_attachments = true;
    ext->EXT_extended_dynamic_state = true;
    ext->EXT_extended_dynamic_state2 = true;
+   ext->EXT_extended_dynamic_state3 = true;
    ext->EXT_external_memory_acquire_unmodified = true;
    ext->EXT_external_memory_dma_buf = true;
+   ext->EXT_filter_cubic = true;
    ext->EXT_global_priority = true;
    ext->EXT_global_priority_query = true;
    ext->EXT_host_query_reset = true;
@@ -140,21 +156,27 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_image_view_min_lod = true;
    ext->EXT_index_type_uint8 = true;
    ext->EXT_inline_uniform_block = true;
+   ext->EXT_legacy_dithering = true;
    ext->EXT_legacy_vertex_attributes = true;
    ext->EXT_line_rasterization = true;
    ext->EXT_load_store_op_none = true;
    ext->EXT_memory_budget = true;
    ext->EXT_memory_priority = true;
+   ext->EXT_multi_draw = true;
    ext->EXT_mutable_descriptor_type = true;
+   ext->EXT_nested_command_buffer = true;
    ext->EXT_non_seamless_cube_map = true;
    ext->EXT_physical_device_drm = true;
    ext->EXT_pipeline_creation_cache_control = true;
    ext->EXT_pipeline_creation_feedback = true;
+   ext->EXT_pipeline_protected_access = true;
    ext->EXT_pipeline_robustness = true;
+   ext->EXT_primitive_restart_index = true;
    ext->EXT_primitive_topology_list_restart = true;
    ext->EXT_private_data = true;
    ext->EXT_provoking_vertex = true;
    ext->EXT_queue_family_foreign = true;
+   ext->EXT_rasterization_order_attachment_access = true;
    ext->EXT_robustness2 = true;
    ext->EXT_sampler_filter_minmax = true;
    ext->EXT_scalar_block_layout = true;
@@ -168,13 +190,16 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_shader_stencil_export = true;
    ext->EXT_shader_subgroup_ballot = true;
    ext->EXT_shader_subgroup_vote = true;
+   ext->EXT_shader_viewport_index_layer = true;
    ext->EXT_subgroup_size_control = true;
+   ext->EXT_subpass_merge_feedback = true;
    ext->EXT_texel_buffer_alignment = true;
    ext->EXT_texture_compression_astc_hdr = true;
    ext->EXT_tooling_info = true;
    ext->EXT_vertex_address_binding_unrestricted = true;
    ext->EXT_vertex_attribute_divisor = true;
    ext->EXT_vertex_attribute_robustness = true;
+   ext->EXT_vertex_input_dynamic_state = true;
    ext->EXT_zero_initialize_device_memory = true;
    ext->AMD_draw_indirect_count = true;
    ext->AMD_gcn_shader = true;
@@ -182,10 +207,14 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->AMD_gpu_shader_int16 = true;
    ext->AMD_shader_ballot = true;
    ext->AMD_shader_early_and_late_fragment_tests = true;
+   ext->ARM_rasterization_order_attachment_access = true;
    ext->GOOGLE_decorate_string = true;
    ext->GOOGLE_hlsl_functionality1 = true;
    ext->GOOGLE_user_type = true;
+   ext->IMG_filter_cubic = true;
    ext->NV_compute_shader_derivatives = true;
+   ext->QCOM_multiview_per_view_render_areas = true;
+   ext->QCOM_multiview_per_view_viewports = true;
    ext->QCOM_render_pass_store_ops = true;
    ext->QCOM_tile_properties = true;
    ext->VALVE_mutable_descriptor_type = true;
@@ -200,6 +229,8 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->fullDrawIndexUint32 = true;
    f->imageCubeArray = true;
    f->independentBlend = true;
+   f->sampleRateShading = true;
+   f->dualSrcBlend = true;
    f->logicOp = true;
    f->multiDrawIndirect = true;
    f->drawIndirectFirstInstance = true;
@@ -207,12 +238,16 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->depthBiasClamp = true;
    f->fillModeNonSolid = true;
    f->depthBounds = true;
+   f->wideLines = true;
+   f->largePoints = true;
+   f->alphaToOne = true;
+   f->multiViewport = true;
    f->samplerAnisotropy = true;
    f->textureCompressionETC2 = true;
    f->textureCompressionASTC_LDR = true;
    f->textureCompressionBC = true;
    f->fragmentStoresAndAtomics = true;
-   f->vertexPipelineStoresAndAtomics = true;
+   f->shaderImageGatherExtended = true;
    f->shaderStorageImageExtendedFormats = true;
    f->shaderStorageImageReadWithoutFormat = true;
    f->shaderStorageImageWriteWithoutFormat = true;
@@ -222,13 +257,17 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->shaderStorageImageArrayDynamicIndexing = true;
    f->shaderClipDistance = true;
    f->shaderCullDistance = true;
-   f->shaderInt16 = true;
    f->shaderFloat64 = false;
    f->shaderInt64 = true;
+   f->shaderInt16 = true;
+   f->shaderResourceMinLod = true;
+   f->variableMultisampleRate = true;
+   f->vertexPipelineStoresAndAtomics = true;
 
    /* Vulkan 1.1 */
    f->storageBuffer16BitAccess = pdev->info->props.storage_16bit;
    f->uniformAndStorageBuffer16BitAccess = pdev->info->props.storage_16bit;
+   f->multiview = true;
    f->shaderDrawParameters = true;
    f->variablePointersStorageBuffer = true;
    f->variablePointers = true;
@@ -241,6 +280,8 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->scalarBlockLayout = true;
    f->uniformBufferStandardLayout = true;
    f->shaderSubgroupExtendedTypes = true;
+   f->shaderOutputViewportIndex = true;
+   f->shaderOutputLayer = true;
    f->drawIndirectCount = true;
    f->timelineSemaphore = true;
    f->bufferDeviceAddress = true;
@@ -299,21 +340,64 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->shaderSubgroupRotateClustered = true;
    f->shaderFloatControls2 = true;
    f->shaderExpectAssume = true;
+   f->pipelineProtectedAccess = true;
    f->pipelineRobustness = true;
    f->pushDescriptor = true;
+   f->dynamicRenderingLocalRead = true;
    f->maintenance5 = true;
    f->maintenance6 = true;
    f->maintenance7 = true;
    f->maintenance8 = true;
    f->maintenance9 = true;
+   f->maintenance10 = true;
+   f->maintenance11 = true;
+   f->maintenance12 = true;
+   f->extendedFlags = true;
+   f->internallySynchronizedQueues = true;
    f->mutableDescriptorType = true;
    f->indexTypeUint8 = true;
    f->rectangularLines = true;
    f->bresenhamLines = true;
    f->vertexAttributeInstanceRateDivisor = true;
    f->vertexAttributeInstanceRateZeroDivisor = true;
+   f->vertexInputDynamicState = true;
    f->extendedDynamicState = true;
    f->extendedDynamicState2 = true;
+   f->extendedDynamicState3DepthClampEnable = true;
+   f->extendedDynamicState3PolygonMode = true;
+   f->extendedDynamicState3RasterizationSamples = true;
+   f->extendedDynamicState3SampleMask = true;
+   f->extendedDynamicState3AlphaToCoverageEnable = true;
+   f->extendedDynamicState3AlphaToOneEnable = true;
+   f->extendedDynamicState3LogicOpEnable = true;
+   f->extendedDynamicState3ColorBlendEnable = true;
+   f->extendedDynamicState3ColorBlendEquation = true;
+   f->extendedDynamicState3ColorWriteMask = true;
+   f->extendedDynamicState3DepthClipEnable = true;
+   f->extendedDynamicState3ProvokingVertexMode = true;
+   f->extendedDynamicState3LineRasterizationMode = true;
+   f->extendedDynamicState3DepthClipNegativeOneToOne = true;
+   f->multiDraw = true;
+   f->depthBiasControl = true;
+   f->leastRepresentableValueForceUnormRepresentation = true;
+   f->floatRepresentation = true;
+   f->depthBiasExact = true;
+   f->depthClampControl = true;
+   f->primitiveRestartIndex = true;
+   f->legacyDithering = true;
+   f->multiviewPerViewRenderAreas = true;
+   f->multiviewPerViewViewports = true;
+   f->attachmentFeedbackLoopLayout = true;
+   f->attachmentFeedbackLoopDynamicState = true;
+   f->rasterizationOrderColorAttachmentAccess = true;
+   f->rasterizationOrderDepthAttachmentAccess = true;
+   f->rasterizationOrderStencilAttachmentAccess = true;
+   f->nestedCommandBuffer = true;
+   f->nestedCommandBufferRendering = true;
+   f->nestedCommandBufferSimultaneousUse = true;
+   f->conditionalRendering = true;
+   f->inheritedConditionalRendering = true;
+   f->subpassMergeFeedback = true;
    f->provokingVertexLast = true;
    f->colorWriteEnable = true;
    f->depthClipEnable = true;
@@ -487,7 +571,7 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->pointSizeRange[0] = 1.0f;
    p->pointSizeRange[1] = 4092.0f;
    p->lineWidthRange[0] = 1.0f;
-   p->lineWidthRange[1] = 1.0f;
+   p->lineWidthRange[1] = 127.5f;
    p->pointSizeGranularity = 0.0625f;
    p->lineWidthGranularity = 0.5f;
    p->standardSampleLocations = true;
@@ -608,6 +692,14 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->maxDescriptorSetUpdateAfterBindTotalBuffersDynamic = 32;
    p->image2DViewOf3DSparse = false;
    p->defaultVertexAttributeValue = VK_DEFAULT_VERTEX_ATTRIBUTE_VALUE_ZERO_ZERO_ZERO_ONE_KHR;
+   p->maxMultiDrawCount = 2048;
+   p->maxCommandBufferNestingLevel = UINT32_MAX;
+   p->dynamicPrimitiveTopologyUnrestricted = true;
+   p->perViewPositionAllComponents = true;
+   p->rgba4OpaqueBlackSwizzled = false;
+   p->resolveSrgbFormatAppliesTransferFunction = true;
+   p->resolveSrgbFormatSupportsTransferFunctionControl = false;
+   p->maxInputAttachmentIndex = 7;
 
    /* DRM properties */
    p->drmHasRender = true;
@@ -777,6 +869,9 @@ advk_GetPhysicalDeviceQueueFamilyProperties2(
                gp->priorities[0] = VK_QUEUE_GLOBAL_PRIORITY_LOW;
                gp->priorities[1] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
             }
+         } else if (stype == VK_STRUCTURE_TYPE_QUEUE_FAMILY_OPTIMAL_IMAGE_TRANSFER_GRANULARITY_PROPERTIES_KHR) {
+            auto *og = static_cast<VkQueueFamilyOptimalImageTransferGranularityPropertiesKHR *>(ext);
+            og->optimalImageTransferGranularity = { 1, 1, 1 };
          }
       }
    }
@@ -871,8 +966,10 @@ advk_format_features(const struct advk_physical_device *pdev,
          if (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT)
             feat |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
       }
-      if (!util_format_is_pure_integer(pfmt))
-         feat |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+      if (!util_format_is_pure_integer(pfmt)) {
+         feat |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                 VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_CUBIC_BIT_EXT;
+      }
    }
    if (fd6_color_format_supported(pdev->info, pfmt, tile_mode)) {
       feat |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
@@ -1036,6 +1133,18 @@ advk_GetPhysicalDeviceImageFormatProperties2(
        !(feat & VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
+   enum pipe_format pfmt = vk_format_to_pipe_format(pImageFormatInfo->format);
+   VkSampleCountFlags sample_counts = VK_SAMPLE_COUNT_1_BIT;
+   if (pImageFormatInfo->type == VK_IMAGE_TYPE_2D &&
+       pImageFormatInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
+       !(pImageFormatInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+       !(usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+       !util_format_is_compressed(pfmt) &&
+       (feat & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
+                VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT))) {
+      sample_counts |= VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+   }
+
    uint32_t max_dim = (pImageFormatInfo->type == VK_IMAGE_TYPE_3D) ? 2048u : 16384u;
    pImageFormatProperties->imageFormatProperties = (VkImageFormatProperties){
       .maxExtent = {
@@ -1045,9 +1154,11 @@ advk_GetPhysicalDeviceImageFormatProperties2(
       },
       .maxMipLevels = 15,
       .maxArrayLayers = pImageFormatInfo->type == VK_IMAGE_TYPE_3D ? 1u : 2048u,
-      .sampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .sampleCounts = sample_counts,
       .maxResourceSize = UINT32_MAX,
    };
+   const VkPhysicalDeviceImageViewImageFormatInfoEXT *iv_info =
+      vk_find_struct_const(pImageFormatInfo->pNext, PHYSICAL_DEVICE_IMAGE_VIEW_IMAGE_FORMAT_INFO_EXT);
    vk_foreach_struct(stype, ext, pImageFormatProperties->pNext) {
       if (stype == VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT) {
          auto *cp = static_cast<VkImageCompressionPropertiesEXT *>(ext);
@@ -1059,6 +1170,13 @@ advk_GetPhysicalDeviceImageFormatProperties2(
             ? VK_IMAGE_COMPRESSION_DEFAULT_EXT
             : VK_IMAGE_COMPRESSION_DISABLED_EXT;
          cp->imageCompressionFixedRateFlags = VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
+      } else if (stype == VK_STRUCTURE_TYPE_FILTER_CUBIC_IMAGE_VIEW_IMAGE_FORMAT_PROPERTIES_EXT) {
+         auto *fc = static_cast<VkFilterCubicImageViewImageFormatPropertiesEXT *>(ext);
+         bool cubic_ok = (feat & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_CUBIC_BIT_EXT) != 0 &&
+                         (!iv_info || iv_info->imageViewType == VK_IMAGE_VIEW_TYPE_2D ||
+                          iv_info->imageViewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+         fc->filterCubic = cubic_ok;
+         fc->filterCubicMinmax = cubic_ok;
       }
    }
 

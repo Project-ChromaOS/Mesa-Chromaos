@@ -148,7 +148,8 @@ static_assert(sizeof(struct advk_bcolor_entry) == 128, "");
 struct advk_global_bo_layout {
    uint32_t seqno_dummy;
    uint32_t vsc_overflow;
-   uint32_t _pad[30]; /* 128-byte align bcolor table (TPL1_*_BORDER_COLOR_BASE) */
+   uint32_t dummy_vtx_data[8]; /* [0..3]={0,0,0,1.0f}, [4..7]={0,0,0,1u} */
+   uint32_t _pad[22]; /* 128-byte align bcolor table (TPL1_*_BORDER_COLOR_BASE) */
    struct advk_bcolor_entry bcolor_builtin[ADVK_BUILTIN_BCOLOR_COUNT];
    struct advk_bcolor_entry bcolor_custom[ADVK_CUSTOM_BCOLOR_COUNT];
    uint32_t cs_scratch[64];
@@ -328,6 +329,16 @@ struct advk_sampler {
 VK_DEFINE_NONDISP_HANDLE_CASTS(advk_sampler, vk.base, VkSampler,
                                VK_OBJECT_TYPE_SAMPLER);
 
+struct advk_event {
+   struct vk_object_base base;
+   struct advk_bo *bo;
+   volatile uint32_t *map;
+   uint64_t iova;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(advk_event, base, VkEvent,
+                               VK_OBJECT_TYPE_EVENT);
+
 struct advk_desc_binding {
    VkDescriptorType type;
    uint32_t array_size;
@@ -402,6 +413,7 @@ struct advk_shader {
    uint32_t const_data_size;
    uint32_t push_consts_vec4;
    uint32_t push_consts_dwords;
+   uint32_t vs_int_input_mask;
    bool early_fragment_tests;
 };
 
@@ -415,6 +427,10 @@ struct advk_pipeline {
    uint32_t push_constant_size;
    uint32_t dynamic_slot_base[ADVK_MAX_SETS];
    uint32_t total_dynamic_slots;
+   bool sample_shading_enable;
+   float min_sample_shading;
+   bool has_feedback_loop;
+   bool is_multiview;
    struct vk_dynamic_graphics_state dynamic_state;
    struct vk_vertex_input_state vi_storage;
 };
@@ -444,6 +460,8 @@ struct advk_vertex_buffer_binding {
 
 struct advk_render_attachment {
    struct advk_image_view *iview;
+   struct advk_image_view *resolve_iview;
+   VkResolveModeFlagBits resolve_mode;
    VkAttachmentLoadOp load_op;
    VkAttachmentStoreOp store_op;
    VkClearValue clear_value;
@@ -480,6 +498,11 @@ struct advk_render_state {
    bool can_hw_bin;
    bool draw_cs_uses_sds;
    bool any_blend;
+   bool legacy_dithering;
+   bool per_view_viewports;
+   bool suspending;
+   uint32_t view_mask;
+   uint32_t samples;
    uint32_t vsc_draw_count;
    uint64_t vsc_prim_count;
    uint32_t diag_desc_emits;
@@ -548,6 +571,9 @@ struct advk_cmd_buffer {
    bool vfd_dirty;
    bool index_type_dirty;
    bool need_cache_flush;
+   bool cond_render_active;
+   bool cond_render_inverted;
+   uint64_t cond_render_iova;
 
    struct advk_render_state render;
    struct vk_vertex_input_state vi_state;
@@ -623,7 +649,8 @@ VkResult advk_compile_graphics_stages(struct advk_device *dev,
                                       uint32_t push_constant_size,
                                       struct advk_shader **out_vs,
                                       struct advk_shader **out_bs,
-                                      struct advk_shader **out_fs);
+                                      struct advk_shader **out_fs,
+                                      bool is_multiview = false);
 uint32_t advk_compute_push_constant_size(const struct vk_pipeline_layout *layout);
 uint32_t advk_compute_dynamic_slot_layout(const struct vk_pipeline_layout *layout,
                                           uint32_t dynamic_slot_base[ADVK_MAX_SETS]);
@@ -650,7 +677,8 @@ void advk_a2d_clear_color_iview(struct advk_cmd_buffer *cmd,
                                 struct advk_image_view *iview,
                                 const VkClearColorValue *color,
                                 const VkRect2D *rect,
-                                bool flush = true);
+                                bool flush = true,
+                                uint32_t view_mask = 0);
 void advk_a2d_clear_depth_iview(struct advk_cmd_buffer *cmd,
                                 struct advk_image_view *iview,
                                 float depth,
@@ -658,7 +686,16 @@ void advk_a2d_clear_depth_iview(struct advk_cmd_buffer *cmd,
                                 bool clear_depth,
                                 bool clear_stencil,
                                 const VkRect2D *rect,
-                                bool flush = true);
+                                bool flush = true,
+                                uint32_t view_mask = 0);
+void advk_a2d_resolve_iview(struct advk_cmd_buffer *cmd,
+                            struct advk_image_view *src_iview,
+                            struct advk_image_view *dst_iview,
+                            VkResolveModeFlagBits resolve_mode,
+                            VkImageAspectFlags aspects,
+                            const VkRect2D *rect,
+                            uint32_t view_mask = 0,
+                            bool flush = true);
 
 /* Command buffer ops & helpers (advk_cmd_buffer.cc). */
 extern const struct vk_command_buffer_ops advk_cmd_buffer_ops;

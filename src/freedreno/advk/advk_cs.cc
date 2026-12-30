@@ -46,6 +46,27 @@ advk_cs_end_entry(struct advk_cs *cs)
    cs->start = cs->cur;
 }
 
+void
+advk_cs_append_entry(struct advk_cs *cs, const struct advk_cs_entry *ent)
+{
+   if (!ent || !ent->bo || ent->size == 0)
+      return;
+   if (cs->entry_count == cs->entry_capacity) {
+      uint32_t new_cap = MAX2(cs->entry_capacity * 2, 8u);
+      auto *new_entries = static_cast<struct advk_cs_entry *>(
+         vk_realloc(&cs->device->vk.alloc, cs->entries,
+                    new_cap * sizeof(*cs->entries), 8,
+                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
+      if (!new_entries) {
+         cs->status = VK_ERROR_OUT_OF_HOST_MEMORY;
+         return;
+      }
+      cs->entries = new_entries;
+      cs->entry_capacity = new_cap;
+   }
+   cs->entries[cs->entry_count++] = *ent;
+}
+
 static VkResult
 advk_cs_add_bo(struct advk_cs *cs, uint32_t min_bytes)
 {

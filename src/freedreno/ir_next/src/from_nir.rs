@@ -1061,6 +1061,39 @@ impl<'a> LowerCtx<'a> {
         arr
     }
 
+    fn ensure_fs_sample_id(&mut self) -> SsaId {
+        let slot = SYSTEM_VALUE_SAMPLE_ID as u8;
+        if let Some(&ssa) = self.scalar_sysvals.get(&slot) {
+            return ssa;
+        }
+        // Adreno HW loads SP_REG_PROG_ID_0::SAMPLEID into a 16-bit half reg.
+        let half_idx = self.next_input_full_reg * 2;
+        self.next_input_full_reg += 1;
+        let hw_id = self.shader.new_fixed_ssa(Reg::half(half_idx), 1);
+        self.shader.sysval_inputs.push((slot, half_idx as u8, 0x1));
+        let id_u32 = self.shader.new_ssa(RegFile::Full, 1);
+
+        // Emit in reverse order at entry block front.
+        self.emit_entry_front(Instr::new(
+            Dst::Ssa(id_u32),
+            Op::Mov {
+                src_ty: HwType::U16,
+                dst_ty: HwType::U32,
+                src: Src::Ssa(hw_id),
+                round: 0,
+            },
+        ));
+        self.emit_entry_front(Instr::new(
+            Dst::Ssa(hw_id),
+            Op::Input {
+                slot,
+                compmask: 0x1,
+            },
+        ));
+        self.scalar_sysvals.insert(slot, id_u32);
+        id_u32
+    }
+
     fn ensure_fs_front_face(&mut self) -> SsaId {
         if let Some(ssa) = self.fs_front_face {
             return ssa;
@@ -1285,6 +1318,12 @@ impl<'a> LowerCtx<'a> {
                     }
                     if intr.intrinsic == nir_intrinsic_load_layer_id {
                         let slot = VARYING_SLOT_LAYER as u8;
+                        let entry = var_info.entry(slot).or_insert((0, true));
+                        entry.0 |= 0x1;
+                        continue;
+                    }
+                    if intr.intrinsic == nir_intrinsic_load_view_index {
+                        let slot = VARYING_SLOT_VIEW_INDEX as u8;
                         let entry = var_info.entry(slot).or_insert((0, true));
                         entry.0 |= 0x1;
                         continue;
@@ -2892,8 +2931,24 @@ impl<'a> LowerCtx<'a> {
                 self.set_def(&intr.def, NirVal::Scalars(vec![ssa]));
             }
             nir_intrinsic_load_view_index => {
-                let ssa = self.ensure_scalar_sysval(SYSTEM_VALUE_VIEW_INDEX as u8);
-                self.set_def(&intr.def, NirVal::Scalars(vec![ssa]));
+                if self.stage == MESA_SHADER_FRAGMENT {
+                    let &(inloc, _, _) = self
+                        .fs_varyings
+                        .get(&(VARYING_SLOT_VIEW_INDEX as u8))
+                        .ok_or("missing prescanned FS view_index slot")?;
+                    let s = self.shader.new_ssa(RegFile::Full, 1);
+                    self.emit(Instr::new(
+                        Dst::Ssa(s),
+                        Op::FlatB {
+                            inloc: inloc as u16,
+                            ei: false,
+                        },
+                    ));
+                    self.set_def(&intr.def, NirVal::Scalars(vec![s]));
+                } else {
+                    let ssa = self.ensure_scalar_sysval(SYSTEM_VALUE_VIEW_INDEX as u8);
+                    self.set_def(&intr.def, NirVal::Scalars(vec![ssa]));
+                }
             }
             nir_intrinsic_load_draw_id => {
                 let vals = self.emit_driver_param(0, 1)?; // IR3_DP_VS(draw_id)
@@ -2921,7 +2976,7 @@ impl<'a> LowerCtx<'a> {
                 self.set_def(&intr.def, NirVal::Scalars(vec![ssa]));
             }
             nir_intrinsic_load_sample_id => {
-                let ssa = self.ensure_scalar_sysval(SYSTEM_VALUE_SAMPLE_ID as u8);
+                let ssa = self.ensure_fs_sample_id();
                 self.set_def(&intr.def, NirVal::Scalars(vec![ssa]));
             }
             nir_intrinsic_load_sample_mask_in => {
@@ -3102,7 +3157,7 @@ impl<'a> LowerCtx<'a> {
             nir_intrinsic_store_output => {
                 let off = intr.get_src(1).as_uint().ok_or("dynamic store_output offset")?;
                 let io = intr.io_semantics();
-                let slot = (io.location() + off as u32) as u8;
+                let mut slot = (io.location() + off as u32) as u8;
                 let frac = intr.component() as usize;
                 let val_def = intr.get_src(0).as_def();
                 let bits = val_def.bit_size;
@@ -3133,8 +3188,15 @@ impl<'a> LowerCtx<'a> {
                         _ => {}
                     }
                 } else if self.stage == MESA_SHADER_FRAGMENT {
-                    if io.dual_source_blend_index() != 0 || slot as u32 == FRAG_RESULT_COLOR {
-                        return Err("FS dual-source / legacy FRAG_RESULT_COLOR fallback".to_string());
+                    if slot as u32 == FRAG_RESULT_COLOR {
+                        return Err("FS legacy FRAG_RESULT_COLOR fallback".to_string());
+                    }
+                    if io.dual_source_blend_index() != 0 {
+                        if slot as u32 == FRAG_RESULT_DATA0 && io.dual_source_blend_index() == 1 {
+                            slot = FRAG_RESULT_DATA1 as u8;
+                        } else {
+                            return Err("FS unsupported dual-source slot/index".to_string());
+                        }
                     }
                     match slot as u32 {
                         FRAG_RESULT_DEPTH => self.shader.writes_pos = true,

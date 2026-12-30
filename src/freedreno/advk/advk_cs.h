@@ -64,6 +64,7 @@ void advk_cs_reset(struct advk_cs *cs);
 void advk_cs_finish(struct advk_cs *cs);
 VkResult advk_cs_reserve_space(struct advk_cs *cs, uint32_t dwords);
 void advk_cs_end_entry(struct advk_cs *cs);
+void advk_cs_append_entry(struct advk_cs *cs, const struct advk_cs_entry *ent);
 VkResult advk_cs_alloc_data(struct advk_cs *cs,
                             uint32_t dwords,
                             uint32_t align_dwords,

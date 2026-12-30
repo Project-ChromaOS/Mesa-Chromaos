@@ -24,6 +24,8 @@ advk_init_device_bos(struct advk_device *dev)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    memset(dev->global_map, 0, sizeof(*dev->global_map));
+   dev->global_map->dummy_vtx_data[3] = 0x3f800000u; /* (0, 0, 0, 1.0f) */
+   dev->global_map->dummy_vtx_data[7] = 1u;          /* (0, 0, 0, 1u) */
 
    /* Populate the 6 built-in Vulkan border color entries in global BO. */
    for (uint32_t i = 0; i < ADVK_BUILTIN_BCOLOR_COUNT; i++) {
@@ -568,5 +570,77 @@ advk_GetQueryPoolResults(VkDevice _device,
    (void)flags;
    if (pData && dataSize > 0)
       memset(pData, 0, dataSize);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_CreateEvent(VkDevice _device,
+                 const VkEventCreateInfo *pCreateInfo,
+                 const VkAllocationCallbacks *pAllocator,
+                 VkEvent *pEvent)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   (void)pCreateInfo;
+   struct advk_event *ev = static_cast<struct advk_event *>(
+      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*ev), VK_OBJECT_TYPE_EVENT));
+   if (!ev)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   VkResult res = advk_bo_alloc(dev, 4096, MSM_BO_WC, "advk_event", &ev->bo);
+   if (res != VK_SUCCESS) {
+      vk_object_free(&dev->vk, pAllocator, ev);
+      return res;
+   }
+   ev->map = static_cast<volatile uint32_t *>(advk_bo_map(dev, ev->bo));
+   if (!ev->map) {
+      advk_bo_unref(dev, ev->bo);
+      vk_object_free(&dev->vk, pAllocator, ev);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   *ev->map = 0;
+   ev->iova = ev->bo->iova;
+   *pEvent = advk_event_to_handle(ev);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_DestroyEvent(VkDevice _device,
+                  VkEvent _event,
+                  const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   VK_FROM_HANDLE(advk_event, ev, _event);
+   if (!ev)
+      return;
+   if (ev->bo)
+      advk_bo_unref(dev, ev->bo);
+   vk_object_free(&dev->vk, pAllocator, ev);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_GetEventStatus(VkDevice _device, VkEvent _event)
+{
+   (void)_device;
+   VK_FROM_HANDLE(advk_event, ev, _event);
+   return (*ev->map != 0) ? VK_EVENT_SET : VK_EVENT_RESET;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_SetEvent(VkDevice _device, VkEvent _event)
+{
+   (void)_device;
+   VK_FROM_HANDLE(advk_event, ev, _event);
+   *ev->map = 1;
+   __sync_synchronize();
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_ResetEvent(VkDevice _device, VkEvent _event)
+{
+   (void)_device;
+   VK_FROM_HANDLE(advk_event, ev, _event);
+   *ev->map = 0;
+   __sync_synchronize();
    return VK_SUCCESS;
 }
