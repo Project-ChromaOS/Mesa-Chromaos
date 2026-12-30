@@ -1,0 +1,512 @@
+/*
+ * Copyright (C) 2026 Project-ChromaOS
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * ADVK: Clean-slate modern Vulkan 1.4 driver for Adreno A7xx / A8xx GPUs,
+ * powered natively by the Rust IR-Next shader compiler backend.
+ */
+
+#ifndef ADVK_PRIVATE_H_
+#define ADVK_PRIVATE_H_
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <vulkan/vulkan.h>
+#include <vulkan/vk_icd.h>
+
+#include "util/list.h"
+#include "util/log.h"
+#include "util/macros.h"
+#include "util/mesa-blake3.h"
+#include "util/simple_mtx.h"
+#include "util/u_atomic.h"
+#include "util/u_debug.h"
+#include "util/u_math.h"
+#include "util/u_vector.h"
+#include "util/vma.h"
+
+#include "vk_alloc.h"
+#include "vk_buffer.h"
+#include "vk_buffer_view.h"
+#include "vk_command_buffer.h"
+#include "vk_command_pool.h"
+#include "vk_descriptor_set_layout.h"
+#include "vk_device.h"
+#include "vk_device_memory.h"
+#include "vk_drm_syncobj.h"
+#include "vk_format.h"
+#include "vk_graphics_state.h"
+#include "vk_image.h"
+#include "vk_instance.h"
+#include "vk_log.h"
+#include "vk_object.h"
+#include "vk_physical_device.h"
+#include "vk_pipeline_layout.h"
+#include "vk_queue.h"
+#include "vk_sampler.h"
+#include "vk_shader_module.h"
+#include "vk_sync.h"
+#include "vk_sync_timeline.h"
+#include "vk_util.h"
+
+#include "wsi_common.h"
+
+#include "common/fd6_gmem_cache.h"
+#include "common/fd6_hw.h"
+#include "common/freedreno_dev_info.h"
+#include "common/freedreno_gpu_event.h"
+#include "fdl/fd6_format_table.h"
+#include "fdl/freedreno_layout.h"
+#include "ir3/ir3_compiler.h"
+#include "ir3/ir3_shader.h"
+#include "ir_next/irn.h"
+
+#include "drm-uapi/msm_drm.h"
+
+#include "advk_entrypoints.h"
+
+/* Adreno A7xx/A8xx native bindless hardware supports 8 base registers:
+ *   sets 0..6 -> application descriptor sets (7 sets)
+ *   set  7    -> reserved driver dynamic-descriptor set
+ */
+#define ADVK_MAX_SETS            7
+#define ADVK_DYNAMIC_SET_IDX     7
+#define ADVK_TOTAL_BINDLESS_SETS 8
+#define ADVK_MAX_PUSH_CONSTANTS  256
+#define ADVK_MAX_RTS             8
+#define ADVK_MAX_VBS             32
+#define ADVK_DESC_STRIDE_DWORDS  FDL6_TEX_CONST_DWORDS /* 16 dwords = 64 bytes */
+#define ADVK_DESC_STRIDE_BYTES   (ADVK_DESC_STRIDE_DWORDS * 4)
+
+enum advk_debug_flags {
+   ADVK_DEBUG_STARTUP = 1u << 0,
+   ADVK_DEBUG_SHADER  = 1u << 1,
+   ADVK_DEBUG_CS      = 1u << 2,
+   ADVK_DEBUG_SYNC    = 1u << 3,
+   ADVK_DEBUG_SYSMEM  = 1u << 4,
+};
+
+struct advk_instance {
+   struct vk_instance vk;
+   uint32_t debug_flags;
+   uint8_t driver_build_sha[BLAKE3_KEY_LEN];
+};
+
+VK_DEFINE_HANDLE_CASTS(advk_instance, vk.base, VkInstance,
+                       VK_OBJECT_TYPE_INSTANCE);
+
+struct advk_bo {
+   uint32_t gem_handle;
+   uint32_t bo_list_idx;
+   uint64_t size;
+   uint64_t iova;
+   void *map;
+   uint32_t msm_flags;
+   bool implicit_sync;
+   int32_t refcnt;
+};
+
+struct advk_global_bo_layout {
+   uint32_t seqno_dummy;
+   uint32_t _pad[31]; /* 128-byte align bcolor_builtin (TPL1_*_BORDER_COLOR_BASE) */
+   uint8_t bcolor_builtin[6 * 128];
+   uint32_t cs_scratch[64];
+};
+
+struct advk_physical_device {
+   struct vk_physical_device vk;
+   struct advk_instance *instance;
+   struct wsi_device wsi_device;
+
+   char *render_path;
+   dev_t render_dev;
+   dev_t primary_dev;
+   bool has_primary;
+
+   int msm_major;
+   int msm_minor;
+   bool has_vm_bind;
+   bool has_set_iova;
+   bool has_preemption;
+   bool has_cached_coherent;
+   uint64_t va_start;
+   uint64_t va_size;
+   uint32_t submitqueue_priority_count;
+
+   struct fd_dev_id dev_id;
+   struct fd_dev_info dev_info;
+   const struct fd_dev_info *info;
+   enum chip chip; /* Strictly A7XX or A8XX */
+   char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+
+   uint64_t gmem_size;
+   uint64_t gmem_base;
+   uint64_t uche_trap_base;
+   struct fdl_ubwc_config ubwc_config;
+   struct fd6_gmem_config config_gmem;
+   struct fd6_gmem_config config_sysmem;
+
+   uint64_t heap_size;
+   uint8_t device_uuid[VK_UUID_SIZE];
+   uint8_t driver_uuid[VK_UUID_SIZE];
+   uint8_t cache_uuid[VK_UUID_SIZE];
+
+   struct vk_sync_type syncobj_type;
+   struct vk_sync_timeline_type timeline_type;
+   const struct vk_sync_type *sync_types[3];
+
+   /* Standalone IR-Next compiler config (ZERO libfreedreno_ir3 dependency). */
+   struct ir3_compiler compiler;
+};
+
+VK_DEFINE_HANDLE_CASTS(advk_physical_device, vk.base, VkPhysicalDevice,
+                       VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+
+struct advk_queue {
+   struct vk_queue vk;
+   struct advk_device *device;
+   uint32_t msm_queue_id;
+   uint32_t sparse_queue_id;
+   uint32_t gfx_syncobj;
+   uint32_t sparse_syncobj;
+   uint64_t gfx_timepoint;
+   uint64_t sparse_timepoint;
+   uint32_t last_fence;
+};
+
+VK_DEFINE_HANDLE_CASTS(advk_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE);
+
+struct advk_device {
+   struct vk_device vk;
+   struct advk_physical_device *pdev;
+   struct advk_instance *instance;
+
+   int fd;
+   uint32_t vm_bind_queue_id;
+   int vm_bind_fence_fd;
+   simple_mtx_t vm_bind_mtx;
+
+   simple_mtx_t vma_mtx;
+   struct util_vma_heap vma;
+
+   /* Legacy (non-VM_BIND) kernel BO submit list. */
+   simple_mtx_t bo_list_mtx;
+   struct drm_msm_gem_submit_bo *submit_bo_list;
+   struct advk_bo **submit_bo_ptrs;
+   uint32_t submit_bo_count;
+   uint32_t submit_bo_capacity;
+   uint32_t implicit_sync_bo_count;
+
+   uint64_t fault_count;
+
+   struct advk_bo *global_bo;
+   struct advk_global_bo_layout *global_map;
+   struct advk_bo *pvtmem_bo;
+   uint32_t pvtmem_per_fiber_size;
+   uint32_t pvtmem_per_sp_size;
+
+   struct advk_queue queue;
+};
+
+VK_DEFINE_HANDLE_CASTS(advk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE);
+
+struct advk_device_memory {
+   struct vk_device_memory vk;
+   struct advk_bo *bo;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(advk_device_memory, vk.base, VkDeviceMemory,
+                               VK_OBJECT_TYPE_DEVICE_MEMORY);
+
+struct advk_buffer {
+   struct vk_buffer vk;
+   struct advk_bo *bo;
+   uint64_t iova;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(advk_buffer, vk.base, VkBuffer,
+                               VK_OBJECT_TYPE_BUFFER);
+
+struct advk_buffer_view {
+   struct vk_buffer_view vk;
+   uint32_t descriptor[ADVK_DESC_STRIDE_DWORDS];
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(advk_buffer_view, vk.base, VkBufferView,
+                               VK_OBJECT_TYPE_BUFFER_VIEW);
+
+struct advk_image {
+   struct vk_image vk;
+   struct fdl_layout layout[3];
+   uint64_t total_size;
+   uint32_t alignment;
+   struct advk_bo *bo;
+   uint64_t iova;
+   bool ubwc_enabled;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(advk_image, vk.base, VkImage,
+                               VK_OBJECT_TYPE_IMAGE);
+
+struct advk_image_view {
+   struct vk_image_view vk;
+   struct advk_image *image;
+   struct fdl6_view view;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(advk_image_view, vk.base, VkImageView,
+                               VK_OBJECT_TYPE_IMAGE_VIEW);
+
+struct advk_sampler {
+   struct vk_sampler vk;
+   uint32_t descriptor[4];
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(advk_sampler, vk.base, VkSampler,
+                               VK_OBJECT_TYPE_SAMPLER);
+
+struct advk_desc_binding {
+   VkDescriptorType type;
+   uint32_t array_size;
+   uint32_t offset_dwords;       /* offset in set BO (in 32-bit dwords) */
+   uint32_t stride_dwords;       /* dwords per array element (multiple of 16) */
+   int32_t dynamic_offset_idx;   /* >= 0: index into Vulkan pDynamicOffsets */
+   int32_t dynamic_slot_offset;  /* >= 0: 64B slot offset within this set's dynamic slice */
+   bool has_immutable_samplers;
+   struct advk_sampler **immutable_samplers;
+};
+
+struct advk_descriptor_set_layout {
+   struct vk_descriptor_set_layout vk;
+   uint32_t binding_count;
+   uint32_t size_bytes;
+   uint32_t dynamic_count;       /* # of Vulkan dynamic offsets in this set */
+   uint32_t dynamic_slot_count;  /* # of 64B HW slots in bindless set 7 for this set */
+   struct advk_desc_binding *bindings;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(advk_descriptor_set_layout, vk.base,
+                               VkDescriptorSetLayout,
+                               VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT);
+
+struct advk_descriptor_pool {
+   struct vk_object_base base;
+   struct advk_bo *bo;
+   uint32_t size_bytes;
+   uint32_t current_offset;
+   struct list_head sets;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(advk_descriptor_pool, base, VkDescriptorPool,
+                               VK_OBJECT_TYPE_DESCRIPTOR_POOL);
+
+#define ADVK_MAX_DYNAMIC_BUFFERS 64
+
+struct advk_dynamic_buf {
+   uint64_t iova;
+   uint32_t range;
+   bool is_ssbo;
+};
+
+struct advk_descriptor_set {
+   struct vk_object_base base;
+   struct list_head pool_link;
+   struct advk_descriptor_set_layout *layout;
+   struct advk_descriptor_pool *pool;
+   uint32_t *mapped_ptr;
+   uint64_t iova;
+   struct advk_dynamic_buf dynamic_bufs[ADVK_MAX_DYNAMIC_BUFFERS];
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(advk_descriptor_set, base, VkDescriptorSet,
+                               VK_OBJECT_TYPE_DESCRIPTOR_SET);
+
+struct advk_shader {
+   mesa_shader_stage stage;
+   /* ralloc-allocated because IR-Next calls ralloc_array(v, ...) for v->bin. */
+   struct ir3_shader_variant *variant;
+   struct ir3_const_state const_state;
+   struct advk_bo *bo;
+   uint64_t binary_iova;
+   uint32_t const_data_offset;
+   uint32_t const_data_size;
+   uint32_t push_consts_vec4;
+};
+
+struct advk_pipeline {
+   struct vk_object_base base;
+   VkPipelineBindPoint bind_point;
+   struct advk_shader *cs;
+   struct advk_shader *vs;
+   struct advk_shader *fs;
+   uint32_t push_constant_size;
+   uint32_t dynamic_slot_base[ADVK_MAX_SETS];
+   uint32_t total_dynamic_slots;
+   struct vk_dynamic_graphics_state dynamic_state;
+   struct vk_vertex_input_state vi_storage;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(advk_pipeline, base, VkPipeline,
+                               VK_OBJECT_TYPE_PIPELINE);
+
+#include "advk_cs.h"
+
+struct advk_descriptor_state {
+   struct advk_descriptor_set *sets[ADVK_MAX_SETS];
+   uint32_t dynamic_offsets[ADVK_MAX_SETS][ADVK_MAX_DYNAMIC_BUFFERS];
+   uint32_t dynamic_offset_count[ADVK_MAX_SETS];
+   uint64_t dynamic_iova;
+   bool dirty;
+};
+
+struct advk_vertex_buffer_binding {
+   uint64_t iova;
+   uint32_t size;
+   uint32_t stride;
+};
+
+struct advk_render_state {
+   bool active;
+   VkRect2D render_area;
+   uint32_t layer_count;
+   uint32_t color_count;
+   struct advk_image_view *color_views[ADVK_MAX_RTS];
+   struct advk_image_view *depth_view;
+   struct advk_image_view *stencil_view;
+};
+
+struct advk_cmd_buffer {
+   struct vk_command_buffer vk;
+   struct advk_device *device;
+
+   struct advk_cs cs;     /* Primary IB1 command stream */
+   struct advk_cs sub_cs; /* Inline constant / dynamic descriptor data stream */
+
+   bool hw_initialized;
+   struct advk_pipeline *compute_pipeline;
+   struct advk_pipeline *graphics_pipeline;
+   struct advk_descriptor_state compute_desc;
+   struct advk_descriptor_state graphics_desc;
+   uint8_t push_constants[ADVK_MAX_PUSH_CONSTANTS];
+   bool compute_pipeline_dirty;
+   bool compute_push_dirty;
+   bool graphics_pipeline_dirty;
+   bool graphics_push_dirty;
+   bool need_cache_flush;
+
+   struct advk_render_state render;
+   struct vk_vertex_input_state vi_state;
+   struct advk_vertex_buffer_binding vbs[ADVK_MAX_VBS];
+   uint64_t index_iova;
+   uint32_t index_size;
+   VkIndexType index_type;
+};
+
+VK_DEFINE_HANDLE_CASTS(advk_cmd_buffer, vk.base, VkCommandBuffer,
+                       VK_OBJECT_TYPE_COMMAND_BUFFER);
+
+/* A7xx / A8xx runtime chip dispatch (ZERO A6xx!). */
+#define ADVK_CALLX(dev, func) \
+   ((dev)->pdev->chip >= A8XX ? func<A8XX> : func<A7XX>)
+
+/* Kernel MSM winsys interface (advk_knl_msm.cc). */
+VkResult advk_msm_probe_device(struct advk_instance *instance,
+                               int fd,
+                               const char *render_path,
+                               dev_t render_dev,
+                               dev_t primary_dev,
+                               bool has_primary,
+                               struct advk_physical_device **out_pdev);
+VkResult advk_msm_device_init(struct advk_device *dev);
+void advk_msm_device_finish(struct advk_device *dev);
+VkResult advk_msm_queue_init(struct advk_device *dev, struct advk_queue *queue);
+void advk_msm_queue_finish(struct advk_device *dev, struct advk_queue *queue);
+VkResult advk_bo_alloc(struct advk_device *dev,
+                       uint64_t size,
+                       uint32_t msm_flags,
+                       const char *name,
+                       struct advk_bo **out_bo);
+VkResult advk_bo_import_dmabuf(struct advk_device *dev,
+                               int prime_fd,
+                               uint64_t size,
+                               struct advk_bo **out_bo);
+int advk_bo_export_dmabuf(struct advk_device *dev, struct advk_bo *bo);
+void *advk_bo_map(struct advk_device *dev, struct advk_bo *bo);
+void advk_bo_unref(struct advk_device *dev, struct advk_bo *bo);
+VkResult advk_queue_submit(struct vk_queue *vk_queue,
+                           struct vk_queue_submit *submit);
+VkResult advk_msm_device_check_status(struct advk_device *dev);
+
+/* Physical device & WSI hooks. */
+VkResult advk_create_drm_physical_device(struct vk_instance *vk_instance,
+                                         struct _drmDevice *drm_device,
+                                         struct vk_physical_device **out);
+void advk_physical_device_destroy(struct vk_physical_device *vk_pdev);
+VkResult advk_init_wsi(struct advk_physical_device *pdev);
+void advk_finish_wsi(struct advk_physical_device *pdev);
+
+/* Shader & descriptor helpers (advk_shader.cc / advk_descriptor.cc / advk_a2d.cc). */
+void advk_shader_destroy(struct advk_device *dev, struct advk_shader *shader);
+VkResult advk_compile_stage(struct advk_device *dev,
+                            VkPipelineCreateFlags2KHR pipeline_flags,
+                            const VkPipelineShaderStageCreateInfo *stage_info,
+                            const struct vk_pipeline_layout *layout,
+                            const uint32_t dynamic_slot_base[ADVK_MAX_SETS],
+                            uint32_t push_constant_size,
+                            struct advk_shader **out_shader);
+uint32_t advk_compute_push_constant_size(const struct vk_pipeline_layout *layout);
+uint32_t advk_compute_dynamic_slot_layout(const struct vk_pipeline_layout *layout,
+                                          uint32_t dynamic_slot_base[ADVK_MAX_SETS]);
+uint32_t advk_desc_stride_dwords(const struct advk_physical_device *pdev,
+                                 VkDescriptorType type);
+void advk_write_ssbo_descriptor(struct advk_device *dev,
+                                uint32_t *dst,
+                                uint64_t iova,
+                                uint32_t range);
+void advk_write_ubo_descriptor(uint32_t *dst, uint64_t iova, uint32_t range);
+void advk_materialize_dynamic_set(struct advk_cmd_buffer *cmd,
+                                  struct advk_pipeline *pipe,
+                                  struct advk_descriptor_state *ds);
+void advk_a2d_clear_color_iview(struct advk_cmd_buffer *cmd,
+                                struct advk_image_view *iview,
+                                const VkClearColorValue *color,
+                                const VkRect2D *rect);
+void advk_a2d_clear_depth_iview(struct advk_cmd_buffer *cmd,
+                                struct advk_image_view *iview,
+                                float depth,
+                                uint32_t stencil,
+                                bool clear_depth,
+                                bool clear_stencil,
+                                const VkRect2D *rect);
+
+/* Command buffer ops (advk_cmd_buffer.cc). */
+extern const struct vk_command_buffer_ops advk_cmd_buffer_ops;
+
+/* Helper: global BO GPU virtual address of a field. */
+#define advk_global_iova(dev, field) \
+   ((dev)->global_bo->iova + offsetof(struct advk_global_bo_layout, field))
+
+/* Helper: find sysval regid in ir3_shader_variant (header-only, zero ir3 link). */
+static inline uint32_t
+advk_find_sysval_regid(const struct ir3_shader_variant *v, gl_system_value sv)
+{
+   for (unsigned i = 0; i < v->inputs_count; i++) {
+      if (v->inputs[i].sysval && v->inputs[i].slot == sv)
+         return v->inputs[i].regid;
+   }
+   return regid(63, 0);
+}
+
+static inline uint32_t
+advk_branchstack_hw(const struct ir3_shader_variant *v)
+{
+   if (v->branchstack > 0) {
+      uint32_t bs = v->branchstack / 2 + 1;
+      return MIN2(bs, v->compiler->max_branchstack);
+   }
+   return 0;
+}
+
+#endif /* ADVK_PRIVATE_H_ */

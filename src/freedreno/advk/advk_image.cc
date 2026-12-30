@@ -1,0 +1,406 @@
+/*
+ * Copyright (C) 2026 Project-ChromaOS
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * ADVK Image, ImageView & Sampler (backed directly by freedreno fdl6/fdl8).
+ */
+
+#include "advk_private.h"
+
+#include "vk_format.h"
+
+static enum fdl_view_type
+advk_view_type(VkImageViewType t)
+{
+   switch (t) {
+   case VK_IMAGE_VIEW_TYPE_1D:
+   case VK_IMAGE_VIEW_TYPE_1D_ARRAY:
+      return FDL_VIEW_TYPE_1D;
+   case VK_IMAGE_VIEW_TYPE_CUBE:
+   case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY:
+      return FDL_VIEW_TYPE_CUBE;
+   case VK_IMAGE_VIEW_TYPE_3D:
+      return FDL_VIEW_TYPE_3D;
+   default:
+      return FDL_VIEW_TYPE_2D;
+   }
+}
+
+static unsigned char
+advk_swiz(VkComponentSwizzle sw, unsigned char identity)
+{
+   switch (sw) {
+   case VK_COMPONENT_SWIZZLE_ZERO: return PIPE_SWIZZLE_0;
+   case VK_COMPONENT_SWIZZLE_ONE:  return PIPE_SWIZZLE_1;
+   case VK_COMPONENT_SWIZZLE_R:    return PIPE_SWIZZLE_X;
+   case VK_COMPONENT_SWIZZLE_G:    return PIPE_SWIZZLE_Y;
+   case VK_COMPONENT_SWIZZLE_B:    return PIPE_SWIZZLE_Z;
+   case VK_COMPONENT_SWIZZLE_A:    return PIPE_SWIZZLE_W;
+   default:                        return identity;
+   }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_CreateImage(VkDevice _device,
+                 const VkImageCreateInfo *pCreateInfo,
+                 const VkAllocationCallbacks *pAllocator,
+                 VkImage *pImage)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+
+   struct advk_image *img = static_cast<struct advk_image *>(
+      vk_image_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*img)));
+   if (!img)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   enum pipe_format pfmt = vk_format_to_pipe_format(pCreateInfo->format);
+   bool linear = (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR);
+   struct fdl_image_params params = {
+      .format = pfmt,
+      .nr_samples = pCreateInfo->samples,
+      .width0 = pCreateInfo->extent.width,
+      .height0 = pCreateInfo->extent.height,
+      .depth0 = pCreateInfo->extent.depth,
+      .mip_levels = pCreateInfo->mipLevels,
+      .array_size = pCreateInfo->arrayLayers,
+      .tile_mode = linear ? TILE6_LINEAR : TILE6_3,
+      .ubwc = false, /* Clean uncompressed tiled/linear for Milestone 1 */
+      .is_3d = pCreateInfo->imageType == VK_IMAGE_TYPE_3D,
+      .is_mutable = !!(pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT),
+   };
+
+   fdl6_layout_image(&img->layout[0], dev->pdev->info, &params, NULL);
+   img->total_size = align64(MAX2((uint64_t)img->layout[0].size, UINT64_C(4096)), 4096);
+   img->alignment = MAX2(img->layout[0].base_align, 4096u);
+   img->ubwc_enabled = img->layout[0].ubwc;
+
+   *pImage = advk_image_to_handle(img);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_DestroyImage(VkDevice _device,
+                  VkImage _image,
+                  const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   VK_FROM_HANDLE(advk_image, img, _image);
+   if (!img)
+      return;
+   vk_image_destroy(&dev->vk, pAllocator, &img->vk);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_GetDeviceImageMemoryRequirements(
+   VkDevice _device,
+   const VkDeviceImageMemoryRequirements *pInfo,
+   VkMemoryRequirements2 *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   VkImage tmp_handle = VK_NULL_HANDLE;
+   if (advk_CreateImage(_device, pInfo->pCreateInfo, NULL, &tmp_handle) != VK_SUCCESS) {
+      memset(&pMemoryRequirements->memoryRequirements, 0, sizeof(VkMemoryRequirements));
+      return;
+   }
+   VK_FROM_HANDLE(advk_image, img, tmp_handle);
+   pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
+      .size = img->total_size,
+      .alignment = img->alignment,
+      .memoryTypeBits = dev->pdev->has_cached_coherent ? 0x3u : 0x1u,
+   };
+   vk_foreach_struct(stype, ext, pMemoryRequirements->pNext) {
+      if (stype == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+         auto *ded = static_cast<VkMemoryDedicatedRequirements *>(ext);
+         ded->prefersDedicatedAllocation = VK_FALSE;
+         ded->requiresDedicatedAllocation = VK_FALSE;
+      }
+   }
+   advk_DestroyImage(_device, tmp_handle, NULL);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_GetImageMemoryRequirements2(
+   VkDevice _device,
+   const VkImageMemoryRequirementsInfo2 *pInfo,
+   VkMemoryRequirements2 *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   VK_FROM_HANDLE(advk_image, img, pInfo->image);
+   pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
+      .size = img->total_size,
+      .alignment = img->alignment,
+      .memoryTypeBits = dev->pdev->has_cached_coherent ? 0x3u : 0x1u,
+   };
+   vk_foreach_struct(stype, ext, pMemoryRequirements->pNext) {
+      if (stype == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+         auto *ded = static_cast<VkMemoryDedicatedRequirements *>(ext);
+         ded->prefersDedicatedAllocation = VK_FALSE;
+         ded->requiresDedicatedAllocation = VK_FALSE;
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_GetImageSubresourceLayout2(VkDevice _device,
+                                VkImage _image,
+                                const VkImageSubresource2 *pSubresource,
+                                VkSubresourceLayout2 *pLayout)
+{
+   VK_FROM_HANDLE(advk_image, img, _image);
+   const struct fdl_layout *l = &img->layout[0];
+   uint32_t lvl = pSubresource->imageSubresource.mipLevel;
+   uint32_t layer = pSubresource->imageSubresource.arrayLayer;
+
+   pLayout->subresourceLayout = (VkSubresourceLayout){
+      .offset = fdl_surface_offset(l, lvl, layer),
+      .size = fdl_layer_stride(l, lvl),
+      .rowPitch = fdl_pitch(l, lvl),
+      .arrayPitch = l->layer_size,
+      .depthPitch = fdl_layer_stride(l, lvl),
+   };
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_BindImageMemory2(VkDevice _device,
+                      uint32_t bindInfoCount,
+                      const VkBindImageMemoryInfo *pBindInfos)
+{
+   for (uint32_t i = 0; i < bindInfoCount; i++) {
+      VK_FROM_HANDLE(advk_image, img, pBindInfos[i].image);
+      VK_FROM_HANDLE(advk_device_memory, mem, pBindInfos[i].memory);
+      img->bo = mem->bo;
+      img->iova = mem->bo->iova + pBindInfos[i].memoryOffset;
+   }
+   return VK_SUCCESS;
+}
+
+template <chip CHIP>
+static void
+advk_init_image_view_hw(struct advk_image_view *iview,
+                        const struct fdl_view_args *args,
+                        bool has_z24s8)
+{
+   const struct fdl_layout *layouts[3] = {
+      &iview->image->layout[0], NULL, NULL
+   };
+   fdl6_view_init<CHIP>(&iview->view, layouts, args, has_z24s8);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_CreateImageView(VkDevice _device,
+                     const VkImageViewCreateInfo *pCreateInfo,
+                     const VkAllocationCallbacks *pAllocator,
+                     VkImageView *pView)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   VK_FROM_HANDLE(advk_image, img, pCreateInfo->image);
+
+   struct advk_image_view *iview = static_cast<struct advk_image_view *>(
+      vk_image_view_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*iview)));
+   if (!iview)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   iview->image = img;
+   struct fdl_view_args args = {
+      .iova = img->iova,
+      .base_miplevel = iview->vk.base_mip_level,
+      .level_count = iview->vk.level_count,
+      .base_array_layer = iview->vk.base_array_layer,
+      .layer_count = iview->vk.layer_count,
+      .storage_z_slice_offset = 0,
+      .storage_z_slice_count = iview->vk.extent.depth,
+      .min_lod_clamp = 0.0f,
+      .swiz = {
+         advk_swiz(pCreateInfo->components.r, PIPE_SWIZZLE_X),
+         advk_swiz(pCreateInfo->components.g, PIPE_SWIZZLE_Y),
+         advk_swiz(pCreateInfo->components.b, PIPE_SWIZZLE_Z),
+         advk_swiz(pCreateInfo->components.a, PIPE_SWIZZLE_W),
+      },
+      .format = vk_format_to_pipe_format(iview->vk.format),
+      .type = advk_view_type(iview->vk.view_type),
+   };
+
+   ADVK_CALLX(dev, advk_init_image_view_hw)(
+      iview, &args, dev->pdev->info->props.has_z24uint_s8uint);
+
+   *pView = advk_image_view_to_handle(iview);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_DestroyImageView(VkDevice _device,
+                      VkImageView _view,
+                      const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   VK_FROM_HANDLE(advk_image_view, iview, _view);
+   if (!iview)
+      return;
+   vk_image_view_destroy(&dev->vk, pAllocator, &iview->vk);
+}
+
+static enum a6xx_tex_clamp
+advk_tex_clamp(VkSamplerAddressMode m)
+{
+   switch (m) {
+   case VK_SAMPLER_ADDRESS_MODE_REPEAT:               return A6XX_TEX_REPEAT;
+   case VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT:      return A6XX_TEX_MIRROR_REPEAT;
+   case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE:        return A6XX_TEX_CLAMP_TO_EDGE;
+   case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER:      return A6XX_TEX_CLAMP_TO_BORDER;
+   case VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE: return A6XX_TEX_MIRROR_CLAMP;
+   default:                                           return A6XX_TEX_REPEAT;
+   }
+}
+
+static enum a6xx_tex_filter
+advk_tex_filter(VkFilter f, unsigned aniso)
+{
+   if (aniso > 0)
+      return A6XX_TEX_ANISO;
+   return f == VK_FILTER_LINEAR ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST;
+}
+
+static enum adreno_compare_func
+advk_sampler_compare_op(VkCompareOp op)
+{
+   switch (op) {
+   case VK_COMPARE_OP_NEVER:            return FUNC_NEVER;
+   case VK_COMPARE_OP_LESS:             return FUNC_LESS;
+   case VK_COMPARE_OP_EQUAL:            return FUNC_EQUAL;
+   case VK_COMPARE_OP_LESS_OR_EQUAL:    return FUNC_LEQUAL;
+   case VK_COMPARE_OP_GREATER:          return FUNC_GREATER;
+   case VK_COMPARE_OP_NOT_EQUAL:        return FUNC_NOTEQUAL;
+   case VK_COMPARE_OP_GREATER_OR_EQUAL: return FUNC_GEQUAL;
+   case VK_COMPARE_OP_ALWAYS:           return FUNC_ALWAYS;
+   default:                             return FUNC_NEVER;
+   }
+}
+
+static enum a6xx_reduction_mode
+advk_reduction_mode(VkSamplerReductionMode mode)
+{
+   switch (mode) {
+   case VK_SAMPLER_REDUCTION_MODE_MIN: return A6XX_REDUCTION_MODE_MIN;
+   case VK_SAMPLER_REDUCTION_MODE_MAX: return A6XX_REDUCTION_MODE_MAX;
+   default:                            return A6XX_REDUCTION_MODE_AVERAGE;
+   }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_CreateSampler(VkDevice _device,
+                   const VkSamplerCreateInfo *pCreateInfo,
+                   const VkAllocationCallbacks *pAllocator,
+                   VkSampler *pSampler)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   struct advk_sampler *samp = static_cast<struct advk_sampler *>(
+      vk_sampler_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*samp)));
+   if (!samp)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   struct vk_sampler_state st;
+   vk_sampler_state_init(&st, pCreateInfo);
+
+   unsigned aniso = st.anisotropy_enable
+      ? util_last_bit(MIN2(static_cast<uint32_t>(st.max_anisotropy) >> 1, 8u))
+      : 0u;
+   bool miplinear = (st.mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR);
+   float min_lod = CLAMP(st.min_lod, 0.0f, 4095.0f / 256.0f);
+   float max_lod = CLAMP(st.max_lod, 0.0f, 4095.0f / 256.0f);
+
+   enum a6xx_fast_border_color fast_bcolor = A6XX_BORDER_COLOR_0_0_0_0;
+   bool fast_bcolor_en = true;
+   switch (st.border_color) {
+   case VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK:
+   case VK_BORDER_COLOR_INT_TRANSPARENT_BLACK:
+      fast_bcolor = A6XX_BORDER_COLOR_0_0_0_0;
+      break;
+   case VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK:
+   case VK_BORDER_COLOR_INT_OPAQUE_BLACK:
+      fast_bcolor = A6XX_BORDER_COLOR_0_0_0_1;
+      break;
+   case VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE:
+   case VK_BORDER_COLOR_INT_OPAQUE_WHITE:
+      fast_bcolor = A6XX_BORDER_COLOR_1_1_1_1;
+      break;
+   default:
+      fast_bcolor_en = false;
+      break;
+   }
+
+   if (dev->pdev->chip >= A8XX) {
+      samp->descriptor[0] =
+         COND(miplinear, A8XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR) |
+         A8XX_TEX_SAMP_0_XY_MAG(advk_tex_filter(st.mag_filter, aniso)) |
+         A8XX_TEX_SAMP_0_XY_MIN(advk_tex_filter(st.min_filter, aniso)) |
+         A8XX_TEX_SAMP_0_WRAP_S(advk_tex_clamp(st.address_mode_u)) |
+         A8XX_TEX_SAMP_0_WRAP_T(advk_tex_clamp(st.address_mode_v)) |
+         A8XX_TEX_SAMP_0_WRAP_R(advk_tex_clamp(st.address_mode_w)) |
+         A8XX_TEX_SAMP_0_LOD_BIAS(st.mip_lod_bias) |
+         A8XX_TEX_SAMP_0_ANISO(static_cast<enum a6xx_tex_aniso>(aniso));
+
+      samp->descriptor[1] =
+         A8XX_TEX_SAMP_1_MAX_LOD(max_lod) |
+         A8XX_TEX_SAMP_1_MIN_LOD(min_lod) |
+         COND(st.compare_enable,
+              A8XX_TEX_SAMP_1_COMPARE_FUNC(advk_sampler_compare_op(st.compare_op))) |
+         COND(st.flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT,
+              A8XX_TEX_SAMP_1_CUBEMAPSEAMLESSFILTOFF) |
+         COND(st.unnormalized_coordinates, A8XX_TEX_SAMP_1_UNNORM_COORDS);
+
+      if (st.reduction_mode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
+         samp->descriptor[1] |=
+            A8XX_TEX_SAMP_1_REDUCTION_MODE(advk_reduction_mode(st.reduction_mode));
+      }
+
+      samp->descriptor[2] =
+         A8XX_TEX_SAMP_2_BCOLOR(0) |
+         A8XX_TEX_SAMP_2_FASTBORDERCOLOR(fast_bcolor) |
+         COND(fast_bcolor_en, A8XX_TEX_SAMP_2_FASTBORDERCOLOREN);
+      samp->descriptor[3] = 0;
+   } else {
+      samp->descriptor[0] =
+         COND(miplinear, A6XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR) |
+         A6XX_TEX_SAMP_0_XY_MAG(advk_tex_filter(st.mag_filter, aniso)) |
+         A6XX_TEX_SAMP_0_XY_MIN(advk_tex_filter(st.min_filter, aniso)) |
+         A6XX_TEX_SAMP_0_ANISO(static_cast<enum a6xx_tex_aniso>(aniso)) |
+         A6XX_TEX_SAMP_0_WRAP_S(advk_tex_clamp(st.address_mode_u)) |
+         A6XX_TEX_SAMP_0_WRAP_T(advk_tex_clamp(st.address_mode_v)) |
+         A6XX_TEX_SAMP_0_WRAP_R(advk_tex_clamp(st.address_mode_w)) |
+         A6XX_TEX_SAMP_0_LOD_BIAS(st.mip_lod_bias);
+
+      samp->descriptor[1] =
+         COND(st.flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT,
+              A6XX_TEX_SAMP_1_CUBEMAPSEAMLESSFILTOFF) |
+         COND(st.unnormalized_coordinates, A6XX_TEX_SAMP_1_UNNORM_COORDS) |
+         A6XX_TEX_SAMP_1_MIN_LOD(min_lod) |
+         A6XX_TEX_SAMP_1_MAX_LOD(max_lod) |
+         COND(st.compare_enable,
+              A6XX_TEX_SAMP_1_COMPARE_FUNC(advk_sampler_compare_op(st.compare_op)));
+
+      samp->descriptor[2] =
+         A6XX_TEX_SAMP_2_BCOLOR(0) |
+         A6XX_TEX_SAMP_2_FASTBORDERCOLOR(fast_bcolor) |
+         COND(fast_bcolor_en, A6XX_TEX_SAMP_2_FASTBORDERCOLOREN);
+      if (st.reduction_mode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
+         samp->descriptor[2] |=
+            A6XX_TEX_SAMP_2_REDUCTION_MODE(advk_reduction_mode(st.reduction_mode));
+      }
+      samp->descriptor[3] = 0;
+   }
+
+   *pSampler = advk_sampler_to_handle(samp);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_DestroySampler(VkDevice _device,
+                    VkSampler _sampler,
+                    const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   VK_FROM_HANDLE(advk_sampler, samp, _sampler);
+   if (!samp)
+      return;
+   vk_sampler_destroy(&dev->vk, pAllocator, &samp->vk);
+}

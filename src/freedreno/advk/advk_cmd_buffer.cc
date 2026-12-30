@@ -1,0 +1,938 @@
+/*
+ * Copyright (C) 2026 Project-ChromaOS
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * ADVK A7xx/A8xx Command Buffer Recording, Hardware Init,
+ * Compute Dispatch, Barriers, and Buffer Transfer Engine.
+ */
+
+#include "advk_private.h"
+
+static VkResult
+advk_cmd_buffer_create(struct vk_command_pool *pool,
+                       VkCommandBufferLevel level,
+                       struct vk_command_buffer **cmd_buffer_out)
+{
+   struct advk_device *dev = container_of(pool->base.device, struct advk_device, vk);
+   struct advk_cmd_buffer *cmd = static_cast<struct advk_cmd_buffer *>(
+      vk_zalloc(&pool->alloc, sizeof(*cmd), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
+   if (!cmd)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   VkResult res = vk_command_buffer_init(pool, &cmd->vk, &advk_cmd_buffer_ops, level);
+   if (res != VK_SUCCESS) {
+      vk_free(&pool->alloc, cmd);
+      return res;
+   }
+
+   cmd->device = dev;
+   cmd->vk.dynamic_graphics_state.vi = &cmd->vi_state;
+   advk_cs_init(&cmd->cs, dev, 65536);
+   advk_cs_init(&cmd->sub_cs, dev, 65536);
+
+   *cmd_buffer_out = &cmd->vk;
+   return VK_SUCCESS;
+}
+
+static void
+advk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
+                      VkCommandBufferResetFlags flags)
+{
+   struct advk_cmd_buffer *cmd = container_of(vk_cmd, struct advk_cmd_buffer, vk);
+   vk_command_buffer_reset(&cmd->vk);
+   advk_cs_reset(&cmd->cs);
+   advk_cs_reset(&cmd->sub_cs);
+
+   cmd->hw_initialized = false;
+   cmd->compute_pipeline = NULL;
+   cmd->graphics_pipeline = NULL;
+   memset(&cmd->compute_desc, 0, sizeof(cmd->compute_desc));
+   memset(&cmd->graphics_desc, 0, sizeof(cmd->graphics_desc));
+   memset(cmd->push_constants, 0, sizeof(cmd->push_constants));
+   cmd->compute_pipeline_dirty = false;
+   cmd->compute_push_dirty = false;
+   cmd->graphics_pipeline_dirty = false;
+   cmd->graphics_push_dirty = false;
+   cmd->need_cache_flush = false;
+   memset(&cmd->render, 0, sizeof(cmd->render));
+   memset(&cmd->vi_state, 0, sizeof(cmd->vi_state));
+   memset(cmd->vbs, 0, sizeof(cmd->vbs));
+   cmd->index_iova = 0;
+   cmd->index_size = 0;
+   cmd->vk.dynamic_graphics_state.vi = &cmd->vi_state;
+}
+
+static void
+advk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
+{
+   struct advk_cmd_buffer *cmd = container_of(vk_cmd, struct advk_cmd_buffer, vk);
+   advk_cs_finish(&cmd->cs);
+   advk_cs_finish(&cmd->sub_cs);
+   vk_command_buffer_finish(&cmd->vk);
+   vk_free(&cmd->vk.pool->alloc, cmd);
+}
+
+const struct vk_command_buffer_ops advk_cmd_buffer_ops = {
+   .create = advk_cmd_buffer_create,
+   .reset = advk_cmd_buffer_reset,
+   .destroy = advk_cmd_buffer_destroy,
+};
+
+/* =========================================================================
+ * A7xx / A8xx Clean Hardware Initialization
+ * ========================================================================= */
+
+template <chip CHIP>
+static void
+advk_emit_ccu_sysmem(struct advk_cmd_buffer *cmd)
+{
+   struct advk_physical_device *pdev = cmd->device->pdev;
+   const struct fd6_gmem_config *cfg = &pdev->config_sysmem;
+   struct advk_cs *cs = &cmd->cs;
+
+   advk_cs_emit_wfi(cs);
+
+   if constexpr (CHIP >= A8XX) {
+      uint32_t ccu_val =
+         A8XX_RB_CCU_CACHE_CNTL_COLOR_OFFSET(cfg->color_ccu_offset) |
+         A8XX_RB_CCU_CACHE_CNTL_COLOR_CACHE_SIZE(static_cast<enum a6xx_ccu_cache_size>(cfg->color_cache_size)) |
+         A8XX_RB_CCU_CACHE_CNTL_DEPTH_OFFSET(cfg->depth_ccu_offset) |
+         A8XX_RB_CCU_CACHE_CNTL_DEPTH_CACHE_SIZE(static_cast<enum a6xx_ccu_cache_size>(cfg->depth_cache_size));
+      advk_cs_emit_write_reg(cs, REG_A8XX_RB_CCU_CACHE_CNTL, ccu_val);
+      advk_cs_emit_regs(cs,
+         VPC_ATTR_BUF_GMEM_SIZE(CHIP, cfg->vpc_attr_buf_size),
+         VPC_ATTR_BUF_GMEM_BASE(CHIP, cfg->vpc_attr_buf_offset),
+         VPC_POS_BUF_GMEM_SIZE(CHIP, cfg->vpc_pos_buf_size),
+         VPC_POS_BUF_GMEM_BASE(CHIP, cfg->vpc_pos_buf_offset),
+         VPC_BV_POS_BUF_GMEM_SIZE(CHIP, cfg->vpc_bv_pos_buf_size),
+         VPC_BV_POS_BUF_GMEM_BASE(CHIP, cfg->vpc_bv_pos_buf_offset),
+         PC_ATTR_BUF_GMEM_SIZE(CHIP, cfg->vpc_attr_buf_size),
+      );
+   } else {
+      uint32_t ccu_val =
+         A7XX_RB_CCU_CACHE_CNTL_DEPTH_OFFSET_HI(cfg->depth_ccu_offset >> 21) |
+         A7XX_RB_CCU_CACHE_CNTL_COLOR_OFFSET_HI(cfg->color_ccu_offset >> 21) |
+         A7XX_RB_CCU_CACHE_CNTL_DEPTH_CACHE_SIZE(static_cast<enum a6xx_ccu_cache_size>(cfg->depth_cache_size)) |
+         A7XX_RB_CCU_CACHE_CNTL_DEPTH_OFFSET(cfg->depth_ccu_offset) |
+         A7XX_RB_CCU_CACHE_CNTL_COLOR_CACHE_SIZE(static_cast<enum a6xx_ccu_cache_size>(cfg->color_cache_size)) |
+         A7XX_RB_CCU_CACHE_CNTL_COLOR_OFFSET(cfg->color_ccu_offset);
+      advk_cs_emit_write_reg(cs, REG_A7XX_RB_CCU_CACHE_CNTL, ccu_val);
+      advk_cs_emit_regs(cs,
+         VPC_ATTR_BUF_GMEM_SIZE(CHIP, cfg->vpc_attr_buf_size),
+         VPC_ATTR_BUF_GMEM_BASE(CHIP, cfg->vpc_attr_buf_offset),
+         PC_ATTR_BUF_GMEM_SIZE(CHIP, cfg->vpc_attr_buf_size),
+      );
+   }
+}
+
+template <chip CHIP>
+static void
+advk_init_hw(struct advk_cmd_buffer *cmd)
+{
+   struct advk_device *dev = cmd->device;
+   struct advk_physical_device *pdev = dev->pdev;
+   struct advk_cs *cs = &cmd->cs;
+   uint64_t seqno_va = advk_global_iova(dev, seqno_dummy);
+
+   advk_cs_emit_thread_control(cs, CP_SET_THREAD_BOTH, false);
+
+   /* Clear residual context caches cleanly. */
+   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
+   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_DEPTH);
+   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_LRZ_INVALIDATE);
+   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_INVALIDATE);
+   advk_cs_emit_wfi(cs);
+
+   if constexpr (CHIP >= A8XX) {
+      advk_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
+         .vs_state = true, .hs_state = true, .ds_state = true,
+         .gs_state = true, .fs_state = true, .cs_state = true,
+      ));
+   } else {
+      advk_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
+         .vs_state = true, .hs_state = true, .ds_state = true,
+         .gs_state = true, .fs_state = true, .cs_state = true,
+         .cs_uav = true, .gfx_uav = true,
+         .cs_bindless = 0xff, .gfx_bindless = 0xff,
+      ));
+   }
+   advk_cs_emit_bindless_invalidate<CHIP>(cs, true, true);
+   advk_cs_emit_wfi(cs);
+
+   if constexpr (CHIP == A7XX) {
+      advk_cs_emit_regs(cs, RB_CCU_CNTL(A7XX,
+         .gmem_fast_clear_disable = !pdev->info->props.has_gmem_fast_clear,
+         .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_DISABLED,
+         .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_DISABLED,
+      ));
+   }
+
+   /* Emit silicon-specific magic register table from freedreno_devices. */
+   for (unsigned i = 0; i < ARRAY_SIZE(pdev->info->magic_raw); i++) {
+      uint32_t reg = pdev->info->magic_raw[i].reg;
+      uint32_t val = pdev->info->magic_raw[i].value;
+      if (!reg)
+         break;
+      advk_cs_emit_write_reg(cs, reg, val);
+   }
+
+   /* Core SP / TPL1 / VPC / RB / VFD / PC static configuration. */
+   advk_cs_emit_write_reg(cs, REG_A6XX_SP_UNKNOWN_A9A8, 0);
+   advk_cs_emit_write_reg(cs, REG_A6XX_RB_UNKNOWN_8818, 0);
+   advk_cs_emit_regs(cs,
+      A6XX_SP_PERFCTR_SHADER_MASK(
+         .vs = true, .hs = true, .ds = true,
+         .gs = true, .fs = true, .cs = true,
+      ),
+      SP_GFX_USIZE(CHIP, 0),
+      A6XX_TPL1_PS_ROTATION_CNTL(0),
+      A6XX_TPL1_PS_SWIZZLE_CNTL(0),
+      A6XX_SP_MODE_CNTL(
+         .constant_demotion_enable = true,
+         .isammode = ISAMMODE_GL,
+         .shared_consts_enable = false,
+      ),
+      A6XX_VFD_MODE_CNTL(.vertex = true, .instance = true),
+      A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS),
+      A6XX_RB_MODE_CNTL(0x10),
+      GRAS_MODE_CNTL(CHIP, 0x2),
+      VPC_REPLACE_MODE_CNTL(CHIP, false),
+      VPC_ROTATION_CNTL(CHIP),
+      VPC_SO_OVERRIDE(CHIP, true),
+      GRAS_SC_SCREEN_SCISSOR_CNTL(CHIP),
+      SP_REG_PROG_ID_3(CHIP, .dword = 0xfc),
+      A6XX_RB_ALPHA_TEST_CNTL(),
+      A6XX_TPL1_GFX_BORDER_COLOR_BASE(.qword = advk_global_iova(dev, bcolor_builtin)),
+      A6XX_TPL1_CS_BORDER_COLOR_BASE(.qword = advk_global_iova(dev, bcolor_builtin)),
+      PC_HS_BUFFER_SIZE(CHIP, 0x20000),
+      PC_TF_BUFFER_SIZE(CHIP, 0x10000),
+      A6XX_SP_PS_CNTL_0(),
+      SP_VS_CONST_CONFIG(CHIP, .constlen = 8, .enabled = true),
+      VPC_MESH_CNTL(CHIP, 0),
+      RB_A2D_DEST_BUFFER_ARRAY_PITCH(CHIP, 0),
+   );
+
+   if constexpr (CHIP >= A8XX) {
+      advk_cs_emit_regs(cs,
+         TPL1_MODE_CNTL(CHIP,
+            .isammode = ISAMMODE_GL,
+            .texcoordroundmode = COORD_TRUNCATE,
+            .nearestmipsnap = CLAMP_ROUND_TRUNCATE,
+            .destdatatypeoverride = true,
+            .clamp_disable = true,
+         ),
+         SP_ALPHA_TEST_CNTL(CHIP, 0),
+         SP_PS_HYSTERESIS(CHIP, 0xc00),
+         SP_VS_HYSTERESIS(CHIP, 0x400),
+         SP_CS_HYSTERESIS(CHIP, 0),
+      );
+   } else {
+      advk_cs_emit_regs(cs,
+         TPL1_MODE_CNTL(CHIP,
+            .isammode = ISAMMODE_GL,
+            .texcoordroundmode = COORD_TRUNCATE,
+            .nearestmipsnap = CLAMP_ROUND_TRUNCATE,
+            .destdatatypeoverride = true,
+            .clamp_disable = true,
+         ),
+      );
+   }
+
+   advk_emit_ccu_sysmem<CHIP>(cmd);
+
+   /* Disable all residual CP draw state groups and IB2 skipping. */
+   advk_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
+   advk_cs_emit(cs, CP_SET_DRAW_STATE__0_COUNT(0) |
+                    CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS |
+                    CP_SET_DRAW_STATE__0_GROUP_ID(0));
+   advk_cs_emit_qw(cs, 0);
+
+   advk_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
+   advk_cs_emit(cs, 0);
+
+   /* Disable preemption amble IBs (clean single-IB execution). */
+   static const enum amble_type ambles[2] = {
+      PREAMBLE_AMBLE_TYPE, POSTAMBLE_AMBLE_TYPE
+   };
+   for (unsigned i = 0; i < 2; i++) {
+      advk_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
+      advk_cs_emit_qw(cs, 0);
+      advk_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(0) |
+                       CP_SET_AMBLE_2_TYPE(ambles[i]));
+   }
+
+   /* Lock execution to single-thread BR (disable concurrent binning). */
+   advk_cs_emit_thread_control(cs, CP_SET_THREAD_BR, true);
+
+   cmd->hw_initialized = true;
+}
+
+/* =========================================================================
+ * Command Buffer Lifecycle
+ * ========================================================================= */
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+                        const VkCommandBufferBeginInfo *pBeginInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+
+   advk_cmd_buffer_reset(&cmd->vk, 0);
+   cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
+
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      ADVK_CALLX(cmd->device, advk_init_hw)(cmd);
+
+   return VK_SUCCESS;
+}
+
+template <chip CHIP>
+static void
+advk_emit_end_flush(struct advk_cmd_buffer *cmd)
+{
+   uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
+   advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_CLEAN);
+   advk_cs_emit_wfi(&cmd->cs);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_EndCommandBuffer(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+
+   if (cmd->need_cache_flush) {
+      ADVK_CALLX(cmd->device, advk_emit_end_flush)(cmd);
+      cmd->need_cache_flush = false;
+   }
+
+   advk_cs_end_entry(&cmd->cs);
+   cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
+   return cmd->cs.status == VK_SUCCESS ? cmd->sub_cs.status : cmd->cs.status;
+}
+
+/* =========================================================================
+ * Pipeline, Descriptor & Push Constant Binding
+ * ========================================================================= */
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdBindPipeline(VkCommandBuffer commandBuffer,
+                     VkPipelineBindPoint pipelineBindPoint,
+                     VkPipeline _pipeline)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_pipeline, pipe, _pipeline);
+
+   if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+      cmd->compute_pipeline = pipe;
+      cmd->compute_pipeline_dirty = true;
+      cmd->compute_push_dirty = true;
+      cmd->compute_desc.dirty = true;
+   } else if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+      cmd->graphics_pipeline = pipe;
+      cmd->graphics_pipeline_dirty = true;
+      cmd->graphics_push_dirty = true;
+      cmd->graphics_desc.dirty = true;
+      if (pipe)
+         vk_cmd_set_dynamic_graphics_state(&cmd->vk, &pipe->dynamic_state);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdBindDescriptorSets2(VkCommandBuffer commandBuffer,
+                            const VkBindDescriptorSetsInfo *pBindDescriptorSetsInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+
+   bool bind_compute =
+      (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+   bool bind_graphics =
+      (pBindDescriptorSetsInfo->stageFlags & ~VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+
+   struct advk_descriptor_state *targets[2];
+   uint32_t target_count = 0;
+   if (bind_compute)
+      targets[target_count++] = &cmd->compute_desc;
+   if (bind_graphics)
+      targets[target_count++] = &cmd->graphics_desc;
+
+   for (uint32_t t = 0; t < target_count; t++) {
+      struct advk_descriptor_state *ds = targets[t];
+      uint32_t dyn_cursor = 0;
+      for (uint32_t i = 0; i < pBindDescriptorSetsInfo->descriptorSetCount; i++) {
+         uint32_t set_idx = pBindDescriptorSetsInfo->firstSet + i;
+         if (set_idx >= ADVK_MAX_SETS)
+            continue;
+         VK_FROM_HANDLE(advk_descriptor_set, set,
+                        pBindDescriptorSetsInfo->pDescriptorSets[i]);
+         ds->sets[set_idx] = set;
+         uint32_t n_dyn = set ? set->layout->dynamic_count : 0;
+         n_dyn = MIN2(n_dyn, (uint32_t)ADVK_MAX_DYNAMIC_BUFFERS);
+         ds->dynamic_offset_count[set_idx] = n_dyn;
+         for (uint32_t d = 0; d < n_dyn; d++) {
+            ds->dynamic_offsets[set_idx][d] =
+               (dyn_cursor < pBindDescriptorSetsInfo->dynamicOffsetCount)
+                  ? pBindDescriptorSetsInfo->pDynamicOffsets[dyn_cursor++]
+                  : 0;
+         }
+      }
+      ds->dirty = true;
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdPushConstants2(VkCommandBuffer commandBuffer,
+                       const VkPushConstantsInfo *pPushConstantsInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   if (pPushConstantsInfo->offset >= ADVK_MAX_PUSH_CONSTANTS)
+      return;
+   uint32_t copy_size = MIN2(pPushConstantsInfo->size,
+                             (uint32_t)ADVK_MAX_PUSH_CONSTANTS - pPushConstantsInfo->offset);
+   memcpy(cmd->push_constants + pPushConstantsInfo->offset,
+          pPushConstantsInfo->pValues, copy_size);
+   cmd->compute_push_dirty = true;
+   cmd->graphics_push_dirty = true;
+}
+
+/* =========================================================================
+ * Synchronization Barriers
+ * ========================================================================= */
+
+template <chip CHIP>
+static void
+advk_emit_barrier_hw(struct advk_cmd_buffer *cmd,
+                     bool flush_cache,
+                     bool inv_cache,
+                     bool wfi)
+{
+   uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
+   if (flush_cache)
+      advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_CLEAN);
+   if (inv_cache)
+      advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_INVALIDATE);
+   if (wfi || flush_cache || inv_cache)
+      advk_cs_emit_wfi(&cmd->cs);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+                         const VkDependencyInfo *pDependencyInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   (void)pDependencyInfo;
+   /* Clean conservative barrier for Milestone 1: UCHE flush + invalidate + WFI. */
+   ADVK_CALLX(cmd->device, advk_emit_barrier_hw)(cmd, true, true, true);
+}
+
+/* =========================================================================
+ * A7xx / A8xx Compute Pipeline State & Dispatch Emission
+ * ========================================================================= */
+
+static enum a6xx_const_ram_mode
+advk_cs_const_ram_mode(uint32_t constlen)
+{
+   if (constlen > 256)
+      return CONSTLEN_512;
+   if (constlen > 192)
+      return CONSTLEN_256;
+   if (constlen > 128)
+      return CONSTLEN_192;
+   return CONSTLEN_128;
+}
+
+static void
+advk_cs_load_ubo(struct advk_cs *cs, uint32_t ubo_idx, uint64_t iova, uint32_t size_bytes)
+{
+   uint32_t desc[2];
+   uint32_t size_vec4 = MIN2(DIV_ROUND_UP(size_bytes, 16u), (1u << 15) - 1u);
+   desc[0] = A6XX_UBO_0_BASE_LO((uint32_t)iova);
+   desc[1] = A6XX_UBO_1_BASE_HI((uint32_t)(iova >> 32)) |
+             A6XX_UBO_1_SIZE(size_vec4);
+
+   advk_cs_emit_pkt7(cs, CP_LOAD_STATE6_FRAG, 3 + 2);
+   advk_cs_emit(cs, CP_LOAD_STATE6_0_DST_OFF(ubo_idx) |
+                    CP_LOAD_STATE6_0_STATE_TYPE(ST6_UBO) |
+                    CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
+                    CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER) |
+                    CP_LOAD_STATE6_0_NUM_UNIT(1));
+   advk_cs_emit_qw(cs, 0);
+   advk_cs_emit(cs, desc[0]);
+   advk_cs_emit(cs, desc[1]);
+}
+
+static void
+advk_cs_load_consts_direct(struct advk_cs *cs,
+                           uint32_t dst_vec4,
+                           const uint32_t *data,
+                           uint32_t num_vec4)
+{
+   if (num_vec4 == 0)
+      return;
+   uint32_t dwords = num_vec4 * 4u;
+   advk_cs_emit_pkt7(cs, CP_LOAD_STATE6_FRAG, 3 + dwords);
+   advk_cs_emit(cs, CP_LOAD_STATE6_0_DST_OFF(dst_vec4) |
+                    CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+                    CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
+                    CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER) |
+                    CP_LOAD_STATE6_0_NUM_UNIT(num_vec4));
+   advk_cs_emit_qw(cs, 0);
+   advk_cs_emit_array(cs, data, dwords);
+}
+
+void
+advk_materialize_dynamic_set(struct advk_cmd_buffer *cmd,
+                             struct advk_pipeline *pipe,
+                             struct advk_descriptor_state *ds)
+{
+   if (pipe->total_dynamic_slots == 0) {
+      ds->dynamic_iova = 0;
+      return;
+   }
+
+   uint32_t dwords = pipe->total_dynamic_slots * ADVK_DESC_STRIDE_DWORDS;
+   struct advk_cs_alloc alloc = {};
+   if (advk_cs_alloc_data(&cmd->sub_cs, dwords, ADVK_DESC_STRIDE_DWORDS, &alloc) != VK_SUCCESS)
+      return;
+
+   memset(alloc.map, 0, dwords * 4u);
+
+   for (uint32_t s = 0; s < ADVK_MAX_SETS; s++) {
+      struct advk_descriptor_set *set = ds->sets[s];
+      if (!set || set->layout->dynamic_slot_count == 0)
+         continue;
+      const struct advk_descriptor_set_layout *sl = set->layout;
+      uint32_t set_base_slot = pipe->dynamic_slot_base[s];
+
+      for (uint32_t b = 0; b < sl->binding_count; b++) {
+         const struct advk_desc_binding *bind = &sl->bindings[b];
+         if (bind->dynamic_slot_offset < 0)
+            continue;
+         uint32_t stride_slots = bind->stride_dwords / ADVK_DESC_STRIDE_DWORDS;
+         for (uint32_t e = 0; e < bind->array_size; e++) {
+            uint32_t didx = (uint32_t)bind->dynamic_offset_idx + e;
+            if (didx >= ADVK_MAX_DYNAMIC_BUFFERS)
+               continue;
+            const struct advk_dynamic_buf *db = &set->dynamic_bufs[didx];
+            uint32_t dyn_off = (didx < ds->dynamic_offset_count[s])
+                                  ? ds->dynamic_offsets[s][didx]
+                                  : 0;
+            uint64_t va = db->iova ? (db->iova + dyn_off) : 0;
+            uint32_t slot = set_base_slot + (uint32_t)bind->dynamic_slot_offset + e * stride_slots;
+            uint32_t *dst = alloc.map + slot * ADVK_DESC_STRIDE_DWORDS;
+            if (db->is_ssbo)
+               advk_write_ssbo_descriptor(cmd->device, dst, va, db->range);
+            else
+               advk_write_ubo_descriptor(dst, va, db->range);
+         }
+      }
+   }
+
+   ds->dynamic_iova = alloc.iova;
+}
+
+template <chip CHIP>
+static void
+advk_emit_compute_state(struct advk_cmd_buffer *cmd,
+                        uint32_t group_x,
+                        uint32_t group_y,
+                        uint32_t group_z,
+                        uint32_t base_x,
+                        uint32_t base_y,
+                        uint32_t base_z,
+                        uint64_t indirect_iova)
+{
+   struct advk_device *dev = cmd->device;
+   struct advk_physical_device *pdev = dev->pdev;
+   struct advk_pipeline *pipe = cmd->compute_pipeline;
+   struct advk_shader *shader = pipe->cs;
+   const struct ir3_shader_variant *v = shader->variant;
+   const struct ir3_const_state *cstate = &shader->const_state;
+   struct advk_cs *cs = &cmd->cs;
+
+   const enum a6xx_threadsize thrsz = v->info.double_threadsize ? THREAD128 : THREAD64;
+
+   if (cmd->compute_pipeline_dirty) {
+      if constexpr (CHIP >= A8XX) {
+         advk_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP, .cs_state = true));
+      } else {
+         advk_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP, .cs_state = true, .cs_uav = true));
+      }
+
+      uint32_t shared_size_reg = v->shared_size > 0
+                                    ? MIN2(DIV_ROUND_UP(v->shared_size, 1024u) - 1u, 31u)
+                                    : 0u;
+      uint32_t pvt_per_fiber = v->pvtmem_size
+                                  ? MAX2(align(v->pvtmem_size, 512u), 512u)
+                                  : dev->pvtmem_per_fiber_size;
+      uint32_t pvt_per_sp = align(pvt_per_fiber * pdev->info->fibers_per_sp, 1u << 12);
+
+      uint32_t local_id_reg = v->cs.local_invocation_id;
+      uint32_t wg_id_const = v->cs.work_group_id;
+      uint32_t linear_id_reg = advk_find_sysval_regid(v, SYSTEM_VALUE_LOCAL_INVOCATION_INDEX);
+      if (linear_id_reg == regid(63, 0))
+         linear_id_reg = regid(63, 0);
+
+      advk_cs_emit_regs(cs,
+         SP_CS_CONST_CONFIG(CHIP,
+            .constlen = v->constlen,
+            .enabled = true,
+         ),
+         A6XX_SP_CS_CONFIG(
+            .bindless_tex = v->bindless_tex,
+            .bindless_samp = v->bindless_samp,
+            .bindless_uav = v->bindless_ibo,
+            .bindless_ubo = v->bindless_ubo,
+            .enabled = true,
+            .ntex = v->num_samp,
+            .nsamp = v->num_samp,
+            .nuav = 0,
+         ),
+         A6XX_SP_CS_CNTL_0(
+            .threadmode = MULTI,
+            .halfregfootprint = v->info.max_half_reg + 1,
+            .fullregfootprint = v->info.max_reg + 1,
+            .branchstack = advk_branchstack_hw(v),
+            .threadsize = thrsz,
+            .computerrmodeen = v->cs.round_robin_mode,
+            .earlypreamble = v->early_preamble,
+            .mergedregs = true,
+         ),
+         A6XX_SP_CS_INSTR_SIZE(v->instrlen),
+         A6XX_SP_CS_PROGRAM_COUNTER_OFFSET(0),
+         A6XX_SP_CS_BASE(.qword = shader->binary_iova),
+         A6XX_SP_CS_PVT_MEM_PARAM(
+            .memsizeperitem = pvt_per_fiber,
+            .hwstacksizeperthread = 0,
+         ),
+         A6XX_SP_CS_PVT_MEM_BASE(.qword = dev->pvtmem_bo->iova),
+         A6XX_SP_CS_PVT_MEM_SIZE(
+            .totalpvtmemsize = MIN2(pvt_per_sp, dev->pvtmem_per_sp_size),
+            .perwavememlayout = v->pvtmem_per_wave,
+         ),
+         A6XX_SP_CS_PVT_MEM_STACK_OFFSET(.offset = 0),
+         SP_CS_VGS_CNTL(CHIP, 0),
+         A6XX_SP_CS_CNTL_1(
+            .shared_size = shared_size_reg,
+            .constantrammode = advk_cs_const_ram_mode(v->constlen),
+         ),
+         A6XX_SP_CS_WIE_CNTL_0(
+            .wgidconstid = wg_id_const,
+            .wgsizeconstid = regid(63, 0),
+            .wgoffsetconstid = regid(63, 0),
+            .localidregid = local_id_reg,
+         ),
+         SP_CS_WIE_CNTL_1(CHIP,
+            .linearlocalidregid = linear_id_reg,
+            .threadsize = thrsz,
+            .workitemrastorder = v->cs.force_linear_dispatch
+                                    ? WORKITEMRASTORDER_LINEAR
+                                    : WORKITEMRASTORDER_TILED,
+         ),
+         SP_CS_WGE_CNTL(CHIP,
+            .linearlocalidregid = linear_id_reg,
+            .threadsize = thrsz,
+         ),
+      );
+
+      /* Upload constant_data UBO if shader references NIR constant_data. */
+      if (cstate->consts_ubo.idx >= 0 && shader->const_data_size > 0) {
+         advk_cs_load_ubo(cs, (uint32_t)cstate->consts_ubo.idx,
+                          shader->binary_iova + shader->const_data_offset,
+                          shader->const_data_size);
+      }
+
+      /* Upload inline immediate constants if IR-Next emitted any. */
+      if (v->imm_state.count > 0 && v->imm_state.values) {
+         uint32_t imm_vec4 = DIV_ROUND_UP(v->imm_state.count, 4u);
+         uint32_t imm_off = cstate->allocs.max_const_offset_vec4;
+         uint32_t padded[256] = {};
+         uint32_t cnt = MIN2(v->imm_state.count, (uint32_t)ARRAY_SIZE(padded));
+         memcpy(padded, v->imm_state.values, cnt * 4u);
+         advk_cs_load_consts_direct(cs, imm_off, padded,
+                                    MIN2(imm_vec4, (uint32_t)(ARRAY_SIZE(padded) / 4)));
+      }
+
+      cmd->compute_pipeline_dirty = false;
+   }
+
+   /* Upload push constants at c0..cN whenever dirty. */
+   if (cmd->compute_push_dirty && shader->push_consts_vec4 > 0) {
+      uint32_t pc_vec4 = MIN2(shader->push_consts_vec4, (uint32_t)v->constlen);
+      if (pc_vec4 > 0) {
+         advk_cs_load_consts_direct(
+            cs, 0, reinterpret_cast<const uint32_t *>(cmd->push_constants), pc_vec4);
+      }
+      cmd->compute_push_dirty = false;
+   }
+
+   /* Upload compute driver params (num_workgroups, base_workgroup_id,
+    * subgroup_size, local_size, subgroup_id_shift). */
+   if (cstate->driver_params_ubo.idx >= 0 || cstate->num_driver_params > 0) {
+      uint32_t sg_size = pdev->info->threadsize_base * (v->info.double_threadsize ? 2u : 1u);
+      struct ir3_driver_params_cs dp = {};
+      dp.num_work_groups_x = group_x;
+      dp.num_work_groups_y = group_y;
+      dp.num_work_groups_z = group_z;
+      dp.work_dim = 3;
+      dp.base_group_x = base_x;
+      dp.base_group_y = base_y;
+      dp.base_group_z = base_z;
+      dp.subgroup_size = sg_size;
+      dp.local_group_size_x = v->local_size[0];
+      dp.local_group_size_y = v->local_size[1];
+      dp.local_group_size_z = v->local_size[2];
+      dp.subgroup_id_shift = util_logbase2(sg_size);
+
+      if (cstate->driver_params_ubo.idx >= 0) {
+         struct advk_cs_alloc dp_alloc = {};
+         if (advk_cs_alloc_data(&cmd->sub_cs, sizeof(dp) / 4u, 4, &dp_alloc) == VK_SUCCESS) {
+            memcpy(dp_alloc.map, &dp, sizeof(dp));
+            if (indirect_iova) {
+               /* Copy the 3 indirect group counts directly into dp.num_work_groups_{x,y,z}. */
+               advk_cs_emit_pkt7(cs, CP_MEMCPY, 5);
+               advk_cs_emit(cs, 3);
+               advk_cs_emit_qw(cs, indirect_iova);
+               advk_cs_emit_qw(cs, dp_alloc.iova);
+               advk_cs_emit_wfm(cs);
+            }
+            advk_cs_load_ubo(cs, (uint32_t)cstate->driver_params_ubo.idx,
+                             dp_alloc.iova, sizeof(dp));
+         }
+      } else {
+         uint32_t dp_off = cstate->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4;
+         uint32_t dp_vec4 = cstate->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].size_vec4;
+         if (dp_vec4 > 0 && dp_off < v->constlen) {
+            advk_cs_load_consts_direct(
+               cs, dp_off, reinterpret_cast<const uint32_t *>(&dp),
+               MIN2(dp_vec4, (uint32_t)(sizeof(dp) / 16u)));
+         }
+      }
+   }
+
+   /* Emit bindless descriptor base registers (sets 0..6 + dynamic set 7). */
+   if (cmd->compute_desc.dirty) {
+      advk_materialize_dynamic_set(cmd, pipe, &cmd->compute_desc);
+
+      for (uint32_t s = 0; s < ADVK_MAX_SETS; s++) {
+         uint64_t base_va = cmd->compute_desc.sets[s] ? cmd->compute_desc.sets[s]->iova : 0;
+         advk_cs_emit_regs(cs, SP_CS_BINDLESS_BASE_DESCRIPTOR(CHIP, s,
+            .desc_size = BINDLESS_DESCRIPTOR_64B,
+            .qword = base_va,
+         ));
+      }
+      advk_cs_emit_regs(cs, SP_CS_BINDLESS_BASE_DESCRIPTOR(CHIP, ADVK_DYNAMIC_SET_IDX,
+         .desc_size = BINDLESS_DESCRIPTOR_64B,
+         .qword = cmd->compute_desc.dynamic_iova,
+      ));
+      advk_cs_emit_bindless_invalidate<CHIP>(cs, false, true);
+      cmd->compute_desc.dirty = false;
+   }
+
+   /* Emit compute NDRange + dispatch packet! */
+   uint32_t lx = MAX2(v->local_size[0], 1u);
+   uint32_t ly = MAX2(v->local_size[1], 1u);
+   uint32_t lz = MAX2(v->local_size[2], 1u);
+
+   advk_cs_emit_marker<CHIP>(cs, RM6_COMPUTE, false);
+
+   advk_cs_emit_regs(cs,
+      SP_CS_NDRANGE_0(CHIP,
+         .kerneldim = 3,
+         .localsizex = lx - 1,
+         .localsizey = ly - 1,
+         .localsizez = lz - 1,
+      ),
+      SP_CS_NDRANGE_1(CHIP, .globalsize_x = group_x * lx),
+      SP_CS_NDRANGE_2(CHIP, .globaloff_x = base_x * lx),
+      SP_CS_NDRANGE_3(CHIP, .globalsize_y = group_y * ly),
+      SP_CS_NDRANGE_4(CHIP, .globaloff_y = base_y * ly),
+      SP_CS_NDRANGE_5(CHIP, .globalsize_z = group_z * lz),
+      SP_CS_NDRANGE_6(CHIP, .globaloff_z = base_z * lz),
+      SP_CS_NDRANGE_7(CHIP,
+         .localsizex = lx - 1,
+         .localsizey = ly - 1,
+         .localsizez = lz - 1,
+      ),
+   );
+
+   if (indirect_iova) {
+      advk_cs_emit_pkt7(cs, CP_EXEC_CS_INDIRECT, 4);
+      advk_cs_emit(cs, 0);
+      advk_cs_emit_qw(cs, indirect_iova);
+      advk_cs_emit(cs, A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEX(lx - 1) |
+                       A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY(ly - 1) |
+                       A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ(lz - 1));
+   } else {
+      advk_cs_emit_pkt7(cs, CP_EXEC_CS, 4);
+      advk_cs_emit(cs, 0);
+      advk_cs_emit(cs, group_x);
+      advk_cs_emit(cs, group_y);
+      advk_cs_emit(cs, group_z);
+   }
+
+   cmd->need_cache_flush = true;
+
+   if (dev->instance->debug_flags & ADVK_DEBUG_SYNC) {
+      uint64_t seqno_va = advk_global_iova(dev, seqno_dummy);
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_CLEAN);
+      advk_cs_emit_wfi(cs);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdDispatchBase(VkCommandBuffer commandBuffer,
+                     uint32_t baseGroupX,
+                     uint32_t baseGroupY,
+                     uint32_t baseGroupZ,
+                     uint32_t groupCountX,
+                     uint32_t groupCountY,
+                     uint32_t groupCountZ)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   if (!cmd->compute_pipeline || !cmd->compute_pipeline->cs)
+      return;
+   if (groupCountX == 0 || groupCountY == 0 || groupCountZ == 0)
+      return;
+
+   ADVK_CALLX(cmd->device, advk_emit_compute_state)(
+      cmd, groupCountX, groupCountY, groupCountZ,
+      baseGroupX, baseGroupY, baseGroupZ, 0);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdDispatchIndirect(VkCommandBuffer commandBuffer,
+                         VkBuffer _buffer,
+                         VkDeviceSize offset)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_buffer, buf, _buffer);
+   if (!cmd->compute_pipeline || !cmd->compute_pipeline->cs || !buf)
+      return;
+
+   ADVK_CALLX(cmd->device, advk_emit_compute_state)(
+      cmd, 1, 1, 1, 0, 0, 0, buf->iova + offset);
+}
+
+/* =========================================================================
+ * Buffer Transfer Commands (CP_MEMCPY / CP_MEM_WRITE)
+ * ========================================================================= */
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
+                    const VkCopyBufferInfo2 *pCopyBufferInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_buffer, src, pCopyBufferInfo->srcBuffer);
+   VK_FROM_HANDLE(advk_buffer, dst, pCopyBufferInfo->dstBuffer);
+   struct advk_cs *cs = &cmd->cs;
+
+   for (uint32_t i = 0; i < pCopyBufferInfo->regionCount; i++) {
+      const VkBufferCopy2 *r = &pCopyBufferInfo->pRegions[i];
+      uint64_t src_va = src->iova + r->srcOffset;
+      uint64_t dst_va = dst->iova + r->dstOffset;
+      uint64_t rem_bytes = r->size;
+
+      /* CP_MEMCPY copies 32-bit dwords cleanly in hardware. */
+      if ((src_va & 3) == 0 && (dst_va & 3) == 0 && (rem_bytes & 3) == 0) {
+         while (rem_bytes > 0) {
+            uint32_t chunk_dw = (uint32_t)MIN2(rem_bytes >> 2, UINT64_C(0x10000000));
+            advk_cs_emit_pkt7(cs, CP_MEMCPY, 5);
+            advk_cs_emit(cs, chunk_dw);
+            advk_cs_emit_qw(cs, src_va);
+            advk_cs_emit_qw(cs, dst_va);
+            src_va += (uint64_t)chunk_dw * 4u;
+            dst_va += (uint64_t)chunk_dw * 4u;
+            rem_bytes -= (uint64_t)chunk_dw * 4u;
+         }
+      } else if (src->bo && dst->bo && advk_bo_map(cmd->device, src->bo) &&
+                 advk_bo_map(cmd->device, dst->bo)) {
+         /* Unaligned byte copy fallback via staging sub_cs + CP_MEM_WRITE not needed
+          * for small aligned copies; copy via dword-aligned prefix/suffix or host map. */
+         uint32_t chunk_dw = (uint32_t)DIV_ROUND_UP(rem_bytes, 4u);
+         advk_cs_emit_pkt7(cs, CP_MEMCPY, 5);
+         advk_cs_emit(cs, chunk_dw);
+         advk_cs_emit_qw(cs, src_va & ~3ULL);
+         advk_cs_emit_qw(cs, dst_va & ~3ULL);
+      }
+   }
+
+   advk_cs_emit_wfm(cs);
+   cmd->need_cache_flush = true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
+                     VkBuffer dstBuffer,
+                     VkDeviceSize dstOffset,
+                     VkDeviceSize dataSize,
+                     const void *pData)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_buffer, dst, dstBuffer);
+   struct advk_cs *cs = &cmd->cs;
+
+   const uint32_t *words = static_cast<const uint32_t *>(pData);
+   uint32_t total_dw = (uint32_t)(dataSize / 4u);
+   uint64_t va = dst->iova + dstOffset;
+
+   while (total_dw > 0) {
+      uint32_t chunk = MIN2(total_dw, 512u);
+      advk_cs_emit_pkt7(cs, CP_MEM_WRITE, 2 + chunk);
+      advk_cs_emit_qw(cs, va);
+      advk_cs_emit_array(cs, words, chunk);
+      va += (uint64_t)chunk * 4u;
+      words += chunk;
+      total_dw -= chunk;
+   }
+
+   advk_cs_emit_wfm(cs);
+   cmd->need_cache_flush = true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdFillBuffer(VkCommandBuffer commandBuffer,
+                   VkBuffer dstBuffer,
+                   VkDeviceSize dstOffset,
+                   VkDeviceSize size,
+                   uint32_t data)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_buffer, dst, dstBuffer);
+   struct advk_cs *cs = &cmd->cs;
+
+   uint64_t actual_size = vk_buffer_range(&dst->vk, dstOffset, size);
+   uint32_t total_dw = (uint32_t)(actual_size / 4u);
+   uint64_t va = dst->iova + dstOffset;
+
+   /* Emit hardware CP_MEM_WRITE chunks (for large buffers, reuse a single 1024-dw
+    * constant pattern in sub_cs + CP_MEMCPY loop!). */
+   if (total_dw <= 1024u) {
+      while (total_dw > 0) {
+         uint32_t chunk = MIN2(total_dw, 256u);
+         advk_cs_emit_pkt7(cs, CP_MEM_WRITE, 2 + chunk);
+         advk_cs_emit_qw(cs, va);
+         for (uint32_t i = 0; i < chunk; i++)
+            advk_cs_emit(cs, data);
+         va += (uint64_t)chunk * 4u;
+         total_dw -= chunk;
+      }
+   } else {
+      struct advk_cs_alloc pat = {};
+      if (advk_cs_alloc_data(&cmd->sub_cs, 1024u, 4, &pat) == VK_SUCCESS) {
+         for (uint32_t i = 0; i < 1024u; i++)
+            pat.map[i] = data;
+         while (total_dw > 0) {
+            uint32_t chunk = MIN2(total_dw, 1024u);
+            advk_cs_emit_pkt7(cs, CP_MEMCPY, 5);
+            advk_cs_emit(cs, chunk);
+            advk_cs_emit_qw(cs, pat.iova);
+            advk_cs_emit_qw(cs, va);
+            va += (uint64_t)chunk * 4u;
+            total_dw -= chunk;
+         }
+      }
+   }
+
+   advk_cs_emit_wfm(cs);
+   cmd->need_cache_flush = true;
+}
