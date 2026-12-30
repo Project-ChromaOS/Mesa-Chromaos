@@ -87,8 +87,10 @@ advk_image_ubwc_possible(const struct advk_physical_device *pdev,
       return false;
    if (ci->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT)
       return false;
-   /* Avoid UAV UBWC coherency quirk on storage images. */
-   if (ci->usage & VK_IMAGE_USAGE_STORAGE_BIT)
+   /* Avoid UAV UBWC coherency quirk on storage images, and disable UBWC for
+    * FSR quality buffers (GRAS_QUALITY_BUFFER has no flag buffer). */
+   if (ci->usage & (VK_IMAGE_USAGE_STORAGE_BIT |
+                    VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))
       return false;
    if (ci->flags & (VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
                     VK_IMAGE_CREATE_EXTENDED_USAGE_BIT))

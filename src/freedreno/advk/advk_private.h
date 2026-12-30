@@ -473,6 +473,7 @@ struct advk_pipeline {
    bool sample_shading_enable;
    float min_sample_shading;
    bool has_feedback_loop;
+   bool has_fsr_attachment;
    bool is_multiview;
    bool is_library;
    VkGraphicsPipelineLibraryFlagsEXT lib_flags;
@@ -579,6 +580,8 @@ struct advk_render_state {
    struct advk_image_view *color_views[ADVK_MAX_RTS];
    struct advk_image_view *depth_view;
    struct advk_image_view *stencil_view;
+   struct advk_image_view *fsr_view;
+   VkExtent2D fsr_texel_size;
    VkFormat color_formats[ADVK_MAX_RTS];
    VkFormat depth_format;
    VkFormat stencil_format;

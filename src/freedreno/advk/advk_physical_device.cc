@@ -579,7 +579,7 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->shaderSMBuiltins = true;
    f->pipelineFragmentShadingRate = true;
    f->primitiveFragmentShadingRate = true;
-   f->attachmentFragmentShadingRate = false;
+   f->attachmentFragmentShadingRate = true;
    f->zeroInitializeDeviceMemory = true;
    f->tileProperties = true;
 #ifdef ADVK_USE_WSI_PLATFORM
@@ -951,9 +951,9 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->variableSampleLocations = true;
 
    /* VK_KHR_fragment_shading_rate */
-   p->minFragmentShadingRateAttachmentTexelSize = (VkExtent2D){ 0, 0 };
-   p->maxFragmentShadingRateAttachmentTexelSize = (VkExtent2D){ 0, 0 };
-   p->maxFragmentShadingRateAttachmentTexelSizeAspectRatio = 0;
+   p->minFragmentShadingRateAttachmentTexelSize = (VkExtent2D){ 8, 8 };
+   p->maxFragmentShadingRateAttachmentTexelSize = (VkExtent2D){ 8, 8 };
+   p->maxFragmentShadingRateAttachmentTexelSizeAspectRatio = 1;
    p->primitiveFragmentShadingRateWithMultipleViewports = true;
    p->layeredShadingRateAttachments = false;
    p->fragmentShadingRateNonTrivialCombinerOps = true;
@@ -1293,6 +1293,8 @@ advk_format_features(const struct advk_physical_device *pdev,
          feat |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
                  VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_CUBIC_BIT_EXT;
       }
+      if (format == VK_FORMAT_R8_UINT)
+         feat |= VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
    }
    if (fd6_color_format_supported(pdev->info, pfmt, tile_mode)) {
       feat |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
@@ -1464,6 +1466,9 @@ advk_GetPhysicalDeviceImageFormatProperties2(
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    if ((usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
        !(feat & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if ((usage & VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) &&
+       !(feat & VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    const struct vk_format_ycbcr_info *ycbcr_info =
@@ -1725,15 +1730,11 @@ advk_GetPhysicalDeviceFragmentShadingRatesKHR(
       { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,
         VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT, { 4, 2 } },
       { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,
-        VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT, { 4, 1 } },
-      { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,
         VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT, { 2, 4 } },
       { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,
         VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT, { 2, 2 } },
       { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,
         VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT, { 2, 1 } },
-      { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,
-        VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT, { 1, 4 } },
       { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,
         VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT, { 1, 2 } },
       { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR, NULL,

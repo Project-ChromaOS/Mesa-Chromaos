@@ -277,6 +277,8 @@ advk_CreateGraphicsPipelines(VkDevice _device,
       pipe->is_library = is_library;
       pipe->lib_flags = gpl_ci ? gpl_ci->flags : 0u;
       pipe->has_feedback_loop = vk_pipeline_flags_feedback_loops(flags) != 0;
+      pipe->has_fsr_attachment =
+         (flags & VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) != 0;
 
       struct vk_graphics_pipeline_all_state all = {};
       struct vk_graphics_pipeline_state state = {};
@@ -308,6 +310,7 @@ advk_CreateGraphicsPipelines(VkDevice _device,
             vk_graphics_pipeline_state_merge(&state, &lib->saved_state);
             pipe->lib_flags |= lib->lib_flags;
             pipe->has_feedback_loop |= lib->has_feedback_loop;
+            pipe->has_fsr_attachment |= lib->has_fsr_attachment;
             push_size = MAX2(push_size, lib->push_constant_size);
             if (!vs_nir && lib->vs_nir)
                vs_nir = lib->vs_nir;
@@ -1011,6 +1014,48 @@ advk_emit_sysmem_render_targets(struct advk_cmd_buffer *cmd, bool already_flushe
    if (!rs->lrz_enabled)
       advk_emit_lrz_bind<CHIP>(cmd, cs, false, false);
 
+   /* Bind attachment Fragment Shading Rate quality buffer once per render pass
+    * so both primary and secondary command buffers inherit it cleanly. */
+   if (rs->fsr_view && rs->fsr_view->image) {
+      struct advk_image_view *fsr_iv = rs->fsr_view;
+      struct advk_image *fimg = fsr_iv->image;
+      const struct fdl_layout *fl = &fimg->layout[0];
+      uint32_t fmip = fsr_iv->vk.base_mip_level;
+      uint32_t fw = u_minify(fimg->vk.extent.width, fmip);
+      uint32_t fh = u_minify(fimg->vk.extent.height, fmip);
+      uint64_t fva = fimg->iova + fdl_surface_offset(fl, fmip, fsr_iv->vk.base_array_layer);
+      enum a6xx_tile_mode ftm = (enum a6xx_tile_mode)fdl_tile_mode(fl, fmip);
+      uint32_t tx = CLAMP(rs->fsr_texel_size.width, 8u, 32u);
+      uint32_t ty = CLAMP(rs->fsr_texel_size.height, 8u, 32u);
+      uint32_t shift_x = util_logbase2(tx) - 3u;
+      uint32_t shift_y = util_logbase2(ty) - 3u;
+      if constexpr (CHIP >= A8XX) {
+         advk_cs_emit_regs(cs,
+            GRAS_QUALITY_BUFFER_INFO(CHIP,
+               .layered = false,
+               .tile_mode = ftm,
+               .quality_buffer_shift_x = shift_x,
+               .quality_buffer_shift_y = shift_y,
+            ),
+         );
+      } else {
+         advk_cs_emit_regs(cs,
+            GRAS_QUALITY_BUFFER_INFO(CHIP,
+               .layered = false,
+               .tile_mode = ftm,
+            ),
+         );
+      }
+      advk_cs_emit_regs(cs,
+         GRAS_QUALITY_BUFFER_DIMENSION(CHIP, .width = fw, .height = fh),
+         GRAS_QUALITY_BUFFER_BASE(CHIP, .qword = fva),
+         GRAS_QUALITY_BUFFER_PITCH(CHIP,
+            .pitch = fdl_pitch(fl, fmip),
+            .array_pitch = fdl_layer_stride(fl, fmip),
+         ),
+      );
+   }
+
    /* Program Color MRT attachments (0..7). */
    uint32_t srgb_mask = 0;
    enum a6xx_format mrt0_fmt = FMT6_NONE;
@@ -1324,6 +1369,8 @@ advk_setup_gmem_tiling(struct advk_cmd_buffer *cmd,
                                 VK_RENDERING_RESUMING_BIT |
                                 VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
                                 VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT))
+      return false;
+   if (rs->fsr_view)
       return false;
    if (rs->render_area.extent.width == 0 || rs->render_area.extent.height == 0 ||
        rs->render_area.offset.x < 0 || rs->render_area.offset.y < 0)
@@ -2749,6 +2796,15 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          .store_op = sa->storeOp,
          .clear_value = sa->clearValue,
       };
+   }
+
+   /* Capture optional attachment fragment shading rate view. */
+   const VkRenderingFragmentShadingRateAttachmentInfoKHR *fsr_att =
+      vk_find_struct_const(pRenderingInfo->pNext,
+                           RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR);
+   if (fsr_att && fsr_att->imageView) {
+      rs->fsr_view = advk_image_view_from_handle(fsr_att->imageView);
+      rs->fsr_texel_size = fsr_att->shadingRateAttachmentTexelSize;
    }
 
    /* Reset dynamic local-read attachment locations to identity on BeginRendering. */
@@ -4570,6 +4626,9 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
          );
       }
 
+      bool cons_over = (dyn->rs.conservative_mode ==
+                        VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT);
+      bool fs_dis = !(cmd->graphics_pipeline && cmd->graphics_pipeline->fs);
       advk_cs_emit_regs(cs,
          GRAS_CL_CNTL(CHIP,
             .znear_clip_disable = !depth_clip_enable,
@@ -4591,17 +4650,20 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
             .discard = dyn->rs.rasterizer_discard_enable,
          ),
          PC_DGEN_SU_CONSERVATIVE_RAS_CNTL(CHIP,
-            .conservativerasen = (dyn->rs.conservative_mode ==
-                                  VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT),
+            .conservativerasen = cons_over,
          ),
          GRAS_SU_CONSERVATIVE_RAS_CNTL(CHIP,
-            .conservativerasen = (dyn->rs.conservative_mode ==
-                                  VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT),
-            .shiftamount = (dyn->rs.conservative_mode ==
-                            VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT)
+            .conservativerasen = cons_over,
+            .shiftamount = cons_over
                               ? ((dyn->rs.extra_primitive_overestimation_size >= 0.5f)
                                     ? FULL_PIXEL_SHIFT : HALF_PIXEL_SHIFT)
                               : NO_SHIFT,
+         ),
+         RB_RENDER_CNTL(CHIP,
+            .fs_disable = fs_dis,
+            .raster_mode = TYPE_TILED,
+            .raster_direction = LR_TB,
+            .conservativerasen = cons_over,
          ),
          PC_CNTL(CHIP,
             .primitive_restart = dyn->ia.primitive_restart_enable,
@@ -4685,7 +4747,7 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
       }
    }
 
-   /* Fragment Shading Rate (VK_KHR_fragment_shading_rate) */
+   /* Fragment Shading Rate (VK_KHR_fragment_shading_rate: pipeline + primitive + attachment) */
    if (pipe_changed ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_FSR) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)) {
@@ -4696,9 +4758,13 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
          (cmd->graphics_pipeline && cmd->graphics_pipeline->fs)
             ? cmd->graphics_pipeline->fs->variant : NULL;
       bool prim_fsr = vs_v && vs_v->writes_shading_rate;
+      struct advk_image_view *fsr_iv = cmd->render.fsr_view;
+      bool att_fsr = (fsr_iv && fsr_iv->image) ||
+                     (cmd->render.inherited && cmd->graphics_pipeline &&
+                      cmd->graphics_pipeline->has_fsr_attachment);
       uint32_t fx = CLAMP(dyn->fsr.fragment_size.width, 1u, 4u);
       uint32_t fy = CLAMP(dyn->fsr.fragment_size.height, 1u, 4u);
-      bool pipe_fsr = (fx > 1u || fy > 1u || prim_fsr || (fs_v && fs_v->reads_shading_rate));
+      bool pipe_fsr = (fx > 1u || fy > 1u || prim_fsr || att_fsr || (fs_v && fs_v->reads_shading_rate));
       auto fsr_comb = [](VkFragmentShadingRateCombinerOpKHR op) -> enum a6xx_fsr_combiner {
          switch (op) {
          case VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR: return FSR_COMBINER_OP_REPLACE;
@@ -4713,28 +4779,55 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
                           : MAX2((uint32_t)dyn->ms.rasterization_samples, 1u);
       enum a6xx_fsr_combiner_clamp_mode clamp_mode =
          (CHIP >= A8XX) ? FSR_COMBINER_CLAMP_16_SAMP
-                        : ((eff_s > 1) ? FSR_COMBINER_CLAMP_2x2
-                                       : static_cast<enum a6xx_fsr_combiner_clamp_mode>(0));
+                        : ((eff_s > 1) ? FSR_COMBINER_CLAMP_2x2 : FSR_COMBINER_CLAMP_4x4);
+      uint32_t shift_x = 0, shift_y = 0;
+      if (fsr_iv && fsr_iv->image) {
+         uint32_t tx = CLAMP(cmd->render.fsr_texel_size.width, 8u, 32u);
+         uint32_t ty = CLAMP(cmd->render.fsr_texel_size.height, 8u, 32u);
+         shift_x = util_logbase2(tx) - 3u;
+         shift_y = util_logbase2(ty) - 3u;
+      }
+
+      if constexpr (CHIP >= A8XX) {
+         advk_cs_emit_regs(cs,
+            GRAS_VRS_CONFIG(CHIP,
+               .pipeline_fsr_enable = pipe_fsr,
+               .frag_size_x = util_logbase2(fx),
+               .frag_size_y = util_logbase2(fy),
+               .combiner_op_1 = fsr_comb(dyn->fsr.combiner_ops[0]),
+               .combiner_op_2 = fsr_comb(dyn->fsr.combiner_ops[1]),
+               .combiner_clamp_mode = clamp_mode,
+               .attachment_fsr_enable = att_fsr,
+               .primitive_fsr_enable = prim_fsr,
+            ),
+         );
+      } else {
+         advk_cs_emit_regs(cs,
+            GRAS_VRS_CONFIG(CHIP,
+               .pipeline_fsr_enable = pipe_fsr,
+               .frag_size_x = util_logbase2(fx),
+               .frag_size_y = util_logbase2(fy),
+               .combiner_op_1 = fsr_comb(dyn->fsr.combiner_ops[0]),
+               .combiner_op_2 = fsr_comb(dyn->fsr.combiner_ops[1]),
+               .combiner_clamp_mode = clamp_mode,
+               .attachment_fsr_enable = att_fsr,
+               .primitive_fsr_enable = prim_fsr,
+               .quality_buffer_shift_x = shift_x,
+               .quality_buffer_shift_y = shift_y,
+            ),
+         );
+      }
+
       advk_cs_emit_regs(cs,
-         GRAS_VRS_CONFIG(CHIP,
-            .pipeline_fsr_enable = pipe_fsr,
-            .frag_size_x = util_logbase2(fx),
-            .frag_size_y = util_logbase2(fy),
-            .combiner_op_1 = fsr_comb(dyn->fsr.combiner_ops[0]),
-            .combiner_op_2 = fsr_comb(dyn->fsr.combiner_ops[1]),
-            .combiner_clamp_mode = clamp_mode,
-            .attachment_fsr_enable = false,
-            .primitive_fsr_enable = prim_fsr,
-         ),
          A6XX_RB_VRS_CONFIG(
             .unk2 = (CHIP >= A8XX) && pipe_fsr,
             .pipeline_fsr_enable = pipe_fsr,
-            .attachment_fsr_enable = false,
+            .attachment_fsr_enable = att_fsr,
             .primitive_fsr_enable = prim_fsr,
          ),
          SP_VRS_CONFIG(CHIP,
             .pipeline_fsr_enable = pipe_fsr,
-            .attachment_fsr_enable = false,
+            .attachment_fsr_enable = att_fsr,
             .primitive_fsr_enable = prim_fsr,
          ),
       );
