@@ -461,6 +461,20 @@ advk_emit_barrier_hw(struct advk_cmd_buffer *cmd,
 {
    struct advk_cs *cs = advk_draw_cs(cmd);
    uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
+   if (cmd->render.active) {
+      /* Subpass self-dependency barrier: demote GMEM pass to single-pass
+       * Sysmem replay and clean CCU so subsequent subpassLoad/txf reads see
+       * prior color/depth/stencil writes coherently. */
+      if (cmd->render.use_gmem)
+         cmd->render.force_sysmem = true;
+      advk_cs_emit_wfi(cs);
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_CLEAN_COLOR);
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_CLEAN_DEPTH);
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_CLEAN);
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_INVALIDATE);
+      advk_cs_emit_wfi(cs);
+      return;
+   }
    if (flush_cache)
       advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_CLEAN);
    if (inv_cache)

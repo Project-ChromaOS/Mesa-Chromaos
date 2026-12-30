@@ -1551,17 +1551,101 @@ advk_emit_end_rendering_hw(struct advk_cmd_buffer *cmd)
    advk_cs_emit_wfi(cs);
 }
 
+static void
+advk_sysmem_emit_load_clears(struct advk_cmd_buffer *cmd)
+{
+   struct advk_render_state *rs = &cmd->render;
+   for (uint32_t i = 0; i < rs->color_count; i++) {
+      if (rs->color[i].iview && rs->color[i].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         advk_a2d_clear_color_iview(cmd, rs->color[i].iview,
+                                    &rs->color[i].clear_value.color,
+                                    &rs->render_area);
+      }
+   }
+   struct advk_image_view *cleared_ds = NULL;
+   if (rs->depth.iview) {
+      bool clear_d = (rs->depth.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
+      bool clear_s = (rs->stencil.iview == rs->depth.iview) &&
+                     (rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
+      uint32_t sval = clear_s ? rs->stencil.clear_value.depthStencil.stencil : 0u;
+      if (clear_d || clear_s) {
+         advk_a2d_clear_depth_iview(cmd, rs->depth.iview,
+                                    rs->depth.clear_value.depthStencil.depth, sval,
+                                    clear_d, clear_s, &rs->render_area);
+         cleared_ds = rs->depth.iview;
+      }
+   }
+   if (rs->stencil.iview && rs->stencil.iview != cleared_ds &&
+       rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+      advk_a2d_clear_depth_iview(cmd, rs->stencil.iview, 0.0f,
+                                 rs->stencil.clear_value.depthStencil.stencil,
+                                 false, true, &rs->render_area);
+   }
+}
+
+static void
+advk_replay_gmem_as_sysmem(struct advk_cmd_buffer *cmd)
+{
+   struct advk_cs *cs = &cmd->cs;
+   struct advk_render_state *rs = &cmd->render;
+
+   advk_cs_end_entry(&cmd->draw_cs);
+   rs->use_gmem = false;
+
+   advk_sysmem_emit_load_clears(cmd);
+   ADVK_CALLX(cmd->device, advk_emit_sysmem_render_targets)(cmd);
+
+   uint32_t cur_entry = rs->draw_cs_start_entry;
+   for (uint32_t c = 0; c < rs->gmem_clear_count; c++) {
+      const struct advk_gmem_clear_op *cop = &rs->gmem_clears[c];
+      for (uint32_t e = cur_entry; e < cop->draw_cs_end_entry; e++) {
+         const struct advk_cs_entry *ent = &cmd->draw_cs.entries[e];
+         if (!ent->bo || ent->size == 0)
+            continue;
+         advk_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
+         advk_cs_emit_qw(cs, ent->bo->iova + ent->offset);
+         advk_cs_emit(cs, ent->size / 4u);
+      }
+      cur_entry = cop->draw_cs_end_entry;
+
+      VkClearAttachment att = {
+         .aspectMask = cop->aspect_mask,
+         .colorAttachment = cop->color_attachment,
+         .clearValue = cop->clear_value,
+      };
+      VkClearRect rect = {
+         .rect = cop->rect,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      };
+      advk_CmdClearAttachments(advk_cmd_buffer_to_handle(cmd), 1, &att, 1, &rect);
+   }
+   for (uint32_t e = cur_entry; e < cmd->draw_cs.entry_count; e++) {
+      const struct advk_cs_entry *ent = &cmd->draw_cs.entries[e];
+      if (!ent->bo || ent->size == 0)
+         continue;
+      advk_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
+      advk_cs_emit_qw(cs, ent->bo->iova + ent->offset);
+      advk_cs_emit(cs, ent->size / 4u);
+   }
+
+   ADVK_CALLX(cmd->device, advk_emit_end_rendering_hw)(cmd);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 advk_CmdEndRendering(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
-   if (cmd->render.use_gmem) {
+   if (cmd->render.use_gmem && cmd->render.force_sysmem) {
+      advk_replay_gmem_as_sysmem(cmd);
+   } else if (cmd->render.use_gmem) {
       ADVK_CALLX(cmd->device, advk_emit_gmem_end_rendering_hw)(cmd);
    } else {
       ADVK_CALLX(cmd->device, advk_emit_end_rendering_hw)(cmd);
    }
    cmd->render.active = false;
    cmd->render.use_gmem = false;
+   cmd->render.force_sysmem = false;
    cmd->need_cache_flush = true;
 }
 

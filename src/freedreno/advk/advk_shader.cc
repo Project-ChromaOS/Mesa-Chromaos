@@ -116,6 +116,14 @@ advk_lower_desc_instr(nir_builder *b, nir_instr *instr, void *cb_data)
       bool progress = false;
       b->cursor = nir_before_instr(instr);
 
+      if (tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS) {
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         progress = true;
+      } else if (tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
+         tex->sampler_dim = GLSL_SAMPLER_DIM_MS;
+         progress = true;
+      }
+
       int tex_deref_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
       if (tex_deref_idx >= 0) {
          nir_deref_instr *deref = nir_src_as_deref(tex->src[tex_deref_idx].src);
@@ -237,6 +245,17 @@ advk_lower_desc_instr(nir_builder *b, nir_instr *instr, void *cb_data)
          return true;
       }
       return false;
+   }
+
+   case nir_intrinsic_load_input_attachment_coord:
+   case nir_intrinsic_load_depth_input_attachment_coord:
+   case nir_intrinsic_load_stencil_input_attachment_coord: {
+      nir_def *fc = nir_f2i32(b, nir_load_frag_coord(b));
+      nir_def *coord = nir_vec3(b, nir_channel(b, fc, 0),
+                                   nir_channel(b, fc, 1),
+                                   nir_imm_int(b, 0));
+      nir_def_replace(&intr->def, coord);
+      return true;
    }
 
    case nir_intrinsic_load_constant: {
@@ -361,6 +380,14 @@ advk_compile_stage(struct advk_device *dev,
    uint32_t max_sg = pdev->info->props.supports_double_threadsize ? (base_sg * 2) : base_sg;
    vk_set_subgroup_size(nir, base_sg, base_sg, max_sg, 0x00010600,
                         stage_info->pNext, true, false);
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      const nir_input_attachment_options ia_opts = {
+         .use_ia_coord_intrin = true,
+         .use_view_id_for_layer = false,
+      };
+      NIR_PASS(_, nir, nir_lower_input_attachments, &ia_opts);
+   }
 
    /* Lower graphics stage I/O variables to temporaries -> SSA -> load_input /
     * load_interpolated_input / store_output with exact io_semantics.location

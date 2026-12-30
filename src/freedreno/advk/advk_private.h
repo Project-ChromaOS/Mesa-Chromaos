@@ -418,6 +418,7 @@ struct advk_render_state {
    bool active;
    bool use_gmem;
    bool inherited;
+   bool force_sysmem;
    VkRect2D render_area;
    uint32_t layer_count;
    uint32_t color_count;
