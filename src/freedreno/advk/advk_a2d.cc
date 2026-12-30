@@ -806,29 +806,38 @@ advk_a2d_plane_for_aspect(const struct advk_image *img,
    return plane;
 }
 
+struct advk_mem_img_region {
+   uint64_t addr;
+   uint32_t row_length;
+   uint32_t image_height;
+   VkImageSubresourceLayers subres;
+   VkOffset3D offset;
+   VkExtent3D extent;
+   const void *pNext;
+};
+
 template <chip CHIP>
 static void
-advk_copy_buffer_to_image_hw(struct advk_cmd_buffer *cmd,
-                             const VkCopyBufferToImageInfo2 *info)
+advk_copy_mem_to_image_regions_hw(struct advk_cmd_buffer *cmd,
+                                  struct advk_image *dst,
+                                  uint32_t region_count,
+                                  const struct advk_mem_img_region *regions)
 {
-   VK_FROM_HANDLE(advk_buffer, src, info->srcBuffer);
-   VK_FROM_HANDLE(advk_image, dst, info->dstImage);
-
    advk_a2d_flush_before<CHIP>(cmd);
 
    if (dst->ubwc_needs_init && dst->ubwc_enabled) {
       bool full_overwrite =
-         (info->regionCount == 1) && (dst->vk.mip_levels == 1) &&
-         (info->pRegions[0].imageSubresource.mipLevel == 0) &&
-         (info->pRegions[0].imageOffset.x == 0) &&
-         (info->pRegions[0].imageOffset.y == 0) &&
-         (info->pRegions[0].imageExtent.width == dst->vk.extent.width) &&
-         (info->pRegions[0].imageExtent.height == dst->vk.extent.height) &&
+         (region_count == 1) && (dst->vk.mip_levels == 1) &&
+         (regions[0].subres.mipLevel == 0) &&
+         (regions[0].offset.x == 0) &&
+         (regions[0].offset.y == 0) &&
+         (regions[0].extent.width == dst->vk.extent.width) &&
+         (regions[0].extent.height == dst->vk.extent.height) &&
          (dst->vk.image_type != VK_IMAGE_TYPE_3D
-             ? (info->pRegions[0].imageSubresource.baseArrayLayer == 0 &&
-                vk_image_subresource_layer_count(&dst->vk, &info->pRegions[0].imageSubresource) == dst->vk.array_layers)
-             : (info->pRegions[0].imageOffset.z == 0 &&
-                info->pRegions[0].imageExtent.depth == dst->vk.extent.depth));
+             ? (regions[0].subres.baseArrayLayer == 0 &&
+                vk_image_subresource_layer_count(&dst->vk, &regions[0].subres) == dst->vk.array_layers)
+             : (regions[0].offset.z == 0 &&
+                regions[0].extent.depth == dst->vk.extent.depth));
       if (!full_overwrite) {
          advk_init_ubwc_flag_buffer(cmd, dst, 0, dst->vk.array_layers);
          advk_cs_emit_event<CHIP>(&cmd->cs, advk_global_iova(cmd->device, seqno_dummy), FD_CACHE_INVALIDATE);
@@ -838,11 +847,11 @@ advk_copy_buffer_to_image_hw(struct advk_cmd_buffer *cmd,
    }
 
    bool is_d32s8 = (dst->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT);
-   for (uint32_t r_idx = 0; r_idx < info->regionCount; r_idx++) {
-      const VkBufferImageCopy2 *r = &info->pRegions[r_idx];
+   for (uint32_t r_idx = 0; r_idx < region_count; r_idx++) {
+      const struct advk_mem_img_region *r = &regions[r_idx];
       uint64_t dst_plane_base = 0;
       enum pipe_format pfmt = PIPE_FORMAT_NONE;
-      uint32_t plane = advk_a2d_plane_for_aspect(dst, r->imageSubresource.aspectMask,
+      uint32_t plane = advk_a2d_plane_for_aspect(dst, r->subres.aspectMask,
                                                  &dst_plane_base, &pfmt);
       const struct fdl_layout *pl = &dst->layout[plane];
       uint32_t bw = util_format_get_blockwidth(pfmt);
@@ -850,7 +859,7 @@ advk_copy_buffer_to_image_hw(struct advk_cmd_buffer *cmd,
       uint32_t cpp = util_format_get_blocksize(pfmt);
       bool is_z24s8 = (pfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT || pfmt == PIPE_FORMAT_Z24X8_UNORM);
       bool z24_stencil_only =
-         is_z24s8 && (r->imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT);
+         is_z24s8 && (r->subres.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT);
       bool d32s8_stencil = is_d32s8 && (plane == 1);
       uint32_t eff_cpp = z24_stencil_only ? 1u : cpp;
 
@@ -884,30 +893,30 @@ advk_copy_buffer_to_image_hw(struct advk_cmd_buffer *cmd,
       bool swap_wh = false;
       enum a6xx_rotation rot = advk_qcom_transform_to_rot(r->pNext, &swap_wh);
 
-      uint32_t mip = r->imageSubresource.mipLevel;
-      uint32_t w = DIV_ROUND_UP(r->imageExtent.width, bw);
-      uint32_t h = DIV_ROUND_UP(r->imageExtent.height, bh);
-      uint32_t dx = r->imageOffset.x / bw;
-      uint32_t dy = r->imageOffset.y / bh;
+      uint32_t mip = r->subres.mipLevel;
+      uint32_t w = DIV_ROUND_UP(r->extent.width, bw);
+      uint32_t h = DIV_ROUND_UP(r->extent.height, bh);
+      uint32_t dx = r->offset.x / bw;
+      uint32_t dy = r->offset.y / bh;
       if (w == 0 || h == 0)
          continue;
 
       uint32_t src_w_blk = swap_wh ? h : w;
       uint32_t src_h_blk = swap_wh ? w : h;
-      uint32_t buf_row_texels = r->bufferRowLength
-                                   ? r->bufferRowLength
-                                   : (swap_wh ? r->imageExtent.height : r->imageExtent.width);
-      uint32_t buf_img_rows = r->bufferImageHeight
-                                 ? r->bufferImageHeight
-                                 : (swap_wh ? r->imageExtent.width : r->imageExtent.height);
+      uint32_t buf_row_texels = r->row_length
+                                   ? r->row_length
+                                   : (swap_wh ? r->extent.height : r->extent.width);
+      uint32_t buf_img_rows = r->image_height
+                                 ? r->image_height
+                                 : (swap_wh ? r->extent.width : r->extent.height);
       uint32_t buf_row_bytes = DIV_ROUND_UP(buf_row_texels, bw) * eff_cpp;
       uint32_t copy_row_bytes = src_w_blk * eff_cpp;
       uint64_t buf_slice_bytes = (uint64_t)buf_row_bytes * DIV_ROUND_UP(buf_img_rows, bh);
 
       bool is_3d = (dst->vk.image_type == VK_IMAGE_TYPE_3D);
-      uint32_t base_slice = is_3d ? (uint32_t)r->imageOffset.z : r->imageSubresource.baseArrayLayer;
-      uint32_t slice_count = is_3d ? r->imageExtent.depth
-                                   : vk_image_subresource_layer_count(&dst->vk, &r->imageSubresource);
+      uint32_t base_slice = is_3d ? (uint32_t)r->offset.z : r->subres.baseArrayLayer;
+      uint32_t slice_count = is_3d ? r->extent.depth
+                                   : vk_image_subresource_layer_count(&dst->vk, &r->subres);
 
       enum a6xx_tile_mode dst_tile = (enum a6xx_tile_mode)fdl_tile_mode(pl, mip);
       uint32_t dst_pitch = fdl_pitch(pl, mip);
@@ -934,7 +943,7 @@ advk_copy_buffer_to_image_hw(struct advk_cmd_buffer *cmd,
 
       uint64_t ubwc_plane_off = (plane == 0) ? 0 : dst->plane_offset[plane];
       for (uint32_t s = 0; s < slice_count; s++) {
-         uint64_t src_va = src->iova + r->bufferOffset + s * buf_slice_bytes;
+         uint64_t src_va = r->addr + s * buf_slice_bytes;
          uint64_t dst_va = dst_plane_base + fdl_surface_offset(pl, mip, base_slice + s);
          struct advk_a2d_ubwc dst_ubwc =
             dst_is_ubwc ? advk_a2d_ubwc_for(dst, pl, ubwc_plane_off, mip, base_slice + s)
@@ -988,20 +997,19 @@ advk_copy_buffer_to_image_hw(struct advk_cmd_buffer *cmd,
 
 template <chip CHIP>
 static void
-advk_copy_image_to_buffer_hw(struct advk_cmd_buffer *cmd,
-                             const VkCopyImageToBufferInfo2 *info)
+advk_copy_image_to_mem_regions_hw(struct advk_cmd_buffer *cmd,
+                                  struct advk_image *src,
+                                  uint32_t region_count,
+                                  const struct advk_mem_img_region *regions)
 {
-   VK_FROM_HANDLE(advk_image, src, info->srcImage);
-   VK_FROM_HANDLE(advk_buffer, dst, info->dstBuffer);
-
    advk_a2d_flush_before<CHIP>(cmd);
 
    bool is_d32s8 = (src->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT);
-   for (uint32_t r_idx = 0; r_idx < info->regionCount; r_idx++) {
-      const VkBufferImageCopy2 *r = &info->pRegions[r_idx];
+   for (uint32_t r_idx = 0; r_idx < region_count; r_idx++) {
+      const struct advk_mem_img_region *r = &regions[r_idx];
       uint64_t src_plane_base = 0;
       enum pipe_format pfmt = PIPE_FORMAT_NONE;
-      uint32_t plane = advk_a2d_plane_for_aspect(src, r->imageSubresource.aspectMask,
+      uint32_t plane = advk_a2d_plane_for_aspect(src, r->subres.aspectMask,
                                                  &src_plane_base, &pfmt);
       const struct fdl_layout *pl = &src->layout[plane];
       uint32_t bw = util_format_get_blockwidth(pfmt);
@@ -1009,7 +1017,7 @@ advk_copy_image_to_buffer_hw(struct advk_cmd_buffer *cmd,
       uint32_t cpp = util_format_get_blocksize(pfmt);
       bool is_z24s8 = (pfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT || pfmt == PIPE_FORMAT_Z24X8_UNORM);
       bool z24_stencil_only =
-         is_z24s8 && (r->imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT);
+         is_z24s8 && (r->subres.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT);
       bool d32s8_stencil = is_d32s8 && (plane == 1);
       uint32_t eff_cpp = z24_stencil_only ? 1u : cpp;
 
@@ -1038,30 +1046,30 @@ advk_copy_image_to_buffer_hw(struct advk_cmd_buffer *cmd,
       bool swap_wh = false;
       enum a6xx_rotation rot = advk_qcom_transform_to_rot(r->pNext, &swap_wh);
 
-      uint32_t mip = r->imageSubresource.mipLevel;
-      uint32_t w = DIV_ROUND_UP(r->imageExtent.width, bw);
-      uint32_t h = DIV_ROUND_UP(r->imageExtent.height, bh);
-      uint32_t sx = r->imageOffset.x / bw;
-      uint32_t sy = r->imageOffset.y / bh;
+      uint32_t mip = r->subres.mipLevel;
+      uint32_t w = DIV_ROUND_UP(r->extent.width, bw);
+      uint32_t h = DIV_ROUND_UP(r->extent.height, bh);
+      uint32_t sx = r->offset.x / bw;
+      uint32_t sy = r->offset.y / bh;
       if (w == 0 || h == 0)
          continue;
 
       uint32_t dst_w_blk = swap_wh ? h : w;
       uint32_t dst_h_blk = swap_wh ? w : h;
-      uint32_t buf_row_texels = r->bufferRowLength
-                                   ? r->bufferRowLength
-                                   : (swap_wh ? r->imageExtent.height : r->imageExtent.width);
-      uint32_t buf_img_rows = r->bufferImageHeight
-                                 ? r->bufferImageHeight
-                                 : (swap_wh ? r->imageExtent.width : r->imageExtent.height);
+      uint32_t buf_row_texels = r->row_length
+                                   ? r->row_length
+                                   : (swap_wh ? r->extent.height : r->extent.width);
+      uint32_t buf_img_rows = r->image_height
+                                 ? r->image_height
+                                 : (swap_wh ? r->extent.width : r->extent.height);
       uint32_t buf_row_bytes = DIV_ROUND_UP(buf_row_texels, bw) * eff_cpp;
       uint32_t copy_row_bytes = dst_w_blk * eff_cpp;
       uint64_t buf_slice_bytes = (uint64_t)buf_row_bytes * DIV_ROUND_UP(buf_img_rows, bh);
 
       bool is_3d = (src->vk.image_type == VK_IMAGE_TYPE_3D);
-      uint32_t base_slice = is_3d ? (uint32_t)r->imageOffset.z : r->imageSubresource.baseArrayLayer;
-      uint32_t slice_count = is_3d ? r->imageExtent.depth
-                                   : vk_image_subresource_layer_count(&src->vk, &r->imageSubresource);
+      uint32_t base_slice = is_3d ? (uint32_t)r->offset.z : r->subres.baseArrayLayer;
+      uint32_t slice_count = is_3d ? r->extent.depth
+                                   : vk_image_subresource_layer_count(&src->vk, &r->subres);
 
       enum a6xx_tile_mode src_tile = (enum a6xx_tile_mode)fdl_tile_mode(pl, mip);
       uint32_t src_pitch = fdl_pitch(pl, mip);
@@ -1094,7 +1102,7 @@ advk_copy_image_to_buffer_hw(struct advk_cmd_buffer *cmd,
       uint64_t ubwc_plane_off = (plane == 0) ? 0 : src->plane_offset[plane];
       for (uint32_t s = 0; s < slice_count; s++) {
          uint64_t src_va = src_plane_base + fdl_surface_offset(pl, mip, base_slice + s);
-         uint64_t dst_va = dst->iova + r->bufferOffset + s * buf_slice_bytes;
+         uint64_t dst_va = r->addr + s * buf_slice_bytes;
          struct advk_a2d_ubwc src_ubwc =
             src_is_ubwc ? advk_a2d_ubwc_for(src, pl, ubwc_plane_off, mip, base_slice + s)
                         : (struct advk_a2d_ubwc){};
@@ -1577,7 +1585,31 @@ advk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
                            const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo)
 {
    VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
-   ADVK_CALLX(cmd->device, advk_copy_buffer_to_image_hw)(cmd, pCopyBufferToImageInfo);
+   VK_FROM_HANDLE(advk_buffer, src, pCopyBufferToImageInfo->srcBuffer);
+   VK_FROM_HANDLE(advk_image, dst, pCopyBufferToImageInfo->dstImage);
+   uint32_t n = pCopyBufferToImageInfo->regionCount;
+   if (!src || !dst || n == 0)
+      return;
+   struct advk_mem_img_region stack_r[16];
+   struct advk_mem_img_region *regs =
+      (n <= 16) ? stack_r : static_cast<struct advk_mem_img_region *>(malloc(n * sizeof(*regs)));
+   if (!regs)
+      return;
+   for (uint32_t i = 0; i < n; i++) {
+      const VkBufferImageCopy2 *r = &pCopyBufferToImageInfo->pRegions[i];
+      regs[i] = {
+         .addr = src->iova + r->bufferOffset,
+         .row_length = r->bufferRowLength,
+         .image_height = r->bufferImageHeight,
+         .subres = r->imageSubresource,
+         .offset = r->imageOffset,
+         .extent = r->imageExtent,
+         .pNext = r->pNext,
+      };
+   }
+   ADVK_CALLX(cmd->device, advk_copy_mem_to_image_regions_hw)(cmd, dst, n, regs);
+   if (regs != stack_r)
+      free(regs);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1585,7 +1617,93 @@ advk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
                            const VkCopyImageToBufferInfo2 *pCopyImageToBufferInfo)
 {
    VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
-   ADVK_CALLX(cmd->device, advk_copy_image_to_buffer_hw)(cmd, pCopyImageToBufferInfo);
+   VK_FROM_HANDLE(advk_image, src, pCopyImageToBufferInfo->srcImage);
+   VK_FROM_HANDLE(advk_buffer, dst, pCopyImageToBufferInfo->dstBuffer);
+   uint32_t n = pCopyImageToBufferInfo->regionCount;
+   if (!src || !dst || n == 0)
+      return;
+   struct advk_mem_img_region stack_r[16];
+   struct advk_mem_img_region *regs =
+      (n <= 16) ? stack_r : static_cast<struct advk_mem_img_region *>(malloc(n * sizeof(*regs)));
+   if (!regs)
+      return;
+   for (uint32_t i = 0; i < n; i++) {
+      const VkBufferImageCopy2 *r = &pCopyImageToBufferInfo->pRegions[i];
+      regs[i] = {
+         .addr = dst->iova + r->bufferOffset,
+         .row_length = r->bufferRowLength,
+         .image_height = r->bufferImageHeight,
+         .subres = r->imageSubresource,
+         .offset = r->imageOffset,
+         .extent = r->imageExtent,
+         .pNext = r->pNext,
+      };
+   }
+   ADVK_CALLX(cmd->device, advk_copy_image_to_mem_regions_hw)(cmd, src, n, regs);
+   if (regs != stack_r)
+      free(regs);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer,
+                             const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_image, dst, pCopyMemoryInfo->image);
+   uint32_t n = pCopyMemoryInfo->regionCount;
+   if (!dst || n == 0)
+      return;
+   struct advk_mem_img_region stack_r[16];
+   struct advk_mem_img_region *regs =
+      (n <= 16) ? stack_r : static_cast<struct advk_mem_img_region *>(malloc(n * sizeof(*regs)));
+   if (!regs)
+      return;
+   for (uint32_t i = 0; i < n; i++) {
+      const VkDeviceMemoryImageCopyKHR *r = &pCopyMemoryInfo->pRegions[i];
+      regs[i] = {
+         .addr = r->addressRange.address,
+         .row_length = r->addressRowLength,
+         .image_height = r->addressImageHeight,
+         .subres = r->imageSubresource,
+         .offset = r->imageOffset,
+         .extent = r->imageExtent,
+         .pNext = r->pNext,
+      };
+   }
+   ADVK_CALLX(cmd->device, advk_copy_mem_to_image_regions_hw)(cmd, dst, n, regs);
+   if (regs != stack_r)
+      free(regs);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer,
+                             const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_image, src, pCopyMemoryInfo->image);
+   uint32_t n = pCopyMemoryInfo->regionCount;
+   if (!src || n == 0)
+      return;
+   struct advk_mem_img_region stack_r[16];
+   struct advk_mem_img_region *regs =
+      (n <= 16) ? stack_r : static_cast<struct advk_mem_img_region *>(malloc(n * sizeof(*regs)));
+   if (!regs)
+      return;
+   for (uint32_t i = 0; i < n; i++) {
+      const VkDeviceMemoryImageCopyKHR *r = &pCopyMemoryInfo->pRegions[i];
+      regs[i] = {
+         .addr = r->addressRange.address,
+         .row_length = r->addressRowLength,
+         .image_height = r->addressImageHeight,
+         .subres = r->imageSubresource,
+         .offset = r->imageOffset,
+         .extent = r->imageExtent,
+         .pNext = r->pNext,
+      };
+   }
+   ADVK_CALLX(cmd->device, advk_copy_image_to_mem_regions_hw)(cmd, src, n, regs);
+   if (regs != stack_r)
+      free(regs);
 }
 
 VKAPI_ATTR void VKAPI_CALL

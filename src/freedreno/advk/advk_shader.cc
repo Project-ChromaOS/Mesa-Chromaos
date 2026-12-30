@@ -764,9 +764,195 @@ advk_cmat_sat_add(nir_builder *b, nir_def *a, nir_def *bval, bool is_signed)
    }
 }
 
-static bool
-advk_cmat_lower_instr(nir_builder *b, nir_instr *instr, struct hash_table *type_map)
+static nir_def *
+advk_cmat_shuffle(nir_builder *b, nir_def *val, nir_def *lane)
 {
+   if (val->bit_size == 8)
+      return nir_u2u8(b, nir_shuffle(b, nir_u2u16(b, val), lane));
+   return nir_shuffle(b, val, lane);
+}
+
+static nir_def *
+advk_cmat_shuffle_xor(nir_builder *b, nir_def *val, uint32_t mask)
+{
+   if (val->bit_size == 8)
+      return nir_u2u8(b, nir_shuffle_xor(b, nir_u2u16(b, val), nir_imm_int(b, mask)));
+   return nir_shuffle_xor(b, val, nir_imm_int(b, mask));
+}
+
+static nir_def *
+advk_cmat_call_combine(nir_builder *b, nir_function *fn, nir_deref_instr *tmp_deref,
+                       nir_def *a, nir_def *bval)
+{
+   nir_call_instr *nc = nir_call_instr_create(b->shader, fn);
+   nc->params[0] = nir_src_for_ssa(&tmp_deref->def);
+   nc->params[1] = nir_src_for_ssa(a);
+   nc->params[2] = nir_src_for_ssa(bval);
+   nir_builder_instr_insert(b, &nc->instr);
+   return nir_build_load_deref(b, 1, a->bit_size, &tmp_deref->def, (enum gl_access_qualifier)0);
+}
+
+static bool
+advk_cmat_lower_call(nir_builder *b, nir_cmat_call_instr *call, bool *emitted_calls)
+{
+   b->cursor = nir_before_instr(&call->instr);
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   nir_def *r0 = nir_ushr_imm(b, lane, 3);
+   nir_def *c0 = nir_iand_imm(b, lane, 7);
+
+   switch (call->op) {
+   case nir_cmat_call_op_per_element_op: {
+      nir_deref_instr *dst_deref = nir_src_as_deref(call->params[0]);
+      struct glsl_cmat_description desc = *glsl_get_cmat_description(dst_deref->type);
+      unsigned rb = desc.rows / 8u;
+      unsigned cb = desc.cols / 8u;
+      unsigned len = rb * cb;
+      nir_def *src = advk_cmat_load_src(b, call->params[3]);
+      nir_function *fn = call->callee;
+
+      nir_variable *elem_tmp = nir_local_variable_create(
+         b->impl, glsl_get_bare_type(fn->params[0].type), "cmat_pe_tmp");
+      nir_deref_instr *elem_deref = nir_build_deref_var(b, elem_tmp);
+      unsigned dst_bits = glsl_base_type_bit_size(advk_cmat_base_type(desc));
+
+      nir_def *extra_cmats[16] = {};
+      for (unsigned p = 4; p < call->num_params && p < ARRAY_SIZE(extra_cmats); p++) {
+         nir_deref_instr *pd = nir_src_as_deref(call->params[p]);
+         if (pd && glsl_type_is_cmat(pd->type))
+            extra_cmats[p] = advk_cmat_load_src(b, call->params[p]);
+      }
+
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned bi = 0; bi < rb; bi++) {
+         nir_def *row = nir_iadd(b, call->params[1].ssa,
+                                 bi ? nir_iadd_imm(b, r0, bi * 8u) : r0);
+         for (unsigned bj = 0; bj < cb; bj++) {
+            unsigned idx = bi * cb + bj;
+            nir_def *col = nir_iadd(b, call->params[2].ssa,
+                                    bj ? nir_iadd_imm(b, c0, bj * 8u) : c0);
+            nir_call_instr *nc = nir_call_instr_create(b->shader, fn);
+            nc->params[0] = nir_src_for_ssa(&elem_deref->def);
+            nc->params[1] = nir_src_for_ssa(row);
+            nc->params[2] = nir_src_for_ssa(col);
+            nc->params[3] = nir_src_for_ssa(nir_channel(b, src, idx));
+            for (unsigned p = 4; p < call->num_params; p++) {
+               nir_def *arg = (p < ARRAY_SIZE(extra_cmats) && extra_cmats[p])
+                                 ? nir_channel(b, extra_cmats[p], idx)
+                                 : call->params[p].ssa;
+               nc->params[p] = nir_src_for_ssa(arg);
+            }
+            nir_builder_instr_insert(b, &nc->instr);
+            comps[idx] = nir_build_load_deref(b, 1, dst_bits, &elem_deref->def,
+                                              (enum gl_access_qualifier)0);
+         }
+      }
+      nir_def *res = (len == 1) ? comps[0] : nir_vec(b, comps, len);
+      advk_cmat_store_src(b, call->params[0], res);
+      nir_instr_remove(&call->instr);
+      *emitted_calls = true;
+      return true;
+   }
+   case nir_cmat_call_op_reduce: {
+      nir_deref_instr *dst_deref = nir_src_as_deref(call->params[0]);
+      nir_deref_instr *src_deref = nir_src_as_deref(call->params[1]);
+      struct glsl_cmat_description d_desc = *glsl_get_cmat_description(dst_deref->type);
+      struct glsl_cmat_description s_desc = *glsl_get_cmat_description(src_deref->type);
+      nir_cmat_reduce flags = nir_cmat_call_reduce_flags(call);
+      nir_function *fn = call->callee;
+      nir_def *src = advk_cmat_load_src(b, call->params[1]);
+
+      nir_variable *tmp_var = nir_local_variable_create(
+         b->impl, glsl_get_bare_type(fn->params[0].type), "cmat_red_tmp");
+      nir_deref_instr *tmp_deref = nir_build_deref_var(b, tmp_var);
+
+      unsigned s_rb = s_desc.rows / 8u;
+      unsigned s_cb = s_desc.cols / 8u;
+      unsigned s_len = s_rb * s_cb;
+
+      if (flags & NIR_CMAT_REDUCE_2X2) {
+         nir_def *q[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned i = 0; i < s_len; i++) {
+            nir_def *v = nir_channel(b, src, i);
+            nir_def *h = advk_cmat_call_combine(b, fn, tmp_deref, v,
+                                                advk_cmat_shuffle_xor(b, v, 1));
+            q[i] = advk_cmat_call_combine(b, fn, tmp_deref, h,
+                                          advk_cmat_shuffle_xor(b, h, 8));
+         }
+         unsigned d_rb = d_desc.rows / 8u;
+         unsigned d_cb = d_desc.cols / 8u;
+         unsigned d_len = d_rb * d_cb;
+         nir_def *src_lane = nir_ior(b,
+                                     nir_ishl_imm(b, nir_iand_imm(b, r0, 3), 4),
+                                     nir_ishl_imm(b, nir_iand_imm(b, c0, 3), 1));
+         nir_def *r_hi = nir_uge_imm(b, r0, 4);
+         nir_def *c_hi = nir_uge_imm(b, c0, 4);
+         nir_def *out[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned di = 0; di < d_rb; di++) {
+            for (unsigned dj = 0; dj < d_cb; dj++) {
+               nir_def *q00 = advk_cmat_shuffle(b, q[(2 * di) * s_cb + (2 * dj)], src_lane);
+               nir_def *q01 = advk_cmat_shuffle(b, q[(2 * di) * s_cb + (2 * dj + 1)], src_lane);
+               nir_def *q10 = advk_cmat_shuffle(b, q[(2 * di + 1) * s_cb + (2 * dj)], src_lane);
+               nir_def *q11 = advk_cmat_shuffle(b, q[(2 * di + 1) * s_cb + (2 * dj + 1)], src_lane);
+               nir_def *top = nir_bcsel(b, c_hi, q01, q00);
+               nir_def *bot = nir_bcsel(b, c_hi, q11, q10);
+               out[di * d_cb + dj] = nir_bcsel(b, r_hi, bot, top);
+            }
+         }
+         nir_def *res = (d_len == 1) ? out[0] : nir_vec(b, out, d_len);
+         advk_cmat_store_src(b, call->params[0], res);
+         nir_instr_remove(&call->instr);
+         *emitted_calls = true;
+         return true;
+      }
+
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < s_len; i++)
+         comps[i] = nir_channel(b, src, i);
+
+      if (flags & NIR_CMAT_REDUCE_COLUMN) {
+         for (unsigned bj = 0; bj < s_cb; bj++) {
+            nir_def *acc = comps[bj];
+            for (unsigned bi = 1; bi < s_rb; bi++)
+               acc = advk_cmat_call_combine(b, fn, tmp_deref, acc, comps[bi * s_cb + bj]);
+            for (uint32_t stride = 8; stride <= 32; stride <<= 1)
+               acc = advk_cmat_call_combine(b, fn, tmp_deref, acc,
+                                            advk_cmat_shuffle_xor(b, acc, stride));
+            for (unsigned bi = 0; bi < s_rb; bi++)
+               comps[bi * s_cb + bj] = acc;
+         }
+      }
+
+      if (flags & NIR_CMAT_REDUCE_ROW) {
+         for (unsigned bi = 0; bi < s_rb; bi++) {
+            nir_def *acc = comps[bi * s_cb];
+            for (unsigned bj = 1; bj < s_cb; bj++)
+               acc = advk_cmat_call_combine(b, fn, tmp_deref, acc, comps[bi * s_cb + bj]);
+            for (uint32_t stride = 1; stride <= 4; stride <<= 1)
+               acc = advk_cmat_call_combine(b, fn, tmp_deref, acc,
+                                            advk_cmat_shuffle_xor(b, acc, stride));
+            for (unsigned bj = 0; bj < s_cb; bj++)
+               comps[bi * s_cb + bj] = acc;
+         }
+      }
+
+      nir_def *res = (s_len == 1) ? comps[0] : nir_vec(b, comps, s_len);
+      advk_cmat_store_src(b, call->params[0], res);
+      nir_instr_remove(&call->instr);
+      *emitted_calls = true;
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+advk_cmat_lower_instr(nir_builder *b, nir_instr *instr, struct hash_table *type_map,
+                      bool *emitted_calls)
+{
+   if (instr->type == nir_instr_type_cmat_call)
+      return advk_cmat_lower_call(b, nir_instr_as_cmat_call(instr), emitted_calls);
+
    if (instr->type == nir_instr_type_deref) {
       nir_deref_instr *deref = nir_instr_as_deref(instr);
       const struct glsl_type *nt = advk_cmat_remap_type(type_map, deref->type);
@@ -786,6 +972,18 @@ advk_cmat_lower_instr(nir_builder *b, nir_instr *instr, struct hash_table *type_
    case nir_intrinsic_cmat_length: {
       unsigned len = advk_cmat_length(nir_intrinsic_cmat_desc(intr));
       nir_def_replace(&intr->def, nir_imm_int(b, len));
+      return true;
+   }
+   case nir_intrinsic_cmat_get_coordinate: {
+      struct glsl_cmat_description desc = nir_intrinsic_cmat_desc(intr);
+      unsigned cb = MAX2(1u, desc.cols / 8u);
+      nir_def *idx = intr->src[0].ssa;
+      nir_def *lane = nir_load_subgroup_invocation(b);
+      nir_def *r0 = nir_ushr_imm(b, lane, 3);
+      nir_def *c0 = nir_iand_imm(b, lane, 7);
+      nir_def *row = nir_iadd(b, nir_imul_imm(b, nir_udiv_imm(b, idx, cb), 8), r0);
+      nir_def *col = nir_iadd(b, nir_imul_imm(b, nir_umod_imm(b, idx, cb), 8), c0);
+      nir_def_replace(&intr->def, nir_vec2(b, row, col));
       return true;
    }
    case nir_intrinsic_cmat_construct: {
@@ -1048,6 +1246,7 @@ advk_nir_lower_cmat(nir_shader *nir)
       }
    }
 
+   bool emitted_calls = false;
    nir_foreach_function_impl (impl, nir) {
       bool impl_progress = false;
       nir_foreach_function_temp_variable (var, impl) {
@@ -1060,7 +1259,7 @@ advk_nir_lower_cmat(nir_shader *nir)
       nir_builder b = nir_builder_create(impl);
       nir_foreach_block_reverse_safe (block, impl) {
          nir_foreach_instr_reverse_safe (instr, block) {
-            if (advk_cmat_lower_instr(&b, instr, type_map))
+            if (advk_cmat_lower_instr(&b, instr, type_map, &emitted_calls))
                impl_progress = true;
          }
       }
@@ -1071,7 +1270,51 @@ advk_nir_lower_cmat(nir_shader *nir)
    }
 
    _mesa_hash_table_destroy(type_map, NULL);
+   if (emitted_calls) {
+      NIR_PASS(_, nir, nir_inline_functions);
+      NIR_PASS(_, nir, nir_opt_deref);
+      nir_remove_non_entrypoints(nir);
+      progress = true;
+   }
    return progress;
+}
+
+static bool
+advk_nir_lower_discard_rectangles(nir_shader *nir, int32_t ubo_idx)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   nir_def *hdr = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, ubo_idx), nir_imm_int(&b, 0),
+                               .align_mul = 16, .align_offset = 0,
+                               .range_base = 0, .range = 16);
+   nir_def *en = nir_ine_imm(&b, nir_channel(&b, hdr, 0), 0);
+   nir_def *excl = nir_ine_imm(&b, nir_channel(&b, hdr, 1), 0);
+   nir_def *cnt = nir_channel(&b, hdr, 2);
+
+   nir_def *fc = nir_load_frag_coord(&b);
+   nir_def *fx = nir_f2i32(&b, nir_ffloor(&b, nir_channel(&b, fc, 0)));
+   nir_def *fy = nir_f2i32(&b, nir_ffloor(&b, nir_channel(&b, fc, 1)));
+
+   nir_def *any_in = nir_imm_false(&b);
+   for (uint32_t i = 0; i < 4; i++) {
+      uint32_t off = 16u + i * 16u;
+      nir_def *r = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, ubo_idx), nir_imm_int(&b, off),
+                                .align_mul = 16, .align_offset = 0,
+                                .range_base = off, .range = 16);
+      nir_def *in_x = nir_iand(&b, nir_ige(&b, fx, nir_channel(&b, r, 0)),
+                                   nir_ilt(&b, fx, nir_channel(&b, r, 2)));
+      nir_def *in_y = nir_iand(&b, nir_ige(&b, fy, nir_channel(&b, r, 1)),
+                                   nir_ilt(&b, fy, nir_channel(&b, r, 3)));
+      nir_def *in_r = nir_iand(&b, nir_ult(&b, nir_imm_int(&b, i), cnt),
+                                   nir_iand(&b, in_x, in_y));
+      any_in = nir_ior(&b, any_in, in_r);
+   }
+
+   nir_def *do_disc = nir_iand(&b, en, nir_bcsel(&b, excl, any_in, nir_inot(&b, any_in)));
+   nir_discard_if(&b, do_disc);
+   nir->info.fs.uses_discard = true;
+   return nir_progress(true, impl, nir_metadata_control_flow);
 }
 
 VkResult
@@ -1155,6 +1398,7 @@ advk_lower_and_compile_nir(struct advk_device *dev,
 
    shader->stage = nir->info.stage;
    shader->vs_int_input_mask = vs_int_input_mask;
+   shader->discard_rect_ubo_idx = -1;
    shader->early_fragment_tests =
       (nir->info.stage == MESA_SHADER_FRAGMENT) && nir->info.fs.early_fragment_tests;
    shader->variant = rzalloc(NULL, struct ir3_shader_variant);
@@ -1242,6 +1486,15 @@ advk_lower_and_compile_nir(struct advk_device *dev,
    /* Use nir_shader_instructions_pass for clean in-place descriptor lowering. */
    nir_shader_instructions_pass(nir, advk_lower_desc_instr,
                                 nir_metadata_control_flow, &dctx);
+
+   /* VK_EXT_discard_rectangles: inject compact UBO-backed rect discard check
+    * ONLY when the application enabled VK_EXT_discard_rectangles. */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       dev->vk.enabled_extensions.EXT_discard_rectangles) {
+      int32_t dr_ubo = (int32_t)cstate->num_ubos++;
+      shader->discard_rect_ubo_idx = dr_ubo;
+      NIR_PASS(_, nir, advk_nir_lower_discard_rectangles, dr_ubo);
+   }
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_cse);
@@ -1568,7 +1821,7 @@ advk_compute_dynamic_slot_layout(const struct vk_pipeline_layout *layout,
  * ========================================================================= */
 
 #define ADVK_PBIN_MAGIC   0x42564441u /* 'ADVB' */
-#define ADVK_PBIN_VERSION 1u
+#define ADVK_PBIN_VERSION 2u
 
 static void
 advk_shader_serialize(struct advk_device *dev,
@@ -1582,6 +1835,7 @@ advk_shader_serialize(struct advk_device *dev,
    blob_write_uint32(blob, sh->push_consts_vec4);
    blob_write_uint32(blob, sh->push_consts_dwords);
    blob_write_uint32(blob, sh->vs_int_input_mask);
+   blob_write_uint32(blob, (uint32_t)sh->discard_rect_ubo_idx);
    blob_write_uint32(blob, sh->early_fragment_tests ? 1u : 0u);
    blob_write_bytes(blob, &sh->const_state, sizeof(sh->const_state));
    blob_write_bytes(blob, &v->shader_options, sizeof(v->shader_options));
@@ -1629,6 +1883,7 @@ advk_shader_deserialize(struct advk_device *dev,
    sh->push_consts_vec4 = blob_read_uint32(br);
    sh->push_consts_dwords = blob_read_uint32(br);
    sh->vs_int_input_mask = blob_read_uint32(br);
+   sh->discard_rect_ubo_idx = (int32_t)blob_read_uint32(br);
    sh->early_fragment_tests = blob_read_uint32(br) != 0;
    blob_copy_bytes(br, &sh->const_state, sizeof(sh->const_state));
    blob_copy_bytes(br, &v->shader_options, sizeof(v->shader_options));

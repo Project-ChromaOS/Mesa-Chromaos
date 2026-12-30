@@ -271,6 +271,7 @@ struct advk_device {
    /* Lazily-compiled internal meta compute pipelines (e.g. copy_memory_indirect). */
    simple_mtx_t meta_mtx;
    struct advk_pipeline *copy_mem_indirect_pipe;
+   struct advk_pipeline *copy_mem_to_img_indirect_pipe;
 
    /* VK_KHR_shader_abort message buffer (first uint32_t = byte offset, init 4). */
    struct advk_bo *abort_bo;
@@ -455,6 +456,7 @@ struct advk_shader {
    uint32_t push_consts_vec4;
    uint32_t push_consts_dwords;
    uint32_t vs_int_input_mask;
+   int32_t discard_rect_ubo_idx;
    bool early_fragment_tests;
 };
 
@@ -563,6 +565,8 @@ struct advk_render_state {
    bool legacy_dithering;
    bool per_view_viewports;
    bool suspending;
+   bool custom_resolve_pass;
+   bool in_custom_resolve;
    uint32_t view_mask;
    uint32_t samples;
    uint32_t vsc_draw_count;
@@ -764,6 +768,10 @@ void advk_pack_border_color(struct advk_bcolor_entry *bcolor,
 void advk_materialize_dynamic_set(struct advk_cmd_buffer *cmd,
                                   struct advk_pipeline *pipe,
                                   struct advk_descriptor_state *ds);
+void advk_init_fdl_view(struct advk_device *dev,
+                        struct fdl6_view *out_view,
+                        const struct fdl_layout *plane_layout,
+                        const struct fdl_view_args *args);
 void advk_a2d_copy_buffer(struct advk_cmd_buffer *cmd,
                           uint64_t src_va,
                           uint64_t dst_va,

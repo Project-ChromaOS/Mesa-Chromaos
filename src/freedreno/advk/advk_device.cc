@@ -262,6 +262,10 @@ advk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       advk_DestroyPipeline(_device, advk_pipeline_to_handle(dev->copy_mem_indirect_pipe), NULL);
       dev->copy_mem_indirect_pipe = NULL;
    }
+   if (dev->copy_mem_to_img_indirect_pipe) {
+      advk_DestroyPipeline(_device, advk_pipeline_to_handle(dev->copy_mem_to_img_indirect_pipe), NULL);
+      dev->copy_mem_to_img_indirect_pipe = NULL;
+   }
    for (uint32_t s = 0; s < ADVK_VSC_SLOTS; s++) {
       if (dev->vsc_draw_bo[s])
          advk_bo_unref(dev, dev->vsc_draw_bo[s]);

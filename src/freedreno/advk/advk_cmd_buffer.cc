@@ -510,6 +510,23 @@ advk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
                               COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT);
       if (cri && cri->conditionalRenderingEnable)
          cmd->cond_render_active = true;
+      const VkCustomResolveCreateInfoEXT *crc =
+         vk_find_struct_const(pBeginInfo->pInheritanceInfo->pNext,
+                              CUSTOM_RESOLVE_CREATE_INFO_EXT);
+      if (crc && crc->customResolve) {
+         struct advk_render_state *rs = &cmd->render;
+         rs->samples = 1;
+         rs->custom_resolve_pass = true;
+         rs->in_custom_resolve = true;
+         rs->color_count = MIN2(crc->colorAttachmentCount, (uint32_t)ADVK_MAX_RTS);
+         for (uint32_t i = 0; i < rs->color_count; i++) {
+            rs->color_formats[i] = crc->pColorAttachmentFormats
+                                      ? crc->pColorAttachmentFormats[i]
+                                      : VK_FORMAT_UNDEFINED;
+         }
+         rs->depth_format = crc->depthAttachmentFormat;
+         rs->stencil_format = crc->stencilAttachmentFormat;
+      }
    }
 
    return VK_SUCCESS;
@@ -683,12 +700,16 @@ advk_emit_barrier_hw(struct advk_cmd_buffer *cmd,
       advk_cs_emit_wfi(cs);
       return;
    }
+   if (wfi || flush_cache)
+      advk_cs_emit_wfi(cs);
    if (flush_cache)
       advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_CLEAN);
    if (inv_cache)
       advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_INVALIDATE);
-   if (wfi || flush_cache || inv_cache)
+   if (wfi || flush_cache || inv_cache) {
       advk_cs_emit_wfi(cs);
+      advk_cs_emit_wfm(cs);
+   }
    if (sync_bv && !disable_cb && cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       advk_cs_emit_thread_control(cs, CP_SET_THREAD_BR, false, true);
 }
@@ -822,6 +843,13 @@ advk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++)
          check_stage(pDependencyInfo->pImageMemoryBarriers[i].dstStageMask,
                      pDependencyInfo->pImageMemoryBarriers[i].dstAccessMask);
+      const VkMemoryRangeBarriersInfoKHR *mrb =
+         vk_find_struct_const(pDependencyInfo->pNext, MEMORY_RANGE_BARRIERS_INFO_KHR);
+      if (mrb) {
+         for (uint32_t i = 0; i < mrb->memoryRangeBarrierCount; i++)
+            check_stage(mrb->pMemoryRangeBarriers[i].dstStageMask,
+                        mrb->pMemoryRangeBarriers[i].dstAccessMask);
+      }
    }
 
    /* On primary CBs, advk_init_hw / EndRendering / A2D flush already leave
@@ -1103,12 +1131,18 @@ advk_emit_compute_state(struct advk_cmd_buffer *cmd,
          if (advk_cs_alloc_data(&cmd->sub_cs, sizeof(dp) / 4u, 4, &dp_alloc) == VK_SUCCESS) {
             memcpy(dp_alloc.map, &dp, sizeof(dp));
             if (indirect_iova) {
-               /* Copy the 3 indirect group counts directly into dp.num_work_groups_{x,y,z}. */
+               /* Copy the 3 indirect group counts directly into dp.num_work_groups_{x,y,z},
+                * then wait for CP memory write and invalidate UCHE so the compute shader
+                * never reads stale sub_cs cacheline contents for gl_NumWorkGroups! */
                advk_cs_emit_pkt7(cs, CP_MEMCPY, 5);
                advk_cs_emit(cs, 3);
                advk_cs_emit_qw(cs, indirect_iova);
                advk_cs_emit_qw(cs, dp_alloc.iova);
+               advk_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
                advk_cs_emit_wfm(cs);
+               advk_cs_emit_event<CHIP>(cs, advk_global_iova(dev, seqno_dummy),
+                                        FD_CACHE_INVALIDATE);
+               advk_cs_emit_wfi(cs);
             }
             advk_cs_load_ubo(cs, (uint32_t)cstate->driver_params_ubo.idx,
                              dp_alloc.iova, sizeof(dp));
@@ -1228,6 +1262,19 @@ advk_CmdDispatchIndirect(VkCommandBuffer commandBuffer,
       cmd, 1, 1, 1, 0, 0, 0, buf->iova + offset);
 }
 
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
+                             const VkDispatchIndirect2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   if (!cmd->compute_pipeline || !cmd->compute_pipeline->cs ||
+       !pInfo || !pInfo->addressRange.address)
+      return;
+
+   ADVK_CALLX(cmd->device, advk_emit_compute_state)(
+      cmd, 1, 1, 1, 0, 0, 0, pInfo->addressRange.address);
+}
+
 /* =========================================================================
  * Buffer Transfer Commands (CP_MEMCPY / CP_MEM_WRITE)
  * ========================================================================= */
@@ -1252,19 +1299,33 @@ advk_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
 }
 
 VKAPI_ATTR void VKAPI_CALL
-advk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
-                     VkBuffer dstBuffer,
-                     VkDeviceSize dstOffset,
-                     VkDeviceSize dataSize,
-                     const void *pData)
+advk_CmdCopyMemoryKHR(VkCommandBuffer commandBuffer,
+                      const VkCopyDeviceMemoryInfoKHR *pCopyMemoryInfo)
 {
    VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(advk_buffer, dst, dstBuffer);
-   struct advk_cs *cs = &cmd->cs;
+   if (!pCopyMemoryInfo)
+      return;
 
+   for (uint32_t i = 0; i < pCopyMemoryInfo->regionCount; i++) {
+      const VkDeviceMemoryCopyKHR *r = &pCopyMemoryInfo->pRegions[i];
+      uint64_t sz = MIN2(r->srcRange.size, r->dstRange.size);
+      if (sz == 0 || !r->srcRange.address || !r->dstRange.address)
+         continue;
+      advk_a2d_copy_buffer(cmd, r->srcRange.address, r->dstRange.address, sz);
+   }
+
+   cmd->need_cache_flush = true;
+}
+
+static void
+advk_update_iova(struct advk_cmd_buffer *cmd,
+                 uint64_t va,
+                 VkDeviceSize dataSize,
+                 const void *pData)
+{
+   struct advk_cs *cs = &cmd->cs;
    const uint32_t *words = static_cast<const uint32_t *>(pData);
    uint32_t total_dw = (uint32_t)(dataSize / 4u);
-   uint64_t va = dst->iova + dstOffset;
 
    while (total_dw > 0) {
       uint32_t chunk = MIN2(total_dw, 512u);
@@ -1278,6 +1339,34 @@ advk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
 
    advk_cs_emit_wfm(cs);
    cmd->need_cache_flush = true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
+                     VkBuffer dstBuffer,
+                     VkDeviceSize dstOffset,
+                     VkDeviceSize dataSize,
+                     const void *pData)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_buffer, dst, dstBuffer);
+   if (!dst || dataSize == 0)
+      return;
+   advk_update_iova(cmd, dst->iova + dstOffset, dataSize, pData);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdUpdateMemoryKHR(VkCommandBuffer commandBuffer,
+                        const VkDeviceAddressRangeKHR *pDstRange,
+                        VkAddressCommandFlagsKHR dstFlags,
+                        VkDeviceSize dataSize,
+                        const void *pData)
+{
+   (void)dstFlags;
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   if (!pDstRange || !pDstRange->address || dataSize == 0)
+      return;
+   advk_update_iova(cmd, pDstRange->address, dataSize, pData);
 }
 
 /* =========================================================================
@@ -1408,13 +1497,492 @@ advk_CmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer,
    cmd->compute_push_dirty = true;
 }
 
+static struct advk_pipeline *
+advk_get_copy_mem_to_img_indirect_pipe(struct advk_device *dev)
+{
+   simple_mtx_lock(&dev->meta_mtx);
+   if (dev->copy_mem_to_img_indirect_pipe) {
+      struct advk_pipeline *p = dev->copy_mem_to_img_indirect_pipe;
+      simple_mtx_unlock(&dev->meta_mtx);
+      return p;
+   }
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &dev->pdev->compiler.nir_options,
+      "advk_copy_mem_to_img_indirect");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   auto load_pc = [&](uint32_t off) {
+      return nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, off), .base = 0, .range = 32);
+   };
+   nir_def *cmd_base   = nir_pack_64_2x32_split(&b, load_pc(0), load_pc(4));
+   nir_def *cmd_stride = load_pc(8);
+   nir_def *is_3d      = load_pc(12);
+   nir_def *meta_base  = nir_pack_64_2x32_split(&b, load_pc(16), load_pc(20));
+   nir_def *bw         = load_pc(24);
+   nir_def *bh         = load_pc(28);
+
+   nir_def *wg = nir_load_workgroup_id(&b);
+   nir_def *wg_x = nir_channel(&b, wg, 0);
+   nir_def *wg_y = nir_channel(&b, wg, 1);
+   nir_def *lid  = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+
+   /* Load GPU indirect command: VkCopyMemoryToImageIndirectCommandKHR (56 bytes). */
+   nir_def *cmd_addr = nir_iadd(&b, cmd_base,
+                                nir_imul(&b, nir_u2u64(&b, wg_x), nir_u2u64(&b, cmd_stride)));
+   nir_def *src_addr    = nir_load_global(&b, 1, 64, cmd_addr, .align_mul = 8);
+   nir_def *buf_row_len = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, cmd_addr, 8), .align_mul = 4);
+   nir_def *buf_img_h   = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, cmd_addr, 12), .align_mul = 4);
+   nir_def *off_x       = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, cmd_addr, 32), .align_mul = 4);
+   nir_def *off_y       = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, cmd_addr, 36), .align_mul = 4);
+   nir_def *off_z       = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, cmd_addr, 40), .align_mul = 4);
+   nir_def *ext_w       = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, cmd_addr, 44), .align_mul = 4);
+   nir_def *ext_h       = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, cmd_addr, 48), .align_mul = 4);
+   nir_def *ext_d       = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, cmd_addr, 52), .align_mul = 4);
+
+   /* Load CPU-prepared per-region metadata (32 bytes per region). */
+   nir_def *meta_addr = nir_iadd(&b, meta_base, nir_imul_imm(&b, nir_u2u64(&b, wg_x), 32));
+   nir_def *dst_base_va      = nir_load_global(&b, 1, 64, meta_addr, .align_mul = 8);
+   nir_def *dst_pitch        = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, meta_addr, 8), .align_mul = 4);
+   nir_def *dst_slice_stride = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, meta_addr, 12), .align_mul = 4);
+   nir_def *cpp              = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, meta_addr, 16), .align_mul = 4);
+   nir_def *mode             = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, meta_addr, 20), .align_mul = 4);
+   nir_def *layer_cnt        = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, meta_addr, 24), .align_mul = 4);
+   nir_def *desc_slot        = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, meta_addr, 28), .align_mul = 4);
+
+   nir_def *w_blk = nir_udiv(&b, nir_iadd(&b, ext_w, nir_iadd_imm(&b, bw, -1)), bw);
+   nir_def *h_blk = nir_udiv(&b, nir_iadd(&b, ext_h, nir_iadd_imm(&b, bh, -1)), bh);
+   nir_def *dx_blk = nir_udiv(&b, off_x, bw);
+   nir_def *dy_blk = nir_udiv(&b, off_y, bh);
+
+   nir_def *row_blk = nir_bcsel(&b, nir_ine_imm(&b, buf_row_len, 0),
+                                nir_udiv(&b, nir_iadd(&b, buf_row_len, nir_iadd_imm(&b, bw, -1)), bw),
+                                w_blk);
+   nir_def *img_rows = nir_bcsel(&b, nir_ine_imm(&b, buf_img_h, 0),
+                                 nir_udiv(&b, nir_iadd(&b, buf_img_h, nir_iadd_imm(&b, bh, -1)), bh),
+                                 h_blk);
+   nir_def *mem_cpp = nir_bcsel(&b, nir_ieq_imm(&b, mode, 3), nir_imm_int(&b, 1), cpp);
+   nir_def *src_row_bytes = nir_imul(&b, nir_u2u64(&b, row_blk), nir_u2u64(&b, mem_cpp));
+   nir_def *src_slice_bytes = nir_imul(&b, src_row_bytes, nir_u2u64(&b, img_rows));
+   nir_def *slices = nir_bcsel(&b, nir_ine_imm(&b, is_3d, 0), ext_d, layer_cnt);
+   nir_def *dst_z0 = nir_bcsel(&b, nir_ine_imm(&b, is_3d, 0), off_z, nir_imm_int(&b, 0));
+
+   nir_def *img_handle = nir_bindless_resource_ir3(&b, 32, desc_slot, .desc_set = 0);
+
+   nir_variable *s_var = nir_local_variable_create(b.impl, glsl_uint_type(), "s");
+   nir_variable *y_var = nir_local_variable_create(b.impl, glsl_uint_type(), "y");
+   nir_variable *x_var = nir_local_variable_create(b.impl, glsl_uint_type(), "x");
+   nir_store_var(&b, s_var, nir_imm_int(&b, 0), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *s = nir_load_var(&b, s_var);
+      nir_push_if(&b, nir_uge(&b, s, slices));
+      {
+         nir_jump(&b, nir_jump_break);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *src_slice = nir_iadd(&b, src_addr, nir_imul(&b, nir_u2u64(&b, s), src_slice_bytes));
+      nir_def *dst_z = nir_iadd(&b, dst_z0, s);
+      nir_def *dst_slice = nir_iadd(&b, dst_base_va,
+                                    nir_imul(&b, nir_u2u64(&b, dst_z), nir_u2u64(&b, dst_slice_stride)));
+
+      nir_store_var(&b, y_var, wg_y, 1);
+      nir_push_loop(&b);
+      {
+         nir_def *y = nir_load_var(&b, y_var);
+         nir_push_if(&b, nir_uge(&b, y, h_blk));
+         {
+            nir_jump(&b, nir_jump_break);
+         }
+         nir_pop_if(&b, NULL);
+
+         nir_def *src_row = nir_iadd(&b, src_slice, nir_imul(&b, nir_u2u64(&b, y), src_row_bytes));
+         nir_def *dst_y = nir_iadd(&b, dy_blk, y);
+         nir_def *dst_row = nir_iadd(&b, dst_slice,
+                                     nir_imul(&b, nir_u2u64(&b, dst_y), nir_u2u64(&b, dst_pitch)));
+
+         nir_store_var(&b, x_var, lid, 1);
+         nir_push_loop(&b);
+         {
+            nir_def *x = nir_load_var(&b, x_var);
+            nir_push_if(&b, nir_uge(&b, x, w_blk));
+            {
+               nir_jump(&b, nir_jump_break);
+            }
+            nir_pop_if(&b, NULL);
+
+            nir_def *sp = nir_iadd(&b, src_row, nir_imul(&b, nir_u2u64(&b, x), nir_u2u64(&b, mem_cpp)));
+            nir_def *dst_x = nir_iadd(&b, dx_blk, x);
+
+            nir_push_if(&b, nir_ieq_imm(&b, mode, 1));
+            {
+               /* Tiled (TILE6_3) write via bindless storage image descriptor. */
+               nir_def *coord = nir_vec4(&b, dst_x, dst_y, dst_z, nir_imm_int(&b, 0));
+               nir_def *zero = nir_imm_int(&b, 0);
+               nir_push_if(&b, nir_ieq_imm(&b, cpp, 16));
+               {
+                  nir_def *v = nir_load_global(&b, 4, 32, sp, .align_mul = 4);
+                  nir_bindless_image_store(&b, img_handle, coord, zero, v, zero,
+                                           .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true,
+                                           .format = PIPE_FORMAT_R32G32B32A32_UINT,
+                                           .src_type = nir_type_uint32);
+               }
+               nir_push_else(&b, NULL);
+               {
+                  nir_push_if(&b, nir_ieq_imm(&b, cpp, 8));
+                  {
+                     nir_def *v = nir_load_global(&b, 2, 32, sp, .align_mul = 4);
+                     nir_def *v4 = nir_vec4(&b, nir_channel(&b, v, 0), nir_channel(&b, v, 1), zero, zero);
+                     nir_bindless_image_store(&b, img_handle, coord, zero, v4, zero,
+                                              .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true,
+                                              .format = PIPE_FORMAT_R32G32_UINT,
+                                              .src_type = nir_type_uint32);
+                  }
+                  nir_push_else(&b, NULL);
+                  {
+                     nir_push_if(&b, nir_ieq_imm(&b, cpp, 4));
+                     {
+                        nir_def *v = nir_load_global(&b, 1, 32, sp, .align_mul = 4);
+                        nir_def *v4 = nir_vec4(&b, v, zero, zero, zero);
+                        nir_bindless_image_store(&b, img_handle, coord, zero, v4, zero,
+                                                 .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true,
+                                                 .format = PIPE_FORMAT_R32_UINT,
+                                                 .src_type = nir_type_uint32);
+                     }
+                     nir_push_else(&b, NULL);
+                     {
+                        nir_push_if(&b, nir_ieq_imm(&b, cpp, 2));
+                        {
+                           nir_def *v = nir_u2u32(&b, nir_load_global(&b, 1, 16, sp, .align_mul = 2));
+                           nir_def *v4 = nir_vec4(&b, v, zero, zero, zero);
+                           nir_bindless_image_store(&b, img_handle, coord, zero, v4, zero,
+                                                    .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true,
+                                                    .format = PIPE_FORMAT_R16_UINT,
+                                                    .src_type = nir_type_uint32);
+                        }
+                        nir_push_else(&b, NULL);
+                        {
+                           nir_def *v = nir_u2u32(&b, nir_load_global(&b, 1, 8, sp, .align_mul = 1));
+                           nir_def *v4 = nir_vec4(&b, v, zero, zero, zero);
+                           nir_bindless_image_store(&b, img_handle, coord, zero, v4, zero,
+                                                    .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true,
+                                                    .format = PIPE_FORMAT_R8_UINT,
+                                                    .src_type = nir_type_uint32);
+                        }
+                        nir_pop_if(&b, NULL);
+                     }
+                     nir_pop_if(&b, NULL);
+                  }
+                  nir_pop_if(&b, NULL);
+               }
+               nir_pop_if(&b, NULL);
+            }
+            nir_push_else(&b, NULL);
+            {
+               /* Linear surface direct memory write (supports all cpp + D24S8 aspects). */
+               nir_def *dp = nir_iadd(&b, dst_row, nir_imul(&b, nir_u2u64(&b, dst_x), nir_u2u64(&b, cpp)));
+               nir_push_if(&b, nir_ieq_imm(&b, mode, 0));
+               {
+                  nir_variable *bi_var = nir_local_variable_create(b.impl, glsl_uint_type(), "bi");
+                  nir_store_var(&b, bi_var, nir_imm_int(&b, 0), 1);
+                  nir_push_loop(&b);
+                  {
+                     nir_def *bi = nir_load_var(&b, bi_var);
+                     nir_push_if(&b, nir_uge(&b, bi, cpp));
+                     {
+                        nir_jump(&b, nir_jump_break);
+                     }
+                     nir_pop_if(&b, NULL);
+                     nir_def *bi64 = nir_u2u64(&b, bi);
+                     nir_def *bv = nir_load_global(&b, 1, 8, nir_iadd(&b, sp, bi64), .align_mul = 1);
+                     nir_store_global(&b, bv, nir_iadd(&b, dp, bi64), .write_mask = 1, .align_mul = 1);
+                     nir_store_var(&b, bi_var, nir_iadd_imm(&b, bi, 1), 1);
+                  }
+                  nir_pop_loop(&b, NULL);
+               }
+               nir_push_else(&b, NULL);
+               {
+                  nir_def *old_v = nir_load_global(&b, 1, 32, dp, .align_mul = 4);
+                  nir_push_if(&b, nir_ieq_imm(&b, mode, 2));
+                  {
+                     nir_def *sv = nir_load_global(&b, 1, 32, sp, .align_mul = 4);
+                     nir_def *nv = nir_ior(&b, nir_iand_imm(&b, old_v, 0xff000000u),
+                                               nir_iand_imm(&b, sv, 0x00ffffffu));
+                     nir_store_global(&b, nv, dp, .write_mask = 1, .align_mul = 4);
+                  }
+                  nir_push_else(&b, NULL);
+                  {
+                     nir_def *sv = nir_u2u32(&b, nir_load_global(&b, 1, 8, sp, .align_mul = 1));
+                     nir_def *nv = nir_ior(&b, nir_iand_imm(&b, old_v, 0x00ffffffu),
+                                               nir_ishl_imm(&b, sv, 24));
+                     nir_store_global(&b, nv, dp, .write_mask = 1, .align_mul = 4);
+                  }
+                  nir_pop_if(&b, NULL);
+               }
+               nir_pop_if(&b, NULL);
+            }
+            nir_pop_if(&b, NULL);
+
+            nir_store_var(&b, x_var, nir_iadd_imm(&b, x, 64), 1);
+         }
+         nir_pop_loop(&b, NULL);
+
+         nir_store_var(&b, y_var, nir_iadd_imm(&b, y, 8), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_store_var(&b, s_var, nir_iadd_imm(&b, s, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   uint32_t dyn_base[ADVK_MAX_SETS] = {};
+   struct advk_shader *cs_sh = NULL;
+   VkResult res = advk_lower_and_compile_nir(dev, b.shader, NULL, dyn_base, 32, &cs_sh);
+   ralloc_free(b.shader);
+
+   struct advk_pipeline *pipe = NULL;
+   if (res == VK_SUCCESS && cs_sh) {
+      pipe = static_cast<struct advk_pipeline *>(
+         vk_object_zalloc(&dev->vk, NULL, sizeof(*pipe), VK_OBJECT_TYPE_PIPELINE));
+      if (pipe) {
+         pipe->bind_point = VK_PIPELINE_BIND_POINT_COMPUTE;
+         pipe->push_constant_size = 32;
+         pipe->cs = cs_sh;
+         dev->copy_mem_to_img_indirect_pipe = pipe;
+      } else {
+         advk_shader_destroy(dev, cs_sh);
+      }
+   }
+   simple_mtx_unlock(&dev->meta_mtx);
+   return pipe;
+}
+
+static enum pipe_format
+advk_raw_storage_pfmt(uint32_t cpp)
+{
+   switch (cpp) {
+   case 1:  return PIPE_FORMAT_R8_UINT;
+   case 2:  return PIPE_FORMAT_R16_UINT;
+   case 4:  return PIPE_FORMAT_R32_UINT;
+   case 8:  return PIPE_FORMAT_R32G32_UINT;
+   case 16: return PIPE_FORMAT_R32G32B32A32_UINT;
+   default: return PIPE_FORMAT_R32_UINT;
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdCopyMemoryIndirectNV(VkCommandBuffer commandBuffer,
+                             VkDeviceAddress copyBufferAddress,
+                             uint32_t copyCount,
+                             uint32_t stride)
+{
+   VkCopyMemoryIndirectInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_INDIRECT_INFO_KHR,
+      .copyCount = copyCount,
+      .copyAddressRange = {
+         .address = copyBufferAddress,
+         .size = (uint64_t)copyCount * stride,
+         .stride = stride,
+      },
+   };
+   advk_CmdCopyMemoryIndirectKHR(commandBuffer, &info);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 advk_CmdCopyMemoryToImageIndirectKHR(
    VkCommandBuffer commandBuffer,
    const VkCopyMemoryToImageIndirectInfoKHR *pCopyMemoryToImageIndirectInfo)
 {
-   (void)commandBuffer;
-   (void)pCopyMemoryToImageIndirectInfo;
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   if (!pCopyMemoryToImageIndirectInfo ||
+       pCopyMemoryToImageIndirectInfo->copyCount == 0 ||
+       !pCopyMemoryToImageIndirectInfo->dstImage ||
+       !pCopyMemoryToImageIndirectInfo->pImageSubresources)
+      return;
+
+   VK_FROM_HANDLE(advk_image, dst, pCopyMemoryToImageIndirectInfo->dstImage);
+   struct advk_pipeline *meta = advk_get_copy_mem_to_img_indirect_pipe(cmd->device);
+   if (!meta || !meta->cs)
+      return;
+
+   if (dst->ubwc_enabled && dst->ubwc_needs_init) {
+      advk_init_ubwc_flag_buffer(cmd, dst, 0, dst->vk.array_layers);
+      dst->ubwc_needs_init = false;
+   }
+
+   struct advk_pipeline *saved_pipe = cmd->compute_pipeline;
+   struct advk_descriptor_set *saved_set0 = cmd->compute_desc.sets[0];
+   uint8_t saved_pc[32];
+   memcpy(saved_pc, cmd->push_constants, sizeof(saved_pc));
+
+   bool is_3d = (dst->vk.image_type == VK_IMAGE_TYPE_3D);
+   uint64_t addr = pCopyMemoryToImageIndirectInfo->copyAddressRange.address;
+   uint32_t stride = (uint32_t)pCopyMemoryToImageIndirectInfo->copyAddressRange.stride;
+   uint32_t total = pCopyMemoryToImageIndirectInfo->copyCount;
+   uint32_t offset_idx = 0;
+
+   struct advk_copy_m2i_meta {
+      uint64_t dst_base_va;
+      uint32_t dst_pitch;
+      uint32_t dst_slice_stride;
+      uint32_t cpp;
+      uint32_t mode;
+      uint32_t layer_count;
+      uint32_t desc_slot;
+   };
+
+   while (offset_idx < total) {
+      uint32_t chunk = MIN2(total - offset_idx, 256u);
+      struct advk_cs_alloc meta_alloc = {};
+      struct advk_cs_alloc desc_alloc = {};
+      if (advk_cs_alloc_data(&cmd->sub_cs, chunk * (sizeof(struct advk_copy_m2i_meta) / 4u),
+                             16u, &meta_alloc) != VK_SUCCESS ||
+          advk_cs_alloc_data(&cmd->sub_cs, chunk * ADVK_DESC_STRIDE_DWORDS,
+                             16u, &desc_alloc) != VK_SUCCESS)
+         break;
+
+      auto *metas = reinterpret_cast<struct advk_copy_m2i_meta *>(meta_alloc.map);
+      uint32_t *descs = desc_alloc.map;
+      memset(descs, 0, chunk * ADVK_DESC_STRIDE_BYTES);
+
+      uint32_t bw0 = 1, bh0 = 1;
+      for (uint32_t i = 0; i < chunk; i++) {
+         const VkImageSubresourceLayers *sub =
+            &pCopyMemoryToImageIndirectInfo->pImageSubresources[offset_idx + i];
+         uint32_t plane = 0;
+         if (dst->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+            plane = (sub->aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT) ? 1u : 0u;
+         else if (sub->aspectMask & VK_IMAGE_ASPECT_PLANE_2_BIT)
+            plane = MIN2(2u, MAX2(dst->plane_count, 1u) - 1u);
+         else if (sub->aspectMask & VK_IMAGE_ASPECT_PLANE_1_BIT)
+            plane = MIN2(1u, MAX2(dst->plane_count, 1u) - 1u);
+
+         const struct fdl_layout *pl = &dst->layout[plane];
+         enum pipe_format pfmt = pl->format;
+         uint32_t bw = util_format_get_blockwidth(pfmt);
+         uint32_t bh = util_format_get_blockheight(pfmt);
+         uint32_t cpp = util_format_get_blocksize(pfmt);
+         if (i == 0) {
+            bw0 = bw;
+            bh0 = bh;
+         }
+         uint32_t mip = sub->mipLevel;
+         uint32_t base_layer = is_3d ? 0u : sub->baseArrayLayer;
+         uint32_t layer_cnt = is_3d ? 1u : vk_image_subresource_layer_count(&dst->vk, sub);
+         uint64_t plane_va = dst->plane_iova[plane] ? dst->plane_iova[plane]
+                                                    : (dst->iova + dst->plane_offset[plane]);
+         bool is_z24s8 = (pfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT || pfmt == PIPE_FORMAT_Z24X8_UNORM);
+         bool tiled = (fdl_tile_mode(pl, mip) != TILE6_LINEAR);
+
+         uint32_t mode = 0;
+         if (is_z24s8 && sub->aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT)
+            mode = 2;
+         else if (is_z24s8 && sub->aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT)
+            mode = 3;
+         else if (tiled && (cpp == 1 || cpp == 2 || cpp == 4 || cpp == 8 || cpp == 16))
+            mode = 1;
+
+         metas[i] = {
+            .dst_base_va = plane_va + fdl_surface_offset(pl, mip, base_layer),
+            .dst_pitch = fdl_pitch(pl, mip),
+            .dst_slice_stride = fdl_layer_stride(pl, mip),
+            .cpp = cpp,
+            .mode = mode,
+            .layer_count = layer_cnt,
+            .desc_slot = i,
+         };
+
+         if (mode == 1) {
+            struct fdl_layout raw_l = *pl;
+            raw_l.format = advk_raw_storage_pfmt(cpp);
+            raw_l.width0 = DIV_ROUND_UP(u_minify(pl->width0, mip), bw);
+            raw_l.height0 = DIV_ROUND_UP(u_minify(pl->height0, mip), bh);
+            raw_l.depth0 = is_3d ? u_minify(pl->depth0, mip) : 1u;
+            raw_l.mip_levels = 1;
+            raw_l.ubwc = false;
+            raw_l.slices[0] = pl->slices[mip];
+            if (pl->tile_mode != TILE6_LINEAR)
+               raw_l.tile_mode = fdl_tile_mode(pl, mip);
+
+            struct fdl_view_args vargs = {
+               .iova = plane_va,
+               .base_miplevel = 0,
+               .level_count = 1,
+               .base_array_layer = base_layer,
+               .layer_count = is_3d ? 1u : layer_cnt,
+               .storage_z_slice_offset = 0,
+               .storage_z_slice_count = is_3d ? raw_l.depth0 : 1u,
+               .swiz = { PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W },
+               .format = raw_l.format,
+               .type = is_3d ? FDL_VIEW_TYPE_3D : FDL_VIEW_TYPE_2D,
+            };
+            struct fdl6_view view = {};
+            advk_init_fdl_view(cmd->device, &view, &raw_l, &vargs);
+            memcpy(descs + i * ADVK_DESC_STRIDE_DWORDS, view.storage_descriptor,
+                   sizeof(view.storage_descriptor));
+         }
+      }
+
+      uint32_t pc_words[8] = {
+         (uint32_t)(addr & 0xffffffffu),
+         (uint32_t)(addr >> 32),
+         stride,
+         is_3d ? 1u : 0u,
+         (uint32_t)(meta_alloc.iova & 0xffffffffu),
+         (uint32_t)(meta_alloc.iova >> 32),
+         bw0,
+         bh0,
+      };
+      struct advk_descriptor_set tmp_set = {};
+      tmp_set.iova = desc_alloc.iova;
+      cmd->compute_pipeline = meta;
+      cmd->compute_desc.sets[0] = &tmp_set;
+      cmd->compute_desc.dirty = true;
+      memcpy(cmd->push_constants, pc_words, sizeof(pc_words));
+      cmd->compute_pipeline_dirty = true;
+      cmd->compute_push_dirty = true;
+
+      ADVK_CALLX(cmd->device, advk_emit_compute_state)(cmd, chunk, 8, 1, 0, 0, 0, 0);
+
+      addr += (uint64_t)chunk * stride;
+      offset_idx += chunk;
+   }
+
+   cmd->compute_pipeline = saved_pipe;
+   cmd->compute_desc.sets[0] = saved_set0;
+   memcpy(cmd->push_constants, saved_pc, sizeof(saved_pc));
+   cmd->compute_pipeline_dirty = true;
+   cmd->compute_push_dirty = true;
+   cmd->compute_desc.dirty = true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdCopyMemoryToImageIndirectNV(
+   VkCommandBuffer commandBuffer,
+   VkDeviceAddress copyBufferAddress,
+   uint32_t copyCount,
+   uint32_t stride,
+   VkImage dstImage,
+   VkImageLayout dstImageLayout,
+   const VkImageSubresourceLayers *pImageSubresources)
+{
+   VkCopyMemoryToImageIndirectInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INDIRECT_INFO_KHR,
+      .copyCount = copyCount,
+      .copyAddressRange = {
+         .address = copyBufferAddress,
+         .size = (uint64_t)copyCount * stride,
+         .stride = stride,
+      },
+      .dstImage = dstImage,
+      .dstImageLayout = dstImageLayout,
+      .pImageSubresources = pImageSubresources,
+   };
+   advk_CmdCopyMemoryToImageIndirectKHR(commandBuffer, &info);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1426,42 +1994,25 @@ advk_CmdFillBuffer(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(advk_buffer, dst, dstBuffer);
-   struct advk_cs *cs = &cmd->cs;
+   if (!dst)
+      return;
 
    uint64_t actual_size = vk_buffer_range(&dst->vk, dstOffset, size);
-   uint32_t total_dw = (uint32_t)(actual_size / 4u);
-   uint64_t va = dst->iova + dstOffset;
+   advk_fill_iova_u32(cmd, dst->iova + dstOffset, (uint32_t)(actual_size / 4u), data);
+   cmd->need_cache_flush = true;
+}
 
-   /* Emit hardware CP_MEM_WRITE chunks (for large buffers, reuse a single 1024-dw
-    * constant pattern in sub_cs + CP_MEMCPY loop!). */
-   if (total_dw <= 1024u) {
-      while (total_dw > 0) {
-         uint32_t chunk = MIN2(total_dw, 256u);
-         advk_cs_emit_pkt7(cs, CP_MEM_WRITE, 2 + chunk);
-         advk_cs_emit_qw(cs, va);
-         for (uint32_t i = 0; i < chunk; i++)
-            advk_cs_emit(cs, data);
-         va += (uint64_t)chunk * 4u;
-         total_dw -= chunk;
-      }
-   } else {
-      struct advk_cs_alloc pat = {};
-      if (advk_cs_alloc_data(&cmd->sub_cs, 1024u, 4, &pat) == VK_SUCCESS) {
-         for (uint32_t i = 0; i < 1024u; i++)
-            pat.map[i] = data;
-         while (total_dw > 0) {
-            uint32_t chunk = MIN2(total_dw, 1024u);
-            advk_cs_emit_pkt7(cs, CP_MEMCPY, 5);
-            advk_cs_emit(cs, chunk);
-            advk_cs_emit_qw(cs, pat.iova);
-            advk_cs_emit_qw(cs, va);
-            va += (uint64_t)chunk * 4u;
-            total_dw -= chunk;
-         }
-      }
-   }
-
-   advk_cs_emit_wfm(cs);
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdFillMemoryKHR(VkCommandBuffer commandBuffer,
+                      const VkDeviceAddressRangeKHR *pDstRange,
+                      VkAddressCommandFlagsKHR dstFlags,
+                      uint32_t data)
+{
+   (void)dstFlags;
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   if (!pDstRange || !pDstRange->address || pDstRange->size < 4)
+      return;
+   advk_fill_iova_u32(cmd, pDstRange->address, (uint32_t)(pDstRange->size / 4u), data);
    cmd->need_cache_flush = true;
 }
 
@@ -1569,22 +2120,14 @@ advk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
    vk_dynamic_graphics_state_dirty_all(&cmd->vk.dynamic_graphics_state);
 }
 
-VKAPI_ATTR void VKAPI_CALL
-advk_CmdBeginConditionalRenderingEXT(
-   VkCommandBuffer commandBuffer,
-   const VkConditionalRenderingBeginInfoEXT *pConditionalRenderingBegin)
+static void
+advk_begin_cond_render_iova(struct advk_cmd_buffer *cmd,
+                            uint64_t src_va,
+                            bool inverted)
 {
-   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(advk_buffer, buf, pConditionalRenderingBegin->buffer);
-   if (!buf)
-      return;
-
    if (cmd->render.active && cmd->render.use_gmem)
       cmd->render.force_sysmem = true;
 
-   bool inverted =
-      (pConditionalRenderingBegin->flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT) != 0;
-   uint64_t src_va = buf->iova + pConditionalRenderingBegin->offset;
    uint64_t scratch_va = advk_global_iova(cmd->device, cs_scratch[0]);
    struct advk_cs *cs = advk_draw_cs(cmd);
 
@@ -1619,6 +2162,35 @@ advk_CmdBeginConditionalRenderingEXT(
    cmd->cond_render_active = true;
    cmd->cond_render_inverted = inverted;
    cmd->cond_render_iova = src_va;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdBeginConditionalRenderingEXT(
+   VkCommandBuffer commandBuffer,
+   const VkConditionalRenderingBeginInfoEXT *pConditionalRenderingBegin)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_buffer, buf, pConditionalRenderingBegin->buffer);
+   if (!buf)
+      return;
+
+   bool inverted =
+      (pConditionalRenderingBegin->flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT) != 0;
+   advk_begin_cond_render_iova(cmd, buf->iova + pConditionalRenderingBegin->offset, inverted);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdBeginConditionalRendering2EXT(
+   VkCommandBuffer commandBuffer,
+   const VkConditionalRenderingBeginInfo2EXT *pConditionalRenderingBegin)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   if (!pConditionalRenderingBegin || !pConditionalRenderingBegin->addressRange.address)
+      return;
+
+   bool inverted =
+      (pConditionalRenderingBegin->flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT) != 0;
+   advk_begin_cond_render_iova(cmd, pConditionalRenderingBegin->addressRange.address, inverted);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2068,20 +2640,16 @@ advk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    ADVK_CALLX(cmd->device, advk_cmd_write_timestamp2_hw)(cmd, stage, pool, query);
 }
 
-VKAPI_ATTR void VKAPI_CALL
-advk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
-                             VkQueryPool _queryPool,
-                             uint32_t firstQuery,
-                             uint32_t queryCount,
-                             VkBuffer _dstBuffer,
-                             VkDeviceSize dstOffset,
-                             VkDeviceSize stride,
-                             VkQueryResultFlags flags)
+static void
+advk_copy_query_pool_results_iova(struct advk_cmd_buffer *cmd,
+                                  struct advk_query_pool *pool,
+                                  uint32_t firstQuery,
+                                  uint32_t queryCount,
+                                  uint64_t dst_base_va,
+                                  VkDeviceSize stride,
+                                  VkQueryResultFlags flags)
 {
-   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
-   VK_FROM_HANDLE(advk_query_pool, pool, _queryPool);
-   VK_FROM_HANDLE(advk_buffer, dst, _dstBuffer);
-   if (!pool || !dst || queryCount == 0 || firstQuery >= pool->vk.query_count)
+   if (!pool || !dst_base_va || queryCount == 0 || firstQuery >= pool->vk.query_count)
       return;
 
    advk_cmd_ref_bo(cmd, pool->bo);
@@ -2104,7 +2672,7 @@ advk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
       if (q >= pool->vk.query_count)
          break;
       uint64_t slot_va = pool->iova + (uint64_t)q * pool->stride;
-      uint64_t dst_va = dst->iova + dstOffset + i * stride;
+      uint64_t dst_va = dst_base_va + i * stride;
 
       if (wait) {
          advk_cs_emit_pkt7(cs, CP_WAIT_REG_MEM, 6);
@@ -2154,6 +2722,45 @@ advk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
    advk_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
    advk_cs_emit_wfm(cs);
    cmd->need_cache_flush = true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
+                             VkQueryPool _queryPool,
+                             uint32_t firstQuery,
+                             uint32_t queryCount,
+                             VkBuffer _dstBuffer,
+                             VkDeviceSize dstOffset,
+                             VkDeviceSize stride,
+                             VkQueryResultFlags flags)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_query_pool, pool, _queryPool);
+   VK_FROM_HANDLE(advk_buffer, dst, _dstBuffer);
+   if (!dst)
+      return;
+   advk_copy_query_pool_results_iova(cmd, pool, firstQuery, queryCount,
+                                     dst->iova + dstOffset, stride, flags);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdCopyQueryPoolResultsToMemoryKHR(
+   VkCommandBuffer commandBuffer,
+   VkQueryPool _queryPool,
+   uint32_t firstQuery,
+   uint32_t queryCount,
+   const VkStridedDeviceAddressRangeKHR *pDstRange,
+   VkAddressCommandFlagsKHR dstFlags,
+   VkQueryResultFlags queryResultFlags)
+{
+   (void)dstFlags;
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_query_pool, pool, _queryPool);
+   if (!pDstRange)
+      return;
+   advk_copy_query_pool_results_iova(cmd, pool, firstQuery, queryCount,
+                                     pDstRange->address, pDstRange->stride,
+                                     queryResultFlags);
 }
 
 VKAPI_ATTR void VKAPI_CALL

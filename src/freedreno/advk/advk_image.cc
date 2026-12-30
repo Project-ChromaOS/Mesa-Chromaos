@@ -250,6 +250,13 @@ advk_CreateImage(VkDevice _device,
    } else {
       linear = false;
       ubwc = advk_image_ubwc_possible(pdev, pCreateInfo);
+      if ((dev->vk.enabled_features.indirectMemoryToImageCopy ||
+           dev->vk.enabled_features.indirectCopy) &&
+          (pCreateInfo->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+         ubwc = false;
+         if (advk_host_copy_needs_linear(pdev, pCreateInfo))
+            linear = true;
+      }
       const VkImageCompressionControlEXT *comp_ctrl =
          vk_find_struct_const(pCreateInfo->pNext, IMAGE_COMPRESSION_CONTROL_EXT);
       if (comp_ctrl && comp_ctrl->flags == VK_IMAGE_COMPRESSION_DISABLED_EXT)
@@ -566,6 +573,16 @@ advk_init_fdl_view_hw(struct fdl6_view *out_view,
       plane_layout, NULL, NULL
    };
    fdl6_view_init<CHIP>(out_view, layouts, args, has_z24s8);
+}
+
+void
+advk_init_fdl_view(struct advk_device *dev,
+                   struct fdl6_view *out_view,
+                   const struct fdl_layout *plane_layout,
+                   const struct fdl_view_args *args)
+{
+   ADVK_CALLX(dev, advk_init_fdl_view_hw)(
+      out_view, plane_layout, args, dev->pdev->info->props.has_z24uint_s8uint);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

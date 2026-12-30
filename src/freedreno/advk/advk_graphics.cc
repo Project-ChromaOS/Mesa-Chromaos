@@ -741,7 +741,8 @@ advk_render_lrz_eligible(struct advk_cmd_buffer *cmd,
       return false;
    if (pRenderingInfo->flags & (VK_RENDERING_SUSPENDING_BIT |
                                 VK_RENDERING_RESUMING_BIT |
-                                VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT))
+                                VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
+                                VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT))
       return false;
    if (rs->layer_count != 1 || pRenderingInfo->viewMask != 0)
       return false;
@@ -1321,7 +1322,8 @@ advk_setup_gmem_tiling(struct advk_cmd_buffer *cmd,
       return false;
    if (pRenderingInfo->flags & (VK_RENDERING_SUSPENDING_BIT |
                                 VK_RENDERING_RESUMING_BIT |
-                                VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT))
+                                VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
+                                VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT))
       return false;
    if (rs->render_area.extent.width == 0 || rs->render_area.extent.height == 0 ||
        rs->render_area.offset.x < 0 || rs->render_area.offset.y < 0)
@@ -2686,6 +2688,9 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       (pRenderingInfo->flags & VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT) != 0;
    rs->suspending =
       (pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT) != 0;
+   rs->custom_resolve_pass =
+      (pRenderingInfo->flags & VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT) != 0;
+   rs->in_custom_resolve = false;
    rs->layer_count = MAX2(pRenderingInfo->layerCount, 1u);
    if (rs->view_mask)
       rs->layer_count = MAX2(rs->layer_count, (uint32_t)util_last_bit(rs->view_mask));
@@ -2931,7 +2936,8 @@ advk_emit_end_rendering_resolves(struct advk_cmd_buffer *cmd)
 
    for (uint32_t i = 0; i < rs->color_count; i++) {
       if (rs->color[i].iview && rs->color[i].resolve_iview &&
-          rs->color[i].resolve_mode != VK_RESOLVE_MODE_NONE) {
+          rs->color[i].resolve_mode != VK_RESOLVE_MODE_NONE &&
+          rs->color[i].resolve_mode != VK_RESOLVE_MODE_CUSTOM_BIT_EXT) {
          ensure_before();
          advk_a2d_resolve_iview(cmd, rs->color[i].iview, rs->color[i].resolve_iview,
                                 rs->color[i].resolve_mode, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -2941,9 +2947,11 @@ advk_emit_end_rendering_resolves(struct advk_cmd_buffer *cmd)
    }
 
    bool d_res = rs->depth.iview && rs->depth.resolve_iview &&
-                rs->depth.resolve_mode != VK_RESOLVE_MODE_NONE;
+                rs->depth.resolve_mode != VK_RESOLVE_MODE_NONE &&
+                rs->depth.resolve_mode != VK_RESOLVE_MODE_CUSTOM_BIT_EXT;
    bool s_res = rs->stencil.iview && rs->stencil.resolve_iview &&
-                rs->stencil.resolve_mode != VK_RESOLVE_MODE_NONE;
+                rs->stencil.resolve_mode != VK_RESOLVE_MODE_NONE &&
+                rs->stencil.resolve_mode != VK_RESOLVE_MODE_CUSTOM_BIT_EXT;
    if (d_res && s_res &&
        rs->depth.iview == rs->stencil.iview &&
        rs->depth.resolve_iview == rs->stencil.resolve_iview) {
@@ -2972,6 +2980,47 @@ advk_emit_end_rendering_resolves(struct advk_cmd_buffer *cmd)
 
    if (did_resolve)
       advk_a2d_flush_after_cmd(cmd);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdBeginCustomResolveEXT(
+   VkCommandBuffer commandBuffer,
+   const VkBeginCustomResolveInfoEXT *pBeginCustomResolveInfo)
+{
+   (void)pBeginCustomResolveInfo;
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   struct advk_render_state *rs = &cmd->render;
+   if (!rs->active)
+      return;
+
+   /* Flush and invalidate MSAA color/depth CCU & UCHE so custom resolve shaders
+    * sampling the MSAA attachments see all prior writes coherently. */
+   ADVK_CALLX(cmd->device, advk_emit_end_rendering_hw)(cmd);
+
+   for (uint32_t i = 0; i < rs->color_count; i++) {
+      struct advk_image_view *rv = rs->color[i].resolve_iview;
+      rs->color_views[i] = rv;
+      rs->color_formats[i] = rv ? rv->vk.format : VK_FORMAT_UNDEFINED;
+      rs->color[i].iview = rv;
+   }
+   rs->depth_view = rs->depth.resolve_iview;
+   rs->depth_format = rs->depth_view ? rs->depth_view->vk.format : VK_FORMAT_UNDEFINED;
+   rs->depth.iview = rs->depth_view;
+
+   rs->stencil_view = rs->stencil.resolve_iview;
+   rs->stencil_format = rs->stencil_view ? rs->stencil_view->vk.format : VK_FORMAT_UNDEFINED;
+   rs->stencil.iview = rs->stencil_view;
+
+   rs->samples = 1;
+   rs->in_custom_resolve = true;
+   rs->lrz_enabled = false;
+   rs->lrz_valid = false;
+
+   ADVK_CALLX(cmd->device, advk_emit_sysmem_render_targets)(cmd, true);
+
+   cmd->graphics_pipeline_dirty = true;
+   cmd->vfd_dirty = true;
+   vk_dynamic_graphics_state_dirty_all(&cmd->vk.dynamic_graphics_state);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3068,7 +3117,7 @@ advk_CmdEndRendering2EXT(VkCommandBuffer commandBuffer,
       ADVK_CALLX(cmd->device, advk_emit_end_rendering_hw)(cmd);
       cmd->need_cache_flush = false;
    }
-   if (!rs->suspending)
+   if (!rs->suspending && !rs->custom_resolve_pass)
       advk_emit_end_rendering_resolves(cmd);
    if (cmd->device->instance->debug_flags & ADVK_DEBUG_CS) {
       mesa_logi("[ADVK:CS] EndRendering draws=%u prims=%" PRIu64 " desc_emits=%u push_emits=%u any_blend=%u lrz_valid=%u",
@@ -3207,6 +3256,30 @@ advk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
 }
 
 VKAPI_ATTR void VKAPI_CALL
+advk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
+                              uint32_t firstBinding,
+                              uint32_t bindingCount,
+                              const VkBindVertexBuffer3InfoKHR *pBindingInfos)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      uint32_t b = firstBinding + i;
+      if (b >= ADVK_MAX_VBS)
+         continue;
+      const VkBindVertexBuffer3InfoKHR *bi = &pBindingInfos[i];
+      cmd->vbs[b].iova = bi->addressRange.address;
+      cmd->vbs[b].size = (uint32_t)MIN2(bi->addressRange.size, (uint64_t)UINT32_MAX);
+      if (bi->setStride) {
+         VkDeviceSize st = bi->addressRange.stride;
+         cmd->vbs[b].stride = (uint32_t)st;
+         vk_cmd_set_vertex_binding_strides(&cmd->vk, b, 1, &st);
+      }
+   }
+   cmd->vfd_dirty = true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
 advk_CmdBindIndexBuffer2(VkCommandBuffer commandBuffer,
                          VkBuffer _buffer,
                          VkDeviceSize offset,
@@ -3229,6 +3302,27 @@ advk_CmdBindIndexBuffer2(VkCommandBuffer commandBuffer,
       cmd->index_type_dirty = true;
    }
    vk_cmd_set_index_buffer_type(&cmd->vk, indexType);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
+                            const VkBindIndexBuffer3InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   if (!pInfo)
+      return;
+   if (pInfo->addressRange.address && pInfo->addressRange.size > 0) {
+      cmd->index_iova = pInfo->addressRange.address;
+      cmd->index_size = (uint32_t)MIN2(pInfo->addressRange.size, (uint64_t)UINT32_MAX);
+   } else {
+      cmd->index_iova = advk_global_iova(cmd->device, seqno_dummy);
+      cmd->index_size = 0;
+   }
+   if (cmd->index_type != pInfo->indexType) {
+      cmd->index_type = pInfo->indexType;
+      cmd->index_type_dirty = true;
+   }
+   vk_cmd_set_index_buffer_type(&cmd->vk, pInfo->indexType);
 }
 
 /* =========================================================================
@@ -4701,9 +4795,10 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
                fs_writes_sref = true;
          }
       }
-      bool force_early_z = (cmd->graphics_pipeline->fs &&
-                            cmd->graphics_pipeline->fs->early_fragment_tests) ||
-                           (fs && fs->post_depth_coverage);
+      bool force_early_z = !dyn->dr.enable &&
+                           ((cmd->graphics_pipeline->fs &&
+                             cmd->graphics_pipeline->fs->early_fragment_tests) ||
+                            (fs && fs->post_depth_coverage));
       bool has_stencil = (cmd->render.stencil_format != VK_FORMAT_UNDEFINED);
       bool s_test = has_stencil && dyn->ds.stencil.test_enable;
 
@@ -5110,6 +5205,33 @@ advk_emit_draw_common(struct advk_cmd_buffer *cmd,
    }
    cmd->graphics_push_dirty = false;
 
+   /* FS Discard Rectangles UBO (VK_EXT_discard_rectangles). */
+   if (pipe->fs && pipe->fs->discard_rect_ubo_idx >= 0) {
+      int32_t dr_data[20] = {};
+      dr_data[0] = dyn->dr.enable ? 1 : 0;
+      dr_data[1] = (dyn->dr.mode == VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT) ? 1 : 0;
+      uint32_t rcnt = MIN2(dyn->dr.rectangle_count, 4u);
+      dr_data[2] = (int32_t)rcnt;
+      dr_data[3] = 0;
+      for (uint32_t r = 0; r < rcnt; r++) {
+         int64_t x0 = dyn->dr.rectangles[r].offset.x;
+         int64_t y0 = dyn->dr.rectangles[r].offset.y;
+         int64_t x1 = x0 + (int64_t)dyn->dr.rectangles[r].extent.width;
+         int64_t y1 = y0 + (int64_t)dyn->dr.rectangles[r].extent.height;
+         dr_data[4 + r * 4 + 0] = (int32_t)CLAMP(x0, (int64_t)INT32_MIN, (int64_t)INT32_MAX);
+         dr_data[4 + r * 4 + 1] = (int32_t)CLAMP(y0, (int64_t)INT32_MIN, (int64_t)INT32_MAX);
+         dr_data[4 + r * 4 + 2] = (int32_t)CLAMP(x1, (int64_t)INT32_MIN, (int64_t)INT32_MAX);
+         dr_data[4 + r * 4 + 3] = (int32_t)CLAMP(y1, (int64_t)INT32_MIN, (int64_t)INT32_MAX);
+      }
+      struct advk_cs_alloc dr_alloc = {};
+      if (advk_cs_alloc_data(&cmd->sub_cs, 20u, 4, &dr_alloc) == VK_SUCCESS) {
+         memcpy(dr_alloc.map, dr_data, sizeof(dr_data));
+         advk_gfx_load_ubo(cs, CP_LOAD_STATE6_FRAG, SB6_FS_SHADER,
+                           (uint32_t)pipe->fs->discard_rect_ubo_idx,
+                           dr_alloc.iova, sizeof(dr_data));
+      }
+   }
+
    /* VS Driver Params UBO if needed (base_vertex, base_instance, draw_id, is_indexed). */
    int32_t vs_dp_idx = pipe->vs ? pipe->vs->const_state.driver_params_ubo.idx : -1;
    int32_t bs_dp_idx = pipe->bs ? pipe->bs->const_state.driver_params_ubo.idx : -1;
@@ -5470,4 +5592,52 @@ advk_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer,
    ADVK_CALLX(cmd->device, advk_draw_indirect_hw)(
       cmd, buf->iova + offset, cbuf->iova + countBufferOffset,
       maxDrawCount, stride, true);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer,
+                         const VkDrawIndirect2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   if (!pInfo || !pInfo->addressRange.address)
+      return;
+   ADVK_CALLX(cmd->device, advk_draw_indirect_hw)(
+      cmd, pInfo->addressRange.address, 0,
+      pInfo->drawCount, (uint32_t)pInfo->addressRange.stride, false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer,
+                                const VkDrawIndirect2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   if (!pInfo || !pInfo->addressRange.address)
+      return;
+   ADVK_CALLX(cmd->device, advk_draw_indirect_hw)(
+      cmd, pInfo->addressRange.address, 0,
+      pInfo->drawCount, (uint32_t)pInfo->addressRange.stride, true);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdDrawIndirectCount2KHR(VkCommandBuffer commandBuffer,
+                              const VkDrawIndirectCount2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   if (!pInfo || !pInfo->addressRange.address || !pInfo->countAddressRange.address)
+      return;
+   ADVK_CALLX(cmd->device, advk_draw_indirect_hw)(
+      cmd, pInfo->addressRange.address, pInfo->countAddressRange.address,
+      pInfo->maxDrawCount, (uint32_t)pInfo->addressRange.stride, false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer,
+                                     const VkDrawIndirectCount2InfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   if (!pInfo || !pInfo->addressRange.address || !pInfo->countAddressRange.address)
+      return;
+   ADVK_CALLX(cmd->device, advk_draw_indirect_hw)(
+      cmd, pInfo->addressRange.address, pInfo->countAddressRange.address,
+      pInfo->maxDrawCount, (uint32_t)pInfo->addressRange.stride, true);
 }
