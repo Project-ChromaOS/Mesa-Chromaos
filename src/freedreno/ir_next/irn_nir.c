@@ -50,6 +50,311 @@ irn_lower_prim_shading_rate_cb(nir_builder *b, nir_intrinsic_instr *intr, void *
    return true;
 }
 
+static nir_def *
+irn_build_f2bf_rte(nir_builder *b, nir_def *f)
+{
+   nir_def *is_nan = nir_fneu(b, f, f);
+   nir_def *bias = nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, f, 16), 1), 0x7fff);
+   nir_def *rounded = nir_ushr_imm(b, nir_iadd(b, f, bias), 16);
+   return nir_u2u16(b, nir_bcsel(b, is_nan, nir_imm_int(b, 0x7fc0), rounded));
+}
+
+static nir_def *
+irn_build_bf2f(nir_builder *b, nir_def *bf)
+{
+   return nir_ishl_imm(b, nir_u2u32(b, bf), 16);
+}
+
+static nir_def *
+irn_build_e4m3fn2f(nir_builder *b, nir_def *v8)
+{
+   nir_def *u = nir_u2u32(b, v8);
+   nir_def *s = nir_ishl_imm(b, nir_iand_imm(b, u, 0x80), 24);
+   nir_def *e = nir_iand_imm(b, nir_ushr_imm(b, u, 3), 0xf);
+   nir_def *m = nir_iand_imm(b, u, 0x7);
+
+   nir_def *is_nan = nir_iand(b, nir_ieq_imm(b, e, 0xf), nir_ieq_imm(b, m, 0x7));
+   nir_def *is_zero = nir_iand(b, nir_ieq_imm(b, e, 0), nir_ieq_imm(b, m, 0));
+   nir_def *is_denorm = nir_ieq_imm(b, e, 0);
+
+   nir_def *msb = nir_ufind_msb(b, nir_imax(b, m, nir_imm_int(b, 1)));
+   nir_def *shift = nir_isub_imm(b, 3, msb);
+   nir_def *den_exp = nir_ishl_imm(b, nir_isub_imm(b, 121, shift), 23);
+   nir_def *den_man = nir_ishl_imm(b, nir_iand_imm(b, nir_ishl(b, m, shift), 0x7), 20);
+   nir_def *den = nir_ior(b, s, nir_ior(b, den_exp, den_man));
+
+   nir_def *norm = nir_ior(b, s,
+                           nir_ior(b, nir_ishl_imm(b, nir_iadd_imm(b, e, 120), 23),
+                                   nir_ishl_imm(b, m, 20)));
+   nir_def *res = nir_bcsel(b, is_denorm, den, norm);
+   res = nir_bcsel(b, is_zero, s, res);
+   return nir_bcsel(b, is_nan, nir_imm_int(b, 0xffc00000), res);
+}
+
+static nir_def *
+irn_build_e5m22f(nir_builder *b, nir_def *v8)
+{
+   nir_def *u = nir_u2u32(b, v8);
+   nir_def *s = nir_ishl_imm(b, nir_iand_imm(b, u, 0x80), 24);
+   nir_def *e = nir_iand_imm(b, nir_ushr_imm(b, u, 2), 0x1f);
+   nir_def *m = nir_iand_imm(b, u, 0x3);
+
+   nir_def *is_nan = nir_iand(b, nir_ieq_imm(b, e, 0x1f), nir_ine_imm(b, m, 0));
+   nir_def *is_inf = nir_ieq_imm(b, e, 0x1f);
+   nir_def *is_zero = nir_iand(b, nir_ieq_imm(b, e, 0), nir_ieq_imm(b, m, 0));
+   nir_def *is_denorm = nir_ieq_imm(b, e, 0);
+
+   nir_def *msb = nir_ufind_msb(b, nir_imax(b, m, nir_imm_int(b, 1)));
+   nir_def *shift = nir_isub_imm(b, 2, msb);
+   nir_def *den_exp = nir_ishl_imm(b, nir_isub_imm(b, 113, shift), 23);
+   nir_def *den_man = nir_ishl_imm(b, nir_iand_imm(b, nir_ishl(b, m, shift), 0x3), 21);
+   nir_def *den = nir_ior(b, s, nir_ior(b, den_exp, den_man));
+
+   nir_def *norm = nir_ior(b, s,
+                           nir_ior(b, nir_ishl_imm(b, nir_iadd_imm(b, e, 112), 23),
+                                   nir_ishl_imm(b, m, 21)));
+   nir_def *res = nir_bcsel(b, is_denorm, den, norm);
+   res = nir_bcsel(b, is_zero, s, res);
+   res = nir_bcsel(b, is_inf, nir_ior_imm(b, s, 0x7f800000), res);
+   return nir_bcsel(b, is_nan, nir_imm_int(b, 0xffc00000), res);
+}
+
+static nir_def *
+irn_build_f2e4m3fn(nir_builder *b, nir_def *f, bool sat)
+{
+   nir_def *sign = nir_iand_imm(b, nir_ushr_imm(b, f, 24), 0x80);
+   nir_def *abs_u = nir_iand_imm(b, f, 0x7fffffff);
+   nir_def *e = nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, f, 23), 0xff), -120);
+   nir_def *m = nir_iand_imm(b, f, 0x7fffff);
+
+   nir_def *is_denorm = nir_ile_imm(b, e, 0);
+   nir_def *offset = nir_bcsel(b, is_denorm,
+                               nir_imin(b, nir_isub_imm(b, 1, e), nir_imm_int(b, 31)),
+                               nir_imm_int(b, 0));
+   nir_def *sticky_mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), offset), -1);
+   nir_def *sticky = nir_iand(b, is_denorm, nir_ine_imm(b, nir_iand(b, m, sticky_mask), 0));
+   nir_def *m2 = nir_bcsel(b, is_denorm, nir_ushr(b, nir_ior_imm(b, m, 0x800000), offset), m);
+
+   nir_def *round_tie = nir_ior(b, sticky, nir_ine_imm(b, nir_iand_imm(b, m2, 0x17ffff), 0));
+   nir_def *round_up = nir_iand(b, nir_ine_imm(b, nir_iand_imm(b, m2, 0x080000), 0), round_tie);
+   nir_def *m3 = nir_bcsel(b, round_up, nir_iadd_imm(b, m2, 0x100000), m2);
+   nir_def *carry = nir_ine_imm(b, nir_iand_imm(b, m3, 0x800000), 0);
+   nir_def *e_fin = nir_bcsel(b, carry, nir_iadd_imm(b, e, 1), e);
+   nir_def *m_fin = nir_bcsel(b, carry, nir_imm_int(b, 0), m3);
+
+   nir_def *e_bits = nir_bcsel(b, nir_igt_imm(b, e_fin, 0),
+                               nir_ishl_imm(b, e_fin, 3), nir_imm_int(b, 0));
+   nir_def *res = nir_ior(b, sign, nir_ior(b, e_bits, nir_ushr_imm(b, m_fin, 20)));
+   res = nir_bcsel(b, nir_ilt_imm(b, e, -3), sign, res);
+
+   nir_def *is_nan = nir_fneu(b, f, f);
+   if (sat) {
+      nir_def *gt_448 = nir_ugt_imm(b, abs_u, 0x43e00000);
+      res = nir_bcsel(b, gt_448, nir_ior_imm(b, sign, 0x7e), res);
+      res = nir_bcsel(b, is_nan, nir_imm_int(b, 0xff), res);
+   } else {
+      nir_def *gt_464 = nir_ugt_imm(b, abs_u, 0x43e80000);
+      res = nir_bcsel(b, nir_ior(b, is_nan, gt_464), nir_imm_int(b, 0xff), res);
+   }
+   return nir_u2u8(b, res);
+}
+
+static nir_def *
+irn_build_f2e5m2(nir_builder *b, nir_def *f, bool sat)
+{
+   nir_def *sign = nir_iand_imm(b, nir_ushr_imm(b, f, 24), 0x80);
+   nir_def *abs_u = nir_iand_imm(b, f, 0x7fffffff);
+   nir_def *e = nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, f, 23), 0xff), -112);
+   nir_def *m = nir_iand_imm(b, f, 0x7fffff);
+
+   nir_def *is_denorm = nir_ile_imm(b, e, 0);
+   nir_def *offset = nir_bcsel(b, is_denorm,
+                               nir_imin(b, nir_isub_imm(b, 1, e), nir_imm_int(b, 31)),
+                               nir_imm_int(b, 0));
+   nir_def *sticky_mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), offset), -1);
+   nir_def *sticky = nir_iand(b, is_denorm, nir_ine_imm(b, nir_iand(b, m, sticky_mask), 0));
+   nir_def *m2 = nir_bcsel(b, is_denorm, nir_ushr(b, nir_ior_imm(b, m, 0x800000), offset), m);
+
+   nir_def *round_tie = nir_ior(b, sticky, nir_ine_imm(b, nir_iand_imm(b, m2, 0x2fffff), 0));
+   nir_def *round_up = nir_iand(b, nir_ine_imm(b, nir_iand_imm(b, m2, 0x100000), 0), round_tie);
+   nir_def *m3 = nir_bcsel(b, round_up, nir_iadd_imm(b, m2, 0x200000), m2);
+   nir_def *carry = nir_ine_imm(b, nir_iand_imm(b, m3, 0x800000), 0);
+   nir_def *e_fin = nir_bcsel(b, carry, nir_iadd_imm(b, e, 1), e);
+   nir_def *m_fin = nir_bcsel(b, carry, nir_imm_int(b, 0), m3);
+
+   nir_def *e_bits = nir_bcsel(b, nir_igt_imm(b, e_fin, 0),
+                               nir_ishl_imm(b, e_fin, 2), nir_imm_int(b, 0));
+   nir_def *res = nir_ior(b, sign, nir_ior(b, e_bits, nir_ushr_imm(b, m_fin, 21)));
+   res = nir_bcsel(b, nir_ilt_imm(b, e, -2), sign, res);
+
+   nir_def *is_nan = nir_fneu(b, f, f);
+   if (sat) {
+      nir_def *gt_max = nir_ugt_imm(b, abs_u, 0x47600000);
+      res = nir_bcsel(b, gt_max, nir_ior_imm(b, sign, 0x7b), res);
+      res = nir_bcsel(b, is_nan, nir_imm_int(b, 0xfe), res);
+   } else {
+      nir_def *ge_inf = nir_uge_imm(b, abs_u, 0x47700000);
+      res = nir_bcsel(b, ge_inf, nir_ior_imm(b, sign, 0x7c), res);
+      res = nir_bcsel(b, is_nan, nir_imm_int(b, 0xfe), res);
+   }
+   return nir_u2u8(b, res);
+}
+
+static bool
+irn_lower_bf16_fp8_filter(const nir_instr *instr, const void *unused)
+{
+   (void)unused;
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   switch (nir_instr_as_alu(instr)->op) {
+   case nir_op_f2bf:
+   case nir_op_bf2f:
+   case nir_op_bfdot2:
+   case nir_op_bfdot3:
+   case nir_op_bfdot4:
+   case nir_op_bfdot5:
+   case nir_op_bfdot8:
+   case nir_op_bfdot16:
+   case nir_op_bfdot2_fadd:
+   case nir_op_bfdot2_bfadd:
+   case nir_op_f16dot2_fadd:
+   case nir_op_e4m3fn2f:
+   case nir_op_e5m22f:
+   case nir_op_f2e4m3fn:
+   case nir_op_f2e4m3fn_sat:
+   case nir_op_f2e5m2:
+   case nir_op_f2e5m2_sat:
+   case nir_op_e4m3fn_dot4_fadd:
+   case nir_op_e5m2_dot4_fadd:
+   case nir_op_e4m3fn_e5m2_dot4_fadd:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static nir_def *
+irn_lower_bf16_fp8_cb(nir_builder *b, nir_instr *instr, void *unused)
+{
+   (void)unused;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_f2bf:
+      return irn_build_f2bf_rte(b, nir_ssa_for_alu_src(b, alu, 0));
+   case nir_op_bf2f:
+      return irn_build_bf2f(b, nir_ssa_for_alu_src(b, alu, 0));
+   case nir_op_e4m3fn2f:
+      return irn_build_e4m3fn2f(b, nir_ssa_for_alu_src(b, alu, 0));
+   case nir_op_e5m22f:
+      return irn_build_e5m22f(b, nir_ssa_for_alu_src(b, alu, 0));
+   case nir_op_f2e4m3fn:
+      return irn_build_f2e4m3fn(b, nir_ssa_for_alu_src(b, alu, 0), false);
+   case nir_op_f2e4m3fn_sat:
+      return irn_build_f2e4m3fn(b, nir_ssa_for_alu_src(b, alu, 0), true);
+   case nir_op_f2e5m2:
+      return irn_build_f2e5m2(b, nir_ssa_for_alu_src(b, alu, 0), false);
+   case nir_op_f2e5m2_sat:
+      return irn_build_f2e5m2(b, nir_ssa_for_alu_src(b, alu, 0), true);
+   case nir_op_bfdot2:
+   case nir_op_bfdot3:
+   case nir_op_bfdot4:
+   case nir_op_bfdot5:
+   case nir_op_bfdot8:
+   case nir_op_bfdot16: {
+      nir_def *a = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *bv = nir_ssa_for_alu_src(b, alu, 1);
+      unsigned n = a->num_components;
+      nir_def *acc = nir_fmul(b, irn_build_bf2f(b, nir_channel(b, a, 0)),
+                                 irn_build_bf2f(b, nir_channel(b, bv, 0)));
+      for (unsigned i = 1; i < n; i++) {
+         acc = nir_ffma(b, irn_build_bf2f(b, nir_channel(b, a, i)),
+                           irn_build_bf2f(b, nir_channel(b, bv, i)), acc);
+      }
+      return (alu->def.bit_size == 16) ? irn_build_f2bf_rte(b, acc) : acc;
+   }
+   case nir_op_bfdot2_fadd:
+   case nir_op_bfdot2_bfadd: {
+      nir_def *a = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *bv = nir_ssa_for_alu_src(b, alu, 1);
+      nir_def *c = nir_ssa_for_alu_src(b, alu, 2);
+      if (alu->op == nir_op_bfdot2_bfadd)
+         c = irn_build_bf2f(b, c);
+      nir_def *acc = nir_ffma(b, irn_build_bf2f(b, nir_channel(b, a, 0)),
+                                 irn_build_bf2f(b, nir_channel(b, bv, 0)), c);
+      acc = nir_ffma(b, irn_build_bf2f(b, nir_channel(b, a, 1)),
+                        irn_build_bf2f(b, nir_channel(b, bv, 1)), acc);
+      return (alu->op == nir_op_bfdot2_bfadd) ? irn_build_f2bf_rte(b, acc) : acc;
+   }
+   case nir_op_f16dot2_fadd: {
+      nir_def *a = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *bv = nir_ssa_for_alu_src(b, alu, 1);
+      nir_def *c = nir_ssa_for_alu_src(b, alu, 2);
+      if (c->bit_size == 16)
+         c = nir_f2f32(b, c);
+      nir_def *acc = nir_ffma(b, nir_f2f32(b, nir_channel(b, a, 0)),
+                                 nir_f2f32(b, nir_channel(b, bv, 0)), c);
+      acc = nir_ffma(b, nir_f2f32(b, nir_channel(b, a, 1)),
+                        nir_f2f32(b, nir_channel(b, bv, 1)), acc);
+      return (alu->def.bit_size == 16) ? nir_f2f16(b, acc) : acc;
+   }
+   case nir_op_e4m3fn_dot4_fadd:
+   case nir_op_e5m2_dot4_fadd:
+   case nir_op_e4m3fn_e5m2_dot4_fadd: {
+      nir_def *a32 = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *b32 = nir_ssa_for_alu_src(b, alu, 1);
+      nir_def *acc = nir_ssa_for_alu_src(b, alu, 2);
+      bool a_e5 = (alu->op == nir_op_e5m2_dot4_fadd);
+      bool b_e5 = (alu->op == nir_op_e5m2_dot4_fadd ||
+                   alu->op == nir_op_e4m3fn_e5m2_dot4_fadd);
+      for (unsigned i = 0; i < 4; i++) {
+         nir_def *ab = nir_u2u8(b, nir_ushr_imm(b, a32, i * 8));
+         nir_def *bb = nir_u2u8(b, nir_ushr_imm(b, b32, i * 8));
+         nir_def *af = a_e5 ? irn_build_e5m22f(b, ab) : irn_build_e4m3fn2f(b, ab);
+         nir_def *bf = b_e5 ? irn_build_e5m22f(b, bb) : irn_build_e4m3fn2f(b, bb);
+         acc = nir_ffma(b, af, bf, acc);
+      }
+      return acc;
+   }
+   default:
+      return NULL;
+   }
+}
+
+static bool
+irn_lower_64bit_image_io_cb(nir_builder *b, nir_intrinsic_instr *intr, void *unused)
+{
+   (void)unused;
+   if (intr->intrinsic == nir_intrinsic_bindless_image_load &&
+       intr->def.bit_size == 64) {
+      b->cursor = nir_after_instr(&intr->instr);
+      unsigned orig_comps = intr->def.num_components;
+      intr->num_components = 2;
+      intr->def.num_components = 2;
+      intr->def.bit_size = 32;
+      nir_intrinsic_set_dest_type(intr, nir_type_uint32);
+      nir_def *packed = nir_pack_64_2x32(b, &intr->def);
+      nir_def *rep = packed;
+      if (orig_comps > 1) {
+         nir_def *comps[4] = { packed, nir_imm_int64(b, 0), nir_imm_int64(b, 0), nir_imm_int64(b, 1) };
+         rep = nir_vec(b, comps, orig_comps);
+      }
+      nir_def_rewrite_uses_after(&intr->def, rep);
+      return true;
+   }
+   if (intr->intrinsic == nir_intrinsic_bindless_image_store &&
+       intr->src[3].ssa->bit_size == 64) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *v64 = nir_channel(b, intr->src[3].ssa, 0);
+      nir_def *v2x32 = nir_unpack_64_2x32(b, v64);
+      nir_src_rewrite(&intr->src[3], v2x32);
+      intr->num_components = 2;
+      nir_intrinsic_set_src_type(intr, nir_type_uint32);
+      nir_intrinsic_set_format(intr, PIPE_FORMAT_R32G32_UINT);
+      return true;
+   }
+   return false;
+}
+
 static bool
 irn_atomic_supported(const nir_instr *instr, const void *data)
 {
@@ -544,7 +849,20 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
 
+   const enum nir_lower_non_uniform_access_type non_uniform_access_types =
+      nir_lower_non_uniform_ubo_access | nir_lower_non_uniform_ssbo_access |
+      nir_lower_non_uniform_get_ssbo_size |
+      nir_lower_non_uniform_texture_access |
+      nir_lower_non_uniform_texture_query | nir_lower_non_uniform_image_access |
+      nir_lower_non_uniform_image_query;
+   if (nir_has_non_uniform_access(nir, non_uniform_access_types))
+      NIR_PASS(_, nir, nir_opt_non_uniform_access);
+
    NIR_PASS(_, nir, nir_lower_atomics, irn_atomic_supported);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+            irn_lower_64bit_image_io_cb, nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_shader_lower_instructions,
+            irn_lower_bf16_fp8_filter, irn_lower_bf16_fp8_cb, NULL);
    NIR_PASS(_, nir, nir_lower_int64);
    NIR_PASS(_, nir, nir_lower_int64_float_conversions);
    NIR_PASS(_, nir, nir_lower_alu);

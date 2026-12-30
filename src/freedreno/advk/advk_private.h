@@ -272,6 +272,11 @@ struct advk_device {
    simple_mtx_t meta_mtx;
    struct advk_pipeline *copy_mem_indirect_pipe;
 
+   /* VK_KHR_shader_abort message buffer (first uint32_t = byte offset, init 4). */
+   struct advk_bo *abort_bo;
+   volatile uint32_t *abort_map;
+   uint32_t abort_bo_size;
+
    struct advk_queue queue;
 };
 
@@ -292,6 +297,7 @@ struct advk_buffer {
    struct vk_buffer vk;
    struct advk_bo *bo;
    uint64_t iova;
+   uint64_t opaque_capture_address;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(advk_buffer, vk.base, VkBuffer,
@@ -478,6 +484,7 @@ struct advk_pipeline {
    bool captured_data;
    struct vk_dynamic_graphics_state dynamic_state;
    struct vk_vertex_input_state vi_storage;
+   struct vk_sample_locations_state sl_storage;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(advk_pipeline, base, VkPipeline,
@@ -666,7 +673,8 @@ VkResult advk_bo_alloc(struct advk_device *dev,
                        const char *name,
                        struct advk_bo **out_bo,
                        bool implicit_sync = false,
-                       uint64_t align = 4096);
+                       uint64_t align = 4096,
+                       uint64_t fixed_iova = 0);
 VkResult advk_bo_import_dmabuf(struct advk_device *dev,
                                int prime_fd,
                                uint64_t size,

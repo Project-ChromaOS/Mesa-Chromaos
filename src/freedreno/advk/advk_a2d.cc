@@ -68,6 +68,8 @@ static struct advk_a2d_fmt
 advk_a2d_color_fmt(enum pipe_format pfmt, enum a6xx_tile_mode tile_mode,
                    bool is_src = false, bool is_mutable = false)
 {
+   if (pfmt == PIPE_FORMAT_R64_UINT || pfmt == PIPE_FORMAT_R64_SINT)
+      pfmt = PIPE_FORMAT_R32G32_UINT;
    struct advk_a2d_fmt f = {};
    f.pfmt = pfmt;
    f.hw_fmt = is_src ? fd6_texture_format(pfmt, tile_mode, false)
@@ -125,7 +127,15 @@ advk_pack_a2d_clear_color(enum pipe_format pfmt,
    case R2D_INT8:
    case R2D_INT16:
    case R2D_INT32:
-      memcpy(clear_dw, color->uint32, 16);
+      if (pfmt == PIPE_FORMAT_R64_UINT) {
+         clear_dw[0] = color->uint32[0];
+         clear_dw[1] = 0;
+      } else if (pfmt == PIPE_FORMAT_R64_SINT) {
+         clear_dw[0] = color->uint32[0];
+         clear_dw[1] = (color->int32[0] < 0) ? 0xffffffffu : 0u;
+      } else {
+         memcpy(clear_dw, color->uint32, 16);
+      }
       break;
    case R2D_FLOAT16:
       for (int c = 0; c < 4; c++)

@@ -332,15 +332,22 @@ advk_msm_queue_finish(struct advk_device *dev, struct advk_queue *queue)
 }
 
 static VkResult
-advk_bo_bind_iova(struct advk_device *dev, struct advk_bo *bo, uint64_t align = 4096)
+advk_bo_bind_iova(struct advk_device *dev, struct advk_bo *bo,
+                  uint64_t align = 4096, uint64_t fixed_iova = 0)
 {
    if (dev->pdev->has_vm_bind || dev->pdev->has_set_iova) {
       align = MAX2(align, UINT64_C(4096));
       simple_mtx_lock(&dev->vma_mtx);
-      bo->iova = util_vma_heap_alloc(&dev->vma, bo->size, align);
+      if (fixed_iova != 0) {
+         bool ok = util_vma_heap_alloc_addr(&dev->vma, fixed_iova, bo->size);
+         bo->iova = ok ? fixed_iova : 0;
+      } else {
+         bo->iova = util_vma_heap_alloc(&dev->vma, bo->size, align);
+      }
       simple_mtx_unlock(&dev->vma_mtx);
       if (!bo->iova)
-         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         return fixed_iova ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS
+                           : VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
       if (dev->pdev->has_vm_bind) {
          VkResult res = advk_vm_bind_op(dev, MSM_VM_BIND_OP_MAP, bo->gem_handle,
@@ -385,7 +392,8 @@ advk_bo_alloc(struct advk_device *dev,
               const char *name,
               struct advk_bo **out_bo,
               bool implicit_sync,
-              uint64_t align)
+              uint64_t align,
+              uint64_t fixed_iova)
 {
    align = MAX2(align, UINT64_C(4096));
    size = align64(MAX2(size, UINT64_C(4096)), 4096);
@@ -410,7 +418,7 @@ advk_bo_alloc(struct advk_device *dev,
    bo->implicit_sync = implicit_sync;
    bo->refcnt = 1;
 
-   VkResult res = advk_bo_bind_iova(dev, bo, align);
+   VkResult res = advk_bo_bind_iova(dev, bo, align, fixed_iova);
    if (res != VK_SUCCESS) {
       msm_common_gem_close(dev->fd, handle);
       vk_free(&dev->vk.alloc, bo);

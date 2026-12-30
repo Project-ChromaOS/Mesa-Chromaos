@@ -36,6 +36,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->KHR_present_wait2 = true;
    ext->KHR_present_mode_fifo_latest_ready = true;
    ext->EXT_present_mode_fifo_latest_ready = true;
+   ext->EXT_present_timing = true;
    ext->KHR_swapchain_maintenance1 = true;
    ext->EXT_swapchain_maintenance1 = true;
    ext->EXT_hdr_metadata = true;
@@ -104,7 +105,9 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->KHR_sampler_mirror_clamp_to_edge = true;
    ext->KHR_sampler_ycbcr_conversion = true;
    ext->KHR_separate_depth_stencil_layouts = true;
+   ext->KHR_shader_abort = true;
    ext->KHR_shader_atomic_int64 = true;
+   ext->KHR_shader_bfloat16 = true;
    ext->KHR_shader_clock = true;
    ext->KHR_shader_draw_parameters = true;
    ext->KHR_shader_expect_assume = true;
@@ -174,6 +177,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_image_drm_format_modifier = true;
    ext->EXT_image_robustness = true;
    ext->EXT_image_sliced_view_of_3d = true;
+   ext->EXT_image_tiling_control = true;
    ext->EXT_image_view_min_lod = true;
    ext->EXT_index_type_uint8 = true;
    ext->EXT_inline_uniform_block = true;
@@ -212,6 +216,8 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_shader_atomic_float2 = true;
    ext->EXT_shader_demote_to_helper_invocation = true;
    ext->EXT_shader_early_and_late_fragment_tests = true;
+   ext->EXT_shader_float8 = true;
+   ext->EXT_shader_image_atomic_int64 = true;
    ext->EXT_shader_long_vector = true;
    ext->EXT_shader_module_identifier = true;
    ext->EXT_shader_replicated_composites = true;
@@ -263,6 +269,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->QCOM_tile_properties = true;
    ext->VALVE_buffer_device_address_allocation_alignment = true;
    ext->VALVE_mutable_descriptor_type = true;
+   ext->VALVE_shader_mixed_float_dot_product = true;
 }
 
 static void
@@ -315,6 +322,7 @@ advk_get_features(const struct advk_physical_device *pdev,
    /* Vulkan 1.1 */
    f->storageBuffer16BitAccess = pdev->info->props.storage_16bit;
    f->uniformAndStorageBuffer16BitAccess = pdev->info->props.storage_16bit;
+   f->storagePushConstant16 = pdev->info->props.storage_16bit;
    f->multiview = true;
    f->shaderDrawParameters = true;
    f->samplerYcbcrConversion = true;
@@ -324,6 +332,7 @@ advk_get_features(const struct advk_physical_device *pdev,
    /* Vulkan 1.2 */
    f->storageBuffer8BitAccess = pdev->info->props.storage_8bit;
    f->uniformAndStorageBuffer8BitAccess = pdev->info->props.storage_8bit;
+   f->storagePushConstant8 = pdev->info->props.storage_8bit;
    f->shaderFloat16 = true;
    f->shaderInt8 = pdev->info->props.storage_8bit;
    f->scalarBlockLayout = true;
@@ -334,6 +343,7 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->drawIndirectCount = true;
    f->timelineSemaphore = true;
    f->bufferDeviceAddress = true;
+   f->bufferDeviceAddressCaptureReplay = true;
    f->vulkanMemoryModel = true;
    f->vulkanMemoryModelDeviceScope = true;
    f->vulkanMemoryModelAvailabilityVisibilityChains = true;
@@ -412,6 +422,7 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->vertexInputDynamicState = true;
    f->extendedDynamicState = true;
    f->extendedDynamicState2 = true;
+   f->extendedDynamicState2LogicOp = true;
    f->extendedDynamicState3DepthClampEnable = true;
    f->extendedDynamicState3PolygonMode = true;
    f->extendedDynamicState3RasterizationSamples = true;
@@ -426,6 +437,9 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->extendedDynamicState3ProvokingVertexMode = true;
    f->extendedDynamicState3LineRasterizationMode = true;
    f->extendedDynamicState3DepthClipNegativeOneToOne = true;
+   f->extendedDynamicState3ConservativeRasterizationMode = true;
+   f->extendedDynamicState3ExtraPrimitiveOverestimationSize = true;
+   f->extendedDynamicState3SampleLocationsEnable = true;
    f->multiDraw = true;
    f->depthBiasControl = true;
    f->leastRepresentableValueForceUnormRepresentation = true;
@@ -472,13 +486,17 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->memoryMapRangePlaced = false;
    f->memoryUnmapReserve = true;
    f->deviceFault = true;
+   f->deviceFaultEXT = true;
    f->deviceFaultVendorBinary = false;
+   f->externalSemaphoreDrmSyncobj = true;
    f->pipelinePropertiesIdentifier = true;
    f->pipelineExecutableInfo = true;
    f->imageAlignmentControl = true;
+   f->imageTilingControl = true;
    f->formatA4R4G4B4 = true;
    f->formatA4B4G4R4 = true;
    f->image2DViewOf3D = true;
+   f->sampler2DViewOf3D = true;
    f->imageSlicedViewOf3D = true;
    f->minLod = true;
    f->imageCompressionControl = true;
@@ -504,6 +522,22 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->shaderSharedFloat32Atomics = true;
    f->shaderSharedFloat32AtomicAdd = true;
    f->shaderSharedFloat32AtomicMinMax = true;
+   f->shaderImageFloat32Atomics = true;
+   f->shaderImageFloat32AtomicAdd = true;
+   f->shaderImageFloat32AtomicMinMax = true;
+   f->shaderImageInt64Atomics = true;
+   f->sparseImageInt64Atomics = false;
+   f->shaderBFloat16Type = true;
+   f->shaderBFloat16DotProduct = true;
+   f->shaderBFloat16CooperativeMatrix = true;
+   f->shaderFloat8 = true;
+   f->shaderFloat8CooperativeMatrix = true;
+   f->shaderMixedFloatDotProductFloat16AccFloat32 = true;
+   f->shaderMixedFloatDotProductFloat16AccFloat16 = true;
+   f->shaderMixedFloatDotProductBFloat16Acc = true;
+   f->shaderMixedFloatDotProductFloat8AccFloat32 = true;
+   f->shaderAbort = true;
+   f->vertexAddressBindingUnrestricted = true;
    f->computeDerivativeGroupQuads = true;
    f->computeDerivativeGroupLinear = true;
    f->dynamicRenderingUnusedAttachments = true;
@@ -541,6 +575,9 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->presentWait = true;
    f->presentWait2 = true;
    f->presentModeFifoLatestReady = true;
+   f->presentTiming = true;
+   f->presentAtAbsoluteTime = true;
+   f->presentAtRelativeTime = true;
    f->swapchainMaintenance1 = true;
 #endif
 }
@@ -930,8 +967,9 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->pipelineBinaryPrecompiledInternalCache = false;
    p->pipelineBinaryCompressedData = false;
 
-   /* VK_KHR_cooperative_matrix */
+   /* VK_KHR_cooperative_matrix & VK_KHR_shader_abort */
    p->cooperativeMatrixSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+   p->maxShaderAbortMessageSize = 65536;
 
    /* DRM properties */
    p->drmHasRender = true;
@@ -1208,6 +1246,16 @@ advk_format_features(const struct advk_physical_device *pdev,
       return feat;
    }
 
+   if (format == VK_FORMAT_R64_UINT || format == VK_FORMAT_R64_SINT) {
+      return VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+             VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT |
+             VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+             VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT |
+             VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+             VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+             VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
+   }
+
    if (fd6_texture_format_supported(pdev->info, pfmt, tile_mode, false)) {
       feat |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
               VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
@@ -1219,7 +1267,8 @@ advk_format_features(const struct advk_physical_device *pdev,
          feat |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
                  VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
                  VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
-         if (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT)
+         if (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT ||
+             format == VK_FORMAT_R32_SFLOAT)
             feat |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
       }
       if (!util_format_is_pure_integer(pfmt)) {
@@ -1259,9 +1308,15 @@ advk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
             buffer |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT |
                       VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
                       VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
-            if (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT)
+            if (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT ||
+                format == VK_FORMAT_R32_SFLOAT)
                buffer |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
          }
+      } else if (format == VK_FORMAT_R64_UINT || format == VK_FORMAT_R64_SINT) {
+         buffer |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT |
+                   VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT |
+                   VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+                   VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
       }
    }
 
@@ -1476,6 +1531,12 @@ advk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
       /* 8x8x8 (length = 1 scalar per lane in Wave64) */
       {  8,  8,  8, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_FALSE },
       {  8,  8,  8, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
+      {  8,  8,  8, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_FALSE },
+      {  8,  8,  8, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
+      {  8,  8,  8, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
+      {  8,  8,  8, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
+      {  8,  8,  8, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
+      {  8,  8,  8, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
       {  8,  8,  8, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
       {  8,  8,  8, VK_COMPONENT_TYPE_SINT8_KHR,   VK_COMPONENT_TYPE_SINT8_KHR,   VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_FALSE },
       {  8,  8,  8, VK_COMPONENT_TYPE_SINT8_KHR,   VK_COMPONENT_TYPE_SINT8_KHR,   VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_TRUE  },
@@ -1490,6 +1551,12 @@ advk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
       /* 16x16x16 (length = 4 elements per lane in Wave64) */
       { 16, 16, 16, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_FALSE },
       { 16, 16, 16, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
+      { 16, 16, 16, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_FALSE },
+      { 16, 16, 16, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
+      { 16, 16, 16, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
+      { 16, 16, 16, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
+      { 16, 16, 16, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
+      { 16, 16, 16, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
       { 16, 16, 16, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
       { 16, 16, 16, VK_COMPONENT_TYPE_SINT8_KHR,   VK_COMPONENT_TYPE_SINT8_KHR,   VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_FALSE },
       { 16, 16, 16, VK_COMPONENT_TYPE_SINT8_KHR,   VK_COMPONENT_TYPE_SINT8_KHR,   VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_TRUE  },

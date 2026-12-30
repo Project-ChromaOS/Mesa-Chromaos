@@ -576,6 +576,20 @@ advk_cmat_store_src(nir_builder *b, nir_src dst_src, nir_def *val)
    nir_store_deref(b, deref, val, nir_component_mask(val->num_components));
 }
 
+static inline enum glsl_base_type
+advk_cmat_storage_base_type(enum glsl_base_type bt)
+{
+   switch (bt) {
+   case GLSL_TYPE_BFLOAT16:
+      return GLSL_TYPE_UINT16;
+   case GLSL_TYPE_FLOAT_E4M3FN:
+   case GLSL_TYPE_FLOAT_E5M2:
+      return GLSL_TYPE_UINT8;
+   default:
+      return bt;
+   }
+}
+
 static const struct glsl_type *
 advk_cmat_remap_type(struct hash_table *mapping, const struct glsl_type *orig)
 {
@@ -586,7 +600,9 @@ advk_cmat_remap_type(struct hash_table *mapping, const struct glsl_type *orig)
    const struct glsl_type *new_type = orig;
    if (glsl_type_is_cmat(orig)) {
       struct glsl_cmat_description desc = *glsl_get_cmat_description(orig);
-      new_type = glsl_vector_type(advk_cmat_base_type(desc), advk_cmat_length(desc));
+      new_type = glsl_vector_type(
+         advk_cmat_storage_base_type(advk_cmat_base_type(desc)),
+         advk_cmat_length(desc));
    } else if (glsl_type_is_array(orig)) {
       const struct glsl_type *elem = glsl_get_array_element(orig);
       const struct glsl_type *new_elem = advk_cmat_remap_type(mapping, elem);
@@ -660,7 +676,8 @@ advk_cmat_elem_deref(nir_builder *b,
       b, &deref->def, deref->modes, deref->type, ptr_stride_B, align_mul, align_offset);
    deref = nir_build_deref_ptr_as_array(b, deref, major_off);
    deref = nir_build_deref_cast(
-      b, &deref->def, deref->modes, glsl_scalar_type(advk_cmat_base_type(desc)), elem_bytes);
+      b, &deref->def, deref->modes,
+      glsl_scalar_type(advk_cmat_storage_base_type(advk_cmat_base_type(desc))), elem_bytes);
    return nir_build_deref_ptr_as_array(b, deref, minor);
 }
 
@@ -673,6 +690,35 @@ advk_cmat_conv_val(nir_builder *b,
 {
    if (src_bt == dst_bt)
       return val;
+
+   if (src_bt == GLSL_TYPE_BFLOAT16) {
+      val = nir_bf2f(b, val);
+      src_bt = GLSL_TYPE_FLOAT;
+   } else if (src_bt == GLSL_TYPE_FLOAT_E4M3FN) {
+      val = nir_e4m3fn2f(b, val);
+      src_bt = GLSL_TYPE_FLOAT;
+   } else if (src_bt == GLSL_TYPE_FLOAT_E5M2) {
+      val = nir_e5m22f(b, val);
+      src_bt = GLSL_TYPE_FLOAT;
+   }
+
+   if (src_bt == dst_bt)
+      return val;
+
+   if (dst_bt == GLSL_TYPE_BFLOAT16) {
+      if (src_bt != GLSL_TYPE_FLOAT)
+         val = advk_cmat_conv_val(b, val, src_bt, GLSL_TYPE_FLOAT, false);
+      return nir_f2bf(b, val);
+   } else if (dst_bt == GLSL_TYPE_FLOAT_E4M3FN) {
+      if (src_bt != GLSL_TYPE_FLOAT)
+         val = advk_cmat_conv_val(b, val, src_bt, GLSL_TYPE_FLOAT, false);
+      return saturate ? nir_f2e4m3fn_sat(b, val) : nir_f2e4m3fn(b, val);
+   } else if (dst_bt == GLSL_TYPE_FLOAT_E5M2) {
+      if (src_bt != GLSL_TYPE_FLOAT)
+         val = advk_cmat_conv_val(b, val, src_bt, GLSL_TYPE_FLOAT, false);
+      return saturate ? nir_f2e5m2_sat(b, val) : nir_f2e5m2(b, val);
+   }
+
    nir_alu_type st = nir_get_nir_type_for_glsl_base_type(src_bt);
    nir_alu_type dt = nir_get_nir_type_for_glsl_base_type(dst_bt);
    unsigned sb = glsl_base_type_bit_size(src_bt);
@@ -919,18 +965,22 @@ advk_cmat_lower_instr(nir_builder *b, nir_instr *instr, struct hash_table *type_
          advk_cmat_base_type(c_desc), smask & NIR_CMAT_C_SIGNED);
       enum glsl_base_type dbt = glsl_apply_signedness_to_base_type(
          advk_cmat_base_type(d_desc), smask & NIR_CMAT_RESULT_SIGNED);
-      bool is_float = glsl_base_type_is_float(dbt);
+      bool is_special_fp = (dbt == GLSL_TYPE_BFLOAT16 ||
+                            dbt == GLSL_TYPE_FLOAT_E4M3FN ||
+                            dbt == GLSL_TYPE_FLOAT_E5M2);
+      enum glsl_base_type acc_bt = is_special_fp ? GLSL_TYPE_FLOAT : dbt;
+      bool is_float = is_special_fp || glsl_base_type_is_float(dbt);
       bool is_signed = (dbt == GLSL_TYPE_INT || dbt == GLSL_TYPE_INT16 || dbt == GLSL_TYPE_INT8);
 
       nir_def *mat_a = advk_cmat_load_src(b, intr->src[1]);
       nir_def *mat_b = advk_cmat_load_src(b, intr->src[2]);
       nir_def *mat_c = advk_cmat_load_src(b, intr->src[3]);
 
-      /* Pre-convert A, B, C tiles to accumulator type so 8-bit values widen to
-       * 32-bit before Wave64 nir_shuffle and avoid repeated conversions inside K loop! */
-      nir_def *a_conv = advk_cmat_conv_val(b, mat_a, abt, dbt, false);
-      nir_def *b_conv = advk_cmat_conv_val(b, mat_b, bbt, dbt, false);
-      nir_def *c_conv = advk_cmat_conv_val(b, mat_c, cbt, dbt, false);
+      /* Pre-convert A, B, C tiles to accumulator type so 8-bit/BF16 values widen
+       * before Wave64 nir_shuffle and avoid repeated conversions inside K loop! */
+      nir_def *a_conv = advk_cmat_conv_val(b, mat_a, abt, acc_bt, false);
+      nir_def *b_conv = advk_cmat_conv_val(b, mat_b, bbt, acc_bt, false);
+      nir_def *c_conv = advk_cmat_conv_val(b, mat_c, cbt, acc_bt, false);
 
       unsigned mb = d_desc.rows / 8u;
       unsigned nb = d_desc.cols / 8u;
@@ -969,6 +1019,8 @@ advk_cmat_lower_instr(nir_builder *b, nir_instr *instr, struct hash_table *type_
       }
       unsigned d_len = mb * nb;
       nir_def *d_val = (d_len == 1) ? d_elems[0] : nir_vec(b, d_elems, d_len);
+      if (acc_bt != dbt)
+         d_val = advk_cmat_conv_val(b, d_val, acc_bt, dbt, sat);
       advk_cmat_store_src(b, intr->src[0], d_val);
       nir_instr_remove(instr);
       return true;
@@ -1037,6 +1089,15 @@ advk_lower_and_compile_nir(struct advk_device *dev,
 
    if (nir->info.stage == MESA_SHADER_COMPUTE && nir->info.cs.has_cooperative_matrix) {
       NIR_PASS(_, nir, advk_nir_lower_cmat);
+   }
+
+   if (dev->abort_bo && dev->vk.enabled_features.shaderAbort) {
+      const nir_lower_abort_options abort_opts = {
+         .buffer_addr = dev->abort_bo->iova,
+         .max_buffer_size = dev->abort_bo_size,
+         .ptr_bit_size = 64,
+      };
+      NIR_PASS(_, nir, nir_lower_abort, &abort_opts);
    }
 
    uint32_t vs_int_input_mask = 0;

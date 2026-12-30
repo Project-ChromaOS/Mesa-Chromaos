@@ -254,6 +254,8 @@ advk_CreateImage(VkDevice _device,
          vk_find_struct_const(pCreateInfo->pNext, IMAGE_COMPRESSION_CONTROL_EXT);
       if (comp_ctrl && comp_ctrl->flags == VK_IMAGE_COMPRESSION_DISABLED_EXT)
          ubwc = false;
+      if (img->vk.tiling_control == VK_IMAGE_TILING_CONTROL_MIN_SIZE_EXT)
+         ubwc = false;
       if ((pCreateInfo->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
           advk_host_copy_needs_linear(pdev, pCreateInfo)) {
          linear = true;
@@ -302,9 +304,12 @@ advk_CreateImage(VkDevice _device,
       if (disjoint)
          total = img->plane_size[0];
    } else {
+      enum pipe_format layout_pfmt =
+         (pCreateInfo->format == VK_FORMAT_D32_SFLOAT_S8_UINT) ? PIPE_FORMAT_Z32_FLOAT :
+         (pfmt == PIPE_FORMAT_R64_UINT || pfmt == PIPE_FORMAT_R64_SINT) ? PIPE_FORMAT_R32G32_UINT :
+         pfmt;
       struct fdl_image_params params = {
-         .format = (pCreateInfo->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
-                      ? PIPE_FORMAT_Z32_FLOAT : pfmt,
+         .format = layout_pfmt,
          .nr_samples = pCreateInfo->samples,
          .width0 = pCreateInfo->extent.width,
          .height0 = pCreateInfo->extent.height,
@@ -631,6 +636,8 @@ advk_CreateImageView(VkDevice _device,
    } else if (iview->vk.format == VK_FORMAT_D24_UNORM_S8_UINT &&
               iview->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT) {
       view_pfmt = PIPE_FORMAT_X24S8_UINT;
+   } else if (view_pfmt == PIPE_FORMAT_R64_UINT || view_pfmt == PIPE_FORMAT_R64_SINT) {
+      view_pfmt = PIPE_FORMAT_R32G32_UINT;
    }
 
    struct fdl_view_args args = {

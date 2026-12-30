@@ -452,7 +452,7 @@ pub fn allocate_regs(
 ) -> Result<(), String> {
     // Allow up to 6 spill/rewrite passes (3 for very large >3500-SSA shaders to keep
     // compile time and memory bounded) so high-pressure shaders spill cleanly via stp/ldp.
-    let max_passes = 10;
+    let max_passes = 32;
     let mut prefer_high_full = false;
     let mut allow_loop_coalesce = true;
     for spill_iter in 0..max_passes {
@@ -2013,7 +2013,7 @@ fn try_allocate_regs(
                     }
                     // Keep evicting cheap rematerializable immediates (up to 32) or at least
                     // 4 regular spill victims so we converge in 1-2 passes with zero pvtmem bloat!
-                    if allocated.is_some() && !was_remat && evicted_here >= 4 {
+                    if allocated.is_some() && !was_remat && evicted_here >= 8 {
                         break;
                     }
                 }

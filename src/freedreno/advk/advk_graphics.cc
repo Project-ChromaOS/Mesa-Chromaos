@@ -362,6 +362,7 @@ advk_CreateGraphicsPipelines(VkDevice _device,
          } else if (res == VK_SUCCESS) {
             vk_dynamic_graphics_state_init(&pipe->dynamic_state);
             pipe->dynamic_state.vi = &pipe->vi_storage;
+            pipe->dynamic_state.ms.sample_locations = &pipe->sl_storage;
             vk_dynamic_graphics_state_fill(&pipe->dynamic_state, &state);
             pipe->sample_shading_enable = state.ms ? state.ms->sample_shading_enable : false;
             pipe->min_sample_shading = state.ms ? state.ms->min_sample_shading : 0.0f;
@@ -487,6 +488,7 @@ advk_CreateGraphicsPipelines(VkDevice _device,
 
       vk_dynamic_graphics_state_init(&pipe->dynamic_state);
       pipe->dynamic_state.vi = &pipe->vi_storage;
+      pipe->dynamic_state.ms.sample_locations = &pipe->sl_storage;
       vk_dynamic_graphics_state_fill(&pipe->dynamic_state, &state);
       pipe->sample_shading_enable = state.ms ? state.ms->sample_shading_enable : false;
       pipe->min_sample_shading = state.ms ? state.ms->min_sample_shading : 0.0f;
@@ -4539,7 +4541,8 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
       cmd->index_type_dirty = false;
    }
 
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
+   if (pipe_changed ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS_ENABLE) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS)) {
       uint32_t eff_s = cmd->render.samples > 1

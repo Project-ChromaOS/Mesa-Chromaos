@@ -47,6 +47,19 @@ advk_init_device_bos(struct advk_device *dev)
    uint64_t total_pvt = MAX2((uint64_t)per_sp * dev->pdev->info->num_sp_cores, UINT64_C(65536));
    dev->pvtmem_bo_size = total_pvt;
    res = advk_bo_alloc(dev, total_pvt, MSM_BO_WC, "advk_pvtmem", &dev->pvtmem_bo);
+   if (res != VK_SUCCESS)
+      return res;
+
+   /* VK_KHR_shader_abort message buffer (uint32_t offset + 64 KiB+ messages). */
+   dev->abort_bo_size = 65536u + 4096u;
+   res = advk_bo_alloc(dev, dev->abort_bo_size, MSM_BO_WC, "advk_abort", &dev->abort_bo);
+   if (res == VK_SUCCESS) {
+      dev->abort_map = static_cast<volatile uint32_t *>(advk_bo_map(dev, dev->abort_bo));
+      if (dev->abort_map) {
+         memset(const_cast<uint32_t *>(dev->abort_map), 0, dev->abort_bo_size);
+         dev->abort_map[0] = sizeof(uint32_t);
+      }
+   }
    return res;
 }
 
@@ -86,7 +99,10 @@ advk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    dev->vk.command_buffer_ops = &advk_cmd_buffer_ops;
    dev->vk.check_status = [](struct vk_device *vk_dev) {
-      return advk_msm_device_check_status(container_of(vk_dev, struct advk_device, vk));
+      struct advk_device *d = container_of(vk_dev, struct advk_device, vk);
+      if (d->abort_map && __atomic_load_n(d->abort_map, __ATOMIC_ACQUIRE) > sizeof(uint32_t))
+         return vk_device_set_lost(&d->vk, "ADVK shader abort triggered");
+      return advk_msm_device_check_status(d);
    };
    dev->vk.get_timestamp = [](struct vk_device *vk_dev, uint64_t *ts) {
       return advk_msm_get_timestamp(container_of(vk_dev, struct advk_device, vk), ts);
@@ -132,6 +148,7 @@ advk_CreateDevice(VkPhysicalDevice physicalDevice,
    return VK_SUCCESS;
 
 fail_bos:
+   advk_bo_unref(dev, dev->abort_bo);
    advk_bo_unref(dev, dev->pvtmem_bo);
    advk_bo_unref(dev, dev->global_bo);
 fail_msm:
@@ -251,6 +268,7 @@ advk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       if (dev->vsc_prim_bo[s])
          advk_bo_unref(dev, dev->vsc_prim_bo[s]);
    }
+   advk_bo_unref(dev, dev->abort_bo);
    advk_bo_unref(dev, dev->pvtmem_bo);
    advk_bo_unref(dev, dev->global_bo);
    if (dev->queue.device) {
@@ -288,6 +306,22 @@ advk_AllocateMemory(VkDevice _device,
    uint64_t bo_align = (bda_align && bda_align->alignment > 4096u)
                           ? (uint64_t)bda_align->alignment : UINT64_C(4096);
 
+   uint64_t fixed_iova = 0;
+   const VkMemoryOpaqueCaptureAddressAllocateInfo *oca_info =
+      vk_find_struct_const(pAllocateInfo->pNext,
+                           MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO);
+   if (oca_info && oca_info->opaqueCaptureAddress != 0) {
+      fixed_iova = oca_info->opaqueCaptureAddress;
+   } else {
+      const VkMemoryDedicatedAllocateInfo *ded_info =
+         vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+      if (ded_info && ded_info->buffer) {
+         VK_FROM_HANDLE(advk_buffer, dbuf, ded_info->buffer);
+         if (dbuf && dbuf->opaque_capture_address != 0)
+            fixed_iova = dbuf->opaque_capture_address;
+      }
+   }
+
    bool is_import = mem->vk.import_handle_type != 0;
    VkResult res;
    if (is_import) {
@@ -310,7 +344,7 @@ advk_AllocateMemory(VkDevice _device,
             ? MSM_BO_CACHED_COHERENT
             : MSM_BO_WC;
       res = advk_bo_alloc(dev, pAllocateInfo->allocationSize, msm_flags, "advk_mem",
-                          &mem->bo, implicit_sync, bo_align);
+                          &mem->bo, implicit_sync, bo_align, fixed_iova);
    }
 
    if (res != VK_SUCCESS) {
@@ -487,6 +521,11 @@ advk_CreateBuffer(VkDevice _device,
       vk_buffer_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*buf)));
    if (!buf)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   const VkBufferOpaqueCaptureAddressCreateInfo *boca =
+      vk_find_struct_const(pCreateInfo->pNext, BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO);
+   if (boca)
+      buf->opaque_capture_address = boca->opaqueCaptureAddress;
 
    *pBuffer = advk_buffer_to_handle(buf);
    return VK_SUCCESS;
@@ -835,13 +874,18 @@ advk_GetDeviceFaultReportsKHR(VkDevice _device,
    uint64_t faults = 0;
    advk_msm_get_fault_count(dev, &faults);
 
-   bool has_fault = vk_device_is_lost(&dev->vk) || (faults != dev->fault_count);
+   auto has_abort = [&]() -> bool {
+      return dev->abort_map &&
+             __atomic_load_n(dev->abort_map, __ATOMIC_ACQUIRE) > sizeof(uint32_t);
+   };
+
+   bool has_fault = vk_device_is_lost(&dev->vk) || (faults != dev->fault_count) || has_abort();
    if (!has_fault && timeout > 0 && timeout != UINT64_MAX) {
       int64_t start_ns = os_time_get_nano();
       uint64_t wait_ns = MIN2(timeout, UINT64_C(1000000));
       while ((uint64_t)MAX2(os_time_get_nano() - start_ns, INT64_C(0)) < wait_ns) {
          advk_msm_get_fault_count(dev, &faults);
-         has_fault = vk_device_is_lost(&dev->vk) || (faults != dev->fault_count);
+         has_fault = vk_device_is_lost(&dev->vk) || (faults != dev->fault_count) || has_abort();
          if (has_fault)
             break;
          sched_yield();
@@ -852,6 +896,8 @@ advk_GetDeviceFaultReportsKHR(VkDevice _device,
          *pFaultCounts = 0;
       return VK_TIMEOUT;
    }
+   if (has_abort() && !vk_device_is_lost(&dev->vk))
+      vk_device_set_lost(&dev->vk, "ADVK shader abort triggered");
 
    VK_OUTARRAY_MAKE_TYPED(VkDeviceFaultInfoKHR, out, pFaultInfo, pFaultCounts);
    vk_outarray_append_typed(VkDeviceFaultInfoKHR, &out, info) {
@@ -859,7 +905,8 @@ advk_GetDeviceFaultReportsKHR(VkDevice _device,
       info->sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_KHR;
       info->groupId = 0;
       snprintf(info->description, sizeof(info->description),
-               "ADVK MSM GPU fault (kernel faults=%" PRIu64 ")", faults);
+               has_abort() ? "ADVK shader abort triggered"
+                           : "ADVK MSM GPU fault (kernel faults=%" PRIu64 ")", faults);
       info->vendorInfo.vendorFaultCode = faults;
       snprintf(info->vendorInfo.description, sizeof(info->vendorInfo.description),
                "MSM DRM GPU fault counter");
@@ -871,9 +918,32 @@ VKAPI_ATTR VkResult VKAPI_CALL
 advk_GetDeviceFaultDebugInfoKHR(VkDevice _device,
                                 VkDeviceFaultDebugInfoKHR *pDebugInfo)
 {
-   (void)_device;
-   if (pDebugInfo)
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   if (pDebugInfo) {
       pDebugInfo->vendorBinarySize = 0;
+      VkDeviceFaultShaderAbortMessageInfoKHR *abort_info =
+         vk_find_struct(pDebugInfo->pNext, DEVICE_FAULT_SHADER_ABORT_MESSAGE_INFO_KHR);
+      if (abort_info) {
+         dev->vk.dispatch_table.DeviceWaitIdle(_device);
+         uint32_t off = dev->abort_map
+                           ? __atomic_load_n(dev->abort_map, __ATOMIC_ACQUIRE)
+                           : 0u;
+         uint64_t avail = (off > sizeof(uint32_t))
+                             ? MIN2((uint64_t)(off - sizeof(uint32_t)),
+                                    (uint64_t)(dev->abort_bo_size - sizeof(uint32_t)))
+                             : 0u;
+         if (abort_info->pMessageData && avail > 0) {
+            uint64_t to_copy = MIN2(abort_info->messageDataSize, avail);
+            memcpy(abort_info->pMessageData,
+                   reinterpret_cast<const uint8_t *>(const_cast<const uint32_t *>(dev->abort_map)) +
+                      sizeof(uint32_t),
+                   to_copy);
+            abort_info->messageDataSize = to_copy;
+         } else {
+            abort_info->messageDataSize = avail;
+         }
+      }
+   }
    return VK_SUCCESS;
 }
 

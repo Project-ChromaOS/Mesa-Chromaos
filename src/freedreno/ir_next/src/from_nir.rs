@@ -4792,7 +4792,7 @@ impl<'a> LowerCtx<'a> {
             nir_intrinsic_bindless_image_load => {
                 let bits = intr.def.bit_size;
                 let n = intr.def.num_components;
-                if (bits != 32 && bits != 16) || n > 4 {
+                if (bits != 32 && bits != 16 && !(bits == 64 && n == 1)) || n > 4 {
                     return Err(format!("bindless_image_load bits={bits} n={n}"));
                 }
                 let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
@@ -4804,32 +4804,53 @@ impl<'a> LowerCtx<'a> {
                     coords.push(coord_nv.comp(c)?);
                 }
                 let coord_vec = self.emit_collect(coords, RegFile::Full, HwType::U32);
-                let ty = Self::hw_type_from_alu(intr.dest_type(), bits)?;
-                let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
-                let dst_vec = self.shader.new_ssa(file, n);
-                self.emit(Instr::with_comps(
-                    Dst::Ssa(dst_vec),
-                    n,
-                    Op::LdibB {
-                        ty,
-                        base: desc.base,
-                        typed: true,
-                        dim: ncoords,
-                        comps: n,
-                        uav: desc.idx,
-                        uav_uniform: desc.uniform,
-                        coord: Src::Ssa(coord_vec),
-                        imm_offset: 0,
-                    },
-                ));
-                let splits = self.emit_splits(dst_vec, file, n);
-                self.set_def(&intr.def, NirVal::Scalars(splits));
+                if bits == 64 {
+                    let dst_vec = self.shader.new_ssa(RegFile::Full, 2);
+                    self.emit(Instr::with_comps(
+                        Dst::Ssa(dst_vec),
+                        2,
+                        Op::LdibB {
+                            ty: HwType::U32,
+                            base: desc.base,
+                            typed: true,
+                            dim: ncoords,
+                            comps: 2,
+                            uav: desc.idx,
+                            uav_uniform: desc.uniform,
+                            coord: Src::Ssa(coord_vec),
+                            imm_offset: 0,
+                        },
+                    ));
+                    let splits = self.emit_splits(dst_vec, RegFile::Full, 2);
+                    self.set_def(&intr.def, NirVal::U64(splits[0], splits[1]));
+                } else {
+                    let ty = Self::hw_type_from_alu(intr.dest_type(), bits)?;
+                    let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
+                    let dst_vec = self.shader.new_ssa(file, n);
+                    self.emit(Instr::with_comps(
+                        Dst::Ssa(dst_vec),
+                        n,
+                        Op::LdibB {
+                            ty,
+                            base: desc.base,
+                            typed: true,
+                            dim: ncoords,
+                            comps: n,
+                            uav: desc.idx,
+                            uav_uniform: desc.uniform,
+                            coord: Src::Ssa(coord_vec),
+                            imm_offset: 0,
+                        },
+                    ));
+                    let splits = self.emit_splits(dst_vec, file, n);
+                    self.set_def(&intr.def, NirVal::Scalars(splits));
+                }
             }
 
             nir_intrinsic_bindless_image_store => {
                 let val_def = intr.get_src(3).as_def();
                 let bits = val_def.bit_size;
-                if bits != 32 && bits != 16 {
+                if bits != 32 && bits != 16 && bits != 64 {
                     return Err(format!("bindless_image_store bits={bits}"));
                 }
                 let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
@@ -4842,42 +4863,64 @@ impl<'a> LowerCtx<'a> {
                     coords.push(coord_nv.comp(c)?);
                 }
                 let coord_vec = self.emit_collect(coords, RegFile::Full, HwType::U32);
-                let ncomp = Self::format_num_comps(intr.get_const_index(NIR_INTRINSIC_FORMAT))
-                    .min(val_def.num_components);
-                let vals: Vec<SsaId> = {
-                    let nv = self.get_def(val_def)?;
-                    let mut v = Vec::with_capacity(ncomp as usize);
-                    for c in 0..(ncomp as usize) {
-                        v.push(nv.comp(c)?);
-                    }
-                    v
-                };
-                let ty = Self::hw_type_from_alu(intr.src_type(), bits)?;
-                let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
-                let data_vec = self.emit_collect(vals, file, ty);
-                self.emit(Instr::new(
-                    Dst::None,
-                    Op::StibB {
-                        ty,
-                        base: desc.base,
-                        typed: true,
-                        dim: ncoords,
-                        comps: ncomp,
-                        uav: desc.idx,
-                        uav_uniform: desc.uniform,
-                        coord: Src::Ssa(coord_vec),
-                        data: Src::Ssa(data_vec),
-                        imm_offset: 0,
-                    },
-                ));
+                if bits == 64 {
+                    let (lo, hi) = self.get_def(val_def)?.as_u64()?;
+                    let data_vec = self.emit_collect(vec![lo, hi], RegFile::Full, HwType::U32);
+                    self.emit(Instr::new(
+                        Dst::None,
+                        Op::StibB {
+                            ty: HwType::U32,
+                            base: desc.base,
+                            typed: true,
+                            dim: ncoords,
+                            comps: 2,
+                            uav: desc.idx,
+                            uav_uniform: desc.uniform,
+                            coord: Src::Ssa(coord_vec),
+                            data: Src::Ssa(data_vec),
+                            imm_offset: 0,
+                        },
+                    ));
+                } else {
+                    let ncomp = Self::format_num_comps(intr.get_const_index(NIR_INTRINSIC_FORMAT))
+                        .min(val_def.num_components);
+                    let vals: Vec<SsaId> = {
+                        let nv = self.get_def(val_def)?;
+                        let mut v = Vec::with_capacity(ncomp as usize);
+                        for c in 0..(ncomp as usize) {
+                            v.push(nv.comp(c)?);
+                        }
+                        v
+                    };
+                    let ty = Self::hw_type_from_alu(intr.src_type(), bits)?;
+                    let file = if bits == 32 { RegFile::Full } else { RegFile::Half };
+                    let data_vec = self.emit_collect(vals, file, ty);
+                    self.emit(Instr::new(
+                        Dst::None,
+                        Op::StibB {
+                            ty,
+                            base: desc.base,
+                            typed: true,
+                            dim: ncoords,
+                            comps: ncomp,
+                            uav: desc.idx,
+                            uav_uniform: desc.uniform,
+                            coord: Src::Ssa(coord_vec),
+                            data: Src::Ssa(data_vec),
+                            imm_offset: 0,
+                        },
+                    ));
+                }
             }
 
             nir_intrinsic_bindless_image_atomic | nir_intrinsic_bindless_image_atomic_swap => {
                 let bits = intr.def.bit_size;
-                if bits != 32 {
-                    return Err(format!("bindless_image_atomic unsupported bits={bits}"));
-                }
                 let (aop, signed) = Self::map_atomic_op(intr.atomic_op())?;
+                if bits != 32
+                    && !(bits == 64 && matches!(aop, AtomicOp::Cmpxchg | AtomicOp::Xchg))
+                {
+                    return Err(format!("bindless_image_atomic unsupported bits={bits} op={aop:?}"));
+                }
                 let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
                 self.shader.bindless_ibo = true;
                 self.shader.no_earlyz = true;
@@ -4888,43 +4931,90 @@ impl<'a> LowerCtx<'a> {
                     coords.push(coord_nv.comp(c)?);
                 }
                 let coord_vec = self.emit_collect(coords, RegFile::Full, HwType::U32);
-                let dummy = self.emit_imm_u32(0);
-                let (data_vec, data_comps) = if aop == AtomicOp::Cmpxchg {
-                    let cmp = self.get_def(intr.get_src(3).as_def())?.comp(0)?;
-                    let val = self.get_def(intr.get_src(4).as_def())?.comp(0)?;
-                    (self.emit_collect(vec![dummy, val, cmp], RegFile::Full, HwType::U32), 3u8)
-                } else {
-                    let val = self.get_def(intr.get_src(3).as_def())?.comp(0)?;
-                    (self.emit_collect(vec![dummy, val], RegFile::Full, HwType::U32), 2u8)
-                };
-                let atom_res = self.shader.new_ssa(RegFile::Full, data_comps);
-                self.emit(Instr::with_comps(
-                    Dst::Ssa(atom_res),
-                    data_comps,
-                    Op::AtomicB {
-                        op: aop,
-                        ty: if signed { AtomicType::S32 } else { AtomicType::U32 },
-                        base: desc.base,
-                        typed: true,
-                        dim: ncoords,
-                        comps: 1,
-                        uav: desc.idx,
-                        uav_uniform: desc.uniform,
-                        coord: Src::Ssa(coord_vec),
-                        coord_comps: ncoords,
-                        data: Src::Ssa(data_vec),
+                if bits == 64 {
+                    let d0 = self.emit_imm_u32(0);
+                    let d1 = self.emit_imm_u32(0);
+                    let (data_vec, data_comps) = if aop == AtomicOp::Cmpxchg {
+                        let (clo, chi) = self.get_def(intr.get_src(3).as_def())?.as_u64()?;
+                        let (vlo, vhi) = self.get_def(intr.get_src(4).as_def())?.as_u64()?;
+                        (
+                            self.emit_collect(
+                                vec![d0, d1, vlo, vhi, clo, chi],
+                                RegFile::Full,
+                                HwType::U32,
+                            ),
+                            6u8,
+                        )
+                    } else {
+                        let (vlo, vhi) = self.get_def(intr.get_src(3).as_def())?.as_u64()?;
+                        (
+                            self.emit_collect(vec![d0, d1, vlo, vhi], RegFile::Full, HwType::U32),
+                            4u8,
+                        )
+                    };
+                    let atom_res = self.shader.new_ssa(RegFile::Full, data_comps);
+                    self.emit(Instr::with_comps(
+                        Dst::Ssa(atom_res),
                         data_comps,
-                    },
-                ));
-                let out = self.shader.new_ssa(RegFile::Full, 1);
-                self.emit(Instr::new(
-                    Dst::Ssa(out),
-                    Op::Split {
-                        src: Src::Ssa(atom_res),
-                        comp: 0,
-                    },
-                ));
-                self.set_def(&intr.def, NirVal::Scalars(vec![out]));
+                        Op::AtomicB {
+                            op: aop,
+                            ty: AtomicType::U64,
+                            base: desc.base,
+                            typed: true,
+                            dim: ncoords,
+                            comps: 2,
+                            uav: desc.idx,
+                            uav_uniform: desc.uniform,
+                            coord: Src::Ssa(coord_vec),
+                            coord_comps: ncoords,
+                            data: Src::Ssa(data_vec),
+                            data_comps,
+                        },
+                    ));
+                    let olo = self.shader.new_ssa(RegFile::Full, 1);
+                    let ohi = self.shader.new_ssa(RegFile::Full, 1);
+                    self.emit(Instr::new(Dst::Ssa(olo), Op::Split { src: Src::Ssa(atom_res), comp: 0 }));
+                    self.emit(Instr::new(Dst::Ssa(ohi), Op::Split { src: Src::Ssa(atom_res), comp: 1 }));
+                    self.set_def(&intr.def, NirVal::U64(olo, ohi));
+                } else {
+                    let dummy = self.emit_imm_u32(0);
+                    let (data_vec, data_comps) = if aop == AtomicOp::Cmpxchg {
+                        let cmp = self.get_def(intr.get_src(3).as_def())?.comp(0)?;
+                        let val = self.get_def(intr.get_src(4).as_def())?.comp(0)?;
+                        (self.emit_collect(vec![dummy, val, cmp], RegFile::Full, HwType::U32), 3u8)
+                    } else {
+                        let val = self.get_def(intr.get_src(3).as_def())?.comp(0)?;
+                        (self.emit_collect(vec![dummy, val], RegFile::Full, HwType::U32), 2u8)
+                    };
+                    let atom_res = self.shader.new_ssa(RegFile::Full, data_comps);
+                    self.emit(Instr::with_comps(
+                        Dst::Ssa(atom_res),
+                        data_comps,
+                        Op::AtomicB {
+                            op: aop,
+                            ty: if signed { AtomicType::S32 } else { AtomicType::U32 },
+                            base: desc.base,
+                            typed: true,
+                            dim: ncoords,
+                            comps: 1,
+                            uav: desc.idx,
+                            uav_uniform: desc.uniform,
+                            coord: Src::Ssa(coord_vec),
+                            coord_comps: ncoords,
+                            data: Src::Ssa(data_vec),
+                            data_comps,
+                        },
+                    ));
+                    let out = self.shader.new_ssa(RegFile::Full, 1);
+                    self.emit(Instr::new(
+                        Dst::Ssa(out),
+                        Op::Split {
+                            src: Src::Ssa(atom_res),
+                            comp: 0,
+                        },
+                    ));
+                    self.set_def(&intr.def, NirVal::Scalars(vec![out]));
+                }
             }
 
             nir_intrinsic_bindless_image_size => {
@@ -5197,7 +5287,7 @@ impl<'a> LowerCtx<'a> {
                         self.emit(Instr::new(Dst::None, Op::Jump { target: header }));
                         self.shader.add_edge(bid, header);
                     }
-                    nir_jump_return => {
+                    nir_jump_return | nir_jump_abort => {
                         self.emit(Instr::new(Dst::None, Op::End));
                     }
                     _ => return Err("unsupported nir_jump type".to_string()),
