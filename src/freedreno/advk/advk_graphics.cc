@@ -2116,7 +2116,8 @@ advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
          bool explicit_clear_s = same_s && (rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
          enum pipe_format dpfmt = vk_format_to_pipe_format(dv->vk.format);
          bool is_d24s8 = (dpfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT || dpfmt == PIPE_FORMAT_Z24X8_UNORM);
-         bool stencil_preserved = same_s && (rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+         bool stencil_preserved = (dpfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT) &&
+                                  (!same_s || rs->stencil.load_op != VK_ATTACHMENT_LOAD_OP_DONT_CARE);
          bool clear_s = explicit_clear_s || (clear_d && is_d24s8 && !stencil_preserved);
          uint32_t sval = explicit_clear_s ? rs->stencil.clear_value.depthStencil.stencil : 0u;
          if (clear_d || clear_s) {
@@ -2447,9 +2448,14 @@ advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
             }
          }
          if (dv) {
-            bool load_d = !d24s8_from_stencil && rs->depth.load_op == VK_ATTACHMENT_LOAD_OP_LOAD;
-            bool load_s = is_d24s8 && rs->stencil.iview &&
-                          rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_LOAD;
+            bool has_packed_s =
+               is_d24s8 &&
+               (vk_format_to_pipe_format(dv->vk.format) == PIPE_FORMAT_Z24_UNORM_S8_UINT);
+            bool load_d = d24s8_from_stencil ||
+                          rs->depth.load_op == VK_ATTACHMENT_LOAD_OP_LOAD;
+            bool load_s = has_packed_s &&
+                          (!rs->stencil.iview ||
+                           rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
             if (load_d || load_s) {
                advk_emit_gmem_blit_event<CHIP>(
                   cmd, cs, dv, false, rs->depth.gmem_offset,
@@ -2684,7 +2690,8 @@ advk_sysmem_emit_load_clears(struct advk_cmd_buffer *cmd, bool init_dont_care_ub
       bool explicit_clear_s = same_s && (rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
       enum pipe_format dpfmt = vk_format_to_pipe_format(dv->vk.format);
       bool is_d24s8 = (dpfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT || dpfmt == PIPE_FORMAT_Z24X8_UNORM);
-      bool stencil_preserved = same_s && (rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+      bool stencil_preserved = (dpfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT) &&
+                               (!same_s || rs->stencil.load_op != VK_ATTACHMENT_LOAD_OP_DONT_CARE);
       bool clear_s = explicit_clear_s || (clear_d && is_d24s8 && !stencil_preserved);
       uint32_t sval = explicit_clear_s ? rs->stencil.clear_value.depthStencil.stencil : 0u;
       if (clear_d || clear_s) {
@@ -3156,7 +3163,8 @@ advk_CmdEndRendering2EXT(VkCommandBuffer commandBuffer,
          if (cd || cs_bit) {
             bool is_d24s8 =
                (vk_format_to_pipe_format(rs->depth.iview->vk.format) == PIPE_FORMAT_Z24_UNORM_S8_UINT);
-            bool stencil_preserved = same_s && (rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+            bool stencil_preserved = is_d24s8 &&
+                                     (!same_s || rs->stencil.load_op != VK_ATTACHMENT_LOAD_OP_DONT_CARE);
             bool eff_cs = cs_bit || (cd && is_d24s8 && !stencil_preserved);
             uint32_t sval = cs_bit ? rs->stencil.clear_value.depthStencil.stencil : 0u;
             ensure_before();
