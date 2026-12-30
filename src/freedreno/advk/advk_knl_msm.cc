@@ -531,25 +531,37 @@ advk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       total_entries += cmd->cs.entry_count;
    }
 
+   struct drm_msm_gem_submit_cmd stack_cmds[16];
+   struct drm_msm_syncobj stack_in[8];
+   struct drm_msm_syncobj stack_out[8];
    struct drm_msm_gem_submit_cmd *cmds = NULL;
    if (total_entries > 0) {
-      cmds = static_cast<struct drm_msm_gem_submit_cmd *>(
-         vk_alloc(&dev->vk.alloc, total_entries * sizeof(*cmds), 8,
-                  VK_SYSTEM_ALLOCATION_SCOPE_COMMAND));
-      if (!cmds)
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      if (total_entries <= ARRAY_SIZE(stack_cmds)) {
+         cmds = stack_cmds;
+      } else {
+         cmds = static_cast<struct drm_msm_gem_submit_cmd *>(
+            vk_alloc(&dev->vk.alloc, total_entries * sizeof(*cmds), 8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_COMMAND));
+         if (!cmds)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
    }
 
    struct drm_msm_syncobj *in_syncs = NULL;
    struct drm_msm_syncobj *out_syncs = NULL;
 
    if (submit->wait_count > 0) {
-      in_syncs = static_cast<struct drm_msm_syncobj *>(
-         vk_alloc(&dev->vk.alloc, submit->wait_count * sizeof(*in_syncs), 8,
-                  VK_SYSTEM_ALLOCATION_SCOPE_COMMAND));
-      if (!in_syncs) {
-         vk_free(&dev->vk.alloc, cmds);
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      if (submit->wait_count <= ARRAY_SIZE(stack_in)) {
+         in_syncs = stack_in;
+      } else {
+         in_syncs = static_cast<struct drm_msm_syncobj *>(
+            vk_alloc(&dev->vk.alloc, submit->wait_count * sizeof(*in_syncs), 8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_COMMAND));
+         if (!in_syncs) {
+            if (cmds != stack_cmds)
+               vk_free(&dev->vk.alloc, cmds);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
       }
       for (uint32_t i = 0; i < submit->wait_count; i++) {
          struct vk_drm_syncobj *so = vk_sync_as_drm_syncobj(submit->waits[i].sync);
@@ -562,13 +574,19 @@ advk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    }
 
    if (submit->signal_count > 0) {
-      out_syncs = static_cast<struct drm_msm_syncobj *>(
-         vk_alloc(&dev->vk.alloc, submit->signal_count * sizeof(*out_syncs), 8,
-                  VK_SYSTEM_ALLOCATION_SCOPE_COMMAND));
-      if (!out_syncs) {
-         vk_free(&dev->vk.alloc, in_syncs);
-         vk_free(&dev->vk.alloc, cmds);
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      if (submit->signal_count <= ARRAY_SIZE(stack_out)) {
+         out_syncs = stack_out;
+      } else {
+         out_syncs = static_cast<struct drm_msm_syncobj *>(
+            vk_alloc(&dev->vk.alloc, submit->signal_count * sizeof(*out_syncs), 8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_COMMAND));
+         if (!out_syncs) {
+            if (in_syncs != stack_in)
+               vk_free(&dev->vk.alloc, in_syncs);
+            if (cmds != stack_cmds)
+               vk_free(&dev->vk.alloc, cmds);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
       }
       for (uint32_t i = 0; i < submit->signal_count; i++) {
          struct vk_drm_syncobj *so = vk_sync_as_drm_syncobj(submit->signals[i].sync);
@@ -629,9 +647,12 @@ advk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       int ret = drmCommandWriteRead(dev->fd, DRM_MSM_GEM_SUBMIT, &req, sizeof(req));
       simple_mtx_unlock(&dev->vm_bind_mtx);
 
-      vk_free(&dev->vk.alloc, out_syncs);
-      vk_free(&dev->vk.alloc, in_syncs);
-      vk_free(&dev->vk.alloc, cmds);
+      if (out_syncs != stack_out)
+         vk_free(&dev->vk.alloc, out_syncs);
+      if (in_syncs != stack_in)
+         vk_free(&dev->vk.alloc, in_syncs);
+      if (cmds != stack_cmds)
+         vk_free(&dev->vk.alloc, cmds);
 
       if (ret)
          return vk_device_set_lost(&dev->vk, "ADVK DRM_MSM_GEM_SUBMIT (VM_BIND) failed: %m");
@@ -684,9 +705,12 @@ advk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                    total_entries, req.nr_bos, submit->wait_count, submit->signal_count, ret, req.fence);
       }
 
-      vk_free(&dev->vk.alloc, out_syncs);
-      vk_free(&dev->vk.alloc, in_syncs);
-      vk_free(&dev->vk.alloc, cmds);
+      if (out_syncs != stack_out)
+         vk_free(&dev->vk.alloc, out_syncs);
+      if (in_syncs != stack_in)
+         vk_free(&dev->vk.alloc, in_syncs);
+      if (cmds != stack_cmds)
+         vk_free(&dev->vk.alloc, cmds);
 
       if (ret)
          return vk_device_set_lost(&dev->vk, "ADVK DRM_MSM_GEM_SUBMIT failed: %m");

@@ -139,8 +139,35 @@ advk_cs_emit_reg(struct advk_cs *cs, struct advk_reg_pair pair)
 static inline void
 advk_cs_emit_regs_list(struct advk_cs *cs, const struct advk_reg_pair *pairs, uint32_t count)
 {
-   for (uint32_t i = 0; i < count; i++)
-      advk_cs_emit_reg(cs, pairs[i]);
+   uint32_t i = 0;
+   while (i < count) {
+      if (pairs[i].reg == 0) {
+         i++;
+         continue;
+      }
+      uint32_t start_reg = pairs[i].reg;
+      uint32_t run_dwords = pairs[i].is_address ? 2u : 1u;
+      uint32_t j = i + 1;
+      while (j < count) {
+         if (pairs[j].reg == 0)
+            break;
+         uint32_t dw = pairs[j].is_address ? 2u : 1u;
+         if (pairs[j].reg != start_reg + run_dwords || run_dwords + dw > 64u)
+            break;
+         run_dwords += dw;
+         j++;
+      }
+      if (!advk_cs_ensure(cs, 1u + run_dwords))
+         return;
+      advk_cs_emit(cs, pm4_pkt4_hdr(start_reg, run_dwords));
+      for (uint32_t k = i; k < j; k++) {
+         if (pairs[k].is_address)
+            advk_cs_emit_qw(cs, pairs[k].value);
+         else
+            advk_cs_emit(cs, (uint32_t)pairs[k].value);
+      }
+      i = j;
+   }
 }
 
 #define advk_cs_emit_regs(cs, ...)                                           \

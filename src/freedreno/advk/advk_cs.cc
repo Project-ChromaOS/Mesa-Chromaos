@@ -141,20 +141,34 @@ advk_cs_alloc_data(struct advk_cs *cs,
 void
 advk_cs_reset(struct advk_cs *cs)
 {
-   for (uint32_t i = 0; i < cs->bo_count; i++)
+   /* Reuse the primary CS BO across frame resets to avoid per-frame GEM
+    * alloc/mmap/munmap churn and legacy VMA wait_fence pipeline stalls. */
+   for (uint32_t i = 1; i < cs->bo_count; i++)
       advk_bo_unref(cs->device, cs->bos[i]);
-   cs->bo_count = 0;
    cs->entry_count = 0;
-   cs->cur_bo = NULL;
-   cs->cur_bo_offset = 0;
-   cs->start = cs->cur = cs->end = NULL;
    cs->status = VK_SUCCESS;
+   if (cs->bo_count > 0 && cs->bos[0] && cs->bos[0]->map) {
+      cs->bo_count = 1;
+      cs->cur_bo = cs->bos[0];
+      cs->cur_bo_offset = 0;
+      cs->start = static_cast<uint32_t *>(cs->cur_bo->map);
+      cs->cur = cs->start;
+      cs->end = cs->start + (cs->cur_bo->size / sizeof(uint32_t));
+   } else {
+      for (uint32_t i = 0; i < cs->bo_count; i++)
+         advk_bo_unref(cs->device, cs->bos[i]);
+      cs->bo_count = 0;
+      cs->cur_bo = NULL;
+      cs->cur_bo_offset = 0;
+      cs->start = cs->cur = cs->end = NULL;
+   }
 }
 
 void
 advk_cs_finish(struct advk_cs *cs)
 {
-   advk_cs_reset(cs);
+   for (uint32_t i = 0; i < cs->bo_count; i++)
+      advk_bo_unref(cs->device, cs->bos[i]);
    if (cs->device) {
       vk_free(&cs->device->vk.alloc, cs->bos);
       vk_free(&cs->device->vk.alloc, cs->entries);

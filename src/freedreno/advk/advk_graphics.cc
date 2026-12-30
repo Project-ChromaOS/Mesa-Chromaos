@@ -264,15 +264,17 @@ advk_emit_sysmem_render_targets(struct advk_cmd_buffer *cmd)
    struct advk_render_state *rs = &cmd->render;
    uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
 
-   /* Ensure prior compute / A2D clears are visible to RB. */
+   /* Ensure CCU is partitioned for Sysmem and prior compute / A2D clears are visible to RB. */
+   advk_emit_ccu_config(cmd, false);
    advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_CLEAN);
    advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
    advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_DEPTH);
    advk_cs_emit_event<CHIP>(cs, seqno_va, FD_LRZ_INVALIDATE);
    advk_cs_emit_wfi(cs);
 
-   /* Configure A7xx/A8xx Direct Sysmem Render Mode on BR thread. */
-   advk_cs_emit_thread_control(cs, CP_SET_THREAD_BR, true);
+   /* Configure A7xx/A8xx Direct Sysmem Render Mode on BR thread (primary IB1 only). */
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      advk_cs_emit_thread_control(cs, CP_SET_THREAD_BR, true);
 
    uint32_t win_x0 = (uint32_t)rs->render_area.offset.x;
    uint32_t win_y0 = (uint32_t)rs->render_area.offset.y;
@@ -1208,17 +1210,24 @@ advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
    /* Finalize the draw command stream entries recorded during this render pass. */
    advk_cs_end_entry(&cmd->draw_cs);
 
-   /* Clean/invalidate sysmem caches and switch CCU to GMEM partition. */
-   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_CLEAN);
-   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_CLEAN_COLOR);
-   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_CLEAN_DEPTH);
-   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
-   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_DEPTH);
-   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_LRZ_INVALIDATE);
-   advk_cs_emit_wfi(cs);
-
-   advk_emit_ccu_config(cmd, true);
+   /* Clean/invalidate sysmem caches only when prior GPU work or a CCU mode switch occurred. */
+   if (rs->had_prior_work || cmd->ccu_mode != ADVK_CCU_GMEM) {
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_CLEAN);
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_CLEAN_COLOR);
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_CLEAN_DEPTH);
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_DEPTH);
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_LRZ_INVALIDATE);
+      advk_cs_emit_wfi(cs);
+      advk_emit_ccu_config(cmd, true);
+   }
    advk_emit_gmem_render_targets<CHIP>(cmd);
+   advk_emit_gmem_bin_size<CHIP>(cs, rs, rs->tile_w, rs->tile_h);
+   advk_cs_emit_regs(cs, A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS));
+   advk_cs_emit_pkt7(cs, CP_SET_VISIBILITY_OVERRIDE, 1);
+   advk_cs_emit(cs, 1);
+   advk_cs_emit_pkt7(cs, CP_SET_MODE, 1);
+   advk_cs_emit(cs, 0);
 
    /* Determine packed D24S8 vs separate depth/stencil slots. */
    struct advk_image_view *dv = rs->depth.iview;
@@ -1257,9 +1266,7 @@ advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
             continue;
 
          advk_cs_emit_marker<CHIP>(cs, RM6_BIN_RENDER_START, true);
-         advk_emit_gmem_bin_size<CHIP>(cs, rs, rs->tile_w, rs->tile_h);
          advk_cs_emit_regs(cs,
-            A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS),
             GRAS_SC_WINDOW_SCISSOR_TL(CHIP, .x = cx0, .y = cy0),
             GRAS_SC_WINDOW_SCISSOR_BR(CHIP, .x = cx1, .y = cy1),
             GRAS_A2D_SCISSOR_TL(CHIP, .x = cx0, .y = cy0),
@@ -1270,10 +1277,6 @@ advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
             A6XX_TPL1_WINDOW_OFFSET(.x = x0, .y = y0),
             TPL1_A2D_WINDOW_OFFSET(CHIP, .x = x0, .y = y0),
          );
-         advk_cs_emit_pkt7(cs, CP_SET_VISIBILITY_OVERRIDE, 1);
-         advk_cs_emit(cs, 1);
-         advk_cs_emit_pkt7(cs, CP_SET_MODE, 1);
-         advk_cs_emit(cs, 0);
 
          /* ---- 1. GMEM Load Phase ---- */
          bool emitted_load = false;
@@ -1416,12 +1419,11 @@ advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
       }
    }
 
-   /* Invalidate caches and restore CCU to Sysmem config for subsequent A2D/compute. */
+   /* Invalidate caches after resolve; leave CCU in GMEM partition lazily. */
    advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
    advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_DEPTH);
    advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_INVALIDATE);
    advk_cs_emit_wfi(cs);
-   advk_emit_ccu_config(cmd, false);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1431,8 +1433,10 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
 
    struct advk_render_state *rs = &cmd->render;
+   bool prior_work = cmd->need_cache_flush;
    memset(rs, 0, sizeof(*rs));
    rs->active = true;
+   rs->had_prior_work = prior_work;
    rs->render_area = pRenderingInfo->renderArea;
    rs->layer_count = MAX2(pRenderingInfo->layerCount, 1u);
    rs->color_count = MIN2(pRenderingInfo->colorAttachmentCount, (uint32_t)ADVK_MAX_RTS);
@@ -1536,6 +1540,8 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cmd->graphics_pipeline_dirty = true;
    cmd->graphics_desc.dirty = true;
    cmd->graphics_push_dirty = true;
+   cmd->vfd_dirty = true;
+   cmd->index_type_dirty = true;
    vk_dynamic_graphics_state_dirty_all(&cmd->vk.dynamic_graphics_state);
 }
 
@@ -1759,6 +1765,7 @@ advk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
    if (pStrides) {
       vk_cmd_set_vertex_binding_strides(&cmd->vk, firstBinding, bindingCount, pStrides);
    }
+   cmd->vfd_dirty = true;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1777,7 +1784,10 @@ advk_CmdBindIndexBuffer2(VkCommandBuffer commandBuffer,
       cmd->index_iova = 0;
       cmd->index_size = 0;
    }
-   cmd->index_type = indexType;
+   if (cmd->index_type != indexType) {
+      cmd->index_type = indexType;
+      cmd->index_type_dirty = true;
+   }
 }
 
 /* =========================================================================
@@ -2509,304 +2519,370 @@ advk_emit_vfd(struct advk_cmd_buffer *cmd)
 
 template <chip CHIP>
 static void
-advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd)
+advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
 {
-   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    struct advk_cs *cs = advk_draw_cs(cmd);
 
-   /* Viewport & Scissor */
-   uint32_t vp_cnt = MAX2(dyn->vp.viewport_count, 1u);
-   bool zero_one_zclamp = !dyn->rs.depth_clamp_enable;
-   for (uint32_t i = 0; i < vp_cnt; i++) {
-      const VkViewport *vp = &dyn->vp.viewports[i];
-      float xscale = vp->width * 0.5f;
-      float xoff = vp->x + xscale;
-      float yscale = vp->height * 0.5f;
-      float yoff = vp->y + yscale;
-      float zscale = dyn->vp.depth_clip_negative_one_to_one
-                        ? 0.5f * (vp->maxDepth - vp->minDepth)
-                        : (vp->maxDepth - vp->minDepth);
-      float zoff = dyn->vp.depth_clip_negative_one_to_one
-                      ? 0.5f * (vp->minDepth + vp->maxDepth)
-                      : vp->minDepth;
-      float zmin = zero_one_zclamp ? 0.0f : MIN2(vp->minDepth, vp->maxDepth);
-      float zmax = zero_one_zclamp ? 1.0f : MAX2(vp->minDepth, vp->maxDepth);
+   if (!vk_dynamic_graphics_state_any_dirty(dyn) && !pipe_changed && !cmd->index_type_dirty)
+      return;
 
-      int32_t vx0 = (int32_t)vp->x;
-      int32_t vx1 = (int32_t)ceilf(vp->x + vp->width);
-      int32_t vy0 = (vp->height >= 0.0f) ? (int32_t)vp->y : (int32_t)(vp->y + vp->height);
-      int32_t vy1 = (vp->height >= 0.0f) ? (int32_t)ceilf(vp->y + vp->height) : (int32_t)ceilf(vp->y);
-      if (vx0 == vx1) vx1++;
-      if (vy0 == vy1) vy1++;
-      vx0 = MAX2(vx0, 0);
-      vy0 = MAX2(vy0, 0);
-      vx1 = MAX2(vx1, 1);
-      vy1 = MAX2(vy1, 1);
+   bool vp_dirty =
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE);
 
-      advk_cs_emit_regs(cs,
-         GRAS_CL_VIEWPORT_XOFFSET(CHIP, i, xoff),
-         GRAS_CL_VIEWPORT_XSCALE(CHIP, i, xscale),
-         GRAS_CL_VIEWPORT_YOFFSET(CHIP, i, yoff),
-         GRAS_CL_VIEWPORT_YSCALE(CHIP, i, yscale),
-         GRAS_CL_VIEWPORT_ZOFFSET(CHIP, i, zoff),
-         GRAS_CL_VIEWPORT_ZSCALE(CHIP, i, zscale),
-         GRAS_SC_VIEWPORT_SCISSOR_TL(CHIP, i, .x = (uint32_t)vx0, .y = (uint32_t)vy0),
-         GRAS_SC_VIEWPORT_SCISSOR_BR(CHIP, i, .x = (uint32_t)(vx1 - 1), .y = (uint32_t)(vy1 - 1)),
-         GRAS_CL_VIEWPORT_ZCLAMP_MIN(CHIP, i, zmin),
-         GRAS_CL_VIEWPORT_ZCLAMP_MAX(CHIP, i, zmax),
-      );
-      if constexpr (CHIP >= A8XX) {
+   /* Viewport */
+   if (vp_dirty) {
+      uint32_t vp_cnt = MAX2(dyn->vp.viewport_count, 1u);
+      bool zero_one_zclamp = !dyn->rs.depth_clamp_enable;
+      for (uint32_t i = 0; i < vp_cnt; i++) {
+         const VkViewport *vp = &dyn->vp.viewports[i];
+         float xscale = vp->width * 0.5f;
+         float xoff = vp->x + xscale;
+         float yscale = vp->height * 0.5f;
+         float yoff = vp->y + yscale;
+         float zscale = dyn->vp.depth_clip_negative_one_to_one
+                           ? 0.5f * (vp->maxDepth - vp->minDepth)
+                           : (vp->maxDepth - vp->minDepth);
+         float zoff = dyn->vp.depth_clip_negative_one_to_one
+                         ? 0.5f * (vp->minDepth + vp->maxDepth)
+                         : vp->minDepth;
+         float zmin = zero_one_zclamp ? 0.0f : MIN2(vp->minDepth, vp->maxDepth);
+         float zmax = zero_one_zclamp ? 1.0f : MAX2(vp->minDepth, vp->maxDepth);
+
+         int32_t vx0 = (int32_t)vp->x;
+         int32_t vx1 = (int32_t)ceilf(vp->x + vp->width);
+         int32_t vy0 = (vp->height >= 0.0f) ? (int32_t)vp->y : (int32_t)(vp->y + vp->height);
+         int32_t vy1 = (vp->height >= 0.0f) ? (int32_t)ceilf(vp->y + vp->height) : (int32_t)ceilf(vp->y);
+         if (vx0 == vx1) vx1++;
+         if (vy0 == vy1) vy1++;
+         vx0 = MAX2(vx0, 0);
+         vy0 = MAX2(vy0, 0);
+         vx1 = MAX2(vx1, 1);
+         vy1 = MAX2(vy1, 1);
+
          advk_cs_emit_regs(cs,
-            RB_VIEWPORT_ZCLAMP_MIN_REG(CHIP, i, zmin),
-            RB_VIEWPORT_ZCLAMP_MAX_REG(CHIP, i, zmax),
+            GRAS_CL_VIEWPORT_XOFFSET(CHIP, i, xoff),
+            GRAS_CL_VIEWPORT_XSCALE(CHIP, i, xscale),
+            GRAS_CL_VIEWPORT_YOFFSET(CHIP, i, yoff),
+            GRAS_CL_VIEWPORT_YSCALE(CHIP, i, yscale),
+            GRAS_CL_VIEWPORT_ZOFFSET(CHIP, i, zoff),
+            GRAS_CL_VIEWPORT_ZSCALE(CHIP, i, zscale),
+            GRAS_SC_VIEWPORT_SCISSOR_TL(CHIP, i, .x = (uint32_t)vx0, .y = (uint32_t)vy0),
+            GRAS_SC_VIEWPORT_SCISSOR_BR(CHIP, i, .x = (uint32_t)(vx1 - 1), .y = (uint32_t)(vy1 - 1)),
+            GRAS_CL_VIEWPORT_ZCLAMP_MIN(CHIP, i, zmin),
+            GRAS_CL_VIEWPORT_ZCLAMP_MAX(CHIP, i, zmax),
          );
-      } else if (i == 0) {
-         advk_cs_emit_regs(cs,
-            RB_VIEWPORT_ZCLAMP_MIN(CHIP, zmin),
-            RB_VIEWPORT_ZCLAMP_MAX(CHIP, zmax),
-         );
+         if constexpr (CHIP >= A8XX) {
+            advk_cs_emit_regs(cs,
+               RB_VIEWPORT_ZCLAMP_MIN_REG(CHIP, i, zmin),
+               RB_VIEWPORT_ZCLAMP_MAX_REG(CHIP, i, zmax),
+            );
+         } else if (i == 0) {
+            advk_cs_emit_regs(cs,
+               RB_VIEWPORT_ZCLAMP_MIN(CHIP, zmin),
+               RB_VIEWPORT_ZCLAMP_MAX(CHIP, zmax),
+            );
+         }
       }
    }
 
-   uint32_t sc_cnt = MAX2(dyn->vp.scissor_count, 1u);
-   for (uint32_t i = 0; i < sc_cnt; i++) {
-      const VkRect2D *sc = &dyn->vp.scissors[i];
-      uint32_t x0 = (uint32_t)MAX2(sc->offset.x, 0);
-      uint32_t y0 = (uint32_t)MAX2(sc->offset.y, 0);
-      uint32_t x1 = sc->extent.width > 0 ? (x0 + sc->extent.width - 1) : 0;
-      uint32_t y1 = sc->extent.height > 0 ? (y0 + sc->extent.height - 1) : 0;
-      if (sc->extent.width == 0 || sc->extent.height == 0) {
-         x0 = 1; y0 = 1; x1 = 0; y1 = 0;
+   /* Scissor */
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS)) {
+      uint32_t sc_cnt = MAX2(dyn->vp.scissor_count, 1u);
+      for (uint32_t i = 0; i < sc_cnt; i++) {
+         const VkRect2D *sc = &dyn->vp.scissors[i];
+         uint32_t x0 = (uint32_t)MAX2(sc->offset.x, 0);
+         uint32_t y0 = (uint32_t)MAX2(sc->offset.y, 0);
+         uint32_t x1 = sc->extent.width > 0 ? (x0 + sc->extent.width - 1) : 0;
+         uint32_t y1 = sc->extent.height > 0 ? (y0 + sc->extent.height - 1) : 0;
+         if (sc->extent.width == 0 || sc->extent.height == 0) {
+            x0 = 1; y0 = 1; x1 = 0; y1 = 0;
+         }
+         advk_cs_emit_regs(cs,
+            GRAS_SC_SCREEN_SCISSOR_TL(CHIP, i, .x = x0, .y = y0),
+            GRAS_SC_SCREEN_SCISSOR_BR(CHIP, i, .x = x1, .y = y1),
+         );
       }
-      advk_cs_emit_regs(cs,
-         GRAS_SC_SCREEN_SCISSOR_TL(CHIP, i, .x = x0, .y = y0),
-         GRAS_SC_SCREEN_SCISSOR_BR(CHIP, i, .x = x1, .y = y1),
-      );
    }
 
    /* Rasterization, Clip, Polygon Mode, Primitive Assembly */
    struct advk_physical_device *pdev = cmd->device->pdev;
-   enum a6xx_polygon_mode pmode = advk_polygon_mode(dyn->rs.polygon_mode);
-   enum a6xx_polygon_mode pc_pmode = pmode;
-   if constexpr (CHIP == A8XX) {
-      if (pc_pmode == POLYMODE6_TRIANGLES &&
-          FD_QUIRK(pdev->info, QCTDD11454083_indexed_draw_degenerate_prims))
-         pc_pmode = POLYMODE6_LINES;
-   }
-   bool depth_clip_enable = vk_rasterization_state_depth_clip_enable(&dyn->rs);
-   bool prov_last = (dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+   bool rs_dirty =
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_POLYGON_MODE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_CULL_MODE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_FRONT_FACE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_LINE_WIDTH) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_LINE_MODE);
 
-   advk_cs_emit_regs(cs,
-      GRAS_CL_CNTL(CHIP,
-         .znear_clip_disable = !depth_clip_enable,
-         .zfar_clip_disable = !depth_clip_enable,
-         .z_clamp_enable = true,
-         .zero_gb_scale_z = !dyn->vp.depth_clip_negative_one_to_one,
-         .vp_clip_code_ignore = true,
-      ),
-      GRAS_CL_GUARDBAND_CLIP_ADJ(CHIP, .horz = 0x1ff, .vert = 0x1ff),
-      GRAS_SU_CNTL(CHIP,
-         .cull_front = (dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT) != 0,
-         .cull_back = (dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT) != 0,
-         .front_cw = (dyn->rs.front_face == VK_FRONT_FACE_CLOCKWISE),
-         .linehalfwidth = dyn->rs.line.width * 0.5f,
-         .poly_offset = dyn->rs.depth_bias.enable,
-         .line_mode = (dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR)
-                         ? BRESENHAM : RECTANGULAR,
-      ),
-      GRAS_SU_POINT_MINMAX(CHIP, .min = 1.0f / 16.0f, .max = 4092.0f),
-      GRAS_SU_POINT_SIZE(CHIP, 1.0f),
-      GRAS_SU_POLY_OFFSET_SCALE(CHIP, dyn->rs.depth_bias.slope_factor),
-      GRAS_SU_POLY_OFFSET_OFFSET(CHIP, dyn->rs.depth_bias.constant_factor),
-      GRAS_SU_POLY_OFFSET_OFFSET_CLAMP(CHIP, dyn->rs.depth_bias.clamp),
-      VPC_RAST_CNTL(CHIP, .mode = pmode),
-      VPC_PS_RAST_CNTL(CHIP, .mode = pmode),
-      PC_DGEN_RAST_CNTL(CHIP, .mode = pc_pmode),
-      VPC_RAST_STREAM_CNTL(CHIP,
-         .stream = 0,
-         .discard = dyn->rs.rasterizer_discard_enable,
-      ),
-      PC_DGEN_SU_CONSERVATIVE_RAS_CNTL(CHIP, 0),
-      GRAS_SU_CONSERVATIVE_RAS_CNTL(CHIP, 0),
-      PC_CNTL(CHIP,
-         .primitive_restart = dyn->ia.primitive_restart_enable,
-         .provoking_vtx_last = prov_last,
-      ),
-      VPC_PC_CNTL(CHIP,
-         .primitive_restart = dyn->ia.primitive_restart_enable,
-         .provoking_vtx_last = prov_last,
-      ),
-      PC_RESTART_INDEX(CHIP, cmd->index_type == VK_INDEX_TYPE_UINT8 ? 0xffu :
-                             cmd->index_type == VK_INDEX_TYPE_UINT16 ? 0xffffu : 0xffffffffu),
-   );
-   if constexpr (CHIP == A7XX) {
-      advk_cs_emit_regs(cs, VPC_RAST_STREAM_CNTL_V2(CHIP,
-         .stream = 0,
-         .discard = dyn->rs.rasterizer_discard_enable,
-      ));
-   }
-   if constexpr (CHIP >= A8XX) {
+   if (rs_dirty) {
+      enum a6xx_polygon_mode pmode = advk_polygon_mode(dyn->rs.polygon_mode);
+      enum a6xx_polygon_mode pc_pmode = pmode;
+      if constexpr (CHIP == A8XX) {
+         if (pc_pmode == POLYMODE6_TRIANGLES &&
+             FD_QUIRK(pdev->info, QCTDD11454083_indexed_draw_degenerate_prims))
+            pc_pmode = POLYMODE6_LINES;
+      }
+      bool depth_clip_enable = vk_rasterization_state_depth_clip_enable(&dyn->rs);
+      bool prov_last = (dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+
       advk_cs_emit_regs(cs,
-         GRAS_RAST_CNTL(CHIP, .mode = pmode),
-         GRAS_SU_STEREO_CNTL(CHIP),
+         GRAS_CL_CNTL(CHIP,
+            .znear_clip_disable = !depth_clip_enable,
+            .zfar_clip_disable = !depth_clip_enable,
+            .z_clamp_enable = true,
+            .zero_gb_scale_z = !dyn->vp.depth_clip_negative_one_to_one,
+            .vp_clip_code_ignore = true,
+         ),
+         GRAS_CL_GUARDBAND_CLIP_ADJ(CHIP, .horz = 0x1ff, .vert = 0x1ff),
+         GRAS_SU_CNTL(CHIP,
+            .cull_front = (dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT) != 0,
+            .cull_back = (dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT) != 0,
+            .front_cw = (dyn->rs.front_face == VK_FRONT_FACE_CLOCKWISE),
+            .linehalfwidth = dyn->rs.line.width * 0.5f,
+            .poly_offset = dyn->rs.depth_bias.enable,
+            .line_mode = (dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR)
+                            ? BRESENHAM : RECTANGULAR,
+         ),
+         GRAS_SU_POINT_MINMAX(CHIP, .min = 1.0f / 16.0f, .max = 4092.0f),
+         GRAS_SU_POINT_SIZE(CHIP, 1.0f),
+         GRAS_SU_POLY_OFFSET_SCALE(CHIP, dyn->rs.depth_bias.slope_factor),
+         GRAS_SU_POLY_OFFSET_OFFSET(CHIP, dyn->rs.depth_bias.constant_factor),
+         GRAS_SU_POLY_OFFSET_OFFSET_CLAMP(CHIP, dyn->rs.depth_bias.clamp),
+         VPC_RAST_CNTL(CHIP, .mode = pmode),
+         VPC_PS_RAST_CNTL(CHIP, .mode = pmode),
+         PC_DGEN_RAST_CNTL(CHIP, .mode = pc_pmode),
+         VPC_RAST_STREAM_CNTL(CHIP,
+            .stream = 0,
+            .discard = dyn->rs.rasterizer_discard_enable,
+         ),
+         PC_DGEN_SU_CONSERVATIVE_RAS_CNTL(CHIP, 0),
+         GRAS_SU_CONSERVATIVE_RAS_CNTL(CHIP, 0),
+         PC_CNTL(CHIP,
+            .primitive_restart = dyn->ia.primitive_restart_enable,
+            .provoking_vtx_last = prov_last,
+         ),
+         VPC_PC_CNTL(CHIP,
+            .primitive_restart = dyn->ia.primitive_restart_enable,
+            .provoking_vtx_last = prov_last,
+         ),
       );
+      if constexpr (CHIP == A7XX) {
+         advk_cs_emit_regs(cs, VPC_RAST_STREAM_CNTL_V2(CHIP,
+            .stream = 0,
+            .discard = dyn->rs.rasterizer_discard_enable,
+         ));
+      }
+      if constexpr (CHIP >= A8XX) {
+         advk_cs_emit_regs(cs,
+            GRAS_RAST_CNTL(CHIP, .mode = pmode),
+            GRAS_SU_STEREO_CNTL(CHIP),
+         );
+      }
+   }
+
+   if (cmd->index_type_dirty) {
+      advk_cs_emit_regs(cs,
+         PC_RESTART_INDEX(CHIP, cmd->index_type == VK_INDEX_TYPE_UINT8 ? 0xffu :
+                                cmd->index_type == VK_INDEX_TYPE_UINT16 ? 0xffffu : 0xffffffffu),
+      );
+      cmd->index_type_dirty = false;
    }
 
    /* Depth & Stencil */
-   bool has_depth = (cmd->render.depth_format != VK_FORMAT_UNDEFINED);
-   bool z_test = has_depth && dyn->ds.depth.test_enable;
-   bool z_write = z_test && dyn->ds.depth.write_enable;
-   bool z_bounds = has_depth && dyn->ds.depth.bounds_test.enable;
-   enum adreno_compare_func zfunc = advk_compare_op(dyn->ds.depth.compare_op);
-   if (z_bounds && !z_test && pdev->info->props.depth_bounds_require_depth_test_quirk) {
-      z_test = true;
-      zfunc = FUNC_ALWAYS;
-   }
-   bool z_read = (has_depth && dyn->ds.depth.test_enable &&
-                  zfunc != FUNC_ALWAYS && zfunc != FUNC_NEVER) || z_bounds;
-   const struct ir3_shader_variant *fs = cmd->graphics_pipeline->fs
-                                            ? cmd->graphics_pipeline->fs->variant
-                                            : NULL;
-   bool force_late_z = fs && (fs->no_earlyz || fs->has_kill || fs->writes_pos ||
-                              fs->writes_smask || fs->writes_stencilref);
-   if (fs && !force_late_z) {
-      for (unsigned o = 0; o < fs->outputs_count; o++) {
-         uint8_t slot = fs->outputs[o].slot;
-         if (slot == FRAG_RESULT_DEPTH || slot == FRAG_RESULT_SAMPLE_MASK ||
-             slot == FRAG_RESULT_STENCIL) {
-            force_late_z = true;
-            break;
+   bool ds_dirty = pipe_changed ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_DEPTH_COMPARE_OP) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_BOUNDS) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_OP) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
+
+   if (ds_dirty) {
+      bool has_depth = (cmd->render.depth_format != VK_FORMAT_UNDEFINED);
+      bool z_test = has_depth && dyn->ds.depth.test_enable;
+      bool z_write = z_test && dyn->ds.depth.write_enable;
+      bool z_bounds = has_depth && dyn->ds.depth.bounds_test.enable;
+      enum adreno_compare_func zfunc = advk_compare_op(dyn->ds.depth.compare_op);
+      if (z_bounds && !z_test && pdev->info->props.depth_bounds_require_depth_test_quirk) {
+         z_test = true;
+         zfunc = FUNC_ALWAYS;
+      }
+      bool z_read = (has_depth && dyn->ds.depth.test_enable &&
+                     zfunc != FUNC_ALWAYS && zfunc != FUNC_NEVER) || z_bounds;
+      const struct ir3_shader_variant *fs = cmd->graphics_pipeline->fs
+                                               ? cmd->graphics_pipeline->fs->variant
+                                               : NULL;
+      bool force_late_z = fs && (fs->no_earlyz || fs->has_kill || fs->writes_pos ||
+                                 fs->writes_smask || fs->writes_stencilref);
+      if (fs && !force_late_z) {
+         for (unsigned o = 0; o < fs->outputs_count; o++) {
+            uint8_t slot = fs->outputs[o].slot;
+            if (slot == FRAG_RESULT_DEPTH || slot == FRAG_RESULT_SAMPLE_MASK ||
+                slot == FRAG_RESULT_STENCIL) {
+               force_late_z = true;
+               break;
+            }
          }
       }
-   }
-   bool force_early_z = cmd->graphics_pipeline->fs &&
-                        cmd->graphics_pipeline->fs->early_fragment_tests;
-   enum a6xx_ztest_mode zmode = (!force_early_z && force_late_z) ? A6XX_LATE_Z : A6XX_EARLY_Z;
+      bool force_early_z = cmd->graphics_pipeline->fs &&
+                           cmd->graphics_pipeline->fs->early_fragment_tests;
+      enum a6xx_ztest_mode zmode = (!force_early_z && force_late_z) ? A6XX_LATE_Z : A6XX_EARLY_Z;
 
-   bool has_stencil = (cmd->render.stencil_format != VK_FORMAT_UNDEFINED);
-   bool s_test = has_stencil && dyn->ds.stencil.test_enable;
+      bool has_stencil = (cmd->render.stencil_format != VK_FORMAT_UNDEFINED);
+      bool s_test = has_stencil && dyn->ds.stencil.test_enable;
 
-   advk_cs_emit_regs(cs,
-      GRAS_SU_DEPTH_PLANE_CNTL(CHIP, .z_mode = zmode),
-      A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = zmode),
-      GRAS_SU_DEPTH_CNTL(CHIP, .z_test_enable = z_test),
-      A6XX_RB_DEPTH_CNTL(
-         .z_test_enable = z_test,
-         .z_write_enable = z_write,
-         .zfunc = zfunc,
-         .z_clamp_enable = has_depth,
-         .z_read_enable = z_read,
-         .z_bounds_enable = z_bounds,
-         .o_depth_01_clamp_en = (CHIP >= A8XX) && has_depth,
-      ),
-      A6XX_RB_DEPTH_BOUND_MIN(dyn->ds.depth.bounds_test.min),
-      A6XX_RB_DEPTH_BOUND_MAX(dyn->ds.depth.bounds_test.max),
-      GRAS_SU_STENCIL_CNTL(CHIP, .stencil_enable = s_test),
-      A6XX_RB_STENCIL_CNTL(
-         .stencil_enable = s_test,
-         .stencil_enable_bf = s_test,
-         .stencil_read = s_test,
-         .func = advk_compare_op(static_cast<VkCompareOp>(dyn->ds.stencil.front.op.compare)),
-         .fail = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.front.op.fail)),
-         .zpass = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.front.op.pass)),
-         .zfail = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.front.op.depth_fail)),
-         .func_bf = advk_compare_op(static_cast<VkCompareOp>(dyn->ds.stencil.back.op.compare)),
-         .fail_bf = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.back.op.fail)),
-         .zpass_bf = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.back.op.pass)),
-         .zfail_bf = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.back.op.depth_fail)),
-      ),
-      A6XX_RB_STENCIL_MASK(
-         .mask = dyn->ds.stencil.front.compare_mask,
-         .bfmask = dyn->ds.stencil.back.compare_mask,
-      ),
-      A6XX_RB_STENCIL_WRITE_MASK(
-         .wrmask = dyn->ds.stencil.front.write_mask,
-         .bfwrmask = dyn->ds.stencil.back.write_mask,
-      ),
-      A6XX_RB_STENCIL_REF_CNTL(
-         .ref = dyn->ds.stencil.front.reference,
-         .bfref = dyn->ds.stencil.back.reference,
-      ),
-   );
-
-   /* Color Blend & Logic Op */
-   bool logic_op_en = dyn->cb.logic_op_enable;
-   VkLogicOp logic_op = static_cast<VkLogicOp>(dyn->cb.logic_op);
-   enum a3xx_rop_code rop = logic_op_en ? advk_rop_code(logic_op) : ROP_COPY;
-   bool rop_reads_dst = logic_op_en && advk_rop_reads_dst(logic_op);
-
-   uint32_t blend_en_mask = 0;
-   uint32_t blend_reads_dest_mask = 0;
-   uint32_t lrz_color_comp_mask = 0;
-   for (uint32_t i = 0; i < ADVK_MAX_RTS; i++) {
-      bool rt_valid = (i < cmd->render.color_count) &&
-                      (cmd->render.color_formats[i] != VK_FORMAT_UNDEFINED);
-      bool rt_is_float = rt_valid &&
-                         util_format_is_float(vk_format_to_pipe_format(cmd->render.color_formats[i]));
-      bool rt_rop_en = rt_valid && logic_op_en && !rt_is_float;
-      bool enabled = rt_valid && !logic_op_en &&
-                     (i < dyn->cb.attachment_count) && dyn->cb.attachments[i].blend_enable;
-      uint32_t wmask = 0;
-      if (rt_valid) {
-         wmask = (i < dyn->cb.attachment_count)
-                    ? ((dyn->cb.color_write_enables & BITFIELD_BIT(i))
-                          ? dyn->cb.attachments[i].write_mask
-                          : 0u)
-                    : 0xfu;
-      }
-      if (enabled) {
-         blend_en_mask |= (1u << i);
-         blend_reads_dest_mask |= (1u << i);
-      }
-      if (rt_rop_en && rop_reads_dst)
-         blend_reads_dest_mask |= (1u << i);
-      if (rt_valid)
-         lrz_color_comp_mask |= (wmask & 0xfu) << (i * 4);
       advk_cs_emit_regs(cs,
-         A6XX_RB_MRT_CONTROL(i,
-            .color_blend_en = enabled,
-            .alpha_blend_en = enabled,
-            .rop_enable = rt_rop_en,
-            .rop_code = rt_rop_en ? rop : ROP_COPY,
-            .component_enable = wmask,
+         GRAS_SU_DEPTH_PLANE_CNTL(CHIP, .z_mode = zmode),
+         A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = zmode),
+         GRAS_SU_DEPTH_CNTL(CHIP, .z_test_enable = z_test),
+         A6XX_RB_DEPTH_CNTL(
+            .z_test_enable = z_test,
+            .z_write_enable = z_write,
+            .zfunc = zfunc,
+            .z_clamp_enable = has_depth,
+            .z_read_enable = z_read,
+            .z_bounds_enable = z_bounds,
+            .o_depth_01_clamp_en = (CHIP >= A8XX) && has_depth,
          ),
-         A6XX_RB_MRT_BLEND_CONTROL(i,
-            .rgb_src_factor = advk_blend_factor(dyn->cb.attachments[i].src_color_blend_factor),
-            .rgb_blend_opcode = advk_blend_op(dyn->cb.attachments[i].color_blend_op),
-            .rgb_dest_factor = advk_blend_factor(dyn->cb.attachments[i].dst_color_blend_factor),
-            .alpha_src_factor = advk_blend_factor(dyn->cb.attachments[i].src_alpha_blend_factor),
-            .alpha_blend_opcode = advk_blend_op(dyn->cb.attachments[i].alpha_blend_op),
-            .alpha_dest_factor = advk_blend_factor(dyn->cb.attachments[i].dst_alpha_blend_factor),
+         A6XX_RB_DEPTH_BOUND_MIN(dyn->ds.depth.bounds_test.min),
+         A6XX_RB_DEPTH_BOUND_MAX(dyn->ds.depth.bounds_test.max),
+         GRAS_SU_STENCIL_CNTL(CHIP, .stencil_enable = s_test),
+         A6XX_RB_STENCIL_CNTL(
+            .stencil_enable = s_test,
+            .stencil_enable_bf = s_test,
+            .stencil_read = s_test,
+            .func = advk_compare_op(static_cast<VkCompareOp>(dyn->ds.stencil.front.op.compare)),
+            .fail = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.front.op.fail)),
+            .zpass = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.front.op.pass)),
+            .zfail = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.front.op.depth_fail)),
+            .func_bf = advk_compare_op(static_cast<VkCompareOp>(dyn->ds.stencil.back.op.compare)),
+            .fail_bf = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.back.op.fail)),
+            .zpass_bf = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.back.op.pass)),
+            .zfail_bf = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.back.op.depth_fail)),
+         ),
+         A6XX_RB_STENCIL_MASK(
+            .mask = dyn->ds.stencil.front.compare_mask,
+            .bfmask = dyn->ds.stencil.back.compare_mask,
+         ),
+         A6XX_RB_STENCIL_WRITE_MASK(
+            .wrmask = dyn->ds.stencil.front.write_mask,
+            .bfwrmask = dyn->ds.stencil.back.write_mask,
+         ),
+         A6XX_RB_STENCIL_REF_CNTL(
+            .ref = dyn->ds.stencil.front.reference,
+            .bfref = dyn->ds.stencil.back.reference,
          ),
       );
-      if constexpr (CHIP >= A8XX) {
-         advk_cs_emit_regs(cs, SP_MRT_BLEND_CNTL_REG(CHIP, i,
-            .color_blend_en = enabled,
-            .alpha_blend_en = enabled,
-            .component_write_mask = wmask,
-         ));
+   }
+
+   /* Color Blend & Logic Op */
+   bool cb_dirty =
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_LOGIC_OP_ENABLE) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_LOGIC_OP) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_ENABLES) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_WRITE_MASKS) ||
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
+
+   if (cb_dirty) {
+      bool logic_op_en = dyn->cb.logic_op_enable;
+      VkLogicOp logic_op = static_cast<VkLogicOp>(dyn->cb.logic_op);
+      enum a3xx_rop_code rop = logic_op_en ? advk_rop_code(logic_op) : ROP_COPY;
+      bool rop_reads_dst = logic_op_en && advk_rop_reads_dst(logic_op);
+
+      uint32_t blend_en_mask = 0;
+      uint32_t blend_reads_dest_mask = 0;
+      uint32_t lrz_color_comp_mask = 0;
+      for (uint32_t i = 0; i < ADVK_MAX_RTS; i++) {
+         bool rt_valid = (i < cmd->render.color_count) &&
+                         (cmd->render.color_formats[i] != VK_FORMAT_UNDEFINED);
+         bool rt_is_float = rt_valid &&
+                            util_format_is_float(vk_format_to_pipe_format(cmd->render.color_formats[i]));
+         bool rt_rop_en = rt_valid && logic_op_en && !rt_is_float;
+         bool enabled = rt_valid && !logic_op_en &&
+                        (i < dyn->cb.attachment_count) && dyn->cb.attachments[i].blend_enable;
+         uint32_t wmask = 0;
+         if (rt_valid) {
+            wmask = (i < dyn->cb.attachment_count)
+                       ? ((dyn->cb.color_write_enables & BITFIELD_BIT(i))
+                             ? dyn->cb.attachments[i].write_mask
+                             : 0u)
+                       : 0xfu;
+         }
+         if (enabled) {
+            blend_en_mask |= (1u << i);
+            blend_reads_dest_mask |= (1u << i);
+         }
+         if (rt_rop_en && rop_reads_dst)
+            blend_reads_dest_mask |= (1u << i);
+         if (rt_valid)
+            lrz_color_comp_mask |= (wmask & 0xfu) << (i * 4);
+         advk_cs_emit_regs(cs,
+            A6XX_RB_MRT_CONTROL(i,
+               .color_blend_en = enabled,
+               .alpha_blend_en = enabled,
+               .rop_enable = rt_rop_en,
+               .rop_code = rt_rop_en ? rop : ROP_COPY,
+               .component_enable = wmask,
+            ),
+            A6XX_RB_MRT_BLEND_CONTROL(i,
+               .rgb_src_factor = advk_blend_factor(dyn->cb.attachments[i].src_color_blend_factor),
+               .rgb_blend_opcode = advk_blend_op(dyn->cb.attachments[i].color_blend_op),
+               .rgb_dest_factor = advk_blend_factor(dyn->cb.attachments[i].dst_color_blend_factor),
+               .alpha_src_factor = advk_blend_factor(dyn->cb.attachments[i].src_alpha_blend_factor),
+               .alpha_blend_opcode = advk_blend_op(dyn->cb.attachments[i].alpha_blend_op),
+               .alpha_dest_factor = advk_blend_factor(dyn->cb.attachments[i].dst_alpha_blend_factor),
+            ),
+         );
+         if constexpr (CHIP >= A8XX) {
+            advk_cs_emit_regs(cs, SP_MRT_BLEND_CNTL_REG(CHIP, i,
+               .color_blend_en = enabled,
+               .alpha_blend_en = enabled,
+               .component_write_mask = wmask,
+            ));
+         }
       }
+
+      if constexpr (CHIP >= A8XX) {
+         advk_cs_emit_regs(cs, GRAS_LRZ_COLOR_COMP_MASK(CHIP, .dword = lrz_color_comp_mask));
+      }
+
+      advk_cs_emit_regs(cs,
+         A6XX_RB_BLEND_CONSTANT_RED_FP32(dyn->cb.blend_constants[0]),
+         A6XX_RB_BLEND_CONSTANT_GREEN_FP32(dyn->cb.blend_constants[1]),
+         A6XX_RB_BLEND_CONSTANT_BLUE_FP32(dyn->cb.blend_constants[2]),
+         A6XX_RB_BLEND_CONSTANT_ALPHA_FP32(dyn->cb.blend_constants[3]),
+         A6XX_RB_BLEND_CNTL(
+            .blend_reads_dest = blend_reads_dest_mask,
+            .independent_blend = true,
+            .sample_mask = 0xffff,
+         ),
+         SP_BLEND_CNTL(CHIP,
+            .enable_blend = blend_en_mask,
+            .independent_blend_en = true,
+         ),
+      );
    }
 
-   if constexpr (CHIP >= A8XX) {
-      advk_cs_emit_regs(cs, GRAS_LRZ_COLOR_COMP_MASK(CHIP, .dword = lrz_color_comp_mask));
-   }
-
-   advk_cs_emit_regs(cs,
-      A6XX_RB_BLEND_CONSTANT_RED_FP32(dyn->cb.blend_constants[0]),
-      A6XX_RB_BLEND_CONSTANT_GREEN_FP32(dyn->cb.blend_constants[1]),
-      A6XX_RB_BLEND_CONSTANT_BLUE_FP32(dyn->cb.blend_constants[2]),
-      A6XX_RB_BLEND_CONSTANT_ALPHA_FP32(dyn->cb.blend_constants[3]),
-      A6XX_RB_BLEND_CNTL(
-         .blend_reads_dest = blend_reads_dest_mask,
-         .independent_blend = true,
-         .sample_mask = 0xffff,
-      ),
-      SP_BLEND_CNTL(CHIP,
-         .enable_blend = blend_en_mask,
-         .independent_blend_en = true,
-      ),
-   );
+   vk_dynamic_graphics_state_clear_dirty(dyn);
 }
 
 template <chip CHIP>
@@ -2818,14 +2894,23 @@ advk_emit_draw_common(struct advk_cmd_buffer *cmd,
 {
    struct advk_pipeline *pipe = cmd->graphics_pipeline;
    struct advk_cs *cs = advk_draw_cs(cmd);
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
-   if (cmd->graphics_pipeline_dirty) {
+   bool pipe_changed = cmd->graphics_pipeline_dirty;
+   if (pipe_changed) {
       advk_emit_vs_fs_and_linkage<CHIP>(cmd);
       cmd->graphics_pipeline_dirty = false;
    }
 
-   advk_emit_vfd<CHIP>(cmd);
-   advk_emit_dynamic_gfx_state<CHIP>(cmd);
+   if (cmd->vfd_dirty || pipe_changed ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI_BINDINGS_VALID) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI_BINDING_STRIDES)) {
+      advk_emit_vfd<CHIP>(cmd);
+      cmd->vfd_dirty = false;
+   }
+
+   advk_emit_dynamic_gfx_state<CHIP>(cmd, pipe_changed);
 
    /* Push constants for VS & FS. */
    if (cmd->graphics_push_dirty) {
@@ -2857,22 +2942,33 @@ advk_emit_draw_common(struct advk_cmd_buffer *cmd,
       }
    }
 
-   /* Bindless graphics descriptor sets (sets 0..6 + dynamic set 7). */
+   /* Bindless graphics descriptor sets (sets 0..6 + dynamic set 7), coalesced
+    * into a single PKT4 when the bound shaders actually use bindless resources. */
    if (cmd->graphics_desc.dirty) {
-      advk_materialize_dynamic_set(cmd, pipe, &cmd->graphics_desc);
-      for (uint32_t s = 0; s < ADVK_MAX_SETS; s++) {
-         uint64_t base_va = cmd->graphics_desc.sets[s] ? cmd->graphics_desc.sets[s]->iova : 0;
-         advk_cs_emit_regs(cs, SP_GFX_BINDLESS_BASE_DESCRIPTOR(CHIP, s,
-            .desc_size = BINDLESS_DESCRIPTOR_64B,
-            .qword = base_va,
-         ));
+      bool uses_bindless =
+         (pipe->vs && (pipe->vs->variant->bindless_tex || pipe->vs->variant->bindless_samp ||
+                       pipe->vs->variant->bindless_ibo || pipe->vs->variant->bindless_ubo)) ||
+         (pipe->fs && (pipe->fs->variant->bindless_tex || pipe->fs->variant->bindless_samp ||
+                       pipe->fs->variant->bindless_ibo || pipe->fs->variant->bindless_ubo));
+      if (uses_bindless) {
+         advk_materialize_dynamic_set(cmd, pipe, &cmd->graphics_desc);
+         uint64_t va[8];
+         for (uint32_t s = 0; s < ADVK_MAX_SETS; s++)
+            va[s] = cmd->graphics_desc.sets[s] ? cmd->graphics_desc.sets[s]->iova : 0;
+         va[ADVK_DYNAMIC_SET_IDX] = cmd->graphics_desc.dynamic_iova;
+         advk_cs_emit_regs(cs,
+            SP_GFX_BINDLESS_BASE_DESCRIPTOR(CHIP, 0, .desc_size = BINDLESS_DESCRIPTOR_64B, .qword = va[0]),
+            SP_GFX_BINDLESS_BASE_DESCRIPTOR(CHIP, 1, .desc_size = BINDLESS_DESCRIPTOR_64B, .qword = va[1]),
+            SP_GFX_BINDLESS_BASE_DESCRIPTOR(CHIP, 2, .desc_size = BINDLESS_DESCRIPTOR_64B, .qword = va[2]),
+            SP_GFX_BINDLESS_BASE_DESCRIPTOR(CHIP, 3, .desc_size = BINDLESS_DESCRIPTOR_64B, .qword = va[3]),
+            SP_GFX_BINDLESS_BASE_DESCRIPTOR(CHIP, 4, .desc_size = BINDLESS_DESCRIPTOR_64B, .qword = va[4]),
+            SP_GFX_BINDLESS_BASE_DESCRIPTOR(CHIP, 5, .desc_size = BINDLESS_DESCRIPTOR_64B, .qword = va[5]),
+            SP_GFX_BINDLESS_BASE_DESCRIPTOR(CHIP, 6, .desc_size = BINDLESS_DESCRIPTOR_64B, .qword = va[6]),
+            SP_GFX_BINDLESS_BASE_DESCRIPTOR(CHIP, 7, .desc_size = BINDLESS_DESCRIPTOR_64B, .qword = va[7]),
+         );
+         advk_cs_emit_bindless_invalidate<CHIP>(cs, true, false);
+         cmd->graphics_desc.dirty = false;
       }
-      advk_cs_emit_regs(cs, SP_GFX_BINDLESS_BASE_DESCRIPTOR(CHIP, ADVK_DYNAMIC_SET_IDX,
-         .desc_size = BINDLESS_DESCRIPTOR_64B,
-         .qword = cmd->graphics_desc.dynamic_iova,
-      ));
-      advk_cs_emit_bindless_invalidate<CHIP>(cs, true, false);
-      cmd->graphics_desc.dirty = false;
    }
 
    advk_cs_emit_regs(cs,

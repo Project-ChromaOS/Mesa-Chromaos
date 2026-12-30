@@ -419,6 +419,7 @@ struct advk_render_state {
    bool use_gmem;
    bool inherited;
    bool force_sysmem;
+   bool had_prior_work;
    VkRect2D render_area;
    uint32_t layer_count;
    uint32_t color_count;
@@ -443,6 +444,12 @@ struct advk_render_state {
    uint32_t tile_y_end;
 };
 
+enum advk_ccu_mode {
+   ADVK_CCU_UNKNOWN = 0,
+   ADVK_CCU_SYSMEM = 1,
+   ADVK_CCU_GMEM = 2,
+};
+
 struct advk_cmd_buffer {
    struct vk_command_buffer vk;
    struct advk_device *device;
@@ -452,6 +459,7 @@ struct advk_cmd_buffer {
    struct advk_cs draw_cs; /* Per-renderpass draw stream replayed across GMEM tiles */
 
    bool hw_initialized;
+   enum advk_ccu_mode ccu_mode;
    struct advk_pipeline *compute_pipeline;
    struct advk_pipeline *graphics_pipeline;
    struct advk_descriptor_state compute_desc;
@@ -461,6 +469,8 @@ struct advk_cmd_buffer {
    bool compute_push_dirty;
    bool graphics_pipeline_dirty;
    bool graphics_push_dirty;
+   bool vfd_dirty;
+   bool index_type_dirty;
    bool need_cache_flush;
 
    struct advk_render_state render;

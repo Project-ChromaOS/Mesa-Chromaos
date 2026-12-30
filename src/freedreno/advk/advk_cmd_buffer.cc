@@ -46,6 +46,7 @@ advk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
    advk_cs_reset(&cmd->draw_cs);
 
    cmd->hw_initialized = false;
+   cmd->ccu_mode = ADVK_CCU_UNKNOWN;
    cmd->compute_pipeline = NULL;
    cmd->graphics_pipeline = NULL;
    memset(&cmd->compute_desc, 0, sizeof(cmd->compute_desc));
@@ -55,6 +56,8 @@ advk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
    cmd->compute_push_dirty = false;
    cmd->graphics_pipeline_dirty = false;
    cmd->graphics_push_dirty = false;
+   cmd->vfd_dirty = true;
+   cmd->index_type_dirty = true;
    cmd->need_cache_flush = false;
    memset(&cmd->render, 0, sizeof(cmd->render));
    memset(&cmd->vi_state, 0, sizeof(cmd->vi_state));
@@ -89,11 +92,22 @@ template <chip CHIP>
 static void
 advk_emit_ccu_config_hw(struct advk_cmd_buffer *cmd, bool gmem, bool in_both_thread = false)
 {
+   /* Secondary command buffers execute inside IB2 where CP_SET_THREAD_CONTROL
+    * is illegal; the primary CB ensures Sysmem CCU before ExecuteCommands. */
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      return;
+
+   enum advk_ccu_mode target = gmem ? ADVK_CCU_GMEM : ADVK_CCU_SYSMEM;
+   if (cmd->ccu_mode == target)
+      return;
+   cmd->ccu_mode = target;
+
    struct advk_physical_device *pdev = cmd->device->pdev;
    const struct fd6_gmem_config *cfg = gmem ? &pdev->config_gmem : &pdev->config_sysmem;
    struct advk_cs *cs = &cmd->cs;
 
-   advk_cs_emit_wfi(cs);
+   if (!in_both_thread)
+      advk_cs_emit_wfi(cs);
 
    if constexpr (CHIP >= A8XX) {
       advk_cs_emit_regs(cs,
@@ -266,7 +280,9 @@ advk_init_hw(struct advk_cmd_buffer *cmd)
       );
    }
 
-   advk_emit_ccu_config_hw<CHIP>(cmd, false, true);
+   bool init_gmem = (pdev->usable_gmem_size >= 65536) &&
+                    !(dev->instance->debug_flags & ADVK_DEBUG_SYSMEM);
+   advk_emit_ccu_config_hw<CHIP>(cmd, init_gmem, true);
 
    /* Disable all residual CP draw state groups and IB2 skipping. */
    advk_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
@@ -382,10 +398,13 @@ advk_CmdBindPipeline(VkCommandBuffer commandBuffer,
       cmd->compute_push_dirty = true;
       cmd->compute_desc.dirty = true;
    } else if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-      cmd->graphics_pipeline = pipe;
-      cmd->graphics_pipeline_dirty = true;
-      cmd->graphics_push_dirty = true;
-      cmd->graphics_desc.dirty = true;
+      if (cmd->graphics_pipeline != pipe) {
+         cmd->graphics_pipeline = pipe;
+         cmd->graphics_pipeline_dirty = true;
+         cmd->graphics_push_dirty = true;
+         cmd->graphics_desc.dirty = true;
+         cmd->vfd_dirty = true;
+      }
       if (pipe)
          vk_cmd_set_dynamic_graphics_state(&cmd->vk, &pipe->dynamic_state);
    }
@@ -988,6 +1007,12 @@ advk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
                         const VkCommandBuffer *pCommandBuffers)
 {
    VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+
+   /* Secondary CBs only run Sysmem/A2D/compute and cannot issue
+    * CP_SET_THREAD_CONTROL inside IB2; ensure Sysmem CCU in primary IB1. */
+   if (!cmd->render.active)
+      advk_emit_ccu_config(cmd, false);
+
    struct advk_cs *cs = advk_draw_cs(cmd);
 
    for (uint32_t i = 0; i < commandBufferCount; i++) {
@@ -1036,6 +1061,8 @@ advk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
    cmd->graphics_pipeline_dirty = true;
    cmd->graphics_desc.dirty = true;
    cmd->graphics_push_dirty = true;
+   cmd->vfd_dirty = true;
+   cmd->index_type_dirty = true;
    cmd->compute_pipeline_dirty = true;
    cmd->compute_desc.dirty = true;
    cmd->compute_push_dirty = true;
