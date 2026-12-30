@@ -237,12 +237,16 @@ advk_CreateGraphicsPipelines(VkDevice _device,
          vk_find_struct_const(ci->pNext, GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT);
       const VkPipelineLibraryCreateInfoKHR *lib_info =
          vk_find_struct_const(ci->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
+      const VkPipelineBinaryInfoKHR *bin_info =
+         vk_find_struct_const(ci->pNext, PIPELINE_BINARY_INFO_KHR);
+      bool has_binary = bin_info && bin_info->binaryCount > 0;
 
       const VkPipelineCreationFeedbackCreateInfo *fb =
          vk_find_struct_const(ci->pNext, PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
       int64_t t0 = fb ? os_time_get_nano() : 0;
 
-      if ((flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) &&
+      if (!has_binary &&
+          (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) &&
           !is_library) {
          if (fb && fb->pPipelineCreationFeedback) {
             fb->pPipelineCreationFeedback->flags = 0;
@@ -269,6 +273,7 @@ advk_CreateGraphicsPipelines(VkDevice _device,
       }
 
       pipe->bind_point = VK_PIPELINE_BIND_POINT_GRAPHICS;
+      pipe->captured_data = (flags & VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR) != 0;
       pipe->is_library = is_library;
       pipe->lib_flags = gpl_ci ? gpl_ci->flags : 0u;
       pipe->has_feedback_loop = vk_pipeline_flags_feedback_loops(flags) != 0;
@@ -323,6 +328,75 @@ advk_CreateGraphicsPipelines(VkDevice _device,
                eff_layout = &merged_layout;
             }
          }
+      }
+
+      if (has_binary) {
+         res = advk_pipeline_import_binary(dev, pipe, bin_info);
+         if (res == VK_SUCCESS && is_library) {
+            res = vk_graphics_pipeline_state_copy(
+               &dev->vk, &pipe->saved_state, &state, pAllocator,
+               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT, &pipe->saved_state_alloc);
+            if (res == VK_SUCCESS) {
+               if (layout)
+                  pipe->saved_layout = vk_pipeline_layout_ref(layout);
+               else if (lib_info && lib_info->libraryCount > 0) {
+                  for (uint32_t l = 0; l < lib_info->libraryCount; l++) {
+                     VK_FROM_HANDLE(advk_pipeline, lib, lib_info->pLibraries[l]);
+                     if (lib && lib->saved_layout) {
+                        pipe->saved_layout = vk_pipeline_layout_ref(lib->saved_layout);
+                        break;
+                     }
+                  }
+               }
+               if (!pipe->vs_nir && vs_nir) {
+                  if (!pipe->nir_mem_ctx)
+                     pipe->nir_mem_ctx = ralloc_context(NULL);
+                  pipe->vs_nir = nir_shader_clone(pipe->nir_mem_ctx, vs_nir);
+               }
+               if (!pipe->fs_nir && fs_nir) {
+                  if (!pipe->nir_mem_ctx)
+                     pipe->nir_mem_ctx = ralloc_context(NULL);
+                  pipe->fs_nir = nir_shader_clone(pipe->nir_mem_ctx, fs_nir);
+               }
+            }
+         } else if (res == VK_SUCCESS) {
+            vk_dynamic_graphics_state_init(&pipe->dynamic_state);
+            pipe->dynamic_state.vi = &pipe->vi_storage;
+            vk_dynamic_graphics_state_fill(&pipe->dynamic_state, &state);
+            pipe->sample_shading_enable = state.ms ? state.ms->sample_shading_enable : false;
+            pipe->min_sample_shading = state.ms ? state.ms->min_sample_shading : 0.0f;
+            pipe->is_multiview = state.mv && (state.mv->view_mask != 0);
+            if (!pipe->vs)
+               res = VK_PIPELINE_COMPILE_REQUIRED;
+         }
+         if (res != VK_SUCCESS) {
+            advk_DestroyPipeline(_device, advk_pipeline_to_handle(pipe), pAllocator);
+            pPipelines[i] = VK_NULL_HANDLE;
+            if (final_res == VK_SUCCESS)
+               final_res = res;
+            if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT) {
+               for (uint32_t j = i + 1; j < createInfoCount; j++)
+                  pPipelines[j] = VK_NULL_HANDLE;
+               break;
+            }
+            continue;
+         }
+         advk_compute_pipeline_uuid(pipe);
+         if (fb) {
+            uint64_t dur = (uint64_t)MAX2(os_time_get_nano() - t0, INT64_C(0));
+            if (fb->pPipelineCreationFeedback) {
+               fb->pPipelineCreationFeedback->flags =
+                  VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+               fb->pPipelineCreationFeedback->duration = dur;
+            }
+            for (uint32_t s = 0; s < fb->pipelineStageCreationFeedbackCount; s++) {
+               fb->pPipelineStageCreationFeedbacks[s].flags =
+                  VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+               fb->pPipelineStageCreationFeedbacks[s].duration = dur;
+            }
+         }
+         pPipelines[i] = advk_pipeline_to_handle(pipe);
+         continue;
       }
 
       /* Parse any shader stages directly provided in this CreateInfo. */
@@ -395,9 +469,17 @@ advk_CreateGraphicsPipelines(VkDevice _device,
             continue;
          }
          advk_compute_pipeline_uuid(pipe);
-         if (fb && fb->pPipelineCreationFeedback) {
-            fb->pPipelineCreationFeedback->flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
-            fb->pPipelineCreationFeedback->duration = (uint64_t)MAX2(os_time_get_nano() - t0, INT64_C(0));
+         if (fb) {
+            uint64_t dur = (uint64_t)MAX2(os_time_get_nano() - t0, INT64_C(0));
+            if (fb->pPipelineCreationFeedback) {
+               fb->pPipelineCreationFeedback->flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+               fb->pPipelineCreationFeedback->duration = dur;
+            }
+            for (uint32_t s = 0; s < fb->pipelineStageCreationFeedbackCount; s++) {
+               fb->pPipelineStageCreationFeedbacks[s].flags =
+                  VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+               fb->pPipelineStageCreationFeedbacks[s].duration = dur;
+            }
          }
          pPipelines[i] = advk_pipeline_to_handle(pipe);
          continue;

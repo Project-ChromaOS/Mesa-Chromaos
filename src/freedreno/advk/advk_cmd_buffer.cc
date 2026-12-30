@@ -8,6 +8,9 @@
 
 #include "advk_private.h"
 #include "common/freedreno_vrs.h"
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
+#include "util/ralloc.h"
 #include "vk_render_pass.h"
 
 static VkResult
@@ -1275,6 +1278,143 @@ advk_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
 
    advk_cs_emit_wfm(cs);
    cmd->need_cache_flush = true;
+}
+
+/* =========================================================================
+ * VK_KHR_copy_memory_indirect (IR-Next Meta Compute Copy)
+ * ========================================================================= */
+
+static struct advk_pipeline *
+advk_get_copy_mem_indirect_pipe(struct advk_device *dev)
+{
+   simple_mtx_lock(&dev->meta_mtx);
+   if (dev->copy_mem_indirect_pipe) {
+      struct advk_pipeline *p = dev->copy_mem_indirect_pipe;
+      simple_mtx_unlock(&dev->meta_mtx);
+      return p;
+   }
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &dev->pdev->compiler.nir_options,
+      "advk_copy_mem_indirect");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *pc_addr_lo = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                                .base = 0, .range = 16);
+   nir_def *pc_addr_hi = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4),
+                                                .base = 0, .range = 16);
+   nir_def *pc_stride  = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8),
+                                                .base = 0, .range = 16);
+   nir_def *cmd_base = nir_pack_64_2x32_split(&b, pc_addr_lo, pc_addr_hi);
+   nir_def *wg_x = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+   nir_def *lid  = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+
+   nir_def *cmd_addr = nir_iadd(&b, cmd_base,
+                                nir_imul(&b, nir_u2u64(&b, wg_x), nir_u2u64(&b, pc_stride)));
+   nir_def *src_addr = nir_load_global(&b, 1, 64, cmd_addr, .align_mul = 8);
+   nir_def *dst_addr = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, cmd_addr, 8), .align_mul = 8);
+   nir_def *copy_sz  = nir_load_global(&b, 1, 64, nir_iadd_imm(&b, cmd_addr, 16), .align_mul = 8);
+
+   nir_def *sz_aligned = nir_iand_imm(&b, copy_sz, ~UINT64_C(3));
+   nir_variable *off_var = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "off");
+   nir_store_var(&b, off_var, nir_imul_imm(&b, nir_u2u64(&b, lid), 4), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *off = nir_load_var(&b, off_var);
+      nir_push_if(&b, nir_uge(&b, off, sz_aligned));
+      {
+         nir_jump(&b, nir_jump_break);
+      }
+      nir_pop_if(&b, NULL);
+      nir_def *dw = nir_load_global(&b, 1, 32, nir_iadd(&b, src_addr, off), .align_mul = 4);
+      nir_store_global(&b, dw, nir_iadd(&b, dst_addr, off), .write_mask = 1, .align_mul = 4);
+      nir_store_var(&b, off_var, nir_iadd_imm(&b, off, 256), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *tail_off = nir_iadd(&b, sz_aligned, nir_u2u64(&b, lid));
+   nir_push_if(&b, nir_ult(&b, tail_off, copy_sz));
+   {
+      nir_def *bv = nir_load_global(&b, 1, 8, nir_iadd(&b, src_addr, tail_off), .align_mul = 1);
+      nir_store_global(&b, bv, nir_iadd(&b, dst_addr, tail_off), .write_mask = 1, .align_mul = 1);
+   }
+   nir_pop_if(&b, NULL);
+
+   uint32_t dyn_base[ADVK_MAX_SETS] = {};
+   struct advk_shader *cs_sh = NULL;
+   VkResult res = advk_lower_and_compile_nir(dev, b.shader, NULL, dyn_base, 16, &cs_sh);
+   ralloc_free(b.shader);
+
+   struct advk_pipeline *pipe = NULL;
+   if (res == VK_SUCCESS && cs_sh) {
+      pipe = static_cast<struct advk_pipeline *>(
+         vk_object_zalloc(&dev->vk, NULL, sizeof(*pipe), VK_OBJECT_TYPE_PIPELINE));
+      if (pipe) {
+         pipe->bind_point = VK_PIPELINE_BIND_POINT_COMPUTE;
+         pipe->push_constant_size = 16;
+         pipe->cs = cs_sh;
+         dev->copy_mem_indirect_pipe = pipe;
+      } else {
+         advk_shader_destroy(dev, cs_sh);
+      }
+   }
+   simple_mtx_unlock(&dev->meta_mtx);
+   return pipe;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer,
+                              const VkCopyMemoryIndirectInfoKHR *pCopyMemoryIndirectInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   if (!pCopyMemoryIndirectInfo || pCopyMemoryIndirectInfo->copyCount == 0)
+      return;
+
+   struct advk_pipeline *meta = advk_get_copy_mem_indirect_pipe(cmd->device);
+   if (!meta || !meta->cs)
+      return;
+
+   struct advk_pipeline *saved_pipe = cmd->compute_pipeline;
+   uint8_t saved_pc[16];
+   memcpy(saved_pc, cmd->push_constants, sizeof(saved_pc));
+
+   cmd->compute_pipeline = meta;
+   uint64_t addr = pCopyMemoryIndirectInfo->copyAddressRange.address;
+   uint32_t stride = (uint32_t)pCopyMemoryIndirectInfo->copyAddressRange.stride;
+   uint32_t remaining = pCopyMemoryIndirectInfo->copyCount;
+
+   while (remaining > 0) {
+      uint32_t chunk = MIN2(remaining, 65535u);
+      uint32_t pc_words[4] = {
+         (uint32_t)(addr & 0xffffffffu),
+         (uint32_t)(addr >> 32),
+         stride,
+         0u,
+      };
+      memcpy(cmd->push_constants, pc_words, sizeof(pc_words));
+      cmd->compute_pipeline_dirty = true;
+      cmd->compute_push_dirty = true;
+      ADVK_CALLX(cmd->device, advk_emit_compute_state)(cmd, chunk, 1, 1, 0, 0, 0, 0);
+      addr += (uint64_t)chunk * stride;
+      remaining -= chunk;
+   }
+
+   cmd->compute_pipeline = saved_pipe;
+   memcpy(cmd->push_constants, saved_pc, sizeof(saved_pc));
+   cmd->compute_pipeline_dirty = true;
+   cmd->compute_push_dirty = true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdCopyMemoryToImageIndirectKHR(
+   VkCommandBuffer commandBuffer,
+   const VkCopyMemoryToImageIndirectInfoKHR *pCopyMemoryToImageIndirectInfo)
+{
+   (void)commandBuffer;
+   (void)pCopyMemoryToImageIndirectInfo;
 }
 
 VKAPI_ATTR void VKAPI_CALL

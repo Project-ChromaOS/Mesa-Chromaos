@@ -31,6 +31,7 @@ advk_init_wsi(struct advk_physical_device *pdev)
       return res;
 
    pdev->wsi_device.supports_modifiers = true;
+   pdev->wsi_device.has_present_wait = true;
    pdev->vk.wsi_device = &pdev->wsi_device;
    return VK_SUCCESS;
 }

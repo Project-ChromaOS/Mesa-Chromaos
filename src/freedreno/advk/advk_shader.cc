@@ -11,7 +11,10 @@
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_serialize.h"
 #include "compiler/spirv/nir_spirv.h"
+#include "util/blob.h"
+#include "util/hash_table.h"
 #include "util/os_time.h"
 #include "util/ralloc.h"
 #include "vk_nir_convert_ycbcr.h"
@@ -524,7 +527,502 @@ advk_parse_stage_to_nir(struct advk_device *dev,
    return VK_SUCCESS;
 }
 
-static VkResult
+/* =========================================================================
+ * Cooperative Matrix Lowering (VK_KHR_cooperative_matrix, Adreno Wave64)
+ *
+ * Canonical Wave64 layout for any matrix (R, C) with R, C multiples of 8:
+ *   lane = gl_SubgroupInvocationID (0..63), r0 = lane >> 3, c0 = lane & 7
+ *   length = (R * C) / 64  (1 for 8x8, 4 for 16x16)
+ *   element idx = bi * (C/8) + bj holds matrix(bi * 8 + r0, bj * 8 + c0).
+ * Identical layout across UseA / UseB / UseAccumulator => zero layout
+ * shuffles on convert/bitcast/elementwise ops!
+ * ========================================================================= */
+
+#define ADVK_CMAT_SG_SIZE 64u
+
+static inline unsigned
+advk_cmat_length(struct glsl_cmat_description desc)
+{
+   return MAX2(1u, (desc.rows * desc.cols) / ADVK_CMAT_SG_SIZE);
+}
+
+static inline struct glsl_cmat_description
+advk_cmat_src_desc(nir_src src)
+{
+   nir_deref_instr *deref = nir_src_as_deref(src);
+   return *glsl_get_cmat_description(deref->type);
+}
+
+static inline enum glsl_base_type
+advk_cmat_base_type(struct glsl_cmat_description desc)
+{
+   return static_cast<enum glsl_base_type>(desc.element_type);
+}
+
+static inline nir_def *
+advk_cmat_load_src(nir_builder *b, nir_src src)
+{
+   nir_deref_instr *deref = nir_src_as_deref(src);
+   struct glsl_cmat_description desc = *glsl_get_cmat_description(deref->type);
+   return nir_build_load_deref(b, advk_cmat_length(desc),
+                               glsl_base_type_bit_size(advk_cmat_base_type(desc)),
+                               &deref->def, (enum gl_access_qualifier)0);
+}
+
+static inline void
+advk_cmat_store_src(nir_builder *b, nir_src dst_src, nir_def *val)
+{
+   nir_deref_instr *deref = nir_src_as_deref(dst_src);
+   nir_store_deref(b, deref, val, nir_component_mask(val->num_components));
+}
+
+static const struct glsl_type *
+advk_cmat_remap_type(struct hash_table *mapping, const struct glsl_type *orig)
+{
+   struct hash_entry *entry = _mesa_hash_table_search(mapping, orig);
+   if (entry)
+      return static_cast<const struct glsl_type *>(entry->data);
+
+   const struct glsl_type *new_type = orig;
+   if (glsl_type_is_cmat(orig)) {
+      struct glsl_cmat_description desc = *glsl_get_cmat_description(orig);
+      new_type = glsl_vector_type(advk_cmat_base_type(desc), advk_cmat_length(desc));
+   } else if (glsl_type_is_array(orig)) {
+      const struct glsl_type *elem = glsl_get_array_element(orig);
+      const struct glsl_type *new_elem = advk_cmat_remap_type(mapping, elem);
+      if (elem != new_elem) {
+         new_type = glsl_array_type(new_elem, glsl_get_length(orig),
+                                    glsl_get_explicit_stride(orig));
+      }
+   } else if (glsl_type_is_struct(orig)) {
+      unsigned i;
+      for (i = 0; i < orig->length; i++) {
+         const struct glsl_type *ft = glsl_get_struct_field(orig, i);
+         if (advk_cmat_remap_type(mapping, ft) != ft)
+            break;
+      }
+      if (i < orig->length) {
+         struct glsl_struct_field *fields = static_cast<struct glsl_struct_field *>(
+            malloc(sizeof(*fields) * orig->length));
+         memcpy(fields, orig->fields.structure, sizeof(*fields) * i);
+         for (; i < orig->length; i++) {
+            fields[i] = *glsl_get_struct_field_data(orig, i);
+            fields[i].type = advk_cmat_remap_type(mapping, fields[i].type);
+         }
+         new_type = glsl_struct_type(fields, orig->length,
+                                     glsl_get_type_name(orig),
+                                     glsl_struct_type_is_packed(orig));
+         free(fields);
+      }
+   }
+   _mesa_hash_table_insert(mapping, orig, const_cast<struct glsl_type *>(new_type));
+   return new_type;
+}
+
+static nir_deref_instr *
+advk_cmat_elem_deref(nir_builder *b,
+                     nir_intrinsic_instr *intr,
+                     struct glsl_cmat_description desc,
+                     nir_def *row,
+                     nir_def *col)
+{
+   unsigned deref_src = (intr->intrinsic == nir_intrinsic_cmat_store) ? 0u : 1u;
+   nir_deref_instr *deref = nir_def_as_deref(intr->src[deref_src].ssa);
+   enum glsl_matrix_layout layout = nir_intrinsic_matrix_layout(intr);
+   nir_def *stride = intr->src[2].ssa;
+   unsigned elem_bytes = glsl_base_type_bit_size(advk_cmat_base_type(desc)) / 8u;
+
+   nir_def *major = (layout == GLSL_MATRIX_LAYOUT_COLUMN_MAJOR) ? col : row;
+   nir_def *minor = (layout == GLSL_MATRIX_LAYOUT_COLUMN_MAJOR) ? row : col;
+
+   nir_def *major_off = nir_imul(b, nir_u2uN(b, major, stride->bit_size), stride);
+   major_off = nir_u2uN(b, major_off, deref->def.bit_size);
+   minor = nir_u2uN(b, minor, deref->def.bit_size);
+
+   unsigned ptr_stride_B =
+      glsl_type_is_vector_or_scalar(deref->type)
+         ? (glsl_get_vector_elements(deref->type) * glsl_get_bit_size(deref->type) / 8u)
+         : glsl_get_explicit_size(deref->type, false);
+   if (ptr_stride_B == 0)
+      ptr_stride_B = elem_bytes;
+
+   unsigned align_mul = 0, align_offset = 0;
+   nir_get_explicit_deref_align(deref, false, &align_mul, &align_offset);
+   unsigned combined = align_mul ? nir_combined_align(align_mul, align_offset) : 0;
+   unsigned align_elems = (layout == GLSL_MATRIX_LAYOUT_COLUMN_MAJOR) ? desc.rows : desc.cols;
+   unsigned implicit_align = MIN2(16u, align_elems * elem_bytes);
+   if (implicit_align > combined) {
+      align_mul = implicit_align;
+      align_offset = 0;
+   }
+
+   deref = nir_build_deref_cast_with_alignment(
+      b, &deref->def, deref->modes, deref->type, ptr_stride_B, align_mul, align_offset);
+   deref = nir_build_deref_ptr_as_array(b, deref, major_off);
+   deref = nir_build_deref_cast(
+      b, &deref->def, deref->modes, glsl_scalar_type(advk_cmat_base_type(desc)), elem_bytes);
+   return nir_build_deref_ptr_as_array(b, deref, minor);
+}
+
+static nir_def *
+advk_cmat_conv_val(nir_builder *b,
+                   nir_def *val,
+                   enum glsl_base_type src_bt,
+                   enum glsl_base_type dst_bt,
+                   bool saturate)
+{
+   if (src_bt == dst_bt)
+      return val;
+   nir_alu_type st = nir_get_nir_type_for_glsl_base_type(src_bt);
+   nir_alu_type dt = nir_get_nir_type_for_glsl_base_type(dst_bt);
+   unsigned sb = glsl_base_type_bit_size(src_bt);
+   unsigned db = glsl_base_type_bit_size(dst_bt);
+
+   if (saturate && nir_alu_type_get_base_type(dt) != nir_type_float &&
+       nir_alu_type_get_base_type(st) != nir_type_float && sb > db) {
+      bool dst_signed = (nir_alu_type_get_base_type(dt) == nir_type_int);
+      bool src_signed = (nir_alu_type_get_base_type(st) == nir_type_int);
+      int64_t lo = dst_signed ? -(INT64_C(1) << (db - 1)) : 0;
+      uint64_t hi = dst_signed ? ((UINT64_C(1) << (db - 1)) - 1) : ((UINT64_C(1) << db) - 1);
+      if (src_signed) {
+         val = nir_imax(b, val, nir_imm_intN_t(b, lo, sb));
+         val = nir_imin(b, val, nir_imm_intN_t(b, (int64_t)hi, sb));
+      } else {
+         val = nir_umin(b, val, nir_imm_intN_t(b, (int64_t)hi, sb));
+      }
+   }
+
+   nir_op op = nir_type_conversion_op(st, dt, nir_rounding_mode_undef);
+   return nir_build_alu1(b, op, val);
+}
+
+static nir_def *
+advk_cmat_sat_add(nir_builder *b, nir_def *a, nir_def *bval, bool is_signed)
+{
+   unsigned bits = a->bit_size;
+   nir_def *sum = nir_iadd(b, a, bval);
+   if (is_signed) {
+      nir_def *zero = nir_imm_intN_t(b, 0, bits);
+      nir_def *a_neg = nir_ilt(b, a, zero);
+      nir_def *b_neg = nir_ilt(b, bval, zero);
+      nir_def *s_neg = nir_ilt(b, sum, zero);
+      nir_def *pos_ovf = nir_iand(b, nir_iand(b, nir_inot(b, a_neg), nir_inot(b, b_neg)), s_neg);
+      nir_def *neg_ovf = nir_iand(b, nir_iand(b, a_neg, b_neg), nir_inot(b, s_neg));
+      int64_t imax = (INT64_C(1) << (bits - 1)) - 1;
+      int64_t imin = -(INT64_C(1) << (bits - 1));
+      nir_def *r = nir_bcsel(b, neg_ovf, nir_imm_intN_t(b, imin, bits), sum);
+      return nir_bcsel(b, pos_ovf, nir_imm_intN_t(b, imax, bits), r);
+   } else {
+      uint64_t umax = (bits == 32) ? UINT32_MAX : ((UINT64_C(1) << bits) - 1);
+      return nir_bcsel(b, nir_ult(b, sum, a), nir_imm_intN_t(b, (int64_t)umax, bits), sum);
+   }
+}
+
+static bool
+advk_cmat_lower_instr(nir_builder *b, nir_instr *instr, struct hash_table *type_map)
+{
+   if (instr->type == nir_instr_type_deref) {
+      nir_deref_instr *deref = nir_instr_as_deref(instr);
+      const struct glsl_type *nt = advk_cmat_remap_type(type_map, deref->type);
+      if (nt != deref->type) {
+         deref->type = nt;
+         return true;
+      }
+      return false;
+   }
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   b->cursor = nir_before_instr(instr);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_cmat_length: {
+      unsigned len = advk_cmat_length(nir_intrinsic_cmat_desc(intr));
+      nir_def_replace(&intr->def, nir_imm_int(b, len));
+      return true;
+   }
+   case nir_intrinsic_cmat_construct: {
+      unsigned len = advk_cmat_length(advk_cmat_src_desc(intr->src[0]));
+      nir_def *r = nir_replicate(b, intr->src[1].ssa, len);
+      advk_cmat_store_src(b, intr->src[0], r);
+      nir_instr_remove(instr);
+      return true;
+   }
+   case nir_intrinsic_cmat_copy: {
+      nir_build_copy_deref(b, intr->src[0].ssa, intr->src[1].ssa);
+      nir_instr_remove(instr);
+      return true;
+   }
+   case nir_intrinsic_cmat_bitcast: {
+      nir_def *mat = advk_cmat_load_src(b, intr->src[1]);
+      advk_cmat_store_src(b, intr->src[0], mat);
+      nir_instr_remove(instr);
+      return true;
+   }
+   case nir_intrinsic_cmat_extract: {
+      nir_def *mat = advk_cmat_load_src(b, intr->src[0]);
+      nir_def *elem = (mat->num_components == 1)
+                         ? mat
+                         : nir_vector_extract(b, mat, intr->src[1].ssa);
+      nir_def_replace(&intr->def, elem);
+      return true;
+   }
+   case nir_intrinsic_cmat_insert: {
+      nir_def *elem = intr->src[1].ssa;
+      nir_def *mat = advk_cmat_load_src(b, intr->src[2]);
+      nir_def *r = (mat->num_components == 1)
+                      ? elem
+                      : nir_vector_insert(b, mat, elem, intr->src[3].ssa);
+      advk_cmat_store_src(b, intr->src[0], r);
+      nir_instr_remove(instr);
+      return true;
+   }
+   case nir_intrinsic_cmat_unary_op: {
+      nir_def *src = advk_cmat_load_src(b, intr->src[1]);
+      b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
+      nir_def *ret = nir_build_alu1(b, nir_intrinsic_alu_op(intr), src);
+      advk_cmat_store_src(b, intr->src[0], ret);
+      b->fp_math_ctrl = nir_fp_fast_math;
+      nir_instr_remove(instr);
+      return true;
+   }
+   case nir_intrinsic_cmat_binary_op: {
+      nir_def *sa = advk_cmat_load_src(b, intr->src[1]);
+      nir_def *sb = advk_cmat_load_src(b, intr->src[2]);
+      b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
+      nir_def *ret = nir_build_alu2(b, nir_intrinsic_alu_op(intr), sa, sb);
+      advk_cmat_store_src(b, intr->src[0], ret);
+      b->fp_math_ctrl = nir_fp_fast_math;
+      nir_instr_remove(instr);
+      return true;
+   }
+   case nir_intrinsic_cmat_scalar_op: {
+      nir_def *sa = advk_cmat_load_src(b, intr->src[1]);
+      b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
+      nir_def *ret = nir_build_alu2(b, nir_intrinsic_alu_op(intr), sa, intr->src[2].ssa);
+      advk_cmat_store_src(b, intr->src[0], ret);
+      b->fp_math_ctrl = nir_fp_fast_math;
+      nir_instr_remove(instr);
+      return true;
+   }
+   case nir_intrinsic_cmat_convert: {
+      struct glsl_cmat_description d_desc = advk_cmat_src_desc(intr->src[0]);
+      struct glsl_cmat_description s_desc = advk_cmat_src_desc(intr->src[1]);
+      nir_cmat_signed smask = nir_intrinsic_cmat_signed_mask(intr);
+      bool sat = nir_intrinsic_saturate(intr);
+      enum glsl_base_type sbt = glsl_apply_signedness_to_base_type(
+         advk_cmat_base_type(s_desc), smask & NIR_CMAT_A_SIGNED);
+      enum glsl_base_type dbt = glsl_apply_signedness_to_base_type(
+         advk_cmat_base_type(d_desc), smask & NIR_CMAT_RESULT_SIGNED);
+      b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
+      nir_def *src = advk_cmat_load_src(b, intr->src[1]);
+      nir_def *ret = advk_cmat_conv_val(b, src, sbt, dbt, sat);
+      advk_cmat_store_src(b, intr->src[0], ret);
+      b->fp_math_ctrl = nir_fp_fast_math;
+      nir_instr_remove(instr);
+      return true;
+   }
+   case nir_intrinsic_cmat_load: {
+      struct glsl_cmat_description desc = advk_cmat_src_desc(intr->src[0]);
+      unsigned rb = desc.rows / 8u;
+      unsigned cb = desc.cols / 8u;
+      unsigned len = rb * cb;
+      nir_def *lane = nir_load_subgroup_invocation(b);
+      nir_def *r0 = nir_ushr_imm(b, lane, 3);
+      nir_def *c0 = nir_iand_imm(b, lane, 7);
+      nir_def *elems[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned bi = 0; bi < rb; bi++) {
+         nir_def *row = bi ? nir_iadd_imm(b, r0, bi * 8u) : r0;
+         for (unsigned bj = 0; bj < cb; bj++) {
+            nir_def *col = bj ? nir_iadd_imm(b, c0, bj * 8u) : c0;
+            nir_deref_instr *ed = advk_cmat_elem_deref(b, intr, desc, row, col);
+            elems[bi * cb + bj] = nir_load_deref_with_access(b, ed, nir_intrinsic_access(intr));
+         }
+      }
+      nir_def *mat = (len == 1) ? elems[0] : nir_vec(b, elems, len);
+      advk_cmat_store_src(b, intr->src[0], mat);
+      nir_instr_remove(instr);
+      return true;
+   }
+   case nir_intrinsic_cmat_store: {
+      struct glsl_cmat_description desc = advk_cmat_src_desc(intr->src[1]);
+      unsigned rb = desc.rows / 8u;
+      unsigned cb = desc.cols / 8u;
+      nir_def *mat = advk_cmat_load_src(b, intr->src[1]);
+      nir_def *lane = nir_load_subgroup_invocation(b);
+      nir_def *r0 = nir_ushr_imm(b, lane, 3);
+      nir_def *c0 = nir_iand_imm(b, lane, 7);
+      for (unsigned bi = 0; bi < rb; bi++) {
+         nir_def *row = bi ? nir_iadd_imm(b, r0, bi * 8u) : r0;
+         for (unsigned bj = 0; bj < cb; bj++) {
+            nir_def *col = bj ? nir_iadd_imm(b, c0, bj * 8u) : c0;
+            nir_deref_instr *ed = advk_cmat_elem_deref(b, intr, desc, row, col);
+            nir_def *val = nir_channel(b, mat, bi * cb + bj);
+            nir_store_deref_with_access(b, ed, val, 1, nir_intrinsic_access(intr));
+         }
+      }
+      nir_instr_remove(instr);
+      return true;
+   }
+   case nir_intrinsic_cmat_transpose: {
+      struct glsl_cmat_description d_desc = advk_cmat_src_desc(intr->src[0]);
+      struct glsl_cmat_description s_desc = advk_cmat_src_desc(intr->src[1]);
+      unsigned s_rb = s_desc.rows / 8u;
+      unsigned s_cb = s_desc.cols / 8u;
+      unsigned len = s_rb * s_cb;
+      nir_def *src = advk_cmat_load_src(b, intr->src[1]);
+      nir_def *lane = nir_load_subgroup_invocation(b);
+      nir_def *r0 = nir_ushr_imm(b, lane, 3);
+      nir_def *c0 = nir_iand_imm(b, lane, 7);
+      nir_def *t_lane = nir_ior(b, nir_ishl_imm(b, c0, 3), r0);
+      nir_def *out[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned bi = 0; bi < s_rb; bi++) {
+         for (unsigned bj = 0; bj < s_cb; bj++) {
+            nir_def *e = nir_channel(b, src, bi * s_cb + bj);
+            if (e->bit_size == 8) {
+               e = nir_u2u16(b, e);
+               e = nir_shuffle(b, e, t_lane);
+               e = nir_u2u8(b, e);
+            } else {
+               e = nir_shuffle(b, e, t_lane);
+            }
+            out[bj * s_rb + bi] = e;
+         }
+      }
+      nir_def *res = (len == 1) ? out[0] : nir_vec(b, out, len);
+      if (d_desc.element_type != s_desc.element_type) {
+         nir_cmat_signed smask = nir_intrinsic_cmat_signed_mask(intr);
+         enum glsl_base_type sbt = glsl_apply_signedness_to_base_type(
+            advk_cmat_base_type(s_desc), smask & NIR_CMAT_A_SIGNED);
+         enum glsl_base_type dbt = glsl_apply_signedness_to_base_type(
+            advk_cmat_base_type(d_desc), smask & NIR_CMAT_RESULT_SIGNED);
+         res = advk_cmat_conv_val(b, res, sbt, dbt, nir_intrinsic_saturate(intr));
+      }
+      advk_cmat_store_src(b, intr->src[0], res);
+      nir_instr_remove(instr);
+      return true;
+   }
+   case nir_intrinsic_cmat_muladd: {
+      struct glsl_cmat_description d_desc = advk_cmat_src_desc(intr->src[0]);
+      struct glsl_cmat_description a_desc = advk_cmat_src_desc(intr->src[1]);
+      struct glsl_cmat_description b_desc = advk_cmat_src_desc(intr->src[2]);
+      struct glsl_cmat_description c_desc = advk_cmat_src_desc(intr->src[3]);
+      nir_cmat_signed smask = nir_intrinsic_cmat_signed_mask(intr);
+      bool sat = nir_intrinsic_saturate(intr);
+
+      enum glsl_base_type abt = glsl_apply_signedness_to_base_type(
+         advk_cmat_base_type(a_desc), smask & NIR_CMAT_A_SIGNED);
+      enum glsl_base_type bbt = glsl_apply_signedness_to_base_type(
+         advk_cmat_base_type(b_desc), smask & NIR_CMAT_B_SIGNED);
+      enum glsl_base_type cbt = glsl_apply_signedness_to_base_type(
+         advk_cmat_base_type(c_desc), smask & NIR_CMAT_C_SIGNED);
+      enum glsl_base_type dbt = glsl_apply_signedness_to_base_type(
+         advk_cmat_base_type(d_desc), smask & NIR_CMAT_RESULT_SIGNED);
+      bool is_float = glsl_base_type_is_float(dbt);
+      bool is_signed = (dbt == GLSL_TYPE_INT || dbt == GLSL_TYPE_INT16 || dbt == GLSL_TYPE_INT8);
+
+      nir_def *mat_a = advk_cmat_load_src(b, intr->src[1]);
+      nir_def *mat_b = advk_cmat_load_src(b, intr->src[2]);
+      nir_def *mat_c = advk_cmat_load_src(b, intr->src[3]);
+
+      /* Pre-convert A, B, C tiles to accumulator type so 8-bit values widen to
+       * 32-bit before Wave64 nir_shuffle and avoid repeated conversions inside K loop! */
+      nir_def *a_conv = advk_cmat_conv_val(b, mat_a, abt, dbt, false);
+      nir_def *b_conv = advk_cmat_conv_val(b, mat_b, bbt, dbt, false);
+      nir_def *c_conv = advk_cmat_conv_val(b, mat_c, cbt, dbt, false);
+
+      unsigned mb = d_desc.rows / 8u;
+      unsigned nb = d_desc.cols / 8u;
+      unsigned kb = a_desc.cols / 8u;
+
+      nir_def *lane = nir_load_subgroup_invocation(b);
+      nir_def *row_base = nir_iand_imm(b, lane, ~7u);
+      nir_def *col_base = nir_iand_imm(b, lane, 7u);
+      nir_def *a_lanes[8], *b_lanes[8];
+      for (unsigned k = 0; k < 8; k++) {
+         a_lanes[k] = k ? nir_ior_imm(b, row_base, k) : row_base;
+         b_lanes[k] = k ? nir_ior_imm(b, col_base, k << 3) : col_base;
+      }
+
+      nir_def *d_elems[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned mi = 0; mi < mb; mi++) {
+         for (unsigned nj = 0; nj < nb; nj++) {
+            nir_def *acc = nir_channel(b, c_conv, mi * nb + nj);
+            for (unsigned ki = 0; ki < kb; ki++) {
+               nir_def *at = nir_channel(b, a_conv, mi * kb + ki);
+               nir_def *bt = nir_channel(b, b_conv, ki * nb + nj);
+               for (unsigned k = 0; k < 8; k++) {
+                  nir_def *ak = nir_shuffle(b, at, a_lanes[k]);
+                  nir_def *bk = nir_shuffle(b, bt, b_lanes[k]);
+                  if (is_float) {
+                     acc = nir_ffma(b, ak, bk, acc);
+                  } else {
+                     nir_def *prod = nir_imul(b, ak, bk);
+                     acc = sat ? advk_cmat_sat_add(b, acc, prod, is_signed)
+                               : nir_iadd(b, acc, prod);
+                  }
+               }
+            }
+            d_elems[mi * nb + nj] = acc;
+         }
+      }
+      unsigned d_len = mb * nb;
+      nir_def *d_val = (d_len == 1) ? d_elems[0] : nir_vec(b, d_elems, d_len);
+      advk_cmat_store_src(b, intr->src[0], d_val);
+      nir_instr_remove(instr);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+advk_nir_lower_cmat(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE ||
+       !nir->info.cs.has_cooperative_matrix)
+      return false;
+
+   bool progress = false;
+   struct hash_table *type_map = _mesa_pointer_hash_table_create(NULL);
+
+   nir_foreach_variable_with_modes (var, nir, nir_var_shader_temp) {
+      const struct glsl_type *nt = advk_cmat_remap_type(type_map, var->type);
+      if (nt != var->type) {
+         var->type = nt;
+         progress = true;
+      }
+   }
+
+   nir_foreach_function_impl (impl, nir) {
+      bool impl_progress = false;
+      nir_foreach_function_temp_variable (var, impl) {
+         const struct glsl_type *nt = advk_cmat_remap_type(type_map, var->type);
+         if (nt != var->type) {
+            var->type = nt;
+            impl_progress = true;
+         }
+      }
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block_reverse_safe (block, impl) {
+         nir_foreach_instr_reverse_safe (instr, block) {
+            if (advk_cmat_lower_instr(&b, instr, type_map))
+               impl_progress = true;
+         }
+      }
+      if (impl_progress) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      }
+   }
+
+   _mesa_hash_table_destroy(type_map, NULL);
+   return progress;
+}
+
+VkResult
 advk_lower_and_compile_nir(struct advk_device *dev,
                            nir_shader *nir,
                            const struct vk_pipeline_layout *layout,
@@ -533,9 +1031,13 @@ advk_lower_and_compile_nir(struct advk_device *dev,
                            struct advk_shader **out_shader,
                            bool binning_pass,
                            struct advk_shader *nonbinning_vs,
-                           bool is_multiview = false)
+                           bool is_multiview)
 {
    struct advk_physical_device *pdev = dev->pdev;
+
+   if (nir->info.stage == MESA_SHADER_COMPUTE && nir->info.cs.has_cooperative_matrix) {
+      NIR_PASS(_, nir, advk_nir_lower_cmat);
+   }
 
    uint32_t vs_int_input_mask = 0;
 
@@ -737,7 +1239,9 @@ advk_lower_and_compile_nir(struct advk_device *dev,
    struct ir3_shader_options ir3_opts = {};
    uint32_t base_sg = dev->pdev->info->threadsize_base;
    enum ir3_wavesize_option ws_opt = IR3_SINGLE_OR_DOUBLE;
-   if (nir->info.max_subgroup_size && nir->info.max_subgroup_size <= base_sg)
+   if (nir->info.stage == MESA_SHADER_COMPUTE && nir->info.cs.has_cooperative_matrix)
+      ws_opt = IR3_SINGLE_ONLY;
+   else if (nir->info.max_subgroup_size && nir->info.max_subgroup_size <= base_sg)
       ws_opt = IR3_SINGLE_ONLY;
    else if (nir->info.min_subgroup_size && nir->info.min_subgroup_size > base_sg)
       ws_opt = IR3_DOUBLE_ONLY;
@@ -934,6 +1438,9 @@ advk_compute_pipeline_uuid(struct advk_pipeline *pipe)
    struct mesa_blake3 ctx;
    _mesa_blake3_init(&ctx);
    _mesa_blake3_update(&ctx, &pipe->bind_point, sizeof(pipe->bind_point));
+   _mesa_blake3_update(&ctx, &pipe->is_library, sizeof(pipe->is_library));
+   _mesa_blake3_update(&ctx, &pipe->lib_flags, sizeof(pipe->lib_flags));
+   _mesa_blake3_update(&ctx, &pipe->push_constant_size, sizeof(pipe->push_constant_size));
    auto hash_shader = [&](struct advk_shader *sh) {
       if (sh && sh->variant && sh->variant->bin && sh->variant->info.size > 0) {
          _mesa_blake3_update(&ctx, &sh->stage, sizeof(sh->stage));
@@ -943,6 +1450,22 @@ advk_compute_pipeline_uuid(struct advk_pipeline *pipe)
    hash_shader(pipe->cs);
    hash_shader(pipe->vs);
    hash_shader(pipe->fs);
+   if (pipe->is_library) {
+      if (pipe->vs_nir) {
+         struct blob b;
+         blob_init(&b);
+         nir_serialize(&b, pipe->vs_nir, false);
+         _mesa_blake3_update(&ctx, b.data, b.size);
+         blob_finish(&b);
+      }
+      if (pipe->fs_nir) {
+         struct blob b;
+         blob_init(&b);
+         nir_serialize(&b, pipe->fs_nir, false);
+         _mesa_blake3_update(&ctx, b.data, b.size);
+         blob_finish(&b);
+      }
+   }
    uint8_t digest[BLAKE3_OUT_LEN];
    _mesa_blake3_final(&ctx, digest);
    memcpy(pipe->pipeline_uuid, digest, VK_UUID_SIZE);
@@ -979,6 +1502,539 @@ advk_compute_dynamic_slot_layout(const struct vk_pipeline_layout *layout,
    return cur;
 }
 
+/* =========================================================================
+ * VK_KHR_pipeline_binary Serialization & Management
+ * ========================================================================= */
+
+#define ADVK_PBIN_MAGIC   0x42564441u /* 'ADVB' */
+#define ADVK_PBIN_VERSION 1u
+
+static void
+advk_shader_serialize(struct advk_device *dev,
+                      const struct advk_shader *sh,
+                      struct blob *blob)
+{
+   const struct ir3_shader_variant *v = sh->variant;
+   blob_write_uint32(blob, (uint32_t)sh->stage);
+   blob_write_uint32(blob, sh->const_data_offset);
+   blob_write_uint32(blob, sh->const_data_size);
+   blob_write_uint32(blob, sh->push_consts_vec4);
+   blob_write_uint32(blob, sh->push_consts_dwords);
+   blob_write_uint32(blob, sh->vs_int_input_mask);
+   blob_write_uint32(blob, sh->early_fragment_tests ? 1u : 0u);
+   blob_write_bytes(blob, &sh->const_state, sizeof(sh->const_state));
+   blob_write_bytes(blob, &v->shader_options, sizeof(v->shader_options));
+   blob_write_uint32(blob, v->binning_pass ? 1u : 0u);
+   blob_write_bytes(blob, VARIANT_CACHE_PTR(v), VARIANT_CACHE_SIZE);
+
+   blob_write_uint32(blob, v->info.size);
+   if (v->info.size > 0 && v->bin)
+      blob_write_bytes(blob, v->bin, v->info.size);
+
+   blob_write_uint32(blob, v->imm_state.count);
+   blob_write_uint32(blob, v->imm_state.size);
+   if (v->imm_state.count > 0 && v->imm_state.values)
+      blob_write_bytes(blob, v->imm_state.values, v->imm_state.count * sizeof(uint32_t));
+
+   if (sh->const_data_size > 0 && sh->bo) {
+      const uint8_t *mapped = static_cast<const uint8_t *>(advk_bo_map(dev, sh->bo));
+      if (mapped)
+         blob_write_bytes(blob, mapped + sh->const_data_offset, sh->const_data_size);
+      else
+         blob_write_uint32(blob, 0); /* triggers overrun check */
+   }
+}
+
+static struct advk_shader *
+advk_shader_deserialize(struct advk_device *dev,
+                        struct blob_reader *br,
+                        struct advk_shader *nonbinning_vs)
+{
+   struct advk_shader *sh = static_cast<struct advk_shader *>(
+      vk_zalloc(&dev->vk.alloc, sizeof(*sh), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
+   if (!sh)
+      return NULL;
+
+   sh->variant = rzalloc(NULL, struct ir3_shader_variant);
+   if (!sh->variant) {
+      vk_free(&dev->vk.alloc, sh);
+      return NULL;
+   }
+
+   struct ir3_shader_variant *v = sh->variant;
+   sh->stage = static_cast<mesa_shader_stage>(blob_read_uint32(br));
+   sh->const_data_offset = blob_read_uint32(br);
+   sh->const_data_size = blob_read_uint32(br);
+   sh->push_consts_vec4 = blob_read_uint32(br);
+   sh->push_consts_dwords = blob_read_uint32(br);
+   sh->vs_int_input_mask = blob_read_uint32(br);
+   sh->early_fragment_tests = blob_read_uint32(br) != 0;
+   blob_copy_bytes(br, &sh->const_state, sizeof(sh->const_state));
+   blob_copy_bytes(br, &v->shader_options, sizeof(v->shader_options));
+   v->binning_pass = blob_read_uint32(br) != 0;
+   blob_copy_bytes(br, VARIANT_CACHE_PTR(v), VARIANT_CACHE_SIZE);
+
+   v->compiler = &dev->pdev->compiler;
+   v->type = sh->stage;
+   v->const_state = &sh->const_state;
+   if (v->binning_pass && nonbinning_vs)
+      v->nonbinning = nonbinning_vs->variant;
+
+   uint32_t bin_size = blob_read_uint32(br);
+   if (br->overrun || bin_size == 0 || bin_size > (16u << 20)) {
+      advk_shader_destroy(dev, sh);
+      return NULL;
+   }
+   v->info.size = bin_size;
+   v->info.sizedwords = bin_size / 4u;
+   v->bin = ralloc_array(v, uint32_t, DIV_ROUND_UP(bin_size, 4u));
+   if (!v->bin) {
+      advk_shader_destroy(dev, sh);
+      return NULL;
+   }
+   blob_copy_bytes(br, v->bin, bin_size);
+
+   v->imm_state.count = blob_read_uint32(br);
+   v->imm_state.size = blob_read_uint32(br);
+   if (v->imm_state.count > 0) {
+      if (v->imm_state.count > 4096u || br->overrun) {
+         advk_shader_destroy(dev, sh);
+         return NULL;
+      }
+      v->imm_state.values = ralloc_array(v, uint32_t, MAX2(v->imm_state.count, v->imm_state.size));
+      if (!v->imm_state.values) {
+         advk_shader_destroy(dev, sh);
+         return NULL;
+      }
+      blob_copy_bytes(br, v->imm_state.values, v->imm_state.count * sizeof(uint32_t));
+   }
+
+   uint32_t bin_aligned = align(bin_size, 128u);
+   uint32_t cdata_size = sh->const_data_size;
+   uint32_t bo_size = align(bin_aligned + align(cdata_size, 16u), 4096u);
+   if (br->overrun || advk_bo_alloc(dev, bo_size, MSM_BO_WC, "advk_shader_bin", &sh->bo) != VK_SUCCESS) {
+      advk_shader_destroy(dev, sh);
+      return NULL;
+   }
+   uint8_t *dst = static_cast<uint8_t *>(advk_bo_map(dev, sh->bo));
+   if (!dst) {
+      advk_shader_destroy(dev, sh);
+      return NULL;
+   }
+   memcpy(dst, v->bin, bin_size);
+   if (cdata_size > 0) {
+      sh->const_data_offset = bin_aligned;
+      blob_copy_bytes(br, dst + bin_aligned, cdata_size);
+   }
+   if (br->overrun) {
+      advk_shader_destroy(dev, sh);
+      return NULL;
+   }
+   sh->binary_iova = sh->bo->iova;
+   return sh;
+}
+
+VkResult
+advk_pipeline_import_binary(struct advk_device *dev,
+                            struct advk_pipeline *pipe,
+                            const VkPipelineBinaryInfoKHR *bin_info)
+{
+   if (!bin_info || bin_info->binaryCount == 0 || !bin_info->pPipelineBinaries)
+      return VK_PIPELINE_COMPILE_REQUIRED;
+
+   VK_FROM_HANDLE(advk_pipeline_binary, pbin, bin_info->pPipelineBinaries[0]);
+   if (!pbin || !pbin->data || pbin->size < 32)
+      return VK_PIPELINE_COMPILE_REQUIRED;
+
+   struct blob_reader br;
+   blob_reader_init(&br, pbin->data, pbin->size);
+   uint32_t magic = blob_read_uint32(&br);
+   uint32_t version = blob_read_uint32(&br);
+   uint64_t chip_id = blob_read_uint64(&br);
+   uint32_t bind_point = blob_read_uint32(&br);
+   if (br.overrun || magic != ADVK_PBIN_MAGIC || version != ADVK_PBIN_VERSION ||
+       chip_id != dev->pdev->dev_id.chip_id || bind_point != (uint32_t)pipe->bind_point)
+      return VK_PIPELINE_COMPILE_REQUIRED;
+
+   pipe->push_constant_size = blob_read_uint32(&br);
+   pipe->total_dynamic_slots = blob_read_uint32(&br);
+   blob_copy_bytes(&br, pipe->dynamic_slot_base, sizeof(pipe->dynamic_slot_base));
+   uint32_t mask = blob_read_uint32(&br);
+   if (br.overrun)
+      return VK_PIPELINE_COMPILE_REQUIRED;
+
+   if (mask & 0x1u) {
+      pipe->cs = advk_shader_deserialize(dev, &br, NULL);
+      if (!pipe->cs)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   if (mask & 0x2u) {
+      pipe->vs = advk_shader_deserialize(dev, &br, NULL);
+      if (!pipe->vs)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   if (mask & 0x4u) {
+      pipe->bs = advk_shader_deserialize(dev, &br, pipe->vs);
+      if (!pipe->bs)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   if (mask & 0x8u) {
+      pipe->fs = advk_shader_deserialize(dev, &br, NULL);
+      if (!pipe->fs)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   if (mask & 0x10u) {
+      pipe->lib_flags |= blob_read_uint32(&br);
+      pipe->has_feedback_loop |= (blob_read_uint32(&br) != 0);
+      if (br.overrun)
+         return VK_PIPELINE_COMPILE_REQUIRED;
+      if (mask & (0x20u | 0x40u)) {
+         if (!pipe->nir_mem_ctx)
+            pipe->nir_mem_ctx = ralloc_context(NULL);
+         if (!pipe->nir_mem_ctx)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         if (mask & 0x20u) {
+            pipe->vs_nir = nir_deserialize(pipe->nir_mem_ctx,
+                                           &dev->pdev->compiler.nir_options, &br);
+            if (!pipe->vs_nir)
+               return VK_PIPELINE_COMPILE_REQUIRED;
+         }
+         if (mask & 0x40u) {
+            pipe->fs_nir = nir_deserialize(pipe->nir_mem_ctx,
+                                           &dev->pdev->compiler.nir_options, &br);
+            if (!pipe->fs_nir)
+               return VK_PIPELINE_COMPILE_REQUIRED;
+         }
+      }
+   }
+   if (br.overrun)
+      return VK_PIPELINE_COMPILE_REQUIRED;
+   return VK_SUCCESS;
+}
+
+static void
+advk_hash_shader_stage_info(struct mesa_blake3 *ctx,
+                            const VkPipelineShaderStageCreateInfo *si)
+{
+   if (!si)
+      return;
+   _mesa_blake3_update(ctx, &si->flags, sizeof(si->flags));
+   _mesa_blake3_update(ctx, &si->stage, sizeof(si->stage));
+   if (si->pName)
+      _mesa_blake3_update(ctx, si->pName, strlen(si->pName) + 1);
+   if (si->module) {
+      VK_FROM_HANDLE(vk_shader_module, mod, si->module);
+      if (mod)
+         _mesa_blake3_update(ctx, mod->hash, sizeof(mod->hash));
+   } else {
+      const VkShaderModuleCreateInfo *mci =
+         vk_find_struct_const(si->pNext, SHADER_MODULE_CREATE_INFO);
+      if (mci && mci->pCode && mci->codeSize > 0)
+         _mesa_blake3_update(ctx, mci->pCode, mci->codeSize);
+   }
+   if (si->pSpecializationInfo) {
+      const VkSpecializationInfo *sp = si->pSpecializationInfo;
+      _mesa_blake3_update(ctx, &sp->mapEntryCount, sizeof(sp->mapEntryCount));
+      if (sp->mapEntryCount > 0 && sp->pMapEntries)
+         _mesa_blake3_update(ctx, sp->pMapEntries,
+                             sp->mapEntryCount * sizeof(VkSpecializationMapEntry));
+      _mesa_blake3_update(ctx, &sp->dataSize, sizeof(sp->dataSize));
+      if (sp->dataSize > 0 && sp->pData)
+         _mesa_blake3_update(ctx, sp->pData, sp->dataSize);
+   }
+}
+
+static void
+advk_hash_pipeline_layout(struct mesa_blake3 *ctx, VkPipelineLayout _layout)
+{
+   VK_FROM_HANDLE(vk_pipeline_layout, layout, _layout);
+   if (!layout)
+      return;
+   _mesa_blake3_update(ctx, &layout->set_count, sizeof(layout->set_count));
+   _mesa_blake3_update(ctx, &layout->push_range_count, sizeof(layout->push_range_count));
+   if (layout->push_range_count > 0) {
+      _mesa_blake3_update(ctx, layout->push_ranges,
+                          layout->push_range_count * sizeof(layout->push_ranges[0]));
+   }
+   for (uint32_t s = 0; s < layout->set_count; s++) {
+      struct advk_descriptor_set_layout *sl = advk_get_set_layout(layout, s);
+      if (!sl)
+         continue;
+      _mesa_blake3_update(ctx, &sl->binding_count, sizeof(sl->binding_count));
+      _mesa_blake3_update(ctx, &sl->dynamic_slot_count, sizeof(sl->dynamic_slot_count));
+      if (sl->binding_count > 0 && sl->bindings)
+         _mesa_blake3_update(ctx, sl->bindings, sl->binding_count * sizeof(sl->bindings[0]));
+   }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_GetPipelineKeyKHR(VkDevice _device,
+                       const VkPipelineCreateInfoKHR *pPipelineCreateInfo,
+                       VkPipelineBinaryKeyKHR *pPipelineKey)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   memset(pPipelineKey->key, 0, sizeof(pPipelineKey->key));
+
+   struct mesa_blake3 ctx;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, "ADVK-PBIN-V1", 12);
+   _mesa_blake3_update(&ctx, dev->pdev->cache_uuid, sizeof(dev->pdev->cache_uuid));
+   _mesa_blake3_update(&ctx, &dev->pdev->dev_id.chip_id, sizeof(dev->pdev->dev_id.chip_id));
+
+   if (pPipelineCreateInfo && pPipelineCreateInfo->pNext) {
+      const VkBaseInStructure *next =
+         static_cast<const VkBaseInStructure *>(pPipelineCreateInfo->pNext);
+      if (next->sType == VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO) {
+         const auto *ci = reinterpret_cast<const VkComputePipelineCreateInfo *>(next);
+         VkPipelineCreateFlags2KHR flags = vk_compute_pipeline_create_flags(ci);
+         _mesa_blake3_update(&ctx, &flags, sizeof(flags));
+         advk_hash_shader_stage_info(&ctx, &ci->stage);
+         advk_hash_pipeline_layout(&ctx, ci->layout);
+      } else if (next->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO) {
+         const auto *ci = reinterpret_cast<const VkGraphicsPipelineCreateInfo *>(next);
+         VkPipelineCreateFlags2KHR flags = vk_graphics_pipeline_create_flags(ci);
+         _mesa_blake3_update(&ctx, &flags, sizeof(flags));
+         for (uint32_t s = 0; s < ci->stageCount; s++)
+            advk_hash_shader_stage_info(&ctx, &ci->pStages[s]);
+         advk_hash_pipeline_layout(&ctx, ci->layout);
+         if (ci->pMultisampleState)
+            _mesa_blake3_update(&ctx, ci->pMultisampleState, sizeof(*ci->pMultisampleState));
+         if (ci->pRasterizationState)
+            _mesa_blake3_update(&ctx, ci->pRasterizationState, sizeof(*ci->pRasterizationState));
+         if (ci->pDepthStencilState)
+            _mesa_blake3_update(&ctx, ci->pDepthStencilState, sizeof(*ci->pDepthStencilState));
+         if (ci->pColorBlendState) {
+            _mesa_blake3_update(&ctx, &ci->pColorBlendState->attachmentCount, sizeof(uint32_t));
+            if (ci->pColorBlendState->attachmentCount > 0 && ci->pColorBlendState->pAttachments) {
+               _mesa_blake3_update(&ctx, ci->pColorBlendState->pAttachments,
+                                   ci->pColorBlendState->attachmentCount *
+                                   sizeof(VkPipelineColorBlendAttachmentState));
+            }
+         }
+         const VkPipelineRenderingCreateInfo *rci =
+            vk_find_struct_const(ci->pNext, PIPELINE_RENDERING_CREATE_INFO);
+         if (rci) {
+            _mesa_blake3_update(&ctx, &rci->viewMask, sizeof(rci->viewMask));
+            _mesa_blake3_update(&ctx, &rci->colorAttachmentCount, sizeof(rci->colorAttachmentCount));
+            if (rci->colorAttachmentCount > 0 && rci->pColorAttachmentFormats) {
+               _mesa_blake3_update(&ctx, rci->pColorAttachmentFormats,
+                                   rci->colorAttachmentCount * sizeof(VkFormat));
+            }
+            _mesa_blake3_update(&ctx, &rci->depthAttachmentFormat, sizeof(VkFormat));
+            _mesa_blake3_update(&ctx, &rci->stencilAttachmentFormat, sizeof(VkFormat));
+         }
+         const VkGraphicsPipelineLibraryCreateInfoEXT *gpl_ci =
+            vk_find_struct_const(ci->pNext, GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT);
+         if (gpl_ci)
+            _mesa_blake3_update(&ctx, &gpl_ci->flags, sizeof(gpl_ci->flags));
+         const VkPipelineLibraryCreateInfoKHR *lib_info =
+            vk_find_struct_const(ci->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
+         if (lib_info && lib_info->libraryCount > 0 && lib_info->pLibraries) {
+            _mesa_blake3_update(&ctx, &lib_info->libraryCount, sizeof(lib_info->libraryCount));
+            for (uint32_t l = 0; l < lib_info->libraryCount; l++) {
+               VK_FROM_HANDLE(advk_pipeline, lib, lib_info->pLibraries[l]);
+               if (lib)
+                  _mesa_blake3_update(&ctx, lib->pipeline_uuid, sizeof(lib->pipeline_uuid));
+            }
+         }
+      }
+   }
+
+   _mesa_blake3_final(&ctx, pPipelineKey->key);
+   pPipelineKey->keySize = BLAKE3_OUT_LEN;
+   return VK_SUCCESS;
+}
+
+static VkResult
+advk_create_pbin_obj(struct advk_device *dev,
+                     const VkAllocationCallbacks *pAllocator,
+                     const uint8_t key[BLAKE3_OUT_LEN],
+                     void *data,
+                     size_t size,
+                     struct advk_pipeline_binary **out)
+{
+   struct advk_pipeline_binary *pbin = static_cast<struct advk_pipeline_binary *>(
+      vk_zalloc2(&dev->vk.alloc, pAllocator, sizeof(*pbin), 8,
+                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
+   if (!pbin)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   vk_object_base_init(&dev->vk, &pbin->base, VK_OBJECT_TYPE_PIPELINE_BINARY_KHR);
+   memcpy(pbin->key, key, BLAKE3_OUT_LEN);
+   pbin->data = data;
+   pbin->size = size;
+   *out = pbin;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_CreatePipelineBinariesKHR(VkDevice _device,
+                               const VkPipelineBinaryCreateInfoKHR *pCreateInfo,
+                               const VkAllocationCallbacks *pAllocator,
+                               VkPipelineBinaryHandlesInfoKHR *pBinaries)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+
+   if (pCreateInfo->pKeysAndDataInfo) {
+      const VkPipelineBinaryKeysAndDataKHR *kd = pCreateInfo->pKeysAndDataInfo;
+      if (!pBinaries->pPipelineBinaries) {
+         pBinaries->pipelineBinaryCount = kd->binaryCount;
+         return VK_SUCCESS;
+      }
+      uint32_t to_write = MIN2(pBinaries->pipelineBinaryCount, kd->binaryCount);
+      for (uint32_t i = 0; i < pBinaries->pipelineBinaryCount; i++)
+         pBinaries->pPipelineBinaries[i] = VK_NULL_HANDLE;
+      for (uint32_t i = 0; i < to_write; i++) {
+         const VkPipelineBinaryDataKHR *d = &kd->pPipelineBinaryData[i];
+         const VkPipelineBinaryKeyKHR *k = &kd->pPipelineBinaryKeys[i];
+         void *copy = d->dataSize > 0 ? malloc(d->dataSize) : NULL;
+         if (d->dataSize > 0 && !copy)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         if (copy)
+            memcpy(copy, d->pData, d->dataSize);
+         uint8_t key32[BLAKE3_OUT_LEN] = {};
+         memcpy(key32, k->key, MIN2(k->keySize, (uint32_t)BLAKE3_OUT_LEN));
+         struct advk_pipeline_binary *pbin = NULL;
+         VkResult r = advk_create_pbin_obj(dev, pAllocator, key32, copy, d->dataSize, &pbin);
+         if (r != VK_SUCCESS) {
+            free(copy);
+            return r;
+         }
+         pBinaries->pPipelineBinaries[i] = advk_pipeline_binary_to_handle(pbin);
+      }
+      VkResult res = (pBinaries->pipelineBinaryCount < kd->binaryCount) ? VK_INCOMPLETE : VK_SUCCESS;
+      pBinaries->pipelineBinaryCount = to_write;
+      return res;
+   }
+
+   if (pCreateInfo->pipeline) {
+      VK_FROM_HANDLE(advk_pipeline, pipe, pCreateInfo->pipeline);
+      uint32_t count = (pipe && (pipe->is_library || pipe->cs || pipe->vs || pipe->fs)) ? 1u : 0u;
+      if (!pBinaries->pPipelineBinaries) {
+         pBinaries->pipelineBinaryCount = count;
+         return VK_SUCCESS;
+      }
+      for (uint32_t i = 0; i < pBinaries->pipelineBinaryCount; i++)
+         pBinaries->pPipelineBinaries[i] = VK_NULL_HANDLE;
+      if (count == 0) {
+         pBinaries->pipelineBinaryCount = 0;
+         return VK_SUCCESS;
+      }
+      if (pBinaries->pipelineBinaryCount < 1) {
+         pBinaries->pipelineBinaryCount = 0;
+         return VK_INCOMPLETE;
+      }
+
+      struct blob blob;
+      blob_init(&blob);
+      blob_write_uint32(&blob, ADVK_PBIN_MAGIC);
+      blob_write_uint32(&blob, ADVK_PBIN_VERSION);
+      blob_write_uint64(&blob, dev->pdev->dev_id.chip_id);
+      blob_write_uint32(&blob, (uint32_t)pipe->bind_point);
+      blob_write_uint32(&blob, pipe->push_constant_size);
+      blob_write_uint32(&blob, pipe->total_dynamic_slots);
+      blob_write_bytes(&blob, pipe->dynamic_slot_base, sizeof(pipe->dynamic_slot_base));
+      uint32_t mask = (pipe->cs ? 0x1u : 0u) | (pipe->vs ? 0x2u : 0u) |
+                      (pipe->bs ? 0x4u : 0u) | (pipe->fs ? 0x8u : 0u) |
+                      (pipe->is_library ? 0x10u : 0u) |
+                      ((pipe->is_library && pipe->vs_nir) ? 0x20u : 0u) |
+                      ((pipe->is_library && pipe->fs_nir) ? 0x40u : 0u);
+      blob_write_uint32(&blob, mask);
+      if (pipe->cs) advk_shader_serialize(dev, pipe->cs, &blob);
+      if (pipe->vs) advk_shader_serialize(dev, pipe->vs, &blob);
+      if (pipe->bs) advk_shader_serialize(dev, pipe->bs, &blob);
+      if (pipe->fs) advk_shader_serialize(dev, pipe->fs, &blob);
+      if (mask & 0x10u) {
+         blob_write_uint32(&blob, pipe->lib_flags);
+         blob_write_uint32(&blob, pipe->has_feedback_loop ? 1u : 0u);
+         if (mask & 0x20u)
+            nir_serialize(&blob, pipe->vs_nir, false);
+         if (mask & 0x40u)
+            nir_serialize(&blob, pipe->fs_nir, false);
+      }
+
+      void *data = NULL;
+      size_t data_size = 0;
+      blob_finish_get_buffer(&blob, &data, &data_size);
+
+      uint8_t key[BLAKE3_OUT_LEN];
+      struct mesa_blake3 bctx;
+      _mesa_blake3_init(&bctx);
+      _mesa_blake3_update(&bctx, dev->pdev->cache_uuid, sizeof(dev->pdev->cache_uuid));
+      _mesa_blake3_update(&bctx, data, data_size);
+      _mesa_blake3_final(&bctx, key);
+
+      struct advk_pipeline_binary *pbin = NULL;
+      VkResult r = advk_create_pbin_obj(dev, pAllocator, key, data, data_size, &pbin);
+      if (r != VK_SUCCESS) {
+         free(data);
+         return r;
+      }
+      pBinaries->pPipelineBinaries[0] = advk_pipeline_binary_to_handle(pbin);
+      pBinaries->pipelineBinaryCount = 1;
+      return VK_SUCCESS;
+   }
+
+   /* Internal cache lookup (pPipelineCreateInfo != NULL): internal cache is not
+    * advertised (`pipelineBinaryInternalCache = false`), so report missing. */
+   pBinaries->pipelineBinaryCount = 0;
+   return VK_PIPELINE_BINARY_MISSING_KHR;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_DestroyPipelineBinaryKHR(VkDevice _device,
+                              VkPipelineBinaryKHR pipelineBinary,
+                              const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   VK_FROM_HANDLE(advk_pipeline_binary, pbin, pipelineBinary);
+   if (!pbin)
+      return;
+   free(pbin->data);
+   vk_object_base_finish(&pbin->base);
+   vk_free2(&dev->vk.alloc, pAllocator, pbin);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_GetPipelineBinaryDataKHR(VkDevice _device,
+                              const VkPipelineBinaryDataInfoKHR *pInfo,
+                              VkPipelineBinaryKeyKHR *pPipelineBinaryKey,
+                              size_t *pPipelineBinaryDataSize,
+                              void *pPipelineBinaryData)
+{
+   (void)_device;
+   VK_FROM_HANDLE(advk_pipeline_binary, pbin, pInfo->pipelineBinary);
+   memcpy(pPipelineBinaryKey->key, pbin->key, BLAKE3_OUT_LEN);
+   pPipelineBinaryKey->keySize = BLAKE3_OUT_LEN;
+
+   if (!pPipelineBinaryData) {
+      *pPipelineBinaryDataSize = pbin->size;
+      return VK_SUCCESS;
+   }
+   if (*pPipelineBinaryDataSize < pbin->size) {
+      *pPipelineBinaryDataSize = pbin->size;
+      return VK_ERROR_NOT_ENOUGH_SPACE_KHR;
+   }
+   if (pbin->size > 0 && pbin->data)
+      memcpy(pPipelineBinaryData, pbin->data, pbin->size);
+   *pPipelineBinaryDataSize = pbin->size;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_ReleaseCapturedPipelineDataKHR(VkDevice _device,
+                                    const VkReleaseCapturedPipelineDataInfoKHR *pInfo,
+                                    const VkAllocationCallbacks *pAllocator)
+{
+   (void)_device;
+   (void)pAllocator;
+   if (pInfo && pInfo->pipeline) {
+      VK_FROM_HANDLE(advk_pipeline, pipe, pInfo->pipeline);
+      if (pipe)
+         pipe->captured_data = false;
+   }
+   return VK_SUCCESS;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 advk_CreateComputePipelines(VkDevice _device,
                             VkPipelineCache pipelineCache,
@@ -994,12 +2050,15 @@ advk_CreateComputePipelines(VkDevice _device,
       const VkComputePipelineCreateInfo *ci = &pCreateInfos[i];
       VK_FROM_HANDLE(vk_pipeline_layout, layout, ci->layout);
       VkPipelineCreateFlags2KHR flags = vk_compute_pipeline_create_flags(ci);
+      const VkPipelineBinaryInfoKHR *bin_info =
+         vk_find_struct_const(ci->pNext, PIPELINE_BINARY_INFO_KHR);
+      bool has_binary = bin_info && bin_info->binaryCount > 0;
 
       const VkPipelineCreationFeedbackCreateInfo *fb =
          vk_find_struct_const(ci->pNext, PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
       int64_t t0 = fb ? os_time_get_nano() : 0;
 
-      if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) {
+      if (!has_binary && (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)) {
          if (fb && fb->pPipelineCreationFeedback) {
             fb->pPipelineCreationFeedback->flags = 0;
             fb->pPipelineCreationFeedback->duration = 0;
@@ -1025,24 +2084,37 @@ advk_CreateComputePipelines(VkDevice _device,
       }
 
       pipe->bind_point = VK_PIPELINE_BIND_POINT_COMPUTE;
+      pipe->captured_data = (flags & VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR) != 0;
       pipe->push_constant_size = advk_compute_push_constant_size(layout);
       pipe->total_dynamic_slots =
          advk_compute_dynamic_slot_layout(layout, pipe->dynamic_slot_base);
 
-      VkResult res = advk_compile_stage(
-         dev, flags, &ci->stage, layout,
-         pipe->dynamic_slot_base, pipe->push_constant_size, &pipe->cs);
+      VkResult res;
+      if (has_binary) {
+         res = advk_pipeline_import_binary(dev, pipe, bin_info);
+      } else {
+         res = advk_compile_stage(
+            dev, flags, &ci->stage, layout,
+            pipe->dynamic_slot_base, pipe->push_constant_size, &pipe->cs);
+      }
       if (res != VK_SUCCESS) {
-         vk_object_free(&dev->vk, pAllocator, pipe);
+         advk_DestroyPipeline(_device, advk_pipeline_to_handle(pipe), pAllocator);
          pPipelines[i] = VK_NULL_HANDLE;
-         final_res = res;
+         if (final_res == VK_SUCCESS)
+            final_res = res;
+         if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT) {
+            for (uint32_t j = i + 1; j < createInfoCount; j++)
+               pPipelines[j] = VK_NULL_HANDLE;
+            break;
+         }
          continue;
       }
 
       if (fb) {
          uint64_t dur = (uint64_t)MAX2(os_time_get_nano() - t0, INT64_C(0));
          if (fb->pPipelineCreationFeedback) {
-            fb->pPipelineCreationFeedback->flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+            fb->pPipelineCreationFeedback->flags =
+               VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
             fb->pPipelineCreationFeedback->duration = dur;
          }
          for (uint32_t s = 0; s < fb->pipelineStageCreationFeedbackCount; s++) {

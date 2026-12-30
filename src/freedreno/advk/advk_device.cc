@@ -69,6 +69,7 @@ advk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->fd = -1;
    simple_mtx_init(&dev->bcolor_mtx, mtx_plain);
    simple_mtx_init(&dev->vsc_mtx, mtx_plain);
+   simple_mtx_init(&dev->meta_mtx, mtx_plain);
 
    struct vk_device_dispatch_table dispatch_table;
    vk_device_dispatch_table_from_entrypoints(&dispatch_table,
@@ -136,6 +137,7 @@ fail_bos:
 fail_msm:
    advk_msm_device_finish(dev);
 fail_device:
+   simple_mtx_destroy(&dev->meta_mtx);
    simple_mtx_destroy(&dev->vsc_mtx);
    simple_mtx_destroy(&dev->bcolor_mtx);
    vk_device_finish(&dev->vk);
@@ -239,6 +241,10 @@ advk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (!dev)
       return;
 
+   if (dev->copy_mem_indirect_pipe) {
+      advk_DestroyPipeline(_device, advk_pipeline_to_handle(dev->copy_mem_indirect_pipe), NULL);
+      dev->copy_mem_indirect_pipe = NULL;
+   }
    for (uint32_t s = 0; s < ADVK_VSC_SLOTS; s++) {
       if (dev->vsc_draw_bo[s])
          advk_bo_unref(dev, dev->vsc_draw_bo[s]);
@@ -252,6 +258,7 @@ advk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       vk_queue_finish(&dev->queue.vk);
    }
    advk_msm_device_finish(dev);
+   simple_mtx_destroy(&dev->meta_mtx);
    simple_mtx_destroy(&dev->vsc_mtx);
    simple_mtx_destroy(&dev->bcolor_mtx);
    vk_device_finish(&dev->vk);

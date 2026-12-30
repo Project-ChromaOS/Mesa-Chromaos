@@ -34,6 +34,8 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->KHR_present_id2 = true;
    ext->KHR_present_wait = true;
    ext->KHR_present_wait2 = true;
+   ext->KHR_present_mode_fifo_latest_ready = true;
+   ext->EXT_present_mode_fifo_latest_ready = true;
    ext->KHR_swapchain_maintenance1 = true;
    ext->EXT_swapchain_maintenance1 = true;
    ext->EXT_hdr_metadata = true;
@@ -48,7 +50,9 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->KHR_buffer_device_address = true;
    ext->KHR_calibrated_timestamps = true;
    ext->KHR_compute_shader_derivatives = true;
+   ext->KHR_cooperative_matrix = true;
    ext->KHR_copy_commands2 = true;
+   ext->KHR_copy_memory_indirect = true;
    ext->KHR_create_renderpass2 = true;
    ext->KHR_dedicated_allocation = true;
    ext->KHR_deferred_host_operations = true;
@@ -91,6 +95,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->KHR_maintenance12 = true;
    ext->KHR_map_memory2 = true;
    ext->KHR_multiview = true;
+   ext->KHR_pipeline_binary = true;
    ext->KHR_pipeline_executable_properties = true;
    ext->KHR_pipeline_library = true;
    ext->KHR_push_descriptor = true;
@@ -518,6 +523,11 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->shaderSplitBarrier = true;
    f->shaderIntegerFunctions2 = true;
    f->shaderSubgroupPartitioned = true;
+   f->indirectMemoryCopy = true;
+   f->indirectMemoryToImageCopy = false;
+   f->pipelineBinaries = true;
+   f->cooperativeMatrix = true;
+   f->cooperativeMatrixRobustBufferAccess = false;
    f->shaderCoreBuiltins = true;
    f->shaderSMBuiltins = true;
    f->pipelineFragmentShadingRate = true;
@@ -530,6 +540,7 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->presentId2 = true;
    f->presentWait = true;
    f->presentWait2 = true;
+   f->presentModeFifoLatestReady = true;
    f->swapchainMaintenance1 = true;
 #endif
 }
@@ -582,6 +593,19 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->maxVertexInputAttributeOffset = 4095;
    p->maxVertexInputBindingStride = 2048;
    p->maxVertexOutputComponents = 128;
+   p->maxTessellationGenerationLevel = 64;
+   p->maxTessellationPatchSize = 32;
+   p->maxTessellationControlPerVertexInputComponents = 128;
+   p->maxTessellationControlPerVertexOutputComponents = 128;
+   p->maxTessellationControlPerPatchOutputComponents = 120;
+   p->maxTessellationControlTotalOutputComponents = 4096;
+   p->maxTessellationEvaluationInputComponents = 128;
+   p->maxTessellationEvaluationOutputComponents = 128;
+   p->maxGeometryShaderInvocations = 32;
+   p->maxGeometryInputComponents = 128;
+   p->maxGeometryOutputComponents = 128;
+   p->maxGeometryOutputVertices = 256;
+   p->maxGeometryTotalOutputComponents = 1024;
    p->maxFragmentInputComponents = 128;
    p->maxFragmentOutputAttachments = ADVK_MAX_RTS;
    p->maxFragmentDualSrcAttachments = 1;
@@ -895,6 +919,19 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->fragmentShadingRateWithCustomSampleLocations = true;
    p->fragmentShadingRateStrictMultiplyCombiner = true;
    p->fragmentShadingRateClampCombinerInputs = true;
+
+   /* VK_KHR_copy_memory_indirect */
+   p->supportedQueues = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+
+   /* VK_KHR_pipeline_binary */
+   p->pipelineBinaryInternalCache = false;
+   p->pipelineBinaryInternalCacheControl = false;
+   p->pipelineBinaryPrefersInternalCache = false;
+   p->pipelineBinaryPrecompiledInternalCache = false;
+   p->pipelineBinaryCompressedData = false;
+
+   /* VK_KHR_cooperative_matrix */
+   p->cooperativeMatrixSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
 
    /* DRM properties */
    p->drmHasRender = true;
@@ -1421,6 +1458,66 @@ advk_GetPhysicalDeviceImageFormatProperties2(
    }
 
    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+   VkPhysicalDevice physicalDevice,
+   uint32_t *pPropertyCount,
+   VkCooperativeMatrixPropertiesKHR *pProperties)
+{
+   (void)physicalDevice;
+   struct advk_cmat_cfg {
+      uint32_t M, N, K;
+      VkComponentTypeKHR a, b, c, r;
+      VkBool32 sat;
+   };
+   static const struct advk_cmat_cfg cfgs[] = {
+      /* 8x8x8 (length = 1 scalar per lane in Wave64) */
+      {  8,  8,  8, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_FALSE },
+      {  8,  8,  8, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
+      {  8,  8,  8, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
+      {  8,  8,  8, VK_COMPONENT_TYPE_SINT8_KHR,   VK_COMPONENT_TYPE_SINT8_KHR,   VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_FALSE },
+      {  8,  8,  8, VK_COMPONENT_TYPE_SINT8_KHR,   VK_COMPONENT_TYPE_SINT8_KHR,   VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_TRUE  },
+      {  8,  8,  8, VK_COMPONENT_TYPE_UINT8_KHR,   VK_COMPONENT_TYPE_UINT8_KHR,   VK_COMPONENT_TYPE_UINT32_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_FALSE },
+      {  8,  8,  8, VK_COMPONENT_TYPE_UINT8_KHR,   VK_COMPONENT_TYPE_UINT8_KHR,   VK_COMPONENT_TYPE_UINT32_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_TRUE  },
+      {  8,  8,  8, VK_COMPONENT_TYPE_SINT16_KHR,  VK_COMPONENT_TYPE_SINT16_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_FALSE },
+      {  8,  8,  8, VK_COMPONENT_TYPE_SINT16_KHR,  VK_COMPONENT_TYPE_SINT16_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_TRUE  },
+      {  8,  8,  8, VK_COMPONENT_TYPE_UINT16_KHR,  VK_COMPONENT_TYPE_UINT16_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_FALSE },
+      {  8,  8,  8, VK_COMPONENT_TYPE_UINT16_KHR,  VK_COMPONENT_TYPE_UINT16_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_TRUE  },
+      {  8,  8,  8, VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_FALSE },
+      {  8,  8,  8, VK_COMPONENT_TYPE_UINT32_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_FALSE },
+      /* 16x16x16 (length = 4 elements per lane in Wave64) */
+      { 16, 16, 16, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_FALSE },
+      { 16, 16, 16, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
+      { 16, 16, 16, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE },
+      { 16, 16, 16, VK_COMPONENT_TYPE_SINT8_KHR,   VK_COMPONENT_TYPE_SINT8_KHR,   VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_FALSE },
+      { 16, 16, 16, VK_COMPONENT_TYPE_SINT8_KHR,   VK_COMPONENT_TYPE_SINT8_KHR,   VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_TRUE  },
+      { 16, 16, 16, VK_COMPONENT_TYPE_UINT8_KHR,   VK_COMPONENT_TYPE_UINT8_KHR,   VK_COMPONENT_TYPE_UINT32_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_FALSE },
+      { 16, 16, 16, VK_COMPONENT_TYPE_UINT8_KHR,   VK_COMPONENT_TYPE_UINT8_KHR,   VK_COMPONENT_TYPE_UINT32_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_TRUE  },
+      { 16, 16, 16, VK_COMPONENT_TYPE_SINT16_KHR,  VK_COMPONENT_TYPE_SINT16_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_FALSE },
+      { 16, 16, 16, VK_COMPONENT_TYPE_SINT16_KHR,  VK_COMPONENT_TYPE_SINT16_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_TRUE  },
+      { 16, 16, 16, VK_COMPONENT_TYPE_UINT16_KHR,  VK_COMPONENT_TYPE_UINT16_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_FALSE },
+      { 16, 16, 16, VK_COMPONENT_TYPE_UINT16_KHR,  VK_COMPONENT_TYPE_UINT16_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_TRUE  },
+      { 16, 16, 16, VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_COMPONENT_TYPE_SINT32_KHR,  VK_FALSE },
+      { 16, 16, 16, VK_COMPONENT_TYPE_UINT32_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_COMPONENT_TYPE_UINT32_KHR,  VK_FALSE },
+   };
+   VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixPropertiesKHR, out,
+                          pProperties, pPropertyCount);
+   for (uint32_t i = 0; i < ARRAY_SIZE(cfgs); i++) {
+      vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
+         p->MSize = cfgs[i].M;
+         p->NSize = cfgs[i].N;
+         p->KSize = cfgs[i].K;
+         p->AType = cfgs[i].a;
+         p->BType = cfgs[i].b;
+         p->CType = cfgs[i].c;
+         p->ResultType = cfgs[i].r;
+         p->saturatingAccumulation = cfgs[i].sat;
+         p->scope = VK_SCOPE_SUBGROUP_KHR;
+      }
+   }
+   return vk_outarray_status(&out);
 }
 
 VKAPI_ATTR void VKAPI_CALL

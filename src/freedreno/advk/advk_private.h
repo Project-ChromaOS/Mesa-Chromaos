@@ -268,6 +268,10 @@ struct advk_device {
    uint32_t init_ib_dwords[512];
    uint32_t init_ib_count;
 
+   /* Lazily-compiled internal meta compute pipelines (e.g. copy_memory_indirect). */
+   simple_mtx_t meta_mtx;
+   struct advk_pipeline *copy_mem_indirect_pipe;
+
    struct advk_queue queue;
 };
 
@@ -471,12 +475,23 @@ struct advk_pipeline {
    struct nir_shader *fs_nir;
    struct vk_pipeline_layout *saved_layout;
    uint8_t pipeline_uuid[VK_UUID_SIZE];
+   bool captured_data;
    struct vk_dynamic_graphics_state dynamic_state;
    struct vk_vertex_input_state vi_storage;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(advk_pipeline, base, VkPipeline,
                                VK_OBJECT_TYPE_PIPELINE);
+
+struct advk_pipeline_binary {
+   struct vk_object_base base;
+   uint8_t key[BLAKE3_OUT_LEN];
+   void *data;
+   size_t size;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(advk_pipeline_binary, base, VkPipelineBinaryKHR,
+                               VK_OBJECT_TYPE_PIPELINE_BINARY_KHR);
 
 #include "advk_cs.h"
 
@@ -678,6 +693,18 @@ void advk_finish_wsi(struct advk_physical_device *pdev);
 /* Shader & descriptor helpers (advk_shader.cc / advk_descriptor.cc / advk_a2d.cc). */
 void advk_shader_destroy(struct advk_device *dev, struct advk_shader *shader);
 void advk_compute_pipeline_uuid(struct advk_pipeline *pipe);
+VkResult advk_lower_and_compile_nir(struct advk_device *dev,
+                                    struct nir_shader *nir,
+                                    const struct vk_pipeline_layout *layout,
+                                    const uint32_t dynamic_slot_base[ADVK_MAX_SETS],
+                                    uint32_t push_constant_size,
+                                    struct advk_shader **out_shader,
+                                    bool binning_pass = false,
+                                    struct advk_shader *nonbinning_vs = NULL,
+                                    bool is_multiview = false);
+VkResult advk_pipeline_import_binary(struct advk_device *dev,
+                                     struct advk_pipeline *pipe,
+                                     const VkPipelineBinaryInfoKHR *bin_info);
 VkResult advk_parse_stage_to_nir(struct advk_device *dev,
                                  VkPipelineCreateFlags2KHR pipeline_flags,
                                  const VkPipelineShaderStageCreateInfo *stage_info,
