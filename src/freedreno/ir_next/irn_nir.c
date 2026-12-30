@@ -863,10 +863,11 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
             irn_lower_64bit_image_io_cb, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_lower_instructions,
             irn_lower_bf16_fp8_filter, irn_lower_bf16_fp8_cb, NULL);
+   NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+   NIR_PASS(_, nir, nir_lower_64bit_phis);
    NIR_PASS(_, nir, nir_lower_int64);
    NIR_PASS(_, nir, nir_lower_int64_float_conversions);
    NIR_PASS(_, nir, nir_lower_alu);
-   NIR_PASS(_, nir, nir_lower_64bit_phis);
    NIR_PASS(_, nir, nir_lower_bit_size, irn_lower_bit_size_cb, NULL);
 
    /* Binning VS only needs geometry/clip/cull outputs; strip dead varyings
@@ -928,6 +929,9 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
    NIR_PASS(_, nir, nir_lower_bit_size, irn_lower_bit_size_cb, NULL);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+   NIR_PASS(_, nir, nir_lower_64bit_phis);
+   NIR_PASS(_, nir, nir_lower_int64);
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_constant_folding);

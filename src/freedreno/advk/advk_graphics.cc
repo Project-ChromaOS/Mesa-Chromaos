@@ -367,6 +367,8 @@ advk_CreateGraphicsPipelines(VkDevice _device,
             pipe->dynamic_state.vi = &pipe->vi_storage;
             pipe->dynamic_state.ms.sample_locations = &pipe->sl_storage;
             vk_dynamic_graphics_state_fill(&pipe->dynamic_state, &state);
+            BITSET_CLEAR(pipe->dynamic_state.set, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP);
+            BITSET_CLEAR(pipe->dynamic_state.set, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP);
             pipe->sample_shading_enable = state.ms ? state.ms->sample_shading_enable : false;
             pipe->min_sample_shading = state.ms ? state.ms->min_sample_shading : 0.0f;
             pipe->is_multiview = state.mv && (state.mv->view_mask != 0);
@@ -493,6 +495,8 @@ advk_CreateGraphicsPipelines(VkDevice _device,
       pipe->dynamic_state.vi = &pipe->vi_storage;
       pipe->dynamic_state.ms.sample_locations = &pipe->sl_storage;
       vk_dynamic_graphics_state_fill(&pipe->dynamic_state, &state);
+      BITSET_CLEAR(pipe->dynamic_state.set, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP);
+      BITSET_CLEAR(pipe->dynamic_state.set, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP);
       pipe->sample_shading_enable = state.ms ? state.ms->sample_shading_enable : false;
       pipe->min_sample_shading = state.ms ? state.ms->min_sample_shading : 0.0f;
       pipe->is_multiview = state.mv && (state.mv->view_mask != 0);
@@ -2807,9 +2811,15 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       rs->fsr_texel_size = fsr_att->shadingRateAttachmentTexelSize;
    }
 
-   /* Reset dynamic local-read attachment locations to identity on BeginRendering. */
-   for (uint32_t i = 0; i < ADVK_MAX_RTS; i++)
-      cmd->vk.dynamic_graphics_state.cal.color_map[i] = i;
+   /* Reset dynamic local-read attachment locations to identity on BeginRendering
+    * (per Vulkan 1.4 spec, vkCmdBeginRendering resets attachment location/input
+    * mappings; vkCmdBindPipeline never modifies them). */
+   const VkRenderingAttachmentLocationInfoKHR default_cal = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,
+      .colorAttachmentCount = ADVK_MAX_RTS,
+      .pColorAttachmentLocations = NULL,
+   };
+   vk_cmd_set_rendering_attachment_locations(&cmd->vk, &default_cal);
 
    rs->use_gmem = (cmd->active_external_queries == 0) &&
                   advk_setup_gmem_tiling(cmd, pRenderingInfo);
@@ -2850,12 +2860,15 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                 rs->stencil_view != NULL);
    }
 
+   bool resuming = (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) != 0;
+
    /* Materialize deferred UBWC flag initialization if an attachment is loaded
     * or partially rendered; full-image clear overwrites UBWC flags cleanly. */
    for (uint32_t i = 0; i < rs->color_count; i++) {
       struct advk_image_view *iv = rs->color[i].iview;
       if (iv && iv->image && iv->image->ubwc_needs_init) {
          bool full_clear =
+            !resuming &&
             (rs->color[i].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) &&
             (rs->render_area.offset.x == 0 && rs->render_area.offset.y == 0 &&
              rs->render_area.extent.width == iv->image->vk.extent.width &&
@@ -2875,6 +2888,7 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    if (rs->depth.iview && rs->depth.iview->image && rs->depth.iview->image->ubwc_needs_init) {
       struct advk_image *dimg = rs->depth.iview->image;
       bool full_clear =
+         !resuming &&
          (rs->depth.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) &&
          (rs->render_area.offset.x == 0 && rs->render_area.offset.y == 0 &&
           rs->render_area.extent.width == dimg->vk.extent.width &&
@@ -2895,7 +2909,6 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       advk_cs_end_entry(&cmd->draw_cs);
       rs->draw_cs_start_entry = cmd->draw_cs.entry_count;
    } else {
-      bool resuming = (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) != 0;
       bool did_clear = resuming ? false : advk_sysmem_emit_load_clears(cmd, true);
       ADVK_CALLX(cmd->device, advk_emit_sysmem_render_targets)(cmd, did_clear);
    }
@@ -4835,6 +4848,7 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
 
    /* Depth & Stencil + Color Blend + A7xx/A8xx LRZ Early-Z Control */
    bool cb_dirty =
+      BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP) ||
       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_LOGIC_OP_ENABLE) ||
       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_LOGIC_OP) ||
       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT) ||
@@ -5125,7 +5139,8 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
       uint32_t lrz_color_comp_mask = 0;
       for (uint32_t i = 0; i < ADVK_MAX_RTS; i++) {
          bool rt_valid = (i < cmd->render.color_count) &&
-                         (cmd->render.color_formats[i] != VK_FORMAT_UNDEFINED);
+                         (cmd->render.color_formats[i] != VK_FORMAT_UNDEFINED) &&
+                         (dyn->cal.color_map[i] != MESA_VK_ATTACHMENT_UNUSED);
          bool rt_is_float = rt_valid &&
                             util_format_is_float(vk_format_to_pipe_format(cmd->render.color_formats[i]));
          bool rt_rop_en = rt_valid && logic_op_en && !rt_is_float;

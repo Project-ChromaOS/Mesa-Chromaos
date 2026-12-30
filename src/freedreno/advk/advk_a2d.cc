@@ -419,7 +419,10 @@ static void
 advk_a2d_flush_after(struct advk_cmd_buffer *cmd)
 {
    uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
+   advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_CLEAN_BLIT_CACHE);
    advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_CLEAN_COLOR);
+   advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
+   advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_INVALIDATE_DEPTH);
    advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_CLEAN);
    advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_INVALIDATE);
    advk_cs_emit_wfi(&cmd->cs);

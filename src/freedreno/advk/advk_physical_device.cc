@@ -1413,6 +1413,8 @@ advk_GetPhysicalDeviceImageFormatProperties2(
    VkImageFormatProperties2 *pImageFormatProperties)
 {
    VK_FROM_HANDLE(advk_physical_device, pdev, physicalDevice);
+   memset(&pImageFormatProperties->imageFormatProperties, 0,
+          sizeof(pImageFormatProperties->imageFormatProperties));
    enum a6xx_tile_mode tm =
       (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR) ? TILE6_LINEAR : TILE6_3;
    bool is_ubwc_mod = false;
@@ -1445,31 +1447,80 @@ advk_GetPhysicalDeviceImageFormatProperties2(
    if (feat == 0)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-   VkImageUsageFlags usage = pImageFormatInfo->usage;
-   if ((usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
-       !(feat & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT))
+   const VkImageUsageFlags2CreateInfoKHR *usage2_info =
+      vk_find_struct_const(pImageFormatInfo->pNext, IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR);
+   VkImageUsageFlags2KHR usage =
+      usage2_info ? usage2_info->usage : (VkImageUsageFlags2KHR)pImageFormatInfo->usage;
+   const VkImageCreateFlags2CreateInfoKHR *create2_info =
+      vk_find_struct_const(pImageFormatInfo->pNext, IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR);
+   VkImageCreateFlags2KHR create_flags =
+      create2_info ? create2_info->flags : (VkImageCreateFlags2KHR)pImageFormatInfo->flags;
+
+   const VkImageUsageFlags2KHR supported_usage =
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+      VK_IMAGE_USAGE_SAMPLED_BIT |
+      VK_IMAGE_USAGE_STORAGE_BIT |
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_HOST_TRANSFER_BIT |
+      VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+      VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+   if (usage & ~supported_usage)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
-       !(feat & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT))
+
+   if (create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                       VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
+                       VK_IMAGE_CREATE_PROTECTED_BIT |
+                       VK_IMAGE_CREATE_CORNER_SAMPLED_BIT_NV |
+                       VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT |
+                       VK_IMAGE_CREATE_FRAGMENT_DENSITY_MAP_OFFSET_BIT_EXT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   if ((usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
-       !(feat & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT))
+   if ((create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+       pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   if ((usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
-       !(feat & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT))
+   if ((create_flags & (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+                        VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT)) &&
+       pImageFormatInfo->type != VK_IMAGE_TYPE_3D)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   if ((usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
-       !(feat & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT))
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   if ((usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
-       !(feat & VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT))
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   if ((usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
-       !(feat & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT))
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   if ((usage & VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) &&
-       !(feat & VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   bool ext_usage = (create_flags & (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                                     VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)) ==
+                    (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                     VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+   if (!ext_usage) {
+      if ((usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+          !(feat & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+          !(feat & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+          !(feat & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+          !(feat & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
+          !(feat & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
+                    VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+          !(feat & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
+          !(feat & VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
+          !(feat & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((usage & VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) &&
+          !(feat & VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
 
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(pImageFormatInfo->format);
@@ -1477,11 +1528,15 @@ advk_GetPhysicalDeviceImageFormatProperties2(
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    enum pipe_format pfmt = vk_format_to_pipe_format(pImageFormatInfo->format);
+   if ((create_flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) &&
+       !util_format_is_compressed(pfmt))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
    VkSampleCountFlags sample_counts = VK_SAMPLE_COUNT_1_BIT;
    if (!ycbcr_info &&
        pImageFormatInfo->type == VK_IMAGE_TYPE_2D &&
        pImageFormatInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
-       !(pImageFormatInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+       !(create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
        !(usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
        !util_format_is_compressed(pfmt) &&
        (feat & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
@@ -1490,13 +1545,14 @@ advk_GetPhysicalDeviceImageFormatProperties2(
    }
 
    uint32_t max_dim = (pImageFormatInfo->type == VK_IMAGE_TYPE_3D) ? 2048u : 16384u;
+   uint32_t max_mips = ycbcr_info ? 1u : ((pImageFormatInfo->type == VK_IMAGE_TYPE_3D) ? 12u : 15u);
    pImageFormatProperties->imageFormatProperties = (VkImageFormatProperties){
       .maxExtent = {
          max_dim,
          pImageFormatInfo->type == VK_IMAGE_TYPE_1D ? 1u : max_dim,
          pImageFormatInfo->type == VK_IMAGE_TYPE_3D ? 2048u : 1u,
       },
-      .maxMipLevels = ycbcr_info ? 1u : 15u,
+      .maxMipLevels = max_mips,
       .maxArrayLayers = pImageFormatInfo->type == VK_IMAGE_TYPE_3D ? 1u : 2048u,
       .sampleCounts = sample_counts,
       .maxResourceSize = UINT32_MAX,

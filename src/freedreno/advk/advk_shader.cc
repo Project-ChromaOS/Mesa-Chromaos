@@ -1564,6 +1564,9 @@ advk_lower_and_compile_nir(struct advk_device *dev,
    ir3_opts.push_consts_type = pc_type;
    ir3_opts.push_consts_base = 0;
    ir3_opts.push_consts_dwords = used_push_dwords;
+   ir3_opts.fragdata_dynamic_remap =
+      (nir->info.stage == MESA_SHADER_FRAGMENT) &&
+      dev->vk.enabled_features.dynamicRenderingLocalRead;
    v->shader_options = ir3_opts;
 
    int ret = irn_compile_shader(&pdev->compiler, nir, v, &ir3_opts);

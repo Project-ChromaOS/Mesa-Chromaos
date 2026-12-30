@@ -256,7 +256,10 @@ advk_CreateImage(VkDevice _device,
            dev->vk.enabled_features.indirectCopy) &&
           (pCreateInfo->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
          ubwc = false;
-         if (advk_host_copy_needs_linear(pdev, pCreateInfo))
+         /* Hardware RB depth/stencil does not support TILE6_LINEAR; keep D/S
+          * tiled (copy_mem_to_img_indirect writes TILE6_3 via bindless fdl6_view). */
+         if (!util_format_is_depth_or_stencil(pfmt) &&
+             advk_host_copy_needs_linear(pdev, pCreateInfo))
             linear = true;
       }
       const VkImageCompressionControlEXT *comp_ctrl =
