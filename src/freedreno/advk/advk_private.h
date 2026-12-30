@@ -240,6 +240,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(advk_buffer_view, vk.base, VkBufferView,
 struct advk_image {
    struct vk_image vk;
    struct fdl_layout layout[3];
+   uint64_t plane_offset[3];
    uint64_t total_size;
    uint32_t alignment;
    struct advk_bo *bo;

@@ -56,7 +56,8 @@ advk_CreateImage(VkDevice _device,
    enum pipe_format pfmt = vk_format_to_pipe_format(pCreateInfo->format);
    bool linear = (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR);
    struct fdl_image_params params = {
-      .format = pfmt,
+      .format = (pCreateInfo->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+                   ? PIPE_FORMAT_Z32_FLOAT : pfmt,
       .nr_samples = pCreateInfo->samples,
       .width0 = pCreateInfo->extent.width,
       .height0 = pCreateInfo->extent.height,
@@ -64,14 +65,27 @@ advk_CreateImage(VkDevice _device,
       .mip_levels = pCreateInfo->mipLevels,
       .array_size = pCreateInfo->arrayLayers,
       .tile_mode = linear ? TILE6_LINEAR : TILE6_3,
-      .ubwc = false, /* Clean uncompressed tiled/linear for Milestone 1 */
+      .ubwc = false, /* Clean uncompressed tiled/linear */
       .is_3d = pCreateInfo->imageType == VK_IMAGE_TYPE_3D,
       .is_mutable = !!(pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT),
    };
 
    fdl6_layout_image(&img->layout[0], dev->pdev->info, &params, NULL);
-   img->total_size = align64(MAX2((uint64_t)img->layout[0].size, UINT64_C(4096)), 4096);
-   img->alignment = MAX2(img->layout[0].base_align, 4096u);
+   img->plane_offset[0] = 0;
+   uint64_t total = img->layout[0].size;
+   uint32_t align_req = MAX2(img->layout[0].base_align, 4096u);
+
+   if (pCreateInfo->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+      params.format = PIPE_FORMAT_S8_UINT;
+      fdl6_layout_image(&img->layout[1], dev->pdev->info, &params, NULL);
+      uint32_t s_align = MAX2(img->layout[1].base_align, 4096u);
+      img->plane_offset[1] = align64(total, s_align);
+      total = img->plane_offset[1] + img->layout[1].size;
+      align_req = MAX2(align_req, s_align);
+   }
+
+   img->total_size = align64(MAX2(total, UINT64_C(4096)), 4096);
+   img->alignment = align_req;
    img->ubwc_enabled = img->layout[0].ubwc;
 
    *pImage = advk_image_to_handle(img);
@@ -177,11 +191,12 @@ advk_BindImageMemory2(VkDevice _device,
 template <chip CHIP>
 static void
 advk_init_image_view_hw(struct advk_image_view *iview,
+                        const struct fdl_layout *plane_layout,
                         const struct fdl_view_args *args,
                         bool has_z24s8)
 {
    const struct fdl_layout *layouts[3] = {
-      &iview->image->layout[0], NULL, NULL
+      plane_layout, NULL, NULL
    };
    fdl6_view_init<CHIP>(&iview->view, layouts, args, has_z24s8);
 }
@@ -201,8 +216,21 @@ advk_CreateImageView(VkDevice _device,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    iview->image = img;
+   const struct fdl_layout *plane_layout = &img->layout[0];
+   uint64_t plane_iova = img->iova;
+   enum pipe_format view_pfmt = vk_format_to_pipe_format(iview->vk.format);
+   if (img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+      if (iview->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT) {
+         plane_layout = &img->layout[1];
+         plane_iova = img->iova + img->plane_offset[1];
+         view_pfmt = PIPE_FORMAT_S8_UINT;
+      } else {
+         view_pfmt = PIPE_FORMAT_Z32_FLOAT;
+      }
+   }
+
    struct fdl_view_args args = {
-      .iova = img->iova,
+      .iova = plane_iova,
       .base_miplevel = iview->vk.base_mip_level,
       .level_count = iview->vk.level_count,
       .base_array_layer = iview->vk.base_array_layer,
@@ -216,12 +244,12 @@ advk_CreateImageView(VkDevice _device,
          advk_swiz(pCreateInfo->components.b, PIPE_SWIZZLE_Z),
          advk_swiz(pCreateInfo->components.a, PIPE_SWIZZLE_W),
       },
-      .format = vk_format_to_pipe_format(iview->vk.format),
+      .format = view_pfmt,
       .type = advk_view_type(iview->vk.view_type),
    };
 
    ADVK_CALLX(dev, advk_init_image_view_hw)(
-      iview, &args, dev->pdev->info->props.has_z24uint_s8uint);
+      iview, plane_layout, &args, dev->pdev->info->props.has_z24uint_s8uint);
 
    *pView = advk_image_view_to_handle(iview);
    return VK_SUCCESS;

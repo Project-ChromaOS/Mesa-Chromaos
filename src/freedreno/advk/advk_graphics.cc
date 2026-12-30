@@ -40,6 +40,22 @@ advk_polygon_mode(VkPolygonMode mode)
    }
 }
 
+static enum adreno_stencil_op
+advk_stencil_op(VkStencilOp op)
+{
+   switch (op) {
+   case VK_STENCIL_OP_KEEP:                return STENCIL_KEEP;
+   case VK_STENCIL_OP_ZERO:                return STENCIL_ZERO;
+   case VK_STENCIL_OP_REPLACE:             return STENCIL_REPLACE;
+   case VK_STENCIL_OP_INCREMENT_AND_CLAMP: return STENCIL_INCR_CLAMP;
+   case VK_STENCIL_OP_DECREMENT_AND_CLAMP: return STENCIL_DECR_CLAMP;
+   case VK_STENCIL_OP_INVERT:              return STENCIL_INVERT;
+   case VK_STENCIL_OP_INCREMENT_AND_WRAP:  return STENCIL_INCR_WRAP;
+   case VK_STENCIL_OP_DECREMENT_AND_WRAP:  return STENCIL_DECR_WRAP;
+   default:                                return STENCIL_KEEP;
+   }
+}
+
 static enum adreno_compare_func
 advk_compare_op(VkCompareOp op)
 {
@@ -381,9 +397,20 @@ advk_emit_sysmem_render_targets(struct advk_cmd_buffer *cmd)
    advk_cs_emit_write_reg(cs, REG_A6XX_RB_SRGB_CNTL, srgb_mask);
    advk_cs_emit_write_reg(cs, REG_A6XX_SP_SRGB_CNTL, srgb_mask);
 
-   /* Program Depth / Stencil attachment. */
-   if (rs->depth_view && rs->depth_view->image) {
-      struct advk_image_view *dv = rs->depth_view;
+   /* Program Depth / Stencil attachment.
+    * Note: For packed D24S8, stencil lives in the depth buffer even when only
+    * pStencilAttachment is bound. For separate stencil (S8_UINT without depth),
+    * Adreno HW still requires DEPTH6_32 in GRAS_SU/RB_DEPTH_BUFFER_INFO! */
+   struct advk_image_view *dv = rs->depth_view;
+   bool sep_stencil_only = false;
+   if (!dv && rs->stencil_view && rs->stencil_view->image) {
+      enum pipe_format spfmt = vk_format_to_pipe_format(rs->stencil_view->vk.format);
+      if (spfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT)
+         dv = rs->stencil_view;
+      else if (spfmt == PIPE_FORMAT_S8_UINT || spfmt == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+         sep_stencil_only = true;
+   }
+   if (dv && dv->image) {
       struct advk_image *img = dv->image;
       const struct fdl_layout *l = &img->layout[0];
       uint32_t mip = dv->vk.base_mip_level;
@@ -402,6 +429,15 @@ advk_emit_sysmem_render_targets(struct advk_cmd_buffer *cmd)
          A6XX_RB_DEPTH_FLAG_BUFFER_BASE(.qword = 0),
          A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(0),
       );
+   } else if (sep_stencil_only) {
+      advk_cs_emit_regs(cs,
+         GRAS_SU_DEPTH_BUFFER_INFO(CHIP, .depth_format = DEPTH6_32),
+         RB_DEPTH_BUFFER_INFO(CHIP, .depth_format = DEPTH6_32, .tilemode = TILE6_3),
+         A6XX_RB_DEPTH_BUFFER_PITCH(0),
+         A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(0),
+         A6XX_RB_DEPTH_BUFFER_BASE(.qword = 0),
+         A6XX_RB_DEPTH_GMEM_BASE(0),
+      );
    } else {
       advk_cs_emit_regs(cs,
          GRAS_SU_DEPTH_BUFFER_INFO(CHIP, .depth_format = DEPTH6_NONE),
@@ -413,7 +449,30 @@ advk_emit_sysmem_render_targets(struct advk_cmd_buffer *cmd)
       );
    }
 
-   advk_cs_emit_regs(cs, RB_STENCIL_BUFFER_INFO(CHIP, 0));
+   if (rs->stencil_view && rs->stencil_view->image) {
+      struct advk_image_view *sv = rs->stencil_view;
+      enum pipe_format spfmt = vk_format_to_pipe_format(sv->vk.format);
+      if (spfmt == PIPE_FORMAT_S8_UINT || spfmt == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+         struct advk_image *img = sv->image;
+         bool is_d32s8 = (img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT);
+         const struct fdl_layout *sl = is_d32s8 ? &img->layout[1] : &img->layout[0];
+         uint64_t plane_off = is_d32s8 ? img->plane_offset[1] : 0;
+         uint32_t mip = sv->vk.base_mip_level;
+         enum a6xx_tile_mode tm = (enum a6xx_tile_mode)fdl_tile_mode(sl, mip);
+         uint64_t va = img->iova + plane_off + fdl_surface_offset(sl, mip, sv->vk.base_array_layer);
+         advk_cs_emit_regs(cs,
+            RB_STENCIL_BUFFER_INFO(CHIP, .separate_stencil = true, .tilemode = tm),
+            A6XX_RB_STENCIL_BUFFER_PITCH(fdl_pitch(sl, mip)),
+            A6XX_RB_STENCIL_BUFFER_ARRAY_PITCH(fdl_layer_stride(sl, mip)),
+            A6XX_RB_STENCIL_BUFFER_BASE(.qword = va),
+            A6XX_RB_STENCIL_GMEM_BASE(0),
+         );
+      } else {
+         advk_cs_emit_regs(cs, RB_STENCIL_BUFFER_INFO(CHIP, 0));
+      }
+   } else {
+      advk_cs_emit_regs(cs, RB_STENCIL_BUFFER_INFO(CHIP, 0));
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -440,6 +499,7 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       }
    }
 
+   struct advk_image_view *cleared_ds = NULL;
    if (pRenderingInfo->pDepthAttachment && pRenderingInfo->pDepthAttachment->imageView) {
       const VkRenderingAttachmentInfo *da = pRenderingInfo->pDepthAttachment;
       VK_FROM_HANDLE(advk_image_view, dv, da->imageView);
@@ -452,12 +512,18 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       if (clear_d || clear_s) {
          advk_a2d_clear_depth_iview(cmd, dv, da->clearValue.depthStencil.depth, sval,
                                     clear_d, clear_s, &pRenderingInfo->renderArea);
+         cleared_ds = dv;
       }
    }
 
    if (pRenderingInfo->pStencilAttachment && pRenderingInfo->pStencilAttachment->imageView) {
-      VK_FROM_HANDLE(advk_image_view, sv, pRenderingInfo->pStencilAttachment->imageView);
+      const VkRenderingAttachmentInfo *sa = pRenderingInfo->pStencilAttachment;
+      VK_FROM_HANDLE(advk_image_view, sv, sa->imageView);
       rs->stencil_view = sv;
+      if (sv != cleared_ds && sa->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         advk_a2d_clear_depth_iview(cmd, sv, 0.0f, sa->clearValue.depthStencil.stencil,
+                                    false, true, &pRenderingInfo->renderArea);
+      }
    }
 
    ADVK_CALLX(cmd->device, advk_emit_sysmem_render_targets)(cmd);
@@ -1461,6 +1527,9 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd)
                                             : NULL;
    enum a6xx_ztest_mode zmode = (fs && fs->no_earlyz) ? A6XX_LATE_Z : A6XX_EARLY_Z;
 
+   bool has_stencil = (cmd->render.stencil_view != NULL);
+   bool s_test = has_stencil && dyn->ds.stencil.test_enable;
+
    advk_cs_emit_regs(cs,
       GRAS_SU_DEPTH_PLANE_CNTL(CHIP, .z_mode = zmode),
       A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = zmode),
@@ -1476,8 +1545,32 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd)
       ),
       A6XX_RB_DEPTH_BOUND_MIN(dyn->ds.depth.bounds_test.min),
       A6XX_RB_DEPTH_BOUND_MAX(dyn->ds.depth.bounds_test.max),
-      GRAS_SU_STENCIL_CNTL(CHIP, .stencil_enable = dyn->ds.stencil.test_enable),
-      A6XX_RB_STENCIL_CNTL(.stencil_enable = dyn->ds.stencil.test_enable),
+      GRAS_SU_STENCIL_CNTL(CHIP, .stencil_enable = s_test),
+      A6XX_RB_STENCIL_CNTL(
+         .stencil_enable = s_test,
+         .stencil_enable_bf = s_test,
+         .stencil_read = s_test,
+         .func = advk_compare_op(static_cast<VkCompareOp>(dyn->ds.stencil.front.op.compare)),
+         .fail = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.front.op.fail)),
+         .zpass = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.front.op.pass)),
+         .zfail = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.front.op.depth_fail)),
+         .func_bf = advk_compare_op(static_cast<VkCompareOp>(dyn->ds.stencil.back.op.compare)),
+         .fail_bf = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.back.op.fail)),
+         .zpass_bf = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.back.op.pass)),
+         .zfail_bf = advk_stencil_op(static_cast<VkStencilOp>(dyn->ds.stencil.back.op.depth_fail)),
+      ),
+      A6XX_RB_STENCIL_MASK(
+         .mask = dyn->ds.stencil.front.compare_mask,
+         .bfmask = dyn->ds.stencil.back.compare_mask,
+      ),
+      A6XX_RB_STENCIL_WRITE_MASK(
+         .wrmask = dyn->ds.stencil.front.write_mask,
+         .bfwrmask = dyn->ds.stencil.back.write_mask,
+      ),
+      A6XX_RB_STENCIL_REF_CNTL(
+         .ref = dyn->ds.stencil.front.reference,
+         .bfref = dyn->ds.stencil.back.reference,
+      ),
    );
 
    /* Color Blend */
@@ -1699,4 +1792,135 @@ advk_CmdDrawIndexed(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
    ADVK_CALLX(cmd->device, advk_draw_indexed_hw)(
       cmd, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+}
+
+template <chip CHIP>
+static void
+advk_draw_indirect_hw(struct advk_cmd_buffer *cmd,
+                      uint64_t indirect_va,
+                      uint64_t count_va,
+                      uint32_t draw_count,
+                      uint32_t stride,
+                      bool indexed)
+{
+   if (!cmd->graphics_pipeline || !cmd->graphics_pipeline->vs || draw_count == 0)
+      return;
+   if (indexed && !cmd->index_iova)
+      return;
+
+   advk_emit_draw_common<CHIP>(cmd, 0, 0, indexed);
+
+   enum pc_di_primtype ptype = advk_prim_type(
+      static_cast<VkPrimitiveTopology>(cmd->vk.dynamic_graphics_state.ia.primitive_topology));
+   uint32_t initiator =
+      CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(ptype) |
+      CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(indexed ? DI_SRC_SEL_DMA : DI_SRC_SEL_AUTO_INDEX) |
+      CP_DRAW_INDX_OFFSET_0_VIS_CULL(IGNORE_VISIBILITY);
+   uint32_t max_indices = 0;
+   if (indexed) {
+      initiator |= CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(advk_index_size(cmd->index_type));
+      max_indices = cmd->index_size / advk_index_stride_bytes(cmd->index_type);
+   }
+
+   struct advk_cs *cs = &cmd->cs;
+   if (count_va) {
+      enum a6xx_draw_indirect_opcode op =
+         indexed ? INDIRECT_OP_INDIRECT_COUNT_INDEXED : INDIRECT_OP_INDIRECT_COUNT;
+      advk_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, indexed ? 11 : 8);
+      advk_cs_emit(cs, initiator);
+      advk_cs_emit(cs, A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(op) |
+                       A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(0));
+      advk_cs_emit(cs, draw_count);
+      if (indexed) {
+         advk_cs_emit_qw(cs, cmd->index_iova);
+         advk_cs_emit(cs, max_indices);
+      }
+      advk_cs_emit_qw(cs, indirect_va);
+      advk_cs_emit_qw(cs, count_va);
+      advk_cs_emit(cs, stride);
+   } else {
+      enum a6xx_draw_indirect_opcode op =
+         indexed ? INDIRECT_OP_INDEXED : INDIRECT_OP_NORMAL;
+      advk_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, indexed ? 9 : 6);
+      advk_cs_emit(cs, initiator);
+      advk_cs_emit(cs, A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(op) |
+                       A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(0));
+      advk_cs_emit(cs, draw_count);
+      if (indexed) {
+         advk_cs_emit_qw(cs, cmd->index_iova);
+         advk_cs_emit(cs, max_indices);
+      }
+      advk_cs_emit_qw(cs, indirect_va);
+      advk_cs_emit(cs, stride);
+   }
+
+   cmd->need_cache_flush = true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdDrawIndirect(VkCommandBuffer commandBuffer,
+                     VkBuffer _buffer,
+                     VkDeviceSize offset,
+                     uint32_t drawCount,
+                     uint32_t stride)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_buffer, buf, _buffer);
+   if (!buf)
+      return;
+   ADVK_CALLX(cmd->device, advk_draw_indirect_hw)(
+      cmd, buf->iova + offset, 0, drawCount, stride, false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer,
+                            VkBuffer _buffer,
+                            VkDeviceSize offset,
+                            uint32_t drawCount,
+                            uint32_t stride)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_buffer, buf, _buffer);
+   if (!buf)
+      return;
+   ADVK_CALLX(cmd->device, advk_draw_indirect_hw)(
+      cmd, buf->iova + offset, 0, drawCount, stride, true);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdDrawIndirectCount(VkCommandBuffer commandBuffer,
+                          VkBuffer _buffer,
+                          VkDeviceSize offset,
+                          VkBuffer _countBuffer,
+                          VkDeviceSize countBufferOffset,
+                          uint32_t maxDrawCount,
+                          uint32_t stride)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_buffer, buf, _buffer);
+   VK_FROM_HANDLE(advk_buffer, cbuf, _countBuffer);
+   if (!buf || !cbuf)
+      return;
+   ADVK_CALLX(cmd->device, advk_draw_indirect_hw)(
+      cmd, buf->iova + offset, cbuf->iova + countBufferOffset,
+      maxDrawCount, stride, false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer,
+                                 VkBuffer _buffer,
+                                 VkDeviceSize offset,
+                                 VkBuffer _countBuffer,
+                                 VkDeviceSize countBufferOffset,
+                                 uint32_t maxDrawCount,
+                                 uint32_t stride)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_buffer, buf, _buffer);
+   VK_FROM_HANDLE(advk_buffer, cbuf, _countBuffer);
+   if (!buf || !cbuf)
+      return;
+   ADVK_CALLX(cmd->device, advk_draw_indirect_hw)(
+      cmd, buf->iova + offset, cbuf->iova + countBufferOffset,
+      maxDrawCount, stride, true);
 }

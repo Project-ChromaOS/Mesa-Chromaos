@@ -37,6 +37,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->KHR_dedicated_allocation = true;
    ext->KHR_descriptor_update_template = true;
    ext->KHR_device_group = true;
+   ext->KHR_draw_indirect_count = true;
    ext->KHR_driver_properties = true;
    ext->KHR_dynamic_rendering = true;
    ext->KHR_external_fence = true;
@@ -80,6 +81,7 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->fullDrawIndexUint32 = true;
    f->independentBlend = true;
    f->logicOp = false;
+   f->multiDrawIndirect = true;
    f->drawIndirectFirstInstance = true;
    f->depthClamp = true;
    f->depthBiasClamp = true;
@@ -111,6 +113,7 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->scalarBlockLayout = true;
    f->uniformBufferStandardLayout = true;
    f->shaderSubgroupExtendedTypes = true;
+   f->drawIndirectCount = true;
    f->timelineSemaphore = true;
    f->bufferDeviceAddress = true;
    f->vulkanMemoryModel = true;
