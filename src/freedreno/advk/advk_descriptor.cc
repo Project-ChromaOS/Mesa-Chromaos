@@ -33,6 +33,7 @@ advk_desc_stride_dwords(const struct advk_physical_device *pdev,
                 ? (2 * ADVK_DESC_STRIDE_DWORDS)
                 : ADVK_DESC_STRIDE_DWORDS;
    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
       return 2 * ADVK_DESC_STRIDE_DWORDS;
    default:
       return ADVK_DESC_STRIDE_DWORDS;
@@ -161,6 +162,12 @@ advk_CreateDescriptorSetLayout(VkDevice _device,
             advk_compare_bindings);
    }
 
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo *flags_info =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO);
+
+   /* First pass: assign fixed binding offsets (keeping variable-count binding
+    * for last so variable-size allocations grow cleanly at the tail of the set!). */
    uint32_t offset_dwords = 0;
    uint32_t dyn_idx = 0;
    uint32_t dyn_slot = 0;
@@ -172,12 +179,31 @@ advk_CreateDescriptorSetLayout(VkDevice _device,
       dst->array_size = b->descriptorCount;
       dst->stride_dwords = advk_desc_stride_dwords(dev->pdev, b->descriptorType);
 
+      if (flags_info && flags_info->pBindingFlags) {
+         for (uint32_t orig = 0; orig < pCreateInfo->bindingCount && orig < flags_info->bindingCount; orig++) {
+            if (pCreateInfo->pBindings[orig].binding == b->binding) {
+               if (flags_info->pBindingFlags[orig] & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) {
+                  dst->is_variable = true;
+                  layout->has_variable_descriptors = true;
+                  layout->variable_binding = b->binding;
+                  layout->variable_stride_dwords = dst->stride_dwords;
+               }
+               break;
+            }
+         }
+      }
+
       if (advk_desc_is_dynamic(b->descriptorType)) {
          dst->dynamic_offset_idx = (int32_t)dyn_idx;
          dst->dynamic_slot_offset = (int32_t)dyn_slot;
          dyn_idx += b->descriptorCount;
          dyn_slot += b->descriptorCount * (dst->stride_dwords / ADVK_DESC_STRIDE_DWORDS);
-      } else {
+      } else if (b->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         /* Reserve 1 bindless UBO descriptor slot; inline bytes are appended after slots. */
+         dst->stride_dwords = ADVK_DESC_STRIDE_DWORDS;
+         dst->offset_dwords = offset_dwords;
+         offset_dwords += ADVK_DESC_STRIDE_DWORDS;
+      } else if (!dst->is_variable) {
          dst->offset_dwords = offset_dwords;
          offset_dwords += b->descriptorCount * dst->stride_dwords;
       }
@@ -197,6 +223,33 @@ advk_CreateDescriptorSetLayout(VkDevice _device,
          }
          for (uint32_t s = 0; s < b->descriptorCount; s++)
             dst->immutable_samplers[s] = advk_sampler_from_handle(b->pImmutableSamplers[s]);
+      }
+   }
+
+   /* Second pass: place inline uniform block data storage right after fixed slots. */
+   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+      const VkDescriptorSetLayoutBinding *b = &sorted[i];
+      struct advk_desc_binding *dst = &layout->bindings[b->binding];
+      if (b->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK && !dst->is_variable) {
+         offset_dwords = align(offset_dwords, ADVK_DESC_STRIDE_DWORDS);
+         dst->inline_data_offset_dwords = offset_dwords;
+         offset_dwords += align(b->descriptorCount, ADVK_DESC_STRIDE_BYTES) / 4u;
+      }
+   }
+
+   /* Third pass: place optional variable-count binding at the tail of the set. */
+   if (layout->has_variable_descriptors) {
+      struct advk_desc_binding *vb = &layout->bindings[layout->variable_binding];
+      offset_dwords = align(offset_dwords, ADVK_DESC_STRIDE_DWORDS);
+      if (vb->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         vb->inline_data_offset_dwords = offset_dwords;
+         layout->variable_offset_dwords = offset_dwords;
+         layout->variable_stride_dwords = 1; /* bytes; rounded in AllocateDescriptorSets */
+         offset_dwords += align(vb->array_size, ADVK_DESC_STRIDE_BYTES) / 4u;
+      } else {
+         vb->offset_dwords = offset_dwords;
+         layout->variable_offset_dwords = offset_dwords;
+         offset_dwords += vb->array_size * vb->stride_dwords;
       }
    }
 
@@ -229,11 +282,36 @@ advk_GetDescriptorSetLayoutSupport(
    const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
    VkDescriptorSetLayoutSupport *pSupport)
 {
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo *flags_info =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO);
+   bool has_var = false;
+   VkDescriptorType var_type = VK_DESCRIPTOR_TYPE_MAX_ENUM;
+   uint32_t max_binding = 0;
+   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+      if (pCreateInfo->pBindings[i].binding >= max_binding)
+         max_binding = pCreateInfo->pBindings[i].binding;
+   }
+   if (flags_info && flags_info->pBindingFlags) {
+      for (uint32_t i = 0; i < pCreateInfo->bindingCount && i < flags_info->bindingCount; i++) {
+         if (flags_info->pBindingFlags[i] & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) {
+            has_var = true;
+            var_type = pCreateInfo->pBindings[i].descriptorType;
+         }
+      }
+   }
+
    pSupport->supported = VK_TRUE;
    vk_foreach_struct(stype, ext, pSupport->pNext) {
       if (stype == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT) {
          auto *var = static_cast<VkDescriptorSetVariableDescriptorCountLayoutSupport *>(ext);
-         var->maxVariableDescriptorCount = 4096;
+         if (!has_var) {
+            var->maxVariableDescriptorCount = 0;
+         } else if (var_type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+            var->maxVariableDescriptorCount = 4096;
+         } else {
+            var->maxVariableDescriptorCount = 65536;
+         }
       }
    }
 }
@@ -256,11 +334,17 @@ advk_CreateDescriptorPool(VkDevice _device,
 
    uint64_t bo_size = 0;
    for (uint32_t i = 0; i < pCreateInfo->poolSizeCount; i++) {
-      uint32_t stride_bytes =
-         advk_desc_stride_dwords(dev->pdev, pCreateInfo->pPoolSizes[i].type) * 4u;
-      bo_size += (uint64_t)pCreateInfo->pPoolSizes[i].descriptorCount * stride_bytes;
+      if (pCreateInfo->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         bo_size += align64((uint64_t)pCreateInfo->pPoolSizes[i].descriptorCount,
+                            ADVK_DESC_STRIDE_BYTES) +
+                    (uint64_t)pCreateInfo->maxSets * ADVK_DESC_STRIDE_BYTES;
+      } else {
+         uint32_t stride_bytes =
+            advk_desc_stride_dwords(dev->pdev, pCreateInfo->pPoolSizes[i].type) * 4u;
+         bo_size += (uint64_t)pCreateInfo->pPoolSizes[i].descriptorCount * stride_bytes;
+      }
    }
-   bo_size += (uint64_t)pCreateInfo->maxSets * ADVK_DESC_STRIDE_BYTES;
+   bo_size += (uint64_t)pCreateInfo->maxSets * ADVK_DESC_STRIDE_BYTES * 2u;
    bo_size = align64(MAX2(bo_size, UINT64_C(65536)), 4096);
 
    VkResult res = advk_bo_alloc(dev, bo_size, MSM_BO_WC, "advk_desc_pool", &pool->bo);
@@ -332,11 +416,31 @@ advk_AllocateDescriptorSets(VkDevice _device,
    VK_FROM_HANDLE(advk_device, dev, _device);
    VK_FROM_HANDLE(advk_descriptor_pool, pool, pAllocateInfo->descriptorPool);
 
+   const VkDescriptorSetVariableDescriptorCountAllocateInfo *var_info =
+      vk_find_struct_const(pAllocateInfo->pNext,
+                           DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO);
+
    uint32_t i = 0;
    for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
       VK_FROM_HANDLE(advk_descriptor_set_layout, layout, pAllocateInfo->pSetLayouts[i]);
 
-      uint32_t alloc_size = align(MAX2(layout->size_bytes, (uint32_t)ADVK_DESC_STRIDE_BYTES),
+      uint32_t var_count = 0;
+      uint32_t set_bytes = layout->size_bytes;
+      if (layout->has_variable_descriptors) {
+         const struct advk_desc_binding *vb = &layout->bindings[layout->variable_binding];
+         var_count = (var_info && i < var_info->descriptorSetCount)
+                        ? var_info->pDescriptorCounts[i]
+                        : 0u;
+         if (vb->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+            set_bytes = layout->variable_offset_dwords * 4u +
+                        align(var_count, ADVK_DESC_STRIDE_BYTES);
+         } else {
+            set_bytes = layout->variable_offset_dwords * 4u +
+                        var_count * vb->stride_dwords * 4u;
+         }
+      }
+
+      uint32_t alloc_size = align(MAX2(set_bytes, (uint32_t)ADVK_DESC_STRIDE_BYTES),
                                   ADVK_DESC_STRIDE_BYTES);
       if (pool->current_offset + alloc_size > pool->size_bytes)
          goto fail;
@@ -353,20 +457,32 @@ advk_AllocateDescriptorSets(VkDevice _device,
       set->mapped_ptr = reinterpret_cast<uint32_t *>(
          static_cast<uint8_t *>(pool->bo->map) + pool->current_offset);
       set->iova = pool->bo->iova + pool->current_offset;
+      set->var_descriptor_count = var_count;
       pool->current_offset += alloc_size;
 
       memset(set->mapped_ptr, 0, alloc_size);
 
-      /* Pre-populate immutable samplers. */
+      /* Pre-populate immutable samplers & inline uniform block UBO descriptors. */
       for (uint32_t b = 0; b < layout->binding_count; b++) {
          const struct advk_desc_binding *bind = &layout->bindings[b];
+         if (bind->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+            uint32_t iub_bytes = bind->is_variable ? var_count : bind->array_size;
+            if (iub_bytes > 0) {
+               advk_write_ubo_descriptor(
+                  set->mapped_ptr + bind->offset_dwords,
+                  set->iova + (uint64_t)bind->inline_data_offset_dwords * 4u,
+                  iub_bytes);
+            }
+            continue;
+         }
          if (!bind->has_immutable_samplers || !bind->immutable_samplers)
             continue;
+         uint32_t eff_cnt = bind->is_variable ? MIN2(var_count, bind->array_size) : bind->array_size;
          uint32_t samp_suboff =
             (bind->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                ? ADVK_DESC_STRIDE_DWORDS
                : 0u;
-         for (uint32_t e = 0; e < bind->array_size; e++) {
+         for (uint32_t e = 0; e < eff_cnt; e++) {
             uint32_t *dst = set->mapped_ptr + bind->offset_dwords +
                             e * bind->stride_dwords + samp_suboff;
             if (bind->immutable_samplers[e])
@@ -507,6 +623,66 @@ advk_write_single_descriptor(struct advk_device *dev,
    }
 }
 
+static void
+advk_apply_descriptor_write(struct advk_device *dev,
+                            struct advk_descriptor_set *set,
+                            const VkWriteDescriptorSet *w)
+{
+   if (!set || !set->layout || w->dstBinding >= set->layout->binding_count)
+      return;
+   const struct advk_desc_binding *bind = &set->layout->bindings[w->dstBinding];
+   uint32_t eff_size = bind->is_variable ? set->var_descriptor_count : bind->array_size;
+
+   if (w->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+      const VkWriteDescriptorSetInlineUniformBlock *iub =
+         vk_find_struct_const(w->pNext, WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK);
+      if (iub && iub->pData && w->dstArrayElement < eff_size) {
+         uint32_t copy_bytes = MIN2(iub->dataSize, eff_size - w->dstArrayElement);
+         uint8_t *dst_bytes = reinterpret_cast<uint8_t *>(
+            set->mapped_ptr + bind->inline_data_offset_dwords);
+         memcpy(dst_bytes + w->dstArrayElement, iub->pData, copy_bytes);
+      }
+      return;
+   }
+
+   uint32_t cur_binding = w->dstBinding;
+   uint32_t arr_idx = w->dstArrayElement;
+   for (uint32_t e = 0; e < w->descriptorCount; e++) {
+      /* Vulkan spec: consecutive binding overflow when descriptorCount exceeds
+       * the remaining array elements of cur_binding. */
+      while (cur_binding < set->layout->binding_count) {
+         const struct advk_desc_binding *cb = &set->layout->bindings[cur_binding];
+         uint32_t cb_size = cb->is_variable ? set->var_descriptor_count : cb->array_size;
+         if (arr_idx < cb_size)
+            break;
+         cur_binding++;
+         arr_idx = 0;
+      }
+      if (cur_binding >= set->layout->binding_count)
+         break;
+      const struct advk_desc_binding *cb = &set->layout->bindings[cur_binding];
+
+      const void *src = NULL;
+      switch (w->descriptorType) {
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+         src = &w->pBufferInfo[e];
+         break;
+      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+         src = &w->pTexelBufferView[e];
+         break;
+      default:
+         src = &w->pImageInfo[e];
+         break;
+      }
+      advk_write_single_descriptor(dev, set, cb, w->descriptorType, arr_idx, src);
+      arr_idx++;
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 advk_UpdateDescriptorSets(VkDevice _device,
                           uint32_t descriptorWriteCount,
@@ -519,33 +695,7 @@ advk_UpdateDescriptorSets(VkDevice _device,
    for (uint32_t i = 0; i < descriptorWriteCount; i++) {
       const VkWriteDescriptorSet *w = &pDescriptorWrites[i];
       VK_FROM_HANDLE(advk_descriptor_set, set, w->dstSet);
-      if (!set || w->dstBinding >= set->layout->binding_count)
-         continue;
-      const struct advk_desc_binding *bind = &set->layout->bindings[w->dstBinding];
-
-      for (uint32_t e = 0; e < w->descriptorCount; e++) {
-         uint32_t arr_idx = w->dstArrayElement + e;
-         if (arr_idx >= bind->array_size)
-            break;
-
-         const void *src = NULL;
-         switch (w->descriptorType) {
-         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
-         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
-            src = &w->pBufferInfo[e];
-            break;
-         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-            src = &w->pTexelBufferView[e];
-            break;
-         default:
-            src = &w->pImageInfo[e];
-            break;
-         }
-         advk_write_single_descriptor(dev, set, bind, w->descriptorType, arr_idx, src);
-      }
+      advk_apply_descriptor_write(dev, set, w);
    }
 
    for (uint32_t i = 0; i < descriptorCopyCount; i++) {
@@ -559,11 +709,27 @@ advk_UpdateDescriptorSets(VkDevice _device,
 
       const struct advk_desc_binding *sb = &src_set->layout->bindings[c->srcBinding];
       const struct advk_desc_binding *db = &dst_set->layout->bindings[c->dstBinding];
+      uint32_t s_lim = sb->is_variable ? src_set->var_descriptor_count : sb->array_size;
+      uint32_t d_lim = db->is_variable ? dst_set->var_descriptor_count : db->array_size;
+
+      if (sb->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK &&
+          db->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         if (c->srcArrayElement < s_lim && c->dstArrayElement < d_lim) {
+            uint32_t max_copy = MIN2(c->descriptorCount,
+                                     MIN2(s_lim - c->srcArrayElement, d_lim - c->dstArrayElement));
+            const uint8_t *sp = reinterpret_cast<const uint8_t *>(
+               src_set->mapped_ptr + sb->inline_data_offset_dwords);
+            uint8_t *dp = reinterpret_cast<uint8_t *>(
+               dst_set->mapped_ptr + db->inline_data_offset_dwords);
+            memcpy(dp + c->dstArrayElement, sp + c->srcArrayElement, max_copy);
+         }
+         continue;
+      }
 
       for (uint32_t e = 0; e < c->descriptorCount; e++) {
          uint32_t sa = c->srcArrayElement + e;
          uint32_t da = c->dstArrayElement + e;
-         if (sa >= sb->array_size || da >= db->array_size)
+         if (sa >= s_lim || da >= d_lim)
             break;
          if (advk_desc_is_dynamic(sb->type)) {
             uint32_t si = (uint32_t)sb->dynamic_offset_idx + sa;
@@ -580,6 +746,54 @@ advk_UpdateDescriptorSets(VkDevice _device,
    }
 }
 
+static void
+advk_apply_descriptor_template(struct advk_device *dev,
+                               struct advk_descriptor_set *set,
+                               const struct vk_descriptor_update_template *templ,
+                               const void *pData)
+{
+   if (!set || !set->layout || !templ || !pData)
+      return;
+
+   for (uint32_t i = 0; i < templ->entry_count; i++) {
+      const struct vk_descriptor_template_entry *entry = &templ->entries[i];
+      if (entry->binding >= set->layout->binding_count)
+         continue;
+      const struct advk_desc_binding *bind = &set->layout->bindings[entry->binding];
+      uint32_t eff_size = bind->is_variable ? set->var_descriptor_count : bind->array_size;
+      if (entry->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         if (entry->array_element < eff_size) {
+            uint32_t copy_bytes = MIN2(entry->array_count, eff_size - entry->array_element);
+            uint8_t *dst_bytes = reinterpret_cast<uint8_t *>(
+               set->mapped_ptr + bind->inline_data_offset_dwords);
+            memcpy(dst_bytes + entry->array_element,
+                   static_cast<const uint8_t *>(pData) + entry->offset,
+                   copy_bytes);
+         }
+         continue;
+      }
+      uint32_t cur_binding = entry->binding;
+      uint32_t arr_idx = entry->array_element;
+      for (uint32_t e = 0; e < entry->array_count; e++) {
+         while (cur_binding < set->layout->binding_count) {
+            const struct advk_desc_binding *cb = &set->layout->bindings[cur_binding];
+            uint32_t cb_size = cb->is_variable ? set->var_descriptor_count : cb->array_size;
+            if (arr_idx < cb_size)
+               break;
+            cur_binding++;
+            arr_idx = 0;
+         }
+         if (cur_binding >= set->layout->binding_count)
+            break;
+         const struct advk_desc_binding *cb = &set->layout->bindings[cur_binding];
+         const void *src = static_cast<const uint8_t *>(pData) +
+                           entry->offset + e * entry->stride;
+         advk_write_single_descriptor(dev, set, cb, entry->type, arr_idx, src);
+         arr_idx++;
+      }
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 advk_UpdateDescriptorSetWithTemplate(
    VkDevice _device,
@@ -590,21 +804,150 @@ advk_UpdateDescriptorSetWithTemplate(
    VK_FROM_HANDLE(advk_device, dev, _device);
    VK_FROM_HANDLE(advk_descriptor_set, set, descriptorSet);
    VK_FROM_HANDLE(vk_descriptor_update_template, templ, descriptorUpdateTemplate);
-   if (!set || !templ || !pData)
+   advk_apply_descriptor_template(dev, set, templ, pData);
+}
+
+static void
+advk_push_desc_prepare_and_upload(struct advk_cmd_buffer *cmd,
+                                  struct advk_descriptor_state *ds,
+                                  struct advk_descriptor_set_layout *sl,
+                                  uint32_t set_idx,
+                                  uint32_t write_count,
+                                  const VkWriteDescriptorSet *writes,
+                                  const struct vk_descriptor_update_template *templ,
+                                  const void *templ_data)
+{
+   if (!sl || set_idx >= ADVK_MAX_SETS)
+      return;
+   uint32_t bytes = align(MAX2(sl->size_bytes, (uint32_t)ADVK_DESC_STRIDE_BYTES),
+                          ADVK_DESC_STRIDE_BYTES);
+   if (bytes > sizeof(ds->push_desc_shadow))
       return;
 
-   for (uint32_t i = 0; i < templ->entry_count; i++) {
-      const struct vk_descriptor_template_entry *entry = &templ->entries[i];
-      if (entry->binding >= set->layout->binding_count)
-         continue;
-      const struct advk_desc_binding *bind = &set->layout->bindings[entry->binding];
-      for (uint32_t e = 0; e < entry->array_count; e++) {
-         uint32_t arr_idx = entry->array_element + e;
-         if (arr_idx >= bind->array_size)
-            break;
-         const void *src = static_cast<const uint8_t *>(pData) +
-                           entry->offset + e * entry->stride;
-         advk_write_single_descriptor(dev, set, bind, entry->type, arr_idx, src);
+   if (ds->push_set.layout != sl) {
+      memset(ds->push_desc_shadow, 0, bytes);
+      ds->push_set.layout = sl;
+      ds->push_set.mapped_ptr = ds->push_desc_shadow;
+      ds->push_set.var_descriptor_count = 0;
+      for (uint32_t b = 0; b < sl->binding_count; b++) {
+         const struct advk_desc_binding *bind = &sl->bindings[b];
+         if (!bind->has_immutable_samplers || !bind->immutable_samplers)
+            continue;
+         uint32_t samp_suboff =
+            (bind->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+               ? ADVK_DESC_STRIDE_DWORDS : 0u;
+         for (uint32_t e = 0; e < bind->array_size; e++) {
+            uint32_t *dst = ds->push_desc_shadow + bind->offset_dwords +
+                            e * bind->stride_dwords + samp_suboff;
+            if (bind->immutable_samplers[e])
+               memcpy(dst, bind->immutable_samplers[e]->descriptor, 16);
+         }
       }
+   }
+
+   for (uint32_t i = 0; i < write_count; i++)
+      advk_apply_descriptor_write(cmd->device, &ds->push_set, &writes[i]);
+   if (templ && templ_data)
+      advk_apply_descriptor_template(cmd->device, &ds->push_set, templ, templ_data);
+
+   struct advk_cs_alloc alloc = {};
+   if (advk_cs_alloc_data(&cmd->sub_cs, bytes / 4u, ADVK_DESC_STRIDE_DWORDS, &alloc) != VK_SUCCESS)
+      return;
+
+   memcpy(alloc.map, ds->push_desc_shadow, bytes);
+   for (uint32_t b = 0; b < sl->binding_count; b++) {
+      const struct advk_desc_binding *bind = &sl->bindings[b];
+      if (bind->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK && bind->array_size > 0) {
+         advk_write_ubo_descriptor(
+            alloc.map + bind->offset_dwords,
+            alloc.iova + (uint64_t)bind->inline_data_offset_dwords * 4u,
+            bind->array_size);
+      }
+   }
+
+   ds->push_set.iova = alloc.iova;
+   ds->sets[set_idx] = &ds->push_set;
+   ds->dynamic_offset_count[set_idx] = 0;
+   ds->dirty = true;
+}
+
+static struct advk_descriptor_set_layout *
+advk_resolve_push_set_layout(VkPipelineLayout layout_handle,
+                             const void *pNext,
+                             uint32_t set_idx)
+{
+   if (layout_handle != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(vk_pipeline_layout, pl, layout_handle);
+      if (pl && set_idx < pl->set_count && pl->set_layouts[set_idx]) {
+         return container_of(pl->set_layouts[set_idx],
+                             struct advk_descriptor_set_layout, vk);
+      }
+      return NULL;
+   }
+   /* VK_KHR_maintenance6 allows layout == VK_NULL_HANDLE with
+    * VkPipelineLayoutCreateInfo chained in pNext! */
+   const VkPipelineLayoutCreateInfo *pl_ci =
+      vk_find_struct_const(pNext, PIPELINE_LAYOUT_CREATE_INFO);
+   if (pl_ci && set_idx < pl_ci->setLayoutCount && pl_ci->pSetLayouts[set_idx]) {
+      VK_FROM_HANDLE(advk_descriptor_set_layout, sl, pl_ci->pSetLayouts[set_idx]);
+      return sl;
+   }
+   return NULL;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdPushDescriptorSet2(VkCommandBuffer commandBuffer,
+                           const VkPushDescriptorSetInfo *pPushDescriptorSetInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   struct advk_descriptor_set_layout *sl = advk_resolve_push_set_layout(
+      pPushDescriptorSetInfo->layout, pPushDescriptorSetInfo->pNext,
+      pPushDescriptorSetInfo->set);
+   if (!sl)
+      return;
+
+   if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
+      advk_push_desc_prepare_and_upload(cmd, &cmd->compute_desc, sl,
+                                        pPushDescriptorSetInfo->set,
+                                        pPushDescriptorSetInfo->descriptorWriteCount,
+                                        pPushDescriptorSetInfo->pDescriptorWrites,
+                                        NULL, NULL);
+   }
+   if (pPushDescriptorSetInfo->stageFlags & ~VK_SHADER_STAGE_COMPUTE_BIT) {
+      advk_push_desc_prepare_and_upload(cmd, &cmd->graphics_desc, sl,
+                                        pPushDescriptorSetInfo->set,
+                                        pPushDescriptorSetInfo->descriptorWriteCount,
+                                        pPushDescriptorSetInfo->pDescriptorWrites,
+                                        NULL, NULL);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdPushDescriptorSetWithTemplate2(
+   VkCommandBuffer commandBuffer,
+   const VkPushDescriptorSetWithTemplateInfo *pPushDescriptorSetWithTemplateInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(vk_descriptor_update_template, templ,
+                  pPushDescriptorSetWithTemplateInfo->descriptorUpdateTemplate);
+   if (!templ)
+      return;
+   struct advk_descriptor_set_layout *sl = advk_resolve_push_set_layout(
+      pPushDescriptorSetWithTemplateInfo->layout,
+      pPushDescriptorSetWithTemplateInfo->pNext,
+      pPushDescriptorSetWithTemplateInfo->set);
+   if (!sl)
+      return;
+
+   if (templ->bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+      advk_push_desc_prepare_and_upload(cmd, &cmd->compute_desc, sl,
+                                        pPushDescriptorSetWithTemplateInfo->set,
+                                        0, NULL, templ,
+                                        pPushDescriptorSetWithTemplateInfo->pData);
+   } else {
+      advk_push_desc_prepare_and_upload(cmd, &cmd->graphics_desc, sl,
+                                        pPushDescriptorSetWithTemplateInfo->set,
+                                        0, NULL, templ,
+                                        pPushDescriptorSetWithTemplateInfo->pData);
    }
 }

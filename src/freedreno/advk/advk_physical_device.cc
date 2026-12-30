@@ -76,8 +76,13 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->KHR_maintenance3 = true;
    ext->KHR_maintenance4 = true;
    ext->KHR_maintenance5 = true;
+   ext->KHR_maintenance6 = true;
+   ext->KHR_maintenance7 = true;
+   ext->KHR_maintenance8 = true;
+   ext->KHR_maintenance9 = true;
    ext->KHR_map_memory2 = true;
    ext->KHR_pipeline_library = true;
+   ext->KHR_push_descriptor = true;
    ext->KHR_relaxed_block_layout = true;
    ext->KHR_robustness2 = true;
    ext->KHR_sampler_mirror_clamp_to_edge = true;
@@ -118,6 +123,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_depth_clip_control = true;
    ext->EXT_depth_clip_enable = true;
    ext->EXT_depth_range_unrestricted = true;
+   ext->EXT_descriptor_indexing = true;
    ext->EXT_dynamic_rendering_unused_attachments = true;
    ext->EXT_extended_dynamic_state = true;
    ext->EXT_extended_dynamic_state2 = true;
@@ -133,11 +139,13 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_image_sliced_view_of_3d = true;
    ext->EXT_image_view_min_lod = true;
    ext->EXT_index_type_uint8 = true;
+   ext->EXT_inline_uniform_block = true;
    ext->EXT_legacy_vertex_attributes = true;
    ext->EXT_line_rasterization = true;
    ext->EXT_load_store_op_none = true;
    ext->EXT_memory_budget = true;
    ext->EXT_memory_priority = true;
+   ext->EXT_mutable_descriptor_type = true;
    ext->EXT_non_seamless_cube_map = true;
    ext->EXT_physical_device_drm = true;
    ext->EXT_pipeline_creation_cache_control = true;
@@ -180,6 +188,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->NV_compute_shader_derivatives = true;
    ext->QCOM_render_pass_store_ops = true;
    ext->QCOM_tile_properties = true;
+   ext->VALVE_mutable_descriptor_type = true;
 }
 
 static void
@@ -245,9 +254,32 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->separateDepthStencilLayouts = true;
    f->subgroupBroadcastDynamicId = true;
    f->shaderBufferInt64Atomics = true;
+   f->descriptorIndexing = true;
+   f->shaderInputAttachmentArrayDynamicIndexing = true;
+   f->shaderUniformTexelBufferArrayDynamicIndexing = true;
+   f->shaderStorageTexelBufferArrayDynamicIndexing = true;
+   f->shaderUniformBufferArrayNonUniformIndexing = true;
+   f->shaderSampledImageArrayNonUniformIndexing = true;
+   f->shaderStorageBufferArrayNonUniformIndexing = true;
+   f->shaderStorageImageArrayNonUniformIndexing = true;
+   f->shaderInputAttachmentArrayNonUniformIndexing = true;
+   f->shaderUniformTexelBufferArrayNonUniformIndexing = true;
+   f->shaderStorageTexelBufferArrayNonUniformIndexing = true;
+   f->descriptorBindingUniformBufferUpdateAfterBind = true;
+   f->descriptorBindingSampledImageUpdateAfterBind = true;
+   f->descriptorBindingStorageImageUpdateAfterBind = true;
+   f->descriptorBindingStorageBufferUpdateAfterBind = true;
+   f->descriptorBindingUniformTexelBufferUpdateAfterBind = true;
+   f->descriptorBindingStorageTexelBufferUpdateAfterBind = true;
+   f->descriptorBindingUpdateUnusedWhilePending = true;
+   f->descriptorBindingPartiallyBound = true;
+   f->descriptorBindingVariableDescriptorCount = true;
+   f->runtimeDescriptorArray = true;
 
    /* Vulkan 1.3 */
    f->robustImageAccess = true;
+   f->inlineUniformBlock = true;
+   f->descriptorBindingInlineUniformBlockUpdateAfterBind = true;
    f->pipelineCreationCacheControl = true;
    f->synchronization2 = true;
    f->dynamicRendering = true;
@@ -268,7 +300,13 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->shaderFloatControls2 = true;
    f->shaderExpectAssume = true;
    f->pipelineRobustness = true;
+   f->pushDescriptor = true;
    f->maintenance5 = true;
+   f->maintenance6 = true;
+   f->maintenance7 = true;
+   f->maintenance8 = true;
+   f->maintenance9 = true;
+   f->mutableDescriptorType = true;
    f->indexTypeUint8 = true;
    f->rectangularLines = true;
    f->bresenhamLines = true;
@@ -356,28 +394,28 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->maxImageDimension3D = 2048;
    p->maxImageDimensionCube = 16384;
    p->maxImageArrayLayers = 2048;
-   p->maxTexelBufferElements = 1u << 27;
+   p->maxTexelBufferElements = (1u << 29) - 1u;
    p->maxUniformBufferRange = 1u << 27;
-   p->maxStorageBufferRange = 1u << 27;
+   p->maxStorageBufferRange = INT32_MAX;
    p->maxPushConstantsSize = ADVK_MAX_PUSH_CONSTANTS;
    p->maxMemoryAllocationCount = UINT32_MAX;
    p->maxSamplerAllocationCount = 65536;
    p->bufferImageGranularity = 64;
    p->maxBoundDescriptorSets = ADVK_MAX_SETS;
-   p->maxPerStageDescriptorSamplers = 65536;
-   p->maxPerStageDescriptorUniformBuffers = 65536;
-   p->maxPerStageDescriptorStorageBuffers = 65536;
-   p->maxPerStageDescriptorSampledImages = 65536;
-   p->maxPerStageDescriptorStorageImages = 65536;
+   p->maxPerStageDescriptorSamplers = 1u << 20;
+   p->maxPerStageDescriptorUniformBuffers = 1u << 20;
+   p->maxPerStageDescriptorStorageBuffers = 1u << 20;
+   p->maxPerStageDescriptorSampledImages = 1u << 20;
+   p->maxPerStageDescriptorStorageImages = 1u << 20;
    p->maxPerStageDescriptorInputAttachments = 8;
-   p->maxPerStageResources = 65536;
-   p->maxDescriptorSetSamplers = 65536;
-   p->maxDescriptorSetUniformBuffers = 65536;
+   p->maxPerStageResources = 1u << 20;
+   p->maxDescriptorSetSamplers = 1u << 20;
+   p->maxDescriptorSetUniformBuffers = 1u << 20;
    p->maxDescriptorSetUniformBuffersDynamic = 16;
-   p->maxDescriptorSetStorageBuffers = 65536;
+   p->maxDescriptorSetStorageBuffers = 1u << 20;
    p->maxDescriptorSetStorageBuffersDynamic = 16;
-   p->maxDescriptorSetSampledImages = 65536;
-   p->maxDescriptorSetStorageImages = 65536;
+   p->maxDescriptorSetSampledImages = 1u << 20;
+   p->maxDescriptorSetStorageImages = 1u << 20;
    p->maxDescriptorSetInputAttachments = 8;
 
    p->maxVertexInputAttributes = 32;
@@ -387,7 +425,8 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->maxVertexOutputComponents = 128;
    p->maxFragmentInputComponents = 128;
    p->maxFragmentOutputAttachments = ADVK_MAX_RTS;
-   p->maxFragmentCombinedOutputResources = 64;
+   p->maxFragmentDualSrcAttachments = 1;
+   p->maxFragmentCombinedOutputResources = 1u << 20;
 
    uint32_t max_wg_inv = pdev->compiler.nir_options.max_workgroup_invocations;
    p->maxComputeSharedMemorySize = pdev->info->cs_shared_mem_size;
@@ -402,6 +441,11 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->subPixelPrecisionBits = 8;
    p->subTexelPrecisionBits = 8;
    p->mipmapPrecisionBits = 8;
+   p->minInterpolationOffset = -0.5f;
+   p->maxInterpolationOffset = 0.4375f;
+   p->subPixelInterpolationOffsetBits = 4;
+   p->maxSampleMaskWords = 1;
+   p->strictLines = true;
    p->maxDrawIndexedIndexValue = UINT32_MAX;
    p->maxDrawIndirectCount = UINT32_MAX;
    p->maxSamplerLodBias = 16.0f;
@@ -427,6 +471,7 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
    p->framebufferStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
    p->framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+   p->framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
    p->maxColorAttachments = ADVK_MAX_RTS;
    p->sampledImageColorSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
    p->sampledImageIntegerSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
@@ -444,7 +489,7 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->lineWidthRange[0] = 1.0f;
    p->lineWidthRange[1] = 1.0f;
    p->pointSizeGranularity = 0.0625f;
-   p->lineWidthGranularity = 0.0f;
+   p->lineWidthGranularity = 0.5f;
    p->standardSampleLocations = true;
    p->optimalBufferCopyOffsetAlignment = 64;
    p->optimalBufferCopyRowPitchAlignment = 64;
@@ -471,7 +516,13 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->subgroupQuadOperationsInAllStages = true;
    p->quadDivergentImplicitLod = true;
    p->maxMemoryAllocationSize = pdev->heap_size;
-   p->maxPerSetDescriptors = 1024;
+   p->maxPerSetDescriptors = 1u << 20;
+   p->maxMultiviewViewCount = 16;
+   p->maxMultiviewInstanceIndex = INT32_MAX;
+   p->supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+   p->supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+   p->independentResolveNone = true;
+   p->independentResolve = true;
 
    /* Vulkan 1.2 / Driver identity & float controls & minmax */
    p->driverID = VK_DRIVER_ID_MESA_TURNIP;
@@ -519,6 +570,44 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->supportsNonZeroFirstInstance = true;
    p->lineSubPixelPrecisionBits = 8;
    p->maxCustomBorderColorSamplers = ADVK_CUSTOM_BCOLOR_COUNT;
+
+   /* Vulkan 1.2 Descriptor Indexing, Inline UBO, Push Descriptors & Maint 6-9 */
+   p->maxUpdateAfterBindDescriptorsInAllPools = 1u << 20;
+   p->robustBufferAccessUpdateAfterBind = true;
+   p->maxPerStageDescriptorUpdateAfterBindSamplers = 1u << 20;
+   p->maxPerStageDescriptorUpdateAfterBindUniformBuffers = 1u << 20;
+   p->maxPerStageDescriptorUpdateAfterBindStorageBuffers = 1u << 20;
+   p->maxPerStageDescriptorUpdateAfterBindSampledImages = 1u << 20;
+   p->maxPerStageDescriptorUpdateAfterBindStorageImages = 1u << 20;
+   p->maxPerStageDescriptorUpdateAfterBindInputAttachments = 8;
+   p->maxPerStageUpdateAfterBindResources = 1u << 20;
+   p->maxDescriptorSetUpdateAfterBindSamplers = 1u << 20;
+   p->maxDescriptorSetUpdateAfterBindUniformBuffers = 1u << 20;
+   p->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic = 16;
+   p->maxDescriptorSetUpdateAfterBindStorageBuffers = 1u << 20;
+   p->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic = 16;
+   p->maxDescriptorSetUpdateAfterBindSampledImages = 1u << 20;
+   p->maxDescriptorSetUpdateAfterBindStorageImages = 1u << 20;
+   p->maxDescriptorSetUpdateAfterBindInputAttachments = 8;
+   p->maxPushDescriptors = 32;
+   p->maxInlineUniformBlockSize = 4096;
+   p->maxPerStageDescriptorInlineUniformBlocks = 16;
+   p->maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 16;
+   p->maxDescriptorSetInlineUniformBlocks = 16;
+   p->maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 16;
+   p->maxInlineUniformTotalSize = 4096;
+   p->blockTexelViewCompatibleMultipleLayers = true;
+   p->maxCombinedImageSamplerDescriptorCount = 1;
+   p->robustFragmentShadingRateAttachmentAccess = false;
+   p->separateDepthStencilAttachmentAccess = true;
+   p->maxDescriptorSetTotalUniformBuffersDynamic = 16;
+   p->maxDescriptorSetTotalStorageBuffersDynamic = 16;
+   p->maxDescriptorSetTotalBuffersDynamic = 32;
+   p->maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic = 16;
+   p->maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic = 16;
+   p->maxDescriptorSetUpdateAfterBindTotalBuffersDynamic = 32;
+   p->image2DViewOf3DSparse = false;
+   p->defaultVertexAttributeValue = VK_DEFAULT_VERTEX_ATTRIBUTE_VALUE_ZERO_ZERO_ZERO_ONE_KHR;
 
    /* DRM properties */
    p->drmHasRender = true;

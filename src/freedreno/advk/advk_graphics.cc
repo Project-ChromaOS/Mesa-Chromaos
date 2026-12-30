@@ -2708,7 +2708,9 @@ advk_CmdBindIndexBuffer2(VkCommandBuffer commandBuffer,
       cmd->index_iova = buf->iova + offset;
       cmd->index_size = (uint32_t)vk_buffer_range(&buf->vk, offset, size);
    } else {
-      cmd->index_iova = 0;
+      /* VK_KHR_maintenance6 + nullDescriptor: valid IOVA with size=0 causes
+       * Adreno HW index bounds check to return index 0 without faulting. */
+      cmd->index_iova = advk_global_iova(cmd->device, seqno_dummy);
       cmd->index_size = 0;
    }
    if (cmd->index_type != indexType) {
@@ -4311,8 +4313,11 @@ advk_draw_indexed_hw(struct advk_cmd_buffer *cmd,
 {
    if (!cmd->graphics_pipeline || !cmd->graphics_pipeline->vs)
       return;
-   if (index_count == 0 || instance_count == 0 || !cmd->index_iova)
+   if (index_count == 0 || instance_count == 0)
       return;
+   uint64_t idx_iova = cmd->index_iova ? cmd->index_iova
+                                       : advk_global_iova(cmd->device, seqno_dummy);
+   uint32_t idx_size = cmd->index_iova ? cmd->index_size : 0;
 
    if (cmd->device->instance->debug_flags & ADVK_DEBUG_CS) {
       mesa_logi("[ADVK:CS] DrawIndexed idx=%u inst=%u firstIdx=%u vtxOff=%d firstInst=%u topo=%u idxType=%d",
@@ -4324,7 +4329,7 @@ advk_draw_indexed_hw(struct advk_cmd_buffer *cmd,
    enum pc_di_primtype ptype = advk_prim_type(
       static_cast<VkPrimitiveTopology>(cmd->vk.dynamic_graphics_state.ia.primitive_topology));
    uint32_t stride = advk_index_stride_bytes(cmd->index_type);
-   uint32_t max_indices = cmd->index_size / stride;
+   uint32_t max_indices = idx_size / stride;
    uint32_t initiator =
       CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(ptype) |
       CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_DMA) |
@@ -4337,7 +4342,7 @@ advk_draw_indexed_hw(struct advk_cmd_buffer *cmd,
    advk_cs_emit(cs, instance_count);
    advk_cs_emit(cs, index_count);
    advk_cs_emit(cs, first_index);
-   advk_cs_emit_qw(cs, cmd->index_iova);
+   advk_cs_emit_qw(cs, idx_iova);
    advk_cs_emit(cs, max_indices);
 
    if (cmd->render.use_gmem) {
@@ -4383,8 +4388,9 @@ advk_draw_indirect_hw(struct advk_cmd_buffer *cmd,
 {
    if (!cmd->graphics_pipeline || !cmd->graphics_pipeline->vs || draw_count == 0)
       return;
-   if (indexed && !cmd->index_iova)
-      return;
+   uint64_t idx_iova = cmd->index_iova ? cmd->index_iova
+                                       : advk_global_iova(cmd->device, seqno_dummy);
+   uint32_t idx_size = cmd->index_iova ? cmd->index_size : 0;
 
    /* Indirect draw primitive counts are GPU-generated; disable HW binning
     * for this pass to guarantee zero VSC visibility buffer overflow. */
@@ -4402,7 +4408,7 @@ advk_draw_indirect_hw(struct advk_cmd_buffer *cmd,
    uint32_t max_indices = 0;
    if (indexed) {
       initiator |= CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(advk_index_size(cmd->index_type));
-      max_indices = cmd->index_size / advk_index_stride_bytes(cmd->index_type);
+      max_indices = idx_size / advk_index_stride_bytes(cmd->index_type);
    }
 
    struct advk_cs *cs = advk_draw_cs(cmd);
@@ -4415,7 +4421,7 @@ advk_draw_indirect_hw(struct advk_cmd_buffer *cmd,
                        A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(0));
       advk_cs_emit(cs, draw_count);
       if (indexed) {
-         advk_cs_emit_qw(cs, cmd->index_iova);
+         advk_cs_emit_qw(cs, idx_iova);
          advk_cs_emit(cs, max_indices);
       }
       advk_cs_emit_qw(cs, indirect_va);
@@ -4430,7 +4436,7 @@ advk_draw_indirect_hw(struct advk_cmd_buffer *cmd,
                        A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(0));
       advk_cs_emit(cs, draw_count);
       if (indexed) {
-         advk_cs_emit_qw(cs, cmd->index_iova);
+         advk_cs_emit_qw(cs, idx_iova);
          advk_cs_emit(cs, max_indices);
       }
       advk_cs_emit_qw(cs, indirect_va);

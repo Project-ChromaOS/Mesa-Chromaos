@@ -333,9 +333,11 @@ struct advk_desc_binding {
    uint32_t array_size;
    uint32_t offset_dwords;       /* offset in set BO (in 32-bit dwords) */
    uint32_t stride_dwords;       /* dwords per array element (multiple of 16) */
+   uint32_t inline_data_offset_dwords; /* for INLINE_UNIFORM_BLOCK data in set BO */
    int32_t dynamic_offset_idx;   /* >= 0: index into Vulkan pDynamicOffsets */
    int32_t dynamic_slot_offset;  /* >= 0: 64B slot offset within this set's dynamic slice */
    bool has_immutable_samplers;
+   bool is_variable;
    struct advk_sampler **immutable_samplers;
 };
 
@@ -345,6 +347,10 @@ struct advk_descriptor_set_layout {
    uint32_t size_bytes;
    uint32_t dynamic_count;       /* # of Vulkan dynamic offsets in this set */
    uint32_t dynamic_slot_count;  /* # of 64B HW slots in bindless set 7 for this set */
+   bool has_variable_descriptors;
+   uint32_t variable_binding;
+   uint32_t variable_offset_dwords;
+   uint32_t variable_stride_dwords;
    struct advk_desc_binding *bindings;
 };
 
@@ -378,6 +384,7 @@ struct advk_descriptor_set {
    struct advk_descriptor_pool *pool;
    uint32_t *mapped_ptr;
    uint64_t iova;
+   uint32_t var_descriptor_count;
    struct advk_dynamic_buf dynamic_bufs[ADVK_MAX_DYNAMIC_BUFFERS];
 };
 
@@ -417,12 +424,16 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(advk_pipeline, base, VkPipeline,
 
 #include "advk_cs.h"
 
+#define ADVK_MAX_PUSH_DESC_DWORDS (128 * ADVK_DESC_STRIDE_DWORDS)
+
 struct advk_descriptor_state {
    struct advk_descriptor_set *sets[ADVK_MAX_SETS];
    uint32_t dynamic_offsets[ADVK_MAX_SETS][ADVK_MAX_DYNAMIC_BUFFERS];
    uint32_t dynamic_offset_count[ADVK_MAX_SETS];
    uint64_t dynamic_iova;
    bool dirty;
+   struct advk_descriptor_set push_set;
+   uint32_t push_desc_shadow[ADVK_MAX_PUSH_DESC_DWORDS];
 };
 
 struct advk_vertex_buffer_binding {
