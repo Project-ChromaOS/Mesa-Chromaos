@@ -16,6 +16,7 @@ BEGIN {
     allowed["src/freedreno/common/fd6_hw.h"]
     allowed["src/freedreno/common/fd6_pack.h"]
     allowed["src/freedreno/vulkan/tu_cs.h"]
+    allowed["src/freedreno/advk/advk_cs.h"]
 
     errors = 0
 }

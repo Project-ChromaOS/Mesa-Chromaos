@@ -230,7 +230,7 @@ class Bitset(object):
 
         address = self.get_address_field()
         if address:
-            print("#ifndef TU_CS_H")
+            print("#if !defined(TU_CS_H) && !defined(ADVK_CS_H_)")
             print("        .bo = fields.bo,")
             print("        .is_address = true,")
             print("        .bo_offset = fields.bo_offset,")
@@ -253,7 +253,7 @@ class Bitset(object):
         print("struct %s {" % prefix)
         for f in self.fields:
             if f.type in ["address", "waddress"]:
-                print("#ifndef TU_CS_H")
+                print("#if !defined(TU_CS_H) && !defined(ADVK_CS_H_)")
                 tab_to("    __bo_type", "bo;")
                 tab_to("    uint32_t", "bo_offset;")
                 print("#endif\n")
@@ -908,7 +908,7 @@ class Parser(object):
                     if address:
                         continue
                     address = f
-                    print("#ifndef TU_CS_H")
+                    print("#if !defined(TU_CS_H) && !defined(ADVK_CS_H_)")
                     tab_to("    __bo_type", "bo;")
                     tab_to("    uint32_t", "bo_offset;")
                     print("#endif")
