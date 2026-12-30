@@ -108,10 +108,32 @@ struct advk_bo {
    int32_t refcnt;
 };
 
+#define ADVK_BUILTIN_BCOLOR_COUNT 6
+#define ADVK_CUSTOM_BCOLOR_COUNT  4096
+
+struct alignas(128) advk_bcolor_entry {
+   uint32_t fp32[4];
+   uint64_t ui16;
+   uint64_t si16;
+   uint64_t fp16;
+   uint16_t rgb565;
+   uint16_t rgb5a1;
+   uint16_t rgba4;
+   uint8_t _pad0[2];
+   uint32_t ui8;
+   uint32_t si8;
+   uint32_t rgb10a2;
+   uint32_t z24;
+   uint64_t srgb;
+   uint8_t _pad1[56];
+};
+static_assert(sizeof(struct advk_bcolor_entry) == 128, "");
+
 struct advk_global_bo_layout {
    uint32_t seqno_dummy;
-   uint32_t _pad[31]; /* 128-byte align bcolor_builtin (TPL1_*_BORDER_COLOR_BASE) */
-   uint8_t bcolor_builtin[6 * 128];
+   uint32_t _pad[31]; /* 128-byte align bcolor table (TPL1_*_BORDER_COLOR_BASE) */
+   struct advk_bcolor_entry bcolor_builtin[ADVK_BUILTIN_BCOLOR_COUNT];
+   struct advk_bcolor_entry bcolor_custom[ADVK_CUSTOM_BCOLOR_COUNT];
    uint32_t cs_scratch[64];
 };
 
@@ -203,6 +225,8 @@ struct advk_device {
 
    struct advk_bo *global_bo;
    struct advk_global_bo_layout *global_map;
+   simple_mtx_t bcolor_mtx;
+   uint64_t bcolor_used[ADVK_CUSTOM_BCOLOR_COUNT / 64];
    struct advk_bo *pvtmem_bo;
    uint32_t pvtmem_per_fiber_size;
    uint32_t pvtmem_per_sp_size;
@@ -263,6 +287,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(advk_image_view, vk.base, VkImageView,
 struct advk_sampler {
    struct vk_sampler vk;
    uint32_t descriptor[4];
+   int32_t custom_bcolor_idx;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(advk_sampler, vk.base, VkSampler,
@@ -428,7 +453,8 @@ VkResult advk_bo_alloc(struct advk_device *dev,
                        uint64_t size,
                        uint32_t msm_flags,
                        const char *name,
-                       struct advk_bo **out_bo);
+                       struct advk_bo **out_bo,
+                       bool implicit_sync = false);
 VkResult advk_bo_import_dmabuf(struct advk_device *dev,
                                int prime_fd,
                                uint64_t size,
@@ -467,6 +493,9 @@ void advk_write_ssbo_descriptor(struct advk_device *dev,
                                 uint64_t iova,
                                 uint32_t range);
 void advk_write_ubo_descriptor(uint32_t *dst, uint64_t iova, uint32_t range);
+void advk_pack_border_color(struct advk_bcolor_entry *bcolor,
+                            const VkClearColorValue *val,
+                            bool is_int);
 void advk_materialize_dynamic_set(struct advk_cmd_buffer *cmd,
                                   struct advk_pipeline *pipe,
                                   struct advk_descriptor_state *ds);

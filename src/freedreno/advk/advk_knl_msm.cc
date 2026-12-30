@@ -304,6 +304,7 @@ advk_msm_queue_finish(struct advk_device *dev, struct advk_queue *queue)
       drmCommandWrite(dev->fd, DRM_MSM_SUBMITQUEUE_CLOSE,
                       &queue->msm_queue_id, sizeof(uint32_t));
       queue->msm_queue_id = 0;
+      queue->last_fence = 0;
    }
 }
 
@@ -358,7 +359,8 @@ advk_bo_alloc(struct advk_device *dev,
               uint64_t size,
               uint32_t msm_flags,
               const char *name,
-              struct advk_bo **out_bo)
+              struct advk_bo **out_bo,
+              bool implicit_sync)
 {
    size = align64(MAX2(size, UINT64_C(4096)), 4096);
    uint32_t handle = 0;
@@ -379,6 +381,7 @@ advk_bo_alloc(struct advk_device *dev,
    bo->gem_handle = handle;
    bo->size = size;
    bo->msm_flags = msm_flags;
+   bo->implicit_sync = implicit_sync;
    bo->refcnt = 1;
 
    VkResult res = advk_bo_bind_iova(dev, bo);
@@ -418,6 +421,7 @@ advk_bo_import_dmabuf(struct advk_device *dev,
    bo->gem_handle = handle;
    bo->size = size;
    bo->msm_flags = MSM_BO_WC;
+   bo->implicit_sync = true;
    bo->refcnt = 1;
 
    VkResult res = advk_bo_bind_iova(dev, bo);
@@ -482,7 +486,7 @@ advk_bo_unref(struct advk_device *dev, struct advk_bo *bo)
       advk_bo_remove_from_legacy_list(dev, bo);
       if (dev->pdev->has_set_iova && bo->iova) {
          /* Ensure GPU is idle before releasing VMA on legacy path. */
-         if (dev->queue.last_fence)
+         if (dev->queue.msm_queue_id && dev->queue.last_fence)
             msm_common_wait_fence(dev->fd, dev->queue.msm_queue_id,
                                   dev->queue.last_fence, 3000000000ULL);
          struct drm_msm_gem_info req = {
@@ -673,6 +677,11 @@ advk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
       int ret = drmCommandWriteRead(dev->fd, DRM_MSM_GEM_SUBMIT, &req, sizeof(req));
       simple_mtx_unlock(&dev->bo_list_mtx);
+
+      if (dev->instance->debug_flags & ADVK_DEBUG_CS) {
+         mesa_logi("[ADVK:CS] submit legacy cmds=%u bos=%u in_sync=%u out_sync=%u ret=%d fence=%u",
+                   total_entries, req.nr_bos, submit->wait_count, submit->signal_count, ret, req.fence);
+      }
 
       vk_free(&dev->vk.alloc, out_syncs);
       vk_free(&dev->vk.alloc, in_syncs);

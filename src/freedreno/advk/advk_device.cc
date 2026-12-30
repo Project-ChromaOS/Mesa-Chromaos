@@ -25,6 +25,14 @@ advk_init_device_bos(struct advk_device *dev)
 
    memset(dev->global_map, 0, sizeof(*dev->global_map));
 
+   /* Populate the 6 built-in Vulkan border color entries in global BO. */
+   for (uint32_t i = 0; i < ADVK_BUILTIN_BCOLOR_COUNT; i++) {
+      VkBorderColor bc = static_cast<VkBorderColor>(i);
+      VkClearColorValue val = vk_border_color_value(bc);
+      advk_pack_border_color(&dev->global_map->bcolor_builtin[i],
+                             &val, vk_border_color_is_int(bc));
+   }
+
    /* Pre-allocate per-SP private memory (for IR-Next ldp/stp spilling). */
    dev->pvtmem_per_fiber_size = 512;
    uint32_t per_sp = align(dev->pvtmem_per_fiber_size * dev->pdev->info->fibers_per_sp,
@@ -53,6 +61,7 @@ advk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->pdev = pdev;
    dev->instance = pdev->instance;
    dev->fd = -1;
+   simple_mtx_init(&dev->bcolor_mtx, mtx_plain);
 
    struct vk_device_dispatch_table dispatch_table;
    vk_device_dispatch_table_from_entrypoints(&dispatch_table,
@@ -109,6 +118,7 @@ fail_bos:
 fail_msm:
    advk_msm_device_finish(dev);
 fail_device:
+   simple_mtx_destroy(&dev->bcolor_mtx);
    vk_device_finish(&dev->vk);
    vk_free(&dev->vk.alloc, dev);
    return res;
@@ -121,13 +131,14 @@ advk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (!dev)
       return;
 
+   advk_bo_unref(dev, dev->pvtmem_bo);
+   advk_bo_unref(dev, dev->global_bo);
    if (dev->queue.device) {
       advk_msm_queue_finish(dev, &dev->queue);
       vk_queue_finish(&dev->queue.vk);
    }
-   advk_bo_unref(dev, dev->pvtmem_bo);
-   advk_bo_unref(dev, dev->global_bo);
    advk_msm_device_finish(dev);
+   simple_mtx_destroy(&dev->bcolor_mtx);
    vk_device_finish(&dev->vk);
    vk_free(&dev->vk.alloc, dev);
 }
@@ -157,11 +168,16 @@ advk_AllocateMemory(VkDevice _device,
       if (res == VK_SUCCESS)
          close(fd_info->fd);
    } else {
+      const struct wsi_memory_allocate_info *wsi_mem =
+         vk_find_struct_const(pAllocateInfo->pNext, WSI_MEMORY_ALLOCATE_INFO_MESA);
+      bool implicit_sync = (wsi_mem && wsi_mem->implicit_sync) ||
+                           (mem->vk.export_handle_types != 0);
       uint32_t msm_flags =
          (pAllocateInfo->memoryTypeIndex == 1 && dev->pdev->has_cached_coherent)
             ? MSM_BO_CACHED_COHERENT
             : MSM_BO_WC;
-      res = advk_bo_alloc(dev, pAllocateInfo->allocationSize, msm_flags, "advk_mem", &mem->bo);
+      res = advk_bo_alloc(dev, pAllocateInfo->allocationSize, msm_flags, "advk_mem",
+                          &mem->bo, implicit_sync);
    }
 
    if (res != VK_SUCCESS) {

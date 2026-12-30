@@ -13,6 +13,7 @@
 #include "advk_private.h"
 
 #include "util/format/u_format.h"
+#include "util/format_srgb.h"
 #include "vk_format.h"
 
 struct advk_a2d_fmt {
@@ -64,44 +65,93 @@ advk_a2d_raw_copy_fmt(uint32_t cpp)
 }
 
 static struct advk_a2d_fmt
-advk_a2d_color_fmt(enum pipe_format pfmt, enum a6xx_tile_mode tile_mode)
+advk_a2d_color_fmt(enum pipe_format pfmt, enum a6xx_tile_mode tile_mode, bool is_src = false)
 {
    struct advk_a2d_fmt f = {};
    f.pfmt = pfmt;
-   f.hw_fmt = fd6_color_format(pfmt, tile_mode);
-   f.swap = fd6_color_swap(pfmt, tile_mode, false);
+   f.hw_fmt = is_src ? fd6_texture_format(pfmt, tile_mode, false)
+                     : fd6_color_format(pfmt, tile_mode);
+   f.swap = is_src ? fd6_texture_swap(pfmt, tile_mode, false)
+                   : fd6_color_swap(pfmt, tile_mode, false);
    f.srgb = util_format_is_srgb(pfmt);
 
-   if (util_format_is_pure_uint(pfmt)) {
-      f.out_type = OUTPUT_IFMT_2D_UINT;
-      unsigned bits = util_format_get_component_bits(pfmt, UTIL_FORMAT_COLORSPACE_RGB, 0);
-      f.ifmt = (bits <= 8) ? R2D_INT8 : (bits <= 16 ? R2D_INT16 : R2D_INT32);
-      f.half = false;
-   } else if (util_format_is_pure_sint(pfmt)) {
-      f.out_type = OUTPUT_IFMT_2D_SINT;
-      unsigned bits = util_format_get_component_bits(pfmt, UTIL_FORMAT_COLORSPACE_RGB, 0);
-      f.ifmt = (bits <= 8) ? R2D_INT8 : (bits <= 16 ? R2D_INT16 : R2D_INT32);
-      f.half = false;
-   } else if (f.srgb) {
-      f.out_type = OUTPUT_IFMT_2D_FLOAT;
+   bool is_uint = util_format_is_pure_uint(pfmt);
+   bool is_sint = util_format_is_pure_sint(pfmt);
+   bool is_int = is_uint || is_sint;
+   f.out_type = is_uint ? OUTPUT_IFMT_2D_UINT
+                        : (is_sint ? OUTPUT_IFMT_2D_SINT : OUTPUT_IFMT_2D_FLOAT);
+
+   if (f.srgb) {
       f.ifmt = R2D_UNORM8_SRGB;
       f.half = false;
-   } else if (util_format_is_snorm(pfmt)) {
-      f.out_type = OUTPUT_IFMT_2D_FLOAT;
-      f.ifmt = R2D_SNORM8;
+   } else if (pfmt == PIPE_FORMAT_R9G9B9E5_FLOAT) {
+      f.ifmt = R2D_FLOAT16;
       f.half = false;
-   } else if (util_format_is_float(pfmt)) {
-      f.out_type = OUTPUT_IFMT_2D_FLOAT;
-      unsigned bits = util_format_get_component_bits(pfmt, UTIL_FORMAT_COLORSPACE_RGB, 0);
-      f.ifmt = (bits <= 16) ? R2D_FLOAT16 : R2D_FLOAT32;
-      f.half = (bits <= 16);
    } else {
-      f.out_type = OUTPUT_IFMT_2D_FLOAT;
       unsigned bits = util_format_get_component_bits(pfmt, UTIL_FORMAT_COLORSPACE_RGB, 0);
-      f.ifmt = (bits <= 8) ? R2D_UNORM8 : R2D_FLOAT32;
-      f.half = false;
+      if (bits == 0)
+         bits = util_format_get_component_bits(pfmt, UTIL_FORMAT_COLORSPACE_RGB, 3);
+      if (bits <= 8) {
+         f.ifmt = is_int ? R2D_INT8 : R2D_UNORM8;
+         f.half = false;
+      } else if (bits == 10 || bits == 11) {
+         f.ifmt = is_int ? R2D_INT16 : R2D_FLOAT16;
+         f.half = (pfmt == PIPE_FORMAT_R11G11B10_FLOAT);
+      } else if (bits == 16) {
+         if (util_format_is_float(pfmt)) {
+            f.ifmt = R2D_FLOAT16;
+            f.half = true;
+         } else {
+            f.ifmt = is_int ? R2D_INT16 : R2D_FLOAT32;
+            f.half = false;
+         }
+      } else {
+         f.ifmt = is_int ? R2D_INT32 : R2D_FLOAT32;
+         f.half = false;
+      }
    }
    return f;
+}
+
+static void
+advk_pack_a2d_clear_color(enum pipe_format pfmt,
+                          enum adreno_2d_ifmt ifmt,
+                          const VkClearColorValue *color,
+                          uint32_t clear_dw[4])
+{
+   memset(clear_dw, 0, 16);
+   switch (ifmt) {
+   case R2D_INT8:
+   case R2D_INT16:
+   case R2D_INT32:
+      memcpy(clear_dw, color->uint32, 16);
+      break;
+   case R2D_FLOAT16:
+      for (int c = 0; c < 4; c++)
+         clear_dw[c] = _mesa_float_to_half(color->float32[c]);
+      break;
+   case R2D_FLOAT32:
+      memcpy(clear_dw, color->float32, 16);
+      break;
+   case R2D_UNORM8_SRGB:
+      for (int c = 0; c < 3; c++)
+         clear_dw[c] = util_format_linear_float_to_srgb_8unorm(color->float32[c]);
+      clear_dw[3] = (uint32_t)(CLAMP(color->float32[3], 0.0f, 1.0f) * 255.0f + 0.5f);
+      break;
+   default:
+      if (util_format_is_snorm(pfmt)) {
+         for (int c = 0; c < 4; c++) {
+            float v = CLAMP(color->float32[c], -1.0f, 1.0f);
+            clear_dw[c] = (uint32_t)(uint8_t)(int8_t)roundf(v * 127.0f);
+         }
+      } else {
+         for (int c = 0; c < 4; c++) {
+            float v = CLAMP(color->float32[c], 0.0f, 1.0f);
+            clear_dw[c] = (uint32_t)(v * 255.0f + 0.5f);
+         }
+      }
+      break;
+   }
 }
 
 template <chip CHIP>
@@ -155,8 +205,14 @@ advk_a2d_emit_copy_2d(struct advk_cmd_buffer *cmd,
 
    advk_cs_emit_marker<CHIP>(cs, RM6_BLIT2DSCALE, false);
 
-   /* Setup A2D BLT control (GRAS + RB + SP + TPL1). */
+   /* Setup A2D BLT control (GRAS + RB + SP + TPL1).
+    * Adreno HW requires SP_A2D_OUTPUT_INFO to remap 10_10_10_2_UNORM_DEST to
+    * 16_16_16_16_FLOAT; programming 10_10_10_2_UNORM_DEST directly hangs A8xx. */
    bool is_z24s8_dst = (dst_fmt->hw_fmt == FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8);
+   enum a6xx_format sp_out_fmt =
+      (dst_fmt->hw_fmt == FMT6_10_10_10_2_UNORM_DEST)
+         ? FMT6_16_16_16_16_FLOAT
+         : dst_fmt->hw_fmt;
    advk_cs_emit_regs(cs,
       GRAS_A2D_BLT_CNTL(CHIP,
          .color_format = dst_fmt->hw_fmt,
@@ -180,7 +236,7 @@ advk_a2d_emit_copy_2d(struct advk_cmd_buffer *cmd,
       SP_A2D_OUTPUT_INFO(CHIP,
          .half_precision = dst_fmt->half,
          .ifmt_type = dst_fmt->out_type,
-         .color_format = dst_fmt->hw_fmt,
+         .color_format = sp_out_fmt,
          .srgb = dst_fmt->srgb,
          .mask = 0xf,
       ),
@@ -267,6 +323,11 @@ advk_a2d_emit_clear_2d(struct advk_cmd_buffer *cmd,
 
    advk_cs_emit_marker<CHIP>(cs, RM6_BLIT2DSCALE, false);
 
+   enum a6xx_format sp_out_fmt =
+      (dst_fmt->hw_fmt == FMT6_10_10_10_2_UNORM_DEST)
+         ? FMT6_16_16_16_16_FLOAT
+         : dst_fmt->hw_fmt;
+
    advk_cs_emit_regs(cs,
       GRAS_A2D_BLT_CNTL(CHIP,
          .solid_color = true,
@@ -292,7 +353,7 @@ advk_a2d_emit_clear_2d(struct advk_cmd_buffer *cmd,
       SP_A2D_OUTPUT_INFO(CHIP,
          .half_precision = dst_fmt->half,
          .ifmt_type = dst_fmt->out_type,
-         .color_format = dst_fmt->hw_fmt,
+         .color_format = sp_out_fmt,
          .srgb = dst_fmt->srgb,
          .mask = 0xf,
       ),
@@ -691,8 +752,8 @@ advk_blit_image_hw(struct advk_cmd_buffer *cmd, const VkBlitImageInfo2 *info)
       uint32_t dmip = r->dstSubresource.mipLevel;
       enum a6xx_tile_mode stile = (enum a6xx_tile_mode)fdl_tile_mode(sl, smip);
       enum a6xx_tile_mode dtile = (enum a6xx_tile_mode)fdl_tile_mode(dl, dmip);
-      struct advk_a2d_fmt sfmt = advk_a2d_color_fmt(spfmt, stile);
-      struct advk_a2d_fmt dfmt = advk_a2d_color_fmt(dpfmt, dtile);
+      struct advk_a2d_fmt sfmt = advk_a2d_color_fmt(spfmt, stile, true);
+      struct advk_a2d_fmt dfmt = advk_a2d_color_fmt(dpfmt, dtile, false);
 
       uint32_t sw = u_minify(src->vk.extent.width, smip);
       uint32_t sh = u_minify(src->vk.extent.height, smip);
@@ -735,25 +796,6 @@ advk_clear_color_image_hw(struct advk_cmd_buffer *cmd,
    const struct fdl_layout *l = &img->layout[0];
    enum pipe_format pfmt = vk_format_to_pipe_format(img->vk.format);
 
-   uint32_t clear_dw[4] = {};
-   if (util_format_is_pure_integer(pfmt)) {
-      memcpy(clear_dw, color->uint32, 16);
-   } else if (util_format_is_float(pfmt)) {
-      unsigned bits = util_format_get_component_bits(pfmt, UTIL_FORMAT_COLORSPACE_RGB, 0);
-      if (bits <= 16) {
-         for (int c = 0; c < 4; c++)
-            clear_dw[c] = _mesa_float_to_half(color->float32[c]);
-      } else {
-         memcpy(clear_dw, color->float32, 16);
-      }
-   } else {
-      /* UNORM8 / SNORM8 / SRGB8 clear values are 8-bit per channel in DW0..3 */
-      for (int c = 0; c < 4; c++) {
-         float v = CLAMP(color->float32[c], 0.0f, 1.0f);
-         clear_dw[c] = (uint32_t)(v * 255.0f + 0.5f);
-      }
-   }
-
    advk_a2d_flush_before<CHIP>(cmd);
 
    for (uint32_t i = 0; i < range_count; i++) {
@@ -769,7 +811,9 @@ advk_clear_color_image_hw(struct advk_cmd_buffer *cmd,
                               ? u_minify(img->vk.extent.depth, mip)
                               : lyr_cnt;
          enum a6xx_tile_mode dtile = (enum a6xx_tile_mode)fdl_tile_mode(l, mip);
-         struct advk_a2d_fmt dfmt = advk_a2d_color_fmt(pfmt, dtile);
+         struct advk_a2d_fmt dfmt = advk_a2d_color_fmt(pfmt, dtile, false);
+         uint32_t clear_dw[4];
+         advk_pack_a2d_clear_color(pfmt, dfmt.ifmt, color, clear_dw);
          uint32_t dpitch = fdl_pitch(l, mip);
 
          for (uint32_t s = 0; s < slices; s++) {
@@ -848,26 +892,10 @@ advk_a2d_clear_color_iview_hw(struct advk_cmd_buffer *cmd,
    enum pipe_format pfmt = vk_format_to_pipe_format(iview->vk.format);
    uint32_t mip = iview->vk.base_mip_level;
 
-   uint32_t clear_dw[4] = {};
-   if (util_format_is_pure_integer(pfmt)) {
-      memcpy(clear_dw, color->uint32, 16);
-   } else if (util_format_is_float(pfmt)) {
-      unsigned bits = util_format_get_component_bits(pfmt, UTIL_FORMAT_COLORSPACE_RGB, 0);
-      if (bits <= 16) {
-         for (int c = 0; c < 4; c++)
-            clear_dw[c] = _mesa_float_to_half(color->float32[c]);
-      } else {
-         memcpy(clear_dw, color->float32, 16);
-      }
-   } else {
-      for (int c = 0; c < 4; c++) {
-         float v = CLAMP(color->float32[c], 0.0f, 1.0f);
-         clear_dw[c] = (uint32_t)(v * 255.0f + 0.5f);
-      }
-   }
-
    enum a6xx_tile_mode dtile = (enum a6xx_tile_mode)fdl_tile_mode(l, mip);
-   struct advk_a2d_fmt dfmt = advk_a2d_color_fmt(pfmt, dtile);
+   struct advk_a2d_fmt dfmt = advk_a2d_color_fmt(pfmt, dtile, false);
+   uint32_t clear_dw[4];
+   advk_pack_a2d_clear_color(pfmt, dfmt.ifmt, color, clear_dw);
    uint32_t dpitch = fdl_pitch(l, mip);
 
    advk_a2d_flush_before<CHIP>(cmd);
@@ -1169,4 +1197,49 @@ advk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer,
    (void)imageLayout;
    ADVK_CALLX(cmd->device, advk_clear_depth_stencil_image_hw)(
       cmd, img, pDepthStencil, rangeCount, pRanges);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdResolveImage2(VkCommandBuffer commandBuffer,
+                      const VkResolveImageInfo2 *pResolveImageInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_image, src, pResolveImageInfo->srcImage);
+   VK_FROM_HANDLE(advk_image, dst, pResolveImageInfo->dstImage);
+   if (!src || !dst || pResolveImageInfo->regionCount == 0)
+      return;
+
+   VkImageBlit2 regions[16];
+   uint32_t count = MIN2(pResolveImageInfo->regionCount, (uint32_t)ARRAY_SIZE(regions));
+   for (uint32_t i = 0; i < count; i++) {
+      const VkImageResolve2 *r = &pResolveImageInfo->pRegions[i];
+      regions[i] = (VkImageBlit2){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+         .srcSubresource = r->srcSubresource,
+         .srcOffsets = {
+            r->srcOffset,
+            { r->srcOffset.x + (int32_t)r->extent.width,
+              r->srcOffset.y + (int32_t)r->extent.height,
+              r->srcOffset.z + (int32_t)r->extent.depth },
+         },
+         .dstSubresource = r->dstSubresource,
+         .dstOffsets = {
+            r->dstOffset,
+            { r->dstOffset.x + (int32_t)r->extent.width,
+              r->dstOffset.y + (int32_t)r->extent.height,
+              r->dstOffset.z + (int32_t)r->extent.depth },
+         },
+      };
+   }
+   VkBlitImageInfo2 blit_info = {
+      .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+      .srcImage = pResolveImageInfo->srcImage,
+      .srcImageLayout = pResolveImageInfo->srcImageLayout,
+      .dstImage = pResolveImageInfo->dstImage,
+      .dstImageLayout = pResolveImageInfo->dstImageLayout,
+      .regionCount = count,
+      .pRegions = regions,
+      .filter = VK_FILTER_NEAREST,
+   };
+   advk_CmdBlitImage2(commandBuffer, &blit_info);
 }

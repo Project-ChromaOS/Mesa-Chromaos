@@ -12,6 +12,7 @@
 
 #include "advk_private.h"
 
+#include "vk_descriptor_update_template.h"
 #include <stdlib.h>
 
 static bool
@@ -402,6 +403,110 @@ advk_FreeDescriptorSets(VkDevice _device,
    return VK_SUCCESS;
 }
 
+static void
+advk_write_single_descriptor(struct advk_device *dev,
+                             struct advk_descriptor_set *set,
+                             const struct advk_desc_binding *bind,
+                             VkDescriptorType type,
+                             uint32_t arr_idx,
+                             const void *src)
+{
+   if (advk_desc_is_dynamic(type)) {
+      uint32_t didx = (uint32_t)bind->dynamic_offset_idx + arr_idx;
+      if (didx >= ADVK_MAX_DYNAMIC_BUFFERS)
+         return;
+      const auto *bi = static_cast<const VkDescriptorBufferInfo *>(src);
+      VK_FROM_HANDLE(advk_buffer, buf, bi->buffer);
+      uint64_t va = buf ? (buf->iova + bi->offset) : 0;
+      uint32_t range = buf ? (uint32_t)vk_buffer_range(&buf->vk, bi->offset, bi->range) : 0;
+      set->dynamic_bufs[didx] = (struct advk_dynamic_buf){
+         .iova = va,
+         .range = range,
+         .is_ssbo = (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC),
+      };
+      return;
+   }
+
+   uint32_t *dst = set->mapped_ptr + bind->offset_dwords +
+                   arr_idx * bind->stride_dwords;
+
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: {
+      const auto *bi = static_cast<const VkDescriptorBufferInfo *>(src);
+      VK_FROM_HANDLE(advk_buffer, buf, bi->buffer);
+      uint64_t va = buf ? (buf->iova + bi->offset) : 0;
+      uint32_t range = buf ? (uint32_t)vk_buffer_range(&buf->vk, bi->offset, bi->range) : 0;
+      advk_write_ubo_descriptor(dst, va, range);
+      break;
+   }
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
+      const auto *bi = static_cast<const VkDescriptorBufferInfo *>(src);
+      VK_FROM_HANDLE(advk_buffer, buf, bi->buffer);
+      uint64_t va = buf ? (buf->iova + bi->offset) : 0;
+      uint32_t range = buf ? (uint32_t)vk_buffer_range(&buf->vk, bi->offset, bi->range) : 0;
+      advk_write_ssbo_descriptor(dev, dst, va, range);
+      break;
+   }
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
+      const auto *bv_handle = static_cast<const VkBufferView *>(src);
+      VK_FROM_HANDLE(advk_buffer_view, bview, *bv_handle);
+      if (bview)
+         memcpy(dst, bview->descriptor, ADVK_DESC_STRIDE_BYTES);
+      else
+         memset(dst, 0, ADVK_DESC_STRIDE_BYTES);
+      break;
+   }
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
+      const auto *ii = static_cast<const VkDescriptorImageInfo *>(src);
+      VK_FROM_HANDLE(advk_image_view, iview, ii->imageView);
+      if (iview)
+         memcpy(dst, iview->view.descriptor, ADVK_DESC_STRIDE_BYTES);
+      else
+         memset(dst, 0, ADVK_DESC_STRIDE_BYTES);
+      break;
+   }
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
+      const auto *ii = static_cast<const VkDescriptorImageInfo *>(src);
+      VK_FROM_HANDLE(advk_image_view, iview, ii->imageView);
+      if (iview)
+         memcpy(dst, iview->view.storage_descriptor, ADVK_DESC_STRIDE_BYTES);
+      else
+         memset(dst, 0, ADVK_DESC_STRIDE_BYTES);
+      break;
+   }
+   case VK_DESCRIPTOR_TYPE_SAMPLER: {
+      if (!bind->has_immutable_samplers) {
+         const auto *ii = static_cast<const VkDescriptorImageInfo *>(src);
+         VK_FROM_HANDLE(advk_sampler, samp, ii->sampler);
+         memset(dst, 0, ADVK_DESC_STRIDE_BYTES);
+         if (samp)
+            memcpy(dst, samp->descriptor, 16);
+      }
+      break;
+   }
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
+      const auto *ii = static_cast<const VkDescriptorImageInfo *>(src);
+      VK_FROM_HANDLE(advk_image_view, iview, ii->imageView);
+      if (iview)
+         memcpy(dst, iview->view.descriptor, ADVK_DESC_STRIDE_BYTES);
+      else
+         memset(dst, 0, ADVK_DESC_STRIDE_BYTES);
+      if (!bind->has_immutable_samplers) {
+         VK_FROM_HANDLE(advk_sampler, samp, ii->sampler);
+         uint32_t *sdst = dst + ADVK_DESC_STRIDE_DWORDS;
+         memset(sdst, 0, ADVK_DESC_STRIDE_BYTES);
+         if (samp)
+            memcpy(sdst, samp->descriptor, 16);
+      }
+      break;
+   }
+   default:
+      break;
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 advk_UpdateDescriptorSets(VkDevice _device,
                           uint32_t descriptorWriteCount,
@@ -423,95 +528,23 @@ advk_UpdateDescriptorSets(VkDevice _device,
          if (arr_idx >= bind->array_size)
             break;
 
-         if (advk_desc_is_dynamic(w->descriptorType)) {
-            uint32_t didx = (uint32_t)bind->dynamic_offset_idx + arr_idx;
-            if (didx >= ADVK_MAX_DYNAMIC_BUFFERS)
-               continue;
-            const VkDescriptorBufferInfo *bi = &w->pBufferInfo[e];
-            VK_FROM_HANDLE(advk_buffer, buf, bi->buffer);
-            uint64_t va = buf ? (buf->iova + bi->offset) : 0;
-            uint32_t range = buf ? (uint32_t)vk_buffer_range(&buf->vk, bi->offset, bi->range) : 0;
-            set->dynamic_bufs[didx] = (struct advk_dynamic_buf){
-               .iova = va,
-               .range = range,
-               .is_ssbo = (w->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC),
-            };
-            continue;
-         }
-
-         uint32_t *dst = set->mapped_ptr + bind->offset_dwords +
-                         arr_idx * bind->stride_dwords;
-
+         const void *src = NULL;
          switch (w->descriptorType) {
-         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: {
-            const VkDescriptorBufferInfo *bi = &w->pBufferInfo[e];
-            VK_FROM_HANDLE(advk_buffer, buf, bi->buffer);
-            uint64_t va = buf ? (buf->iova + bi->offset) : 0;
-            uint32_t range = buf ? (uint32_t)vk_buffer_range(&buf->vk, bi->offset, bi->range) : 0;
-            advk_write_ubo_descriptor(dst, va, range);
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+            src = &w->pBufferInfo[e];
             break;
-         }
-         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
-            const VkDescriptorBufferInfo *bi = &w->pBufferInfo[e];
-            VK_FROM_HANDLE(advk_buffer, buf, bi->buffer);
-            uint64_t va = buf ? (buf->iova + bi->offset) : 0;
-            uint32_t range = buf ? (uint32_t)vk_buffer_range(&buf->vk, bi->offset, bi->range) : 0;
-            advk_write_ssbo_descriptor(dev, dst, va, range);
-            break;
-         }
          case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
-            VK_FROM_HANDLE(advk_buffer_view, bview, w->pTexelBufferView[e]);
-            if (bview)
-               memcpy(dst, bview->descriptor, ADVK_DESC_STRIDE_BYTES);
-            else
-               memset(dst, 0, ADVK_DESC_STRIDE_BYTES);
+         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+            src = &w->pTexelBufferView[e];
             break;
-         }
-         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-         case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
-            VK_FROM_HANDLE(advk_image_view, iview, w->pImageInfo[e].imageView);
-            if (iview)
-               memcpy(dst, iview->view.descriptor, ADVK_DESC_STRIDE_BYTES);
-            else
-               memset(dst, 0, ADVK_DESC_STRIDE_BYTES);
-            break;
-         }
-         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
-            VK_FROM_HANDLE(advk_image_view, iview, w->pImageInfo[e].imageView);
-            if (iview)
-               memcpy(dst, iview->view.storage_descriptor, ADVK_DESC_STRIDE_BYTES);
-            else
-               memset(dst, 0, ADVK_DESC_STRIDE_BYTES);
-            break;
-         }
-         case VK_DESCRIPTOR_TYPE_SAMPLER: {
-            if (!bind->has_immutable_samplers) {
-               VK_FROM_HANDLE(advk_sampler, samp, w->pImageInfo[e].sampler);
-               memset(dst, 0, ADVK_DESC_STRIDE_BYTES);
-               if (samp)
-                  memcpy(dst, samp->descriptor, 16);
-            }
-            break;
-         }
-         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
-            VK_FROM_HANDLE(advk_image_view, iview, w->pImageInfo[e].imageView);
-            if (iview)
-               memcpy(dst, iview->view.descriptor, ADVK_DESC_STRIDE_BYTES);
-            else
-               memset(dst, 0, ADVK_DESC_STRIDE_BYTES);
-            if (!bind->has_immutable_samplers) {
-               VK_FROM_HANDLE(advk_sampler, samp, w->pImageInfo[e].sampler);
-               uint32_t *sdst = dst + ADVK_DESC_STRIDE_DWORDS;
-               memset(sdst, 0, ADVK_DESC_STRIDE_BYTES);
-               if (samp)
-                  memcpy(sdst, samp->descriptor, 16);
-            }
-            break;
-         }
          default:
+            src = &w->pImageInfo[e];
             break;
          }
+         advk_write_single_descriptor(dev, set, bind, w->descriptorType, arr_idx, src);
       }
    }
 
@@ -543,6 +576,35 @@ advk_UpdateDescriptorSets(VkDevice _device,
             uint32_t copy_bytes = MIN2(sb->stride_dwords, db->stride_dwords) * 4u;
             memcpy(dp, sp, copy_bytes);
          }
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_UpdateDescriptorSetWithTemplate(
+   VkDevice _device,
+   VkDescriptorSet descriptorSet,
+   VkDescriptorUpdateTemplate descriptorUpdateTemplate,
+   const void *pData)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   VK_FROM_HANDLE(advk_descriptor_set, set, descriptorSet);
+   VK_FROM_HANDLE(vk_descriptor_update_template, templ, descriptorUpdateTemplate);
+   if (!set || !templ || !pData)
+      return;
+
+   for (uint32_t i = 0; i < templ->entry_count; i++) {
+      const struct vk_descriptor_template_entry *entry = &templ->entries[i];
+      if (entry->binding >= set->layout->binding_count)
+         continue;
+      const struct advk_desc_binding *bind = &set->layout->bindings[entry->binding];
+      for (uint32_t e = 0; e < entry->array_count; e++) {
+         uint32_t arr_idx = entry->array_element + e;
+         if (arr_idx >= bind->array_size)
+            break;
+         const void *src = static_cast<const uint8_t *>(pData) +
+                           entry->offset + e * entry->stride;
+         advk_write_single_descriptor(dev, set, bind, entry->type, arr_idx, src);
       }
    }
 }

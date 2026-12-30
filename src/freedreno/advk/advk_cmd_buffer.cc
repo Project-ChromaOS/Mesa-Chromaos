@@ -936,3 +936,94 @@ advk_CmdFillBuffer(VkCommandBuffer commandBuffer,
    advk_cs_emit_wfm(cs);
    cmd->need_cache_flush = true;
 }
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+                        uint32_t commandBufferCount,
+                        const VkCommandBuffer *pCommandBuffers)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   struct advk_cs *cs = &cmd->cs;
+
+   for (uint32_t i = 0; i < commandBufferCount; i++) {
+      VK_FROM_HANDLE(advk_cmd_buffer, sec, pCommandBuffers[i]);
+      if (!sec)
+         continue;
+      for (uint32_t e = 0; e < sec->cs.entry_count; e++) {
+         const struct advk_cs_entry *ent = &sec->cs.entries[e];
+         if (!ent->bo || ent->size == 0)
+            continue;
+         advk_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
+         advk_cs_emit_qw(cs, ent->bo->iova + ent->offset);
+         advk_cs_emit(cs, ent->size / 4u);
+      }
+      if (sec->need_cache_flush)
+         cmd->need_cache_flush = true;
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdResetQueryPool(VkCommandBuffer commandBuffer,
+                       VkQueryPool queryPool,
+                       uint32_t firstQuery,
+                       uint32_t queryCount)
+{
+   (void)commandBuffer;
+   (void)queryPool;
+   (void)firstQuery;
+   (void)queryCount;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdBeginQuery(VkCommandBuffer commandBuffer,
+                   VkQueryPool queryPool,
+                   uint32_t query,
+                   VkQueryControlFlags flags)
+{
+   (void)commandBuffer;
+   (void)queryPool;
+   (void)query;
+   (void)flags;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdEndQuery(VkCommandBuffer commandBuffer,
+                 VkQueryPool queryPool,
+                 uint32_t query)
+{
+   (void)commandBuffer;
+   (void)queryPool;
+   (void)query;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
+                        VkPipelineStageFlags2 stage,
+                        VkQueryPool queryPool,
+                        uint32_t query)
+{
+   (void)commandBuffer;
+   (void)stage;
+   (void)queryPool;
+   (void)query;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
+                             VkQueryPool queryPool,
+                             uint32_t firstQuery,
+                             uint32_t queryCount,
+                             VkBuffer dstBuffer,
+                             VkDeviceSize dstOffset,
+                             VkDeviceSize stride,
+                             VkQueryResultFlags flags)
+{
+   (void)commandBuffer;
+   (void)queryPool;
+   (void)firstQuery;
+   (void)queryCount;
+   (void)dstBuffer;
+   (void)dstOffset;
+   (void)stride;
+   (void)flags;
+}

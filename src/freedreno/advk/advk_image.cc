@@ -7,6 +7,8 @@
 
 #include "advk_private.h"
 
+#include "util/format/u_format_pack.h"
+#include "util/format/u_format_zs.h"
 #include "vk_format.h"
 
 static enum fdl_view_type
@@ -54,7 +56,10 @@ advk_CreateImage(VkDevice _device,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    enum pipe_format pfmt = vk_format_to_pipe_format(pCreateInfo->format);
-   bool linear = (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR);
+   const struct wsi_image_create_info *wsi_info =
+      vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+   bool linear = (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) ||
+                 (wsi_info && wsi_info->scanout);
    struct fdl_image_params params = {
       .format = (pCreateInfo->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
                    ? PIPE_FORMAT_Z32_FLOAT : pfmt,
@@ -314,6 +319,73 @@ advk_reduction_mode(VkSamplerReductionMode mode)
    }
 }
 
+void
+advk_pack_border_color(struct advk_bcolor_entry *bcolor,
+                       const VkClearColorValue *val,
+                       bool is_int)
+{
+   memset(bcolor, 0, sizeof(*bcolor));
+   memcpy(bcolor->fp32, val, 4 * sizeof(uint32_t));
+   if (is_int) {
+      uint32_t *fp16 = reinterpret_cast<uint32_t *>(&bcolor->fp16);
+      fp16[0] = (val->uint32[0] & 0xffffu) | ((val->uint32[1] & 0xffffu) << 16);
+      fp16[1] = (val->uint32[2] & 0xffffu) | ((val->uint32[3] & 0xffffu) << 16);
+      bcolor->ui8 = (val->uint32[0] & 0xffu) |
+                    ((val->uint32[1] & 0xffu) << 8) |
+                    ((val->uint32[2] & 0xffu) << 16) |
+                    ((val->uint32[3] & 0xffu) << 24);
+      bcolor->si8 = bcolor->ui8;
+      bcolor->rgb10a2 = (val->uint32[0] & 0x3ffu) |
+                        ((val->uint32[1] & 0x3ffu) << 10) |
+                        ((val->uint32[2] & 0x3ffu) << 20) |
+                        ((val->uint32[3] & 0x3u) << 30);
+      return;
+   }
+#define ADVK_PACK_F(field, fmt) \
+   util_format_##fmt##_pack_rgba_float( \
+      reinterpret_cast<uint8_t *>(&bcolor->field), 0, val->float32, 0, 1, 1)
+   ADVK_PACK_F(ui16, r16g16b16a16_unorm);
+   ADVK_PACK_F(si16, r16g16b16a16_snorm);
+   ADVK_PACK_F(fp16, r16g16b16a16_float);
+   ADVK_PACK_F(rgb565, r5g6b5_unorm);
+   ADVK_PACK_F(rgb5a1, r5g5b5a1_unorm);
+   ADVK_PACK_F(rgba4, r4g4b4a4_unorm);
+   ADVK_PACK_F(ui8, r8g8b8a8_unorm);
+   ADVK_PACK_F(si8, r8g8b8a8_snorm);
+   ADVK_PACK_F(rgb10a2, r10g10b10a2_unorm);
+   util_format_z24x8_unorm_pack_z_float(
+      reinterpret_cast<uint8_t *>(&bcolor->z24), 0, val->float32, 0, 1, 1);
+   ADVK_PACK_F(srgb, r16g16b16a16_float);
+#undef ADVK_PACK_F
+}
+
+static int32_t
+advk_alloc_custom_bcolor(struct advk_device *dev)
+{
+   simple_mtx_lock(&dev->bcolor_mtx);
+   for (uint32_t w = 0; w < ARRAY_SIZE(dev->bcolor_used); w++) {
+      uint64_t avail = ~dev->bcolor_used[w];
+      if (avail) {
+         uint32_t bit = (uint32_t)__builtin_ctzll(avail);
+         dev->bcolor_used[w] |= (UINT64_C(1) << bit);
+         simple_mtx_unlock(&dev->bcolor_mtx);
+         return (int32_t)(w * 64 + bit);
+      }
+   }
+   simple_mtx_unlock(&dev->bcolor_mtx);
+   return -1;
+}
+
+static void
+advk_free_custom_bcolor(struct advk_device *dev, int32_t idx)
+{
+   if (idx < 0 || idx >= ADVK_CUSTOM_BCOLOR_COUNT)
+      return;
+   simple_mtx_lock(&dev->bcolor_mtx);
+   dev->bcolor_used[idx / 64] &= ~(UINT64_C(1) << (idx % 64));
+   simple_mtx_unlock(&dev->bcolor_mtx);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 advk_CreateSampler(VkDevice _device,
                    const VkSamplerCreateInfo *pCreateInfo,
@@ -325,6 +397,7 @@ advk_CreateSampler(VkDevice _device,
       vk_sampler_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*samp)));
    if (!samp)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   samp->custom_bcolor_idx = -1;
 
    struct vk_sampler_state st;
    vk_sampler_state_init(&st, pCreateInfo);
@@ -338,22 +411,38 @@ advk_CreateSampler(VkDevice _device,
 
    enum a6xx_fast_border_color fast_bcolor = A6XX_BORDER_COLOR_0_0_0_0;
    bool fast_bcolor_en = true;
-   switch (st.border_color) {
-   case VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK:
-   case VK_BORDER_COLOR_INT_TRANSPARENT_BLACK:
-      fast_bcolor = A6XX_BORDER_COLOR_0_0_0_0;
-      break;
-   case VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK:
-   case VK_BORDER_COLOR_INT_OPAQUE_BLACK:
-      fast_bcolor = A6XX_BORDER_COLOR_0_0_0_1;
-      break;
-   case VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE:
-   case VK_BORDER_COLOR_INT_OPAQUE_WHITE:
-      fast_bcolor = A6XX_BORDER_COLOR_1_1_1_1;
-      break;
-   default:
+   uint32_t bcolor_idx = 0;
+
+   if (vk_border_color_is_custom(st.border_color)) {
       fast_bcolor_en = false;
-      break;
+      int32_t cidx = advk_alloc_custom_bcolor(dev);
+      if (cidx >= 0) {
+         samp->custom_bcolor_idx = cidx;
+         bcolor_idx = ADVK_BUILTIN_BCOLOR_COUNT + (uint32_t)cidx;
+         advk_pack_border_color(&dev->global_map->bcolor_custom[cidx],
+                                &st.border_color_value,
+                                vk_border_color_is_int(st.border_color));
+      }
+   } else {
+      bcolor_idx = ((uint32_t)st.border_color < ADVK_BUILTIN_BCOLOR_COUNT)
+                      ? (uint32_t)st.border_color : 0u;
+      switch (st.border_color) {
+      case VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK:
+      case VK_BORDER_COLOR_INT_TRANSPARENT_BLACK:
+         fast_bcolor = A6XX_BORDER_COLOR_0_0_0_0;
+         break;
+      case VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK:
+      case VK_BORDER_COLOR_INT_OPAQUE_BLACK:
+         fast_bcolor = A6XX_BORDER_COLOR_0_0_0_1;
+         break;
+      case VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE:
+      case VK_BORDER_COLOR_INT_OPAQUE_WHITE:
+         fast_bcolor = A6XX_BORDER_COLOR_1_1_1_1;
+         break;
+      default:
+         fast_bcolor_en = false;
+         break;
+      }
    }
 
    if (dev->pdev->chip >= A8XX) {
@@ -382,7 +471,7 @@ advk_CreateSampler(VkDevice _device,
       }
 
       samp->descriptor[2] =
-         A8XX_TEX_SAMP_2_BCOLOR(0) |
+         A8XX_TEX_SAMP_2_BCOLOR(bcolor_idx) |
          A8XX_TEX_SAMP_2_FASTBORDERCOLOR(fast_bcolor) |
          COND(fast_bcolor_en, A8XX_TEX_SAMP_2_FASTBORDERCOLOREN);
       samp->descriptor[3] = 0;
@@ -407,7 +496,7 @@ advk_CreateSampler(VkDevice _device,
               A6XX_TEX_SAMP_1_COMPARE_FUNC(advk_sampler_compare_op(st.compare_op)));
 
       samp->descriptor[2] =
-         A6XX_TEX_SAMP_2_BCOLOR(0) |
+         A6XX_TEX_SAMP_2_BCOLOR(bcolor_idx) |
          A6XX_TEX_SAMP_2_FASTBORDERCOLOR(fast_bcolor) |
          COND(fast_bcolor_en, A6XX_TEX_SAMP_2_FASTBORDERCOLOREN);
       if (st.reduction_mode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
@@ -430,5 +519,7 @@ advk_DestroySampler(VkDevice _device,
    VK_FROM_HANDLE(advk_sampler, samp, _sampler);
    if (!samp)
       return;
+   if (samp->custom_bcolor_idx >= 0)
+      advk_free_custom_bcolor(dev, samp->custom_bcolor_idx);
    vk_sampler_destroy(&dev->vk, pAllocator, &samp->vk);
 }
