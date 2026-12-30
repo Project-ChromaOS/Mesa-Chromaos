@@ -349,6 +349,50 @@ advk_type_size_vec4(const struct glsl_type *type, bool bindless)
    return (unsigned)glsl_count_attribute_slots(type, false);
 }
 
+static bool
+advk_should_vectorize_mem(unsigned align_mul,
+                          unsigned align_offset,
+                          unsigned bit_size,
+                          unsigned num_components,
+                          int64_t hole_size,
+                          nir_intrinsic_instr *low,
+                          nir_intrinsic_instr *high,
+                          void *data)
+{
+   (void)data;
+   /* Combine only directly adjacent accesses up to 128-bit (vec4x32). */
+   if (hole_size != 0)
+      return false;
+
+   /* Never vectorize 8-bit accesses (8-bit SSBOs use a dedicated R8_UINT +1 slot). */
+   if (bit_size != 16 && bit_size != 32)
+      return false;
+   if (low->intrinsic == nir_intrinsic_load_ssbo ||
+       low->intrinsic == nir_intrinsic_store_ssbo) {
+      unsigned low_bs = (low->intrinsic == nir_intrinsic_store_ssbo)
+                           ? low->src[0].ssa->bit_size : low->def.bit_size;
+      unsigned high_bs = (high->intrinsic == nir_intrinsic_store_ssbo)
+                            ? high->src[0].ssa->bit_size : high->def.bit_size;
+      if (low_bs == 8 || high_bs == 8)
+         return false;
+   }
+
+   if (num_components > 4 || bit_size * num_components > 128)
+      return false;
+
+   unsigned align = nir_combined_align(align_mul, align_offset);
+   if (align < bit_size / 8)
+      return false;
+
+   /* UBO loads (LDC) and push constants require 32-bit 4-byte alignment. */
+   if ((low->intrinsic == nir_intrinsic_load_ubo ||
+        low->intrinsic == nir_intrinsic_load_push_constant) &&
+       (bit_size != 32 || align < 4))
+      return false;
+
+   return true;
+}
+
 static void
 advk_run_nir_opt_loop(nir_shader *nir)
 {
@@ -490,16 +534,53 @@ advk_lower_and_compile_nir(struct advk_device *dev,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
+   /* Scan NIR for exact push-constant dword footprint actually used by this stage
+    * so A7xx/A8xx `stsc.u32` copies ONLY live dwords (and skips preamble completely
+    * when a stage such as Binning VS doesn't read push constants!). */
+   uint32_t max_pc_bytes = MIN2(push_constant_size, (uint32_t)ADVK_MAX_PUSH_CONSTANTS);
+   uint32_t used_push_dwords = 0;
+   bool has_dyn_push = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_push_constant)
+               continue;
+            if (!nir_src_is_const(intr->src[0])) {
+               has_dyn_push = true;
+               uint32_t end_b = nir_intrinsic_base(intr) + nir_intrinsic_range(intr);
+               if (nir_intrinsic_range(intr) == 0 || end_b > max_pc_bytes)
+                  end_b = max_pc_bytes;
+               used_push_dwords = MAX2(used_push_dwords, DIV_ROUND_UP(end_b, 4u));
+            } else {
+               uint32_t off = nir_intrinsic_base(intr) + nir_src_as_uint(intr->src[0]);
+               uint32_t bytes = intr->def.num_components * (intr->def.bit_size / 8u);
+               used_push_dwords = MAX2(used_push_dwords, DIV_ROUND_UP(off + bytes, 4u));
+            }
+         }
+      }
+   }
+   if (has_dyn_push && used_push_dwords == 0)
+      used_push_dwords = DIV_ROUND_UP(max_pc_bytes, 4u);
+   used_push_dwords = MIN2(used_push_dwords, (uint32_t)(ADVK_MAX_PUSH_CONSTANTS / 4u));
+
+   bool use_shared_preamble = (nir->info.stage != MESA_SHADER_COMPUTE);
+   enum ir3_push_consts_type pc_type =
+      use_shared_preamble ? IR3_PUSH_CONSTS_SHARED_PREAMBLE : IR3_PUSH_CONSTS_PER_STAGE;
+
    /* Initialize ir3_const_state cleanly for IR-Next. */
    struct ir3_const_state *cstate = &shader->const_state;
    cstate->consts_ubo.idx = -1;
    cstate->driver_params_ubo.idx = -1;
    cstate->primitive_map_ubo.idx = -1;
    cstate->primitive_param_ubo.idx = -1;
-   cstate->push_consts_type = IR3_PUSH_CONSTS_PER_STAGE;
+   cstate->push_consts_type = pc_type;
 
-   uint32_t push_vec4 = DIV_ROUND_UP(MIN2(push_constant_size, (uint32_t)ADVK_MAX_PUSH_CONSTANTS), 16u);
+   uint32_t push_vec4 = DIV_ROUND_UP(used_push_dwords, 4u);
    shader->push_consts_vec4 = push_vec4;
+   shader->push_consts_dwords = used_push_dwords;
    cstate->allocs.consts[IR3_CONST_ALLOC_PUSH_CONSTS].offset_vec4 = 0;
    cstate->allocs.consts[IR3_CONST_ALLOC_PUSH_CONSTS].size_vec4 = push_vec4;
    cstate->allocs.max_const_offset_vec4 = push_vec4;
@@ -525,6 +606,28 @@ advk_lower_and_compile_nir(struct advk_device *dev,
    NIR_PASS(_, nir, nir_opt_cse);
    NIR_PASS(_, nir, nir_opt_dce);
 
+   /* Vectorize adjacent aligned UBO / SSBO / push-constant / global accesses
+    * now that bindless resource handles are canonicalized and CSE'd, then
+    * sink/move cheap defs closer to uses without pulling UBO loads out of the
+    * entry block (preserving IR-Next Early Preamble hoisting). */
+   const nir_load_store_vectorize_options vec_opts = {
+      .callback = advk_should_vectorize_mem,
+      .modes = static_cast<nir_variable_mode>(
+         nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_push_const | nir_var_mem_global),
+   };
+   bool vec_progress = false;
+   NIR_PASS(vec_progress, nir, nir_opt_load_store_vectorize, &vec_opts);
+   if (vec_progress) {
+      advk_run_nir_opt_loop(nir);
+      NIR_PASS(_, nir, nir_opt_shrink_vectors, false);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+
+   const nir_move_options sink_opts = static_cast<nir_move_options>(
+      nir_move_const_undef | nir_move_copies | nir_move_load_input | nir_move_comparisons);
+   NIR_PASS(_, nir, nir_opt_sink, sink_opts);
+   NIR_PASS(_, nir, nir_opt_move, sink_opts);
+
    if (pdev->compiler.options.storage_8bit) {
       nir_shader_instructions_pass(nir, advk_lower_ssbo_8bit_instr,
                                    nir_metadata_control_flow, NULL);
@@ -545,9 +648,10 @@ advk_lower_and_compile_nir(struct advk_device *dev,
    struct ir3_shader_options ir3_opts = {};
    ir3_opts.api_wavesize = IR3_SINGLE_OR_DOUBLE;
    ir3_opts.real_wavesize = IR3_SINGLE_OR_DOUBLE;
-   ir3_opts.push_consts_type = IR3_PUSH_CONSTS_PER_STAGE;
+   ir3_opts.push_consts_type = pc_type;
    ir3_opts.push_consts_base = 0;
-   ir3_opts.push_consts_dwords = push_vec4 * 4u;
+   ir3_opts.push_consts_dwords = used_push_dwords;
+   v->shader_options = ir3_opts;
 
    int ret = irn_compile_shader(&pdev->compiler, nir, v, &ir3_opts);
    if (ret != 0 || !v->bin || v->info.size == 0) {
@@ -655,17 +759,25 @@ advk_compile_graphics_stages(struct advk_device *dev,
          return res;
       }
 
-      /* Cross-stage VS -> FS varying elimination & tight VPC component packing:
-       * strips dead VS outputs, propagates constants across VS->FS, and packs
-       * vec2/vec3 varyings into contiguous slots so IR-Next emits vectorized
-       * `(rpt3)bary.f` and minimizes VPC local-memory traffic on Adreno 830! */
-      NIR_PASS(_, vs_nir, nir_opt_dce);
-      NIR_PASS(_, fs_nir, nir_opt_dce);
+      /* Split VS outputs and FS inputs to scalar components before linking so
+       * unused channels of vec4 varyings (e.g. .zw of texcoord, .w of normals
+       * and light vectors) are eliminated completely, then compact surviving
+       * scalar varyings tightly and re-vectorize for `(rpt3)bary.f`! */
+      NIR_PASS(_, vs_nir, nir_lower_io_vars_to_scalar, nir_var_shader_out);
+      NIR_PASS(_, fs_nir, nir_lower_io_vars_to_scalar, nir_var_shader_in);
+      advk_run_nir_opt_loop(vs_nir);
+      advk_run_nir_opt_loop(fs_nir);
+      NIR_PASS(_, vs_nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
+      NIR_PASS(_, fs_nir, nir_remove_dead_variables, nir_var_shader_in, NULL);
       nir_remove_unused_varyings(vs_nir, fs_nir);
       nir_link_opt_varyings(vs_nir, fs_nir);
       nir_compact_varyings(vs_nir, fs_nir, true);
       NIR_PASS(_, vs_nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
       NIR_PASS(_, fs_nir, nir_remove_dead_variables, nir_var_shader_in, NULL);
+      NIR_PASS(_, vs_nir, nir_opt_vectorize_io_vars, nir_var_shader_out);
+      NIR_PASS(_, fs_nir, nir_opt_vectorize_io_vars, nir_var_shader_in);
+      NIR_PASS(_, vs_nir, nir_opt_dce);
+      NIR_PASS(_, fs_nir, nir_opt_dce);
    }
 
    /* Clone linked VS NIR before lowering so Binning VS skips duplicate SPIR-V parsing! */

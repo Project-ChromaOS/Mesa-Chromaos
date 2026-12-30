@@ -384,6 +384,7 @@ advk_BindImageMemory2(VkDevice _device,
       VK_FROM_HANDLE(advk_device_memory, mem, pBindInfos[i].memory);
       img->bo = mem->bo;
       img->iova = mem->bo->iova + pBindInfos[i].memoryOffset;
+      img->ubwc_needs_init = img->ubwc_enabled;
    }
    return VK_SUCCESS;
 }
@@ -646,6 +647,7 @@ advk_CreateSampler(VkDevice _device,
    if (dev->pdev->chip >= A8XX) {
       samp->descriptor[0] =
          COND(miplinear, A8XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR) |
+         COND(min_lod == 0.0f && max_lod == 0.0f, A8XX_TEX_SAMP_0_MIPMAPING_DIS) |
          A8XX_TEX_SAMP_0_XY_MAG(advk_tex_filter(st.mag_filter, aniso)) |
          A8XX_TEX_SAMP_0_XY_MIN(advk_tex_filter(st.min_filter, aniso)) |
          A8XX_TEX_SAMP_0_WRAP_S(advk_tex_clamp(st.address_mode_u)) |

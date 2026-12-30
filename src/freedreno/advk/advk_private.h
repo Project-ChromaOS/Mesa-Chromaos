@@ -94,6 +94,7 @@ enum advk_debug_flags {
    ADVK_DEBUG_NOLRZ   = 1u << 6,
    ADVK_DEBUG_NOBIN   = 1u << 7,
    ADVK_DEBUG_GMEM    = 1u << 8,
+   ADVK_DEBUG_CONCB   = 1u << 9,
 };
 
 enum advk_draw_state_group {
@@ -248,12 +249,18 @@ struct advk_device {
    uint32_t pvtmem_per_fiber_size;
    uint32_t pvtmem_per_sp_size;
 
-   /* Cached VSC visibility stream BOs for A7xx/A8xx hardware binning. */
+   /* Quad-buffered VSC visibility stream BOs for A7xx/A8xx concurrent binning. */
+#define ADVK_VSC_SLOTS 4
    simple_mtx_t vsc_mtx;
-   struct advk_bo *vsc_draw_bo;
-   struct advk_bo *vsc_prim_bo;
-   uint32_t vsc_draw_bo_size;
-   uint32_t vsc_prim_bo_size;
+   struct advk_bo *vsc_draw_bo[ADVK_VSC_SLOTS];
+   struct advk_bo *vsc_prim_bo[ADVK_VSC_SLOTS];
+   uint32_t vsc_draw_bo_size[ADVK_VSC_SLOTS];
+   uint32_t vsc_prim_bo_size[ADVK_VSC_SLOTS];
+   uint32_t vsc_slot_next;
+
+   /* Pre-baked primary command buffer hardware initialization PM4 stream. */
+   uint32_t init_ib_dwords[512];
+   uint32_t init_ib_count;
 
    struct advk_queue queue;
 };
@@ -296,6 +303,7 @@ struct advk_image {
    uint64_t iova;
    uint64_t drm_modifier;
    bool ubwc_enabled;
+   bool ubwc_needs_init;
    bool lrz_enabled;
 };
 
@@ -386,6 +394,7 @@ struct advk_shader {
    uint32_t const_data_offset;
    uint32_t const_data_size;
    uint32_t push_consts_vec4;
+   uint32_t push_consts_dwords;
    bool early_fragment_tests;
 };
 
@@ -450,6 +459,7 @@ enum advk_lrz_dir {
 struct advk_render_state {
    bool active;
    bool use_gmem;
+   bool depth_in_sysmem;
    bool inherited;
    bool force_sysmem;
    bool had_prior_work;
@@ -461,6 +471,8 @@ struct advk_render_state {
    bool any_blend;
    uint32_t vsc_draw_count;
    uint64_t vsc_prim_count;
+   uint32_t diag_desc_emits;
+   uint32_t diag_push_emits;
    VkRect2D render_area;
    uint32_t layer_count;
    uint32_t color_count;
@@ -505,6 +517,7 @@ struct advk_cmd_buffer {
    uint32_t ref_bo_capacity;
 
    bool hw_initialized;
+   bool simultaneous_use;
    enum advk_ccu_mode ccu_mode;
    struct advk_pipeline *compute_pipeline;
    struct advk_pipeline *graphics_pipeline;
@@ -512,7 +525,11 @@ struct advk_cmd_buffer {
    struct advk_descriptor_state graphics_desc;
    uint64_t last_gfx_desc_va[ADVK_TOTAL_BINDLESS_SETS];
    bool last_gfx_desc_valid;
+   bool vfd_offsets_valid;
+   uint32_t last_vertex_offset;
+   uint32_t last_first_instance;
    uint8_t push_constants[ADVK_MAX_PUSH_CONSTANTS];
+   uint64_t gfx_push_dirty_dwords;
    bool compute_pipeline_dirty;
    bool compute_push_dirty;
    bool graphics_pipeline_dirty;
@@ -632,6 +649,7 @@ void advk_a2d_clear_depth_iview(struct advk_cmd_buffer *cmd,
 
 /* Command buffer ops & helpers (advk_cmd_buffer.cc). */
 extern const struct vk_command_buffer_ops advk_cmd_buffer_ops;
+void advk_build_init_ib(struct advk_device *dev);
 void advk_emit_ccu_config(struct advk_cmd_buffer *cmd, bool gmem);
 void advk_cmd_ref_bo(struct advk_cmd_buffer *cmd, struct advk_bo *bo);
 VkResult advk_device_get_vsc_bos(struct advk_device *dev,
@@ -639,7 +657,8 @@ VkResult advk_device_get_vsc_bos(struct advk_device *dev,
                                  uint32_t draw_bytes,
                                  uint32_t prim_bytes,
                                  uint64_t *out_draw_iova,
-                                 uint64_t *out_prim_iova);
+                                 uint64_t *out_prim_iova,
+                                 uint32_t *out_slot = NULL);
 void advk_init_ubwc_flag_buffer(struct advk_cmd_buffer *cmd,
                                 struct advk_image *img,
                                 uint32_t base_layer,

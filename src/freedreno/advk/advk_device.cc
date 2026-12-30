@@ -92,6 +92,8 @@ advk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (res != VK_SUCCESS)
       goto fail_msm;
 
+   advk_build_init_ib(dev);
+
    /* Initialize single universal graphics+compute+transfer queue. */
    for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
       const VkDeviceQueueCreateInfo *qci = &pCreateInfo->pQueueCreateInfos[i];
@@ -132,43 +134,48 @@ advk_device_get_vsc_bos(struct advk_device *dev,
                         uint32_t draw_bytes,
                         uint32_t prim_bytes,
                         uint64_t *out_draw_iova,
-                        uint64_t *out_prim_iova)
+                        uint64_t *out_prim_iova,
+                        uint32_t *out_slot)
 {
    draw_bytes = align(MAX2(draw_bytes, 256u * 1024u), 65536u);
    prim_bytes = align(MAX2(prim_bytes, 1024u * 1024u), 65536u);
 
    simple_mtx_lock(&dev->vsc_mtx);
 
-   if (!dev->vsc_draw_bo || dev->vsc_draw_bo_size < draw_bytes) {
+   uint32_t slot = dev->vsc_slot_next++ % ADVK_VSC_SLOTS;
+
+   if (!dev->vsc_draw_bo[slot] || dev->vsc_draw_bo_size[slot] < draw_bytes) {
       struct advk_bo *new_bo = NULL;
       VkResult res = advk_bo_alloc(dev, draw_bytes, MSM_BO_WC, "advk_vsc_draw", &new_bo);
       if (res != VK_SUCCESS) {
          simple_mtx_unlock(&dev->vsc_mtx);
          return res;
       }
-      if (dev->vsc_draw_bo)
-         advk_bo_unref(dev, dev->vsc_draw_bo);
-      dev->vsc_draw_bo = new_bo;
-      dev->vsc_draw_bo_size = draw_bytes;
+      if (dev->vsc_draw_bo[slot])
+         advk_bo_unref(dev, dev->vsc_draw_bo[slot]);
+      dev->vsc_draw_bo[slot] = new_bo;
+      dev->vsc_draw_bo_size[slot] = draw_bytes;
    }
 
-   if (!dev->vsc_prim_bo || dev->vsc_prim_bo_size < prim_bytes) {
+   if (!dev->vsc_prim_bo[slot] || dev->vsc_prim_bo_size[slot] < prim_bytes) {
       struct advk_bo *new_bo = NULL;
       VkResult res = advk_bo_alloc(dev, prim_bytes, MSM_BO_WC, "advk_vsc_prim", &new_bo);
       if (res != VK_SUCCESS) {
          simple_mtx_unlock(&dev->vsc_mtx);
          return res;
       }
-      if (dev->vsc_prim_bo)
-         advk_bo_unref(dev, dev->vsc_prim_bo);
-      dev->vsc_prim_bo = new_bo;
-      dev->vsc_prim_bo_size = prim_bytes;
+      if (dev->vsc_prim_bo[slot])
+         advk_bo_unref(dev, dev->vsc_prim_bo[slot]);
+      dev->vsc_prim_bo[slot] = new_bo;
+      dev->vsc_prim_bo_size[slot] = prim_bytes;
    }
 
-   advk_cmd_ref_bo(cmd, dev->vsc_draw_bo);
-   advk_cmd_ref_bo(cmd, dev->vsc_prim_bo);
-   *out_draw_iova = dev->vsc_draw_bo->iova;
-   *out_prim_iova = dev->vsc_prim_bo->iova;
+   advk_cmd_ref_bo(cmd, dev->vsc_draw_bo[slot]);
+   advk_cmd_ref_bo(cmd, dev->vsc_prim_bo[slot]);
+   *out_draw_iova = dev->vsc_draw_bo[slot]->iova;
+   *out_prim_iova = dev->vsc_prim_bo[slot]->iova;
+   if (out_slot)
+      *out_slot = slot;
 
    simple_mtx_unlock(&dev->vsc_mtx);
    return VK_SUCCESS;
@@ -181,10 +188,12 @@ advk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (!dev)
       return;
 
-   if (dev->vsc_draw_bo)
-      advk_bo_unref(dev, dev->vsc_draw_bo);
-   if (dev->vsc_prim_bo)
-      advk_bo_unref(dev, dev->vsc_prim_bo);
+   for (uint32_t s = 0; s < ADVK_VSC_SLOTS; s++) {
+      if (dev->vsc_draw_bo[s])
+         advk_bo_unref(dev, dev->vsc_draw_bo[s]);
+      if (dev->vsc_prim_bo[s])
+         advk_bo_unref(dev, dev->vsc_prim_bo[s]);
+   }
    advk_bo_unref(dev, dev->pvtmem_bo);
    advk_bo_unref(dev, dev->global_bo);
    if (dev->queue.device) {

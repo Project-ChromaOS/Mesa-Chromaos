@@ -768,6 +768,27 @@ advk_copy_buffer_to_image_hw(struct advk_cmd_buffer *cmd,
 
    advk_a2d_flush_before<CHIP>(cmd);
 
+   if (dst->ubwc_needs_init && dst->ubwc_enabled) {
+      bool full_overwrite =
+         (info->regionCount == 1) && (dst->vk.mip_levels == 1) &&
+         (info->pRegions[0].imageSubresource.mipLevel == 0) &&
+         (info->pRegions[0].imageOffset.x == 0) &&
+         (info->pRegions[0].imageOffset.y == 0) &&
+         (info->pRegions[0].imageExtent.width == dst->vk.extent.width) &&
+         (info->pRegions[0].imageExtent.height == dst->vk.extent.height) &&
+         (dst->vk.image_type != VK_IMAGE_TYPE_3D
+             ? (info->pRegions[0].imageSubresource.baseArrayLayer == 0 &&
+                vk_image_subresource_layer_count(&dst->vk, &info->pRegions[0].imageSubresource) == dst->vk.array_layers)
+             : (info->pRegions[0].imageOffset.z == 0 &&
+                info->pRegions[0].imageExtent.depth == dst->vk.extent.depth));
+      if (!full_overwrite) {
+         advk_init_ubwc_flag_buffer(cmd, dst, 0, dst->vk.array_layers);
+         advk_cs_emit_event<CHIP>(&cmd->cs, advk_global_iova(cmd->device, seqno_dummy), FD_CACHE_INVALIDATE);
+         advk_cs_emit_wfi(&cmd->cs);
+      }
+      dst->ubwc_needs_init = false;
+   }
+
    bool is_d32s8 = (dst->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT);
    for (uint32_t r_idx = 0; r_idx < info->regionCount; r_idx++) {
       const VkBufferImageCopy2 *r = &info->pRegions[r_idx];
@@ -886,7 +907,7 @@ advk_copy_buffer_to_image_hw(struct advk_cmd_buffer *cmd,
    }
 
    advk_a2d_flush_after<CHIP>(cmd);
-   cmd->need_cache_flush = true;
+   cmd->need_cache_flush = false;
 }
 
 template <chip CHIP>
@@ -1033,7 +1054,7 @@ advk_copy_image_to_buffer_hw(struct advk_cmd_buffer *cmd,
    }
 
    advk_a2d_flush_after<CHIP>(cmd);
-   cmd->need_cache_flush = true;
+   cmd->need_cache_flush = false;
 }
 
 template <chip CHIP>
@@ -1052,6 +1073,27 @@ advk_copy_image_hw(struct advk_cmd_buffer *cmd, const VkCopyImageInfo2 *info)
    uint32_t dbh = util_format_get_blockheight(dpfmt);
 
    advk_a2d_flush_before<CHIP>(cmd);
+
+   if (dst->ubwc_needs_init && dst->ubwc_enabled) {
+      bool full_overwrite =
+         (info->regionCount == 1) && (dst->vk.mip_levels == 1) &&
+         (info->pRegions[0].dstSubresource.mipLevel == 0) &&
+         (info->pRegions[0].dstOffset.x == 0) &&
+         (info->pRegions[0].dstOffset.y == 0) &&
+         (info->pRegions[0].extent.width == dst->vk.extent.width) &&
+         (info->pRegions[0].extent.height == dst->vk.extent.height) &&
+         (dst->vk.image_type != VK_IMAGE_TYPE_3D
+             ? (info->pRegions[0].dstSubresource.baseArrayLayer == 0 &&
+                vk_image_subresource_layer_count(&dst->vk, &info->pRegions[0].dstSubresource) == dst->vk.array_layers)
+             : (info->pRegions[0].dstOffset.z == 0 &&
+                info->pRegions[0].extent.depth == dst->vk.extent.depth));
+      if (!full_overwrite) {
+         advk_init_ubwc_flag_buffer(cmd, dst, 0, dst->vk.array_layers);
+         advk_cs_emit_event<CHIP>(&cmd->cs, advk_global_iova(cmd->device, seqno_dummy), FD_CACHE_INVALIDATE);
+         advk_cs_emit_wfi(&cmd->cs);
+      }
+      dst->ubwc_needs_init = false;
+   }
 
    for (uint32_t i = 0; i < info->regionCount; i++) {
       const VkImageCopy2 *r = &info->pRegions[i];
@@ -1239,7 +1281,7 @@ advk_copy_image_hw(struct advk_cmd_buffer *cmd, const VkCopyImageInfo2 *info)
    }
 
    advk_a2d_flush_after<CHIP>(cmd);
-   cmd->need_cache_flush = true;
+   cmd->need_cache_flush = false;
 }
 
 template <chip CHIP>
@@ -1255,6 +1297,13 @@ advk_blit_image_hw(struct advk_cmd_buffer *cmd, const VkBlitImageInfo2 *info)
    bool linear = (info->filter == VK_FILTER_LINEAR);
 
    advk_a2d_flush_before<CHIP>(cmd);
+
+   if (dst->ubwc_needs_init && dst->ubwc_enabled) {
+      advk_init_ubwc_flag_buffer(cmd, dst, 0, dst->vk.array_layers);
+      advk_cs_emit_event<CHIP>(&cmd->cs, advk_global_iova(cmd->device, seqno_dummy), FD_CACHE_INVALIDATE);
+      advk_cs_emit_wfi(&cmd->cs);
+      dst->ubwc_needs_init = false;
+   }
 
    for (uint32_t i = 0; i < info->regionCount; i++) {
       const VkImageBlit2 *r = &info->pRegions[i];
@@ -1351,7 +1400,7 @@ advk_blit_image_hw(struct advk_cmd_buffer *cmd, const VkBlitImageInfo2 *info)
    }
 
    advk_a2d_flush_after<CHIP>(cmd);
-   cmd->need_cache_flush = true;
+   cmd->need_cache_flush = false;
 }
 
 template <chip CHIP>
@@ -1366,6 +1415,7 @@ advk_clear_color_image_hw(struct advk_cmd_buffer *cmd,
    enum pipe_format pfmt = vk_format_to_pipe_format(img->vk.format);
 
    advk_a2d_flush_before<CHIP>(cmd);
+   img->ubwc_needs_init = false;
 
    for (uint32_t i = 0; i < range_count; i++) {
       const VkImageSubresourceRange *r = &ranges[i];
@@ -1828,6 +1878,7 @@ advk_clear_depth_stencil_image_hw(struct advk_cmd_buffer *cmd,
       }
       advk_a2d_flush_after<CHIP>(cmd);
    }
+   img->ubwc_needs_init = false;
    cmd->need_cache_flush = false;
 }
 

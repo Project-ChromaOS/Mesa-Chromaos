@@ -8,6 +8,7 @@
 
 #include "advk_private.h"
 
+#include "common/freedreno_guardband.h"
 #include "util/format/u_format.h"
 #include "util/format/u_format_pack.h"
 #include "util/format_r11g11b10f.h"
@@ -414,8 +415,10 @@ advk_emit_sysmem_render_targets(struct advk_cmd_buffer *cmd, bool already_flushe
    }
 
    /* Configure A7xx/A8xx Direct Sysmem Render Mode on BR thread (primary IB1 only). */
-   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
-      advk_cs_emit_thread_control(cs, CP_SET_THREAD_BR, true);
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      bool disable_cb = (cmd->device->instance->debug_flags & ADVK_DEBUG_CONCB) == 0;
+      advk_cs_emit_thread_control(cs, CP_SET_THREAD_BR, disable_cb);
+   }
 
    if (rs->lrz_enabled)
       advk_emit_lrz_clear<CHIP>(cmd, cs);
@@ -850,10 +853,16 @@ advk_setup_gmem_tiling(struct advk_cmd_buffer *cmd,
 
    /* Collect active GMEM slots and validate eligibility. */
    bool has_any = false;
-   bool has_cpp1 = false;
-   uint32_t slot_cpps[ADVK_MAX_RTS + 2];
-   uint32_t *slot_off_ptrs[ADVK_MAX_RTS + 2];
-   uint32_t slot_count = 0;
+   bool has_color = false;
+   bool has_depth = false;
+   bool has_cpp1_color = false;
+   bool has_cpp1_depth = false;
+   uint32_t color_slot_cpps[ADVK_MAX_RTS];
+   uint32_t *color_slot_off_ptrs[ADVK_MAX_RTS];
+   uint32_t color_slot_count = 0;
+   uint32_t ds_slot_cpps[2];
+   uint32_t *ds_slot_off_ptrs[2];
+   uint32_t ds_slot_count = 0;
 
    for (uint32_t i = 0; i < rs->color_count; i++) {
       struct advk_image_view *iv = rs->color[i].iview;
@@ -868,12 +877,13 @@ advk_setup_gmem_tiling(struct advk_cmd_buffer *cmd,
       if (cpp == 0 || cpp > 16 || util_format_is_compressed(pfmt))
          return false;
       rs->color[i].cpp = cpp;
-      slot_cpps[slot_count] = cpp;
-      slot_off_ptrs[slot_count] = &rs->color[i].gmem_offset;
-      slot_count++;
+      color_slot_cpps[color_slot_count] = cpp;
+      color_slot_off_ptrs[color_slot_count] = &rs->color[i].gmem_offset;
+      color_slot_count++;
       has_any = true;
+      has_color = true;
       if (cpp == 1)
-         has_cpp1 = true;
+         has_cpp1_color = true;
    }
 
    /* Depth / packed D24S8 slot */
@@ -896,10 +906,11 @@ advk_setup_gmem_tiling(struct advk_cmd_buffer *cmd,
                          ? 4u
                          : util_format_get_blocksize(dpfmt);
       rs->depth.cpp = dcpp;
-      slot_cpps[slot_count] = dcpp;
-      slot_off_ptrs[slot_count] = &rs->depth.gmem_offset;
-      slot_count++;
+      ds_slot_cpps[ds_slot_count] = dcpp;
+      ds_slot_off_ptrs[ds_slot_count] = &rs->depth.gmem_offset;
+      ds_slot_count++;
       has_any = true;
+      has_depth = true;
    }
 
    /* Separate stencil slot (S8_UINT or plane 1 of D32_SFLOAT_S8_UINT) */
@@ -910,72 +921,159 @@ advk_setup_gmem_tiling(struct advk_cmd_buffer *cmd,
              !advk_gmem_render_area_aligned(pdev, &rs->render_area, rs->stencil.iview))
             return false;
          rs->stencil.cpp = 1;
-         slot_cpps[slot_count] = 1;
-         slot_off_ptrs[slot_count] = &rs->stencil.gmem_offset;
-         slot_count++;
+         ds_slot_cpps[ds_slot_count] = 1;
+         ds_slot_off_ptrs[ds_slot_count] = &rs->stencil.gmem_offset;
+         ds_slot_count++;
          has_any = true;
-         has_cpp1 = true;
+         has_depth = true;
+         has_cpp1_depth = true;
       }
    }
 
    if (!has_any)
       return false;
 
-   /* Compute tile dimensions & GMEM offsets fitting within usable_gmem_size.
-    * Note: Adreno 830 (3-slice) has tile_align_w = 96 (non-power-of-two!), so
-    * ALL tile width and GMEM block alignments MUST use ALIGN_NPOT! */
-   uint32_t align_w = MAX2(pdev->info->tile_align_w, 32u);
-   uint32_t align_h = MAX2(pdev->info->tile_align_h, 16u);
-   if (has_cpp1 && (align_w % 64) != 0)
-      align_w *= 2;
-   uint32_t gmem_align = MAX2(4096u, 8u * pdev->info->tile_align_w * pdev->info->tile_align_h);
-   gmem_align = ALIGN_NPOT(gmem_align, 4096u);
+   /* On A8XX, if the entire render area fits inside the on-chip Sysmem Color
+    * and Depth CCU caches (e.g., 768 KB Color + 1.5 MiB Depth on Adreno 830),
+    * Direct Sysmem avoids GMEM load/clear/store overhead AND unlocks larger
+    * VPC attr/pos buffers (128 KB / 64 KB vs 48 KB / 24 KB). */
+   if (!(dev->instance->debug_flags & ADVK_DEBUG_GMEM) &&
+       pdev->chip >= A8XX &&
+       pdev->config_sysmem.color_cache_size > 0) {
+      uint64_t pixels = (uint64_t)rs->render_area.extent.width *
+                        (uint64_t)rs->render_area.extent.height;
+      uint64_t total_color_bytes = 0;
+      for (uint32_t i = 0; i < color_slot_count; i++)
+         total_color_bytes += pixels * color_slot_cpps[i];
+      uint64_t total_ds_bytes = 0;
+      for (uint32_t i = 0; i < ds_slot_count; i++)
+         total_ds_bytes += pixels * ds_slot_cpps[i];
+      uint64_t color_ccu = (uint64_t)pdev->info->num_ccu *
+                           pdev->config_sysmem.color_cache_size;
+      uint64_t depth_ccu = (uint64_t)pdev->info->num_ccu *
+                           pdev->config_sysmem.depth_cache_size;
+      if (total_color_bytes <= color_ccu && total_ds_bytes <= depth_ccu)
+         return false;
+   }
 
    uint32_t rx0 = (uint32_t)rs->render_area.offset.x;
    uint32_t ry0 = (uint32_t)rs->render_area.offset.y;
    uint32_t rx1 = rx0 + rs->render_area.extent.width;
    uint32_t ry1 = ry0 + rs->render_area.extent.height;
 
-   uint32_t max_w = pdev->info->tile_max_w ? pdev->info->tile_max_w : 1024u;
-   uint32_t max_h = pdev->info->tile_max_h ? pdev->info->tile_max_h : 1024u;
-   max_w = (max_w / align_w) * align_w;
-   max_h = (max_h / align_h) * align_h;
-   uint32_t tile_w = MAX2(MIN2(ALIGN_NPOT(rx1, align_w), max_w), align_w);
-   uint32_t tile_h = MAX2(MIN2(ALIGN_NPOT(ry1, align_h), max_h), align_h);
-
-   uint32_t offsets[ADVK_MAX_RTS + 2] = {};
-   for (;;) {
-      uint64_t off = 0;
-      for (uint32_t s = 0; s < slot_count; s++) {
-         uint64_t salign = ALIGN_NPOT(
-            MAX2((uint64_t)gmem_align,
-                 (uint64_t)slot_cpps[s] * pdev->info->tile_align_w * pdev->info->tile_align_h),
-            (uint64_t)gmem_align);
-         off = ALIGN_NPOT(off, salign);
-         offsets[s] = (uint32_t)off;
-         off += ALIGN_NPOT((uint64_t)tile_w * tile_h * slot_cpps[s], salign);
+   /* Fit GMEM tile dimensions for a given slot set (all slots vs color-only
+    * hybrid mode where depth/stencil stays in Sysmem via RB_BUFFER_CNTL).
+    * Note: Adreno 830 (3-slice) has tile_align_w = 96 (NPOT), so ALL tile
+    * widths and GMEM block alignments MUST use ALIGN_NPOT! */
+   auto fit_tiling = [&](bool include_ds,
+                         uint32_t *out_tw, uint32_t *out_th,
+                         uint32_t *out_ntiles, uint32_t out_offsets[ADVK_MAX_RTS + 2]) -> bool {
+      uint32_t cpps[ADVK_MAX_RTS + 2];
+      uint32_t cnt = 0;
+      for (uint32_t i = 0; i < color_slot_count; i++)
+         cpps[cnt++] = color_slot_cpps[i];
+      if (include_ds) {
+         for (uint32_t i = 0; i < ds_slot_count; i++)
+            cpps[cnt++] = ds_slot_cpps[i];
       }
-      if (off <= pdev->usable_gmem_size)
-         break;
-
-      if (tile_w >= tile_h && tile_w > align_w) {
-         tile_w = ALIGN_NPOT(MAX2(tile_w / 2, align_w), align_w);
-      } else if (tile_h > align_h) {
-         tile_h = ALIGN_NPOT(MAX2(tile_h / 2, align_h), align_h);
-      } else if (tile_w > align_w) {
-         tile_w = ALIGN_NPOT(MAX2(tile_w / 2, align_w), align_w);
-      } else {
+      if (cnt == 0)
          return false;
+
+      bool has_cpp1 = has_cpp1_color || (include_ds && has_cpp1_depth);
+      uint32_t align_w = MAX2(pdev->info->tile_align_w, 32u);
+      uint32_t align_h = MAX2(pdev->info->tile_align_h, 16u);
+      if (has_cpp1 && (align_w % 64) != 0)
+         align_w *= 2;
+      uint32_t gmem_align = MAX2(4096u, 8u * pdev->info->tile_align_w * pdev->info->tile_align_h);
+      gmem_align = ALIGN_NPOT(gmem_align, 4096u);
+
+      uint32_t max_w = pdev->info->tile_max_w ? pdev->info->tile_max_w : 1024u;
+      uint32_t max_h = pdev->info->tile_max_h ? pdev->info->tile_max_h : 1024u;
+      max_w = MAX2((max_w / align_w) * align_w, align_w);
+      max_h = MAX2((max_h / align_h) * align_h, align_h);
+      uint32_t tw = MAX2(MIN2(ALIGN_NPOT(rx1, align_w), max_w), align_w);
+      uint32_t th = MAX2(MIN2(ALIGN_NPOT(ry1, align_h), max_h), align_h);
+
+      memset(out_offsets, 0, sizeof(uint32_t) * (ADVK_MAX_RTS + 2));
+      for (;;) {
+         uint64_t off = 0;
+         for (uint32_t s = 0; s < cnt; s++) {
+            uint64_t salign = ALIGN_NPOT(
+               MAX2((uint64_t)gmem_align,
+                    (uint64_t)cpps[s] * pdev->info->tile_align_w * pdev->info->tile_align_h),
+               (uint64_t)gmem_align);
+            off = ALIGN_NPOT(off, salign);
+            out_offsets[s] = (uint32_t)off;
+            off += ALIGN_NPOT((uint64_t)tw * th * cpps[s], salign);
+         }
+         if (off <= pdev->usable_gmem_size)
+            break;
+
+         if (tw >= th && tw > align_w) {
+            tw = ALIGN_NPOT(MAX2(tw / 2, align_w), align_w);
+         } else if (th > align_h) {
+            th = ALIGN_NPOT(MAX2(th / 2, align_h), align_h);
+         } else if (tw > align_w) {
+            tw = ALIGN_NPOT(MAX2(tw / 2, align_w), align_w);
+         } else {
+            return false;
+         }
+      }
+
+      uint32_t nx = DIV_ROUND_UP(rx1, tw) - (rx0 / tw);
+      uint32_t ny = DIV_ROUND_UP(ry1, th) - (ry0 / th);
+      *out_tw = tw;
+      *out_th = th;
+      *out_ntiles = nx * ny;
+      return true;
+   };
+
+   uint32_t tile_w = 0, tile_h = 0, ntiles = 0;
+   uint32_t offsets[ADVK_MAX_RTS + 2] = {};
+   if (!fit_tiling(true, &tile_w, &tile_h, &ntiles, offsets))
+      return false;
+
+   /* On A8XX (which reserves a FULL 256 KB/CCU = 1.5 MiB depth CCU cache even
+    * in GMEM mode!), if full-GMEM splits into >= 2 tiles, test A8XX Hybrid
+    * GMEM/Sysmem (Color in GMEM, Depth/Stencil in Sysmem via RB_BUFFER_CNTL).
+    * Restrict to cases that collapse into a 1x1 single tile (eliminating the
+    * entire binning pass, e.g. 1920x1080) so multi-tile 2560x1600 passes keep
+    * transient depth/stencil purely on-chip with zero DRAM depth traffic! */
+   bool use_hybrid_ds = false;
+   if (ntiles >= 2 && has_color && has_depth &&
+       pdev->chip >= A8XX &&
+       pdev->info->props.gmem_ccu_depth_cache_fraction == CCU_CACHE_SIZE_FULL) {
+      uint32_t hyb_tw = 0, hyb_th = 0, hyb_ntiles = 0;
+      uint32_t hyb_offsets[ADVK_MAX_RTS + 2] = {};
+      if (fit_tiling(false, &hyb_tw, &hyb_th, &hyb_ntiles, hyb_offsets) &&
+          hyb_ntiles == 1) {
+         tile_w = hyb_tw;
+         tile_h = hyb_th;
+         ntiles = hyb_ntiles;
+         memcpy(offsets, hyb_offsets, sizeof(offsets));
+         use_hybrid_ds = true;
       }
    }
 
-   for (uint32_t s = 0; s < slot_count; s++)
-      *slot_off_ptrs[s] = offsets[s];
+   for (uint32_t s = 0; s < color_slot_count; s++)
+      *color_slot_off_ptrs[s] = offsets[s];
 
-   /* If stencil shares packed D24S8 with depth, mirror its gmem_offset. */
-   if (rs->stencil.iview && rs->stencil.iview->image &&
-       vk_format_to_pipe_format(rs->stencil.iview->vk.format) == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
-      rs->stencil.gmem_offset = rs->depth.gmem_offset;
+   if (use_hybrid_ds) {
+      rs->depth_in_sysmem = true;
+      rs->depth.cpp = 0;
+      rs->depth.gmem_offset = 0;
+      rs->stencil.cpp = 0;
+      rs->stencil.gmem_offset = 0;
+   } else {
+      rs->depth_in_sysmem = false;
+      for (uint32_t s = 0; s < ds_slot_count; s++)
+         *ds_slot_off_ptrs[s] = offsets[color_slot_count + s];
+
+      /* If stencil shares packed D24S8 with depth, mirror its gmem_offset. */
+      if (rs->stencil.iview && rs->stencil.iview->image &&
+          vk_format_to_pipe_format(rs->stencil.iview->vk.format) == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
+         rs->stencil.gmem_offset = rs->depth.gmem_offset;
+      }
    }
 
    rs->tile_w = tile_w;
@@ -995,7 +1093,8 @@ advk_emit_gmem_bin_size(struct advk_cs *cs,
                         uint32_t bin_w,
                         uint32_t bin_h,
                         bool binning_pass,
-                        bool use_hw_bin)
+                        bool use_hw_bin,
+                        bool bv_only = false)
 {
    bool lrz_on = rs->lrz_enabled;
    bool has_fb = cmd->device->pdev->info->props.has_lrz_feedback;
@@ -1010,10 +1109,7 @@ advk_emit_gmem_bin_size(struct advk_cs *cs,
       fb_mask = LRZ_FEEDBACK_NONE;
    } else {
       force_lrz_write_dis = !has_fb;
-      fb_mask = has_fb
-                   ? (use_hw_bin ? LRZ_FEEDBACK_EARLY_Z_LATE_Z
-                                 : LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z)
-                   : LRZ_FEEDBACK_NONE;
+      fb_mask = has_fb ? LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z : LRZ_FEEDBACK_NONE;
    }
 
    advk_cs_emit_regs(cs,
@@ -1027,65 +1123,70 @@ advk_emit_gmem_bin_size(struct advk_cs *cs,
          .force_lrz_dis = !lrz_on,
          .force_bi_dir_lrz_disable = true,
       ),
-      RB_CNTL(CHIP,
-         .binw = bin_w,
-         .binh = bin_h,
-         .render_mode = rmode,
-         .force_lrz_write_dis = force_lrz_write_dis,
-         .buffers_location = BUFFERS_IN_GMEM,
-         .lrz_feedback_zmode_mask = fb_mask,
-      ),
       A6XX_VFD_RENDER_MODE(.render_mode = rmode),
-      RB_RESOLVE_CNTL_3(CHIP, .binw = bin_w, .binh = bin_h),
    );
+   if (!bv_only) {
+      advk_cs_emit_regs(cs,
+         RB_CNTL(CHIP,
+            .binw = bin_w,
+            .binh = bin_h,
+            .render_mode = rmode,
+            .force_lrz_write_dis = force_lrz_write_dis,
+            .buffers_location = BUFFERS_IN_GMEM,
+            .lrz_feedback_zmode_mask = fb_mask,
+         ),
+         RB_RESOLVE_CNTL_3(CHIP, .binw = bin_w, .binh = bin_h),
+      );
+   }
 
    if constexpr (CHIP >= A8XX) {
       advk_cs_emit_regs(cs,
          TPL1_BIN_SIZE(CHIP, .binw = bin_w, .binh = bin_h),
          TPL1_A2D_BIN_SIZE(CHIP, .binw = bin_w, .binh = bin_h),
          SP_BIN_SIZE(CHIP, .binw = bin_w, .binh = bin_h),
-         RB_DEPTH_GMEM_DIMENSION(CHIP,
-            .width = rs->depth.cpp ? bin_w : 0,
-            .height = rs->depth.cpp ? bin_h : 0,
-         ),
-         RB_STENCIL_GMEM_DIMENSION(CHIP,
-            .width = (rs->depth.cpp || rs->stencil.cpp) ? bin_w : 0,
-            .height = (rs->depth.cpp || rs->stencil.cpp) ? bin_h : 0,
-         ),
       );
-      for (uint32_t i = 0; i < ADVK_MAX_RTS; i++) {
-         bool active = (i < rs->color_count) && (rs->color[i].cpp > 0);
+      if (!bv_only) {
          advk_cs_emit_regs(cs,
-            RB_MRT_GMEM_DIMENSION_REG(CHIP, i,
-               .width = active ? bin_w : 0,
-               .height = active ? bin_h : 0,
-            ));
+            RB_DEPTH_GMEM_DIMENSION(CHIP,
+               .width = rs->depth.cpp ? bin_w : 0,
+               .height = rs->depth.cpp ? bin_h : 0,
+            ),
+            RB_STENCIL_GMEM_DIMENSION(CHIP,
+               .width = (rs->depth.cpp || rs->stencil.cpp) ? bin_w : 0,
+               .height = (rs->depth.cpp || rs->stencil.cpp) ? bin_h : 0,
+            ),
+         );
+         for (uint32_t i = 0; i < ADVK_MAX_RTS; i++) {
+            bool active = (i < rs->color_count) && (rs->color[i].cpp > 0);
+            advk_cs_emit_regs(cs,
+               RB_MRT_GMEM_DIMENSION_REG(CHIP, i,
+                  .width = active ? bin_w : 0,
+                  .height = active ? bin_h : 0,
+               ));
+         }
       }
    }
 }
 
 template <chip CHIP>
 static void
-advk_emit_gmem_render_targets(struct advk_cmd_buffer *cmd)
+advk_emit_gmem_render_targets(struct advk_cmd_buffer *cmd, bool use_conc_bin)
 {
    struct advk_cs *cs = &cmd->cs;
    struct advk_render_state *rs = &cmd->render;
+   bool disable_cb = (cmd->device->instance->debug_flags & ADVK_DEBUG_CONCB) == 0;
 
-   advk_cs_emit_thread_control(cs, CP_SET_THREAD_BR, true);
-
-   advk_cs_emit_regs(cs,
-      RB_BUFFER_CNTL(CHIP, 0),
-      RB_CLEAR_TARGET(CHIP, .clear_mode = CLEAR_MODE_GMEM),
-   );
+   /* Emit GRAS/TPL1/SP geometry-shared pass state to BOTH BV and BR when
+    * concurrent binning is active; lock to BR with CONCURRENT_BIN_DISABLE=true
+    * for serial binning so BR can legally execute RM6_BIN_VISIBILITY! */
+   advk_cs_emit_thread_control(cs, use_conc_bin ? CP_SET_THREAD_BOTH : CP_SET_THREAD_BR,
+                               !use_conc_bin || disable_cb);
 
    advk_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
    advk_cs_emit(cs, 0);
 
    if (cmd->device->pdev->info->props.has_hw_bin_scaling) {
-      advk_cs_emit_regs(cs,
-         GRAS_BIN_FOVEAT(CHIP),
-         RB_BIN_FOVEAT(CHIP),
-      );
+      advk_cs_emit_regs(cs, GRAS_BIN_FOVEAT(CHIP));
    }
 
    advk_cs_emit_regs(cs,
@@ -1097,22 +1198,52 @@ advk_emit_gmem_render_targets(struct advk_cmd_buffer *cmd)
       A6XX_TPL1_DEST_MSAA_CNTL(.samples = MSAA_ONE, .msaa_disable = true),
       GRAS_SC_RAS_MSAA_CNTL(CHIP, .samples = MSAA_ONE),
       GRAS_SC_DEST_MSAA_CNTL(CHIP, .samples = MSAA_ONE, .msaa_disable = true),
-      A6XX_RB_RAS_MSAA_CNTL(.samples = MSAA_ONE),
-      A6XX_RB_DEST_MSAA_CNTL(.samples = MSAA_ONE, .msaa_disable = true),
       GRAS_SC_MSAA_SAMPLE_POS_CNTL(CHIP, .location_enable = false),
-      A6XX_RB_MSAA_SAMPLE_POS_CNTL(.location_enable = false),
-      A6XX_RB_PS_SAMPLEFREQ_CNTL(.per_samp_mode = false),
-      A6XX_RB_DITHER_CNTL(),
       SP_DITHER_CNTL(CHIP),
-      A6XX_RB_VRS_CONFIG(),
       SP_VRS_CONFIG(CHIP),
       GRAS_VRS_CONFIG(CHIP),
       GRAS_LRZ_CNTL(CHIP),
-      A6XX_RB_LRZ_CNTL(),
    );
 
-   if (!rs->lrz_enabled)
-      advk_emit_lrz_bind<CHIP>(cmd, cs, false, false);
+   if (!rs->lrz_enabled) {
+      advk_cs_emit_regs(cs,
+         GRAS_LRZ_BUFFER_BASE(CHIP, .qword = 0),
+         GRAS_LRZ_BUFFER_PITCH(CHIP),
+         A6XX_GRAS_LRZ_VIEW_INFO(),
+         A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE(.qword = 0),
+         GRAS_LRZ_DEPTH_BUFFER_INFO(CHIP),
+         GRAS_LRZ_CNTL2(CHIP),
+         GRAS_LRZ_CB_CNTL(CHIP),
+         GRAS_LRZ_CNTL(CHIP),
+      );
+      if constexpr (CHIP >= A8XX) {
+         advk_cs_emit_regs(cs, GRAS_LRZ_BUFFER_SLICE_PITCH(CHIP));
+      }
+   }
+
+   /* Switch to BR for RB / MRT / depth-stencil target descriptors. */
+   if (use_conc_bin)
+      advk_cs_emit_thread_control(cs, CP_SET_THREAD_BR, false);
+
+   if (cmd->device->pdev->info->props.has_hw_bin_scaling) {
+      advk_cs_emit_regs(cs, RB_BIN_FOVEAT(CHIP));
+   }
+
+   advk_cs_emit_regs(cs,
+      RB_BUFFER_CNTL(CHIP,
+         .z_sysmem = rs->depth_in_sysmem,
+         .s_sysmem = rs->depth_in_sysmem,
+      ),
+      RB_CLEAR_TARGET(CHIP, .clear_mode = CLEAR_MODE_GMEM),
+      A6XX_RB_RAS_MSAA_CNTL(.samples = MSAA_ONE),
+      A6XX_RB_DEST_MSAA_CNTL(.samples = MSAA_ONE, .msaa_disable = true),
+      A6XX_RB_MSAA_SAMPLE_POS_CNTL(.location_enable = false),
+      A6XX_RB_PS_SAMPLEFREQ_CNTL(.per_samp_mode = false),
+      A6XX_RB_DITHER_CNTL(),
+      A6XX_RB_VRS_CONFIG(),
+      A6XX_RB_LRZ_CNTL(),
+      RB_LRZ_CNTL2(CHIP),
+   );
 
    uint32_t srgb_mask = 0;
    enum a6xx_format mrt0_fmt = FMT6_NONE;
@@ -1432,6 +1563,59 @@ advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
    /* Finalize the draw command stream entries recorded during this render pass. */
    advk_cs_end_entry(&cmd->draw_cs);
 
+   bool disable_cb = (cmd->device->instance->debug_flags & ADVK_DEBUG_CONCB) == 0;
+
+   /* In Hybrid GMEM/Sysmem mode, depth/stencil lives directly in Sysmem (using
+    * A8XX's full 1.5 MiB depth CCU cache + UBWC), so issue any LOAD_OP_CLEAR
+    * for depth/stencil via hardware A2D before configuring GMEM CCU. */
+   if (rs->depth_in_sysmem) {
+      bool flushed_before = false;
+      bool did_a2d = false;
+      auto ensure_before = [&]() {
+         if (!flushed_before) {
+            advk_a2d_flush_before_cmd(cmd);
+            flushed_before = true;
+         }
+      };
+      struct advk_image_view *cleared_ds = NULL;
+      if (rs->depth.iview && rs->depth.iview->image) {
+         struct advk_image_view *dv = rs->depth.iview;
+         bool clear_d = (rs->depth.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
+         bool same_s = (rs->stencil.iview == dv);
+         bool explicit_clear_s = same_s && (rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
+         enum pipe_format dpfmt = vk_format_to_pipe_format(dv->vk.format);
+         bool is_d24s8 = (dpfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT || dpfmt == PIPE_FORMAT_Z24X8_UNORM);
+         bool stencil_preserved = same_s && (rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_LOAD);
+         bool clear_s = explicit_clear_s || (clear_d && is_d24s8 && !stencil_preserved);
+         uint32_t sval = explicit_clear_s ? rs->stencil.clear_value.depthStencil.stencil : 0u;
+         if (clear_d || clear_s) {
+            ensure_before();
+            advk_a2d_clear_depth_iview(cmd, dv,
+                                       rs->depth.clear_value.depthStencil.depth, sval,
+                                       clear_d, clear_s, &rs->render_area, false);
+            did_a2d = true;
+            cleared_ds = dv;
+         } else if (rs->depth.load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
+                    dv->image->ubwc_enabled &&
+                    dv->image->ubwc_needs_init) {
+            advk_init_ubwc_flag_buffer(cmd, dv->image,
+                                       dv->vk.base_array_layer,
+                                       dv->vk.layer_count);
+            dv->image->ubwc_needs_init = false;
+         }
+      }
+      if (rs->stencil.iview && rs->stencil.iview->image && rs->stencil.iview != cleared_ds &&
+          rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         ensure_before();
+         advk_a2d_clear_depth_iview(cmd, rs->stencil.iview, 0.0f,
+                                    rs->stencil.clear_value.depthStencil.stencil,
+                                    false, true, &rs->render_area, false);
+         did_a2d = true;
+      }
+      if (did_a2d)
+         advk_a2d_flush_after_cmd(cmd);
+   }
+
    /* Clean/invalidate sysmem caches only when prior GPU work or a SYSMEM->GMEM CCU switch occurred. */
    enum advk_ccu_mode prev_ccu = cmd->ccu_mode;
    if (rs->had_prior_work || prev_ccu == ADVK_CCU_SYSMEM) {
@@ -1444,17 +1628,13 @@ advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
          advk_cs_emit_event<CHIP>(cs, seqno_va, FD_LRZ_INVALIDATE);
       }
       advk_cs_emit_wfi(cs);
+      if (!disable_cb)
+         advk_cs_emit_thread_control(cs, CP_SET_THREAD_BR, false, true);
    }
    advk_emit_ccu_config(cmd, true);
 
-   /* Fast-clear LRZ once per render pass before binning/rendering. */
-   if (rs->lrz_enabled)
-      advk_emit_lrz_clear<CHIP>(cmd, cs);
-
-   advk_emit_gmem_render_targets<CHIP>(cmd);
-
    /* Determine whether A7xx/A8xx Hardware Binning (VSC visibility streams)
-    * applies to this multi-tile GMEM pass. */
+    * and Hardware Concurrent Binning (BV || BR) apply to this multi-tile GMEM pass. */
    uint32_t nbins_x = rs->tile_x_end - rs->tile_x_start;
    uint32_t nbins_y = rs->tile_y_end - rs->tile_y_start;
    uint32_t max_vsc_pipes = MIN2(pdev->info->num_vsc_pipes, 32u);
@@ -1463,6 +1643,7 @@ advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
    struct advk_vsc_pipe_cfg vsc_pipes[32] = {};
    uint64_t vsc_draw_va = 0, vsc_prim_va = 0, vsc_size_base_va = 0;
    uint32_t vsc_draw_pitch = 0, vsc_prim_pitch = 0;
+   uint32_t vsc_slot = 0;
    bool use_hw_bin = false;
 
    if (rs->can_hw_bin && rs->vsc_draw_count > 0 && (nbins_x * nbins_y) >= 2 &&
@@ -1496,16 +1677,27 @@ advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
             uint64_t est_prim = rs->vsc_prim_count * 2u + 65536u;
             vsc_draw_pitch = (uint32_t)align64(CLAMP(est_draw, 65536ull, 4ull << 20), 65536u);
             vsc_prim_pitch = (uint32_t)align64(CLAMP(est_prim, 262144ull, 16ull << 20), 65536u);
-            uint32_t draw_bytes = num_vsc_pipes * vsc_draw_pitch + 256u;
+            uint32_t draw_bytes = num_vsc_pipes * vsc_draw_pitch + 512u;
             uint32_t prim_bytes = num_vsc_pipes * vsc_prim_pitch;
             if (advk_device_get_vsc_bos(cmd->device, cmd, draw_bytes, prim_bytes,
-                                        &vsc_draw_va, &vsc_prim_va) == VK_SUCCESS) {
+                                        &vsc_draw_va, &vsc_prim_va, &vsc_slot) == VK_SUCCESS) {
                vsc_size_base_va = vsc_draw_va + (uint64_t)num_vsc_pipes * vsc_draw_pitch;
                use_hw_bin = true;
             }
          }
       }
    }
+
+   /* Enable A7xx/A8xx Hardware Concurrent Binning (BV || BR) when multi-tile
+    * HW binning is active without LRZ writes and not a simultaneous-use CB. */
+   const bool use_conc_bin =
+      use_hw_bin && !rs->lrz_enabled && !disable_cb && !cmd->simultaneous_use;
+
+   /* Fast-clear LRZ once per render pass before binning/rendering. */
+   if (rs->lrz_enabled)
+      advk_emit_lrz_clear<CHIP>(cmd, cs);
+
+   advk_emit_gmem_render_targets<CHIP>(cmd, use_conc_bin);
 
    uint32_t rx0 = (uint32_t)rs->render_area.offset.x;
    uint32_t ry0 = (uint32_t)rs->render_area.offset.y;
@@ -1514,17 +1706,30 @@ advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
 
    /* ---- 0. A7xx/A8xx Hardware Binning Pass (VSC Visibility + LRZ Pre-Pass) ---- */
    if (use_hw_bin) {
+      if (use_conc_bin) {
+         /* Execute binning pass on the dedicated BV thread concurrently with
+          * the previous pass's BR tile rendering! */
+         advk_cs_emit_thread_control(cs, CP_SET_THREAD_BV, false);
+         advk_cs_emit_bv_br_offset(cs, 2u);
+         advk_cs_emit_bv_br_op(cs, PIPE_BV_WAIT_FOR_BR);
+      }
+
       advk_emit_gmem_bin_size<CHIP>(cs, cmd, rs, rs->tile_w, rs->tile_h,
-                                    /*binning_pass=*/true, /*use_hw_bin=*/true);
+                                    /*binning_pass=*/true, /*use_hw_bin=*/true,
+                                    /*bv_only=*/use_conc_bin);
       advk_cs_emit_regs(cs,
          SP_RENDER_CNTL(CHIP, .fs_disable = true),
          GRAS_SU_RENDER_CNTL(CHIP, .fs_disable = true),
-         RB_RENDER_CNTL(CHIP, .fs_disable = true, .raster_mode = TYPE_TILED, .raster_direction = LR_TB),
          GRAS_SC_WINDOW_SCISSOR_TL(CHIP, .x = rx0, .y = ry0),
          GRAS_SC_WINDOW_SCISSOR_BR(CHIP, .x = rx1 - 1, .y = ry1 - 1),
          GRAS_A2D_SCISSOR_TL(CHIP, .x = rx0, .y = ry0),
          GRAS_A2D_SCISSOR_BR(CHIP, .x = rx1 - 1, .y = ry1 - 1),
       );
+      if (!use_conc_bin) {
+         advk_cs_emit_regs(cs,
+            RB_RENDER_CNTL(CHIP, .fs_disable = true, .raster_mode = TYPE_TILED, .raster_direction = LR_TB),
+         );
+      }
 
       advk_cs_emit_marker<CHIP>(cs, RM6_BIN_VISIBILITY, false);
 
@@ -1559,9 +1764,12 @@ advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
 
       advk_cs_emit_event<CHIP>(cs, seqno_va, FD_VSC_BINNING_START);
       advk_cs_emit_regs(cs,
-         A6XX_RB_WINDOW_OFFSET(.x = 0, .y = 0),
+         SP_WINDOW_OFFSET(CHIP, .x = 0, .y = 0),
          A6XX_TPL1_WINDOW_OFFSET(.x = 0, .y = 0),
       );
+      if (!use_conc_bin) {
+         advk_cs_emit_regs(cs, A6XX_RB_WINDOW_OFFSET(.x = 0, .y = 0));
+      }
 
       /* Replay draw_cs in BINNING mode (CP runs BINNING SDS groups: tiny IR-Next BVS!). */
       for (uint32_t e = rs->draw_cs_start_entry; e < cmd->draw_cs.entry_count; e++) {
@@ -1575,17 +1783,32 @@ advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
 
       advk_emit_disable_draw_states(cs);
       advk_cs_emit_event<CHIP>(cs, seqno_va, FD_VSC_BINNING_END);
-      if (rs->lrz_enabled)
-         advk_cs_emit_event<CHIP>(cs, seqno_va, FD_LRZ_FLUSH);
-      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_CLEAN);
-      advk_cs_emit_wfi(cs);
-      advk_cs_emit_wfm(cs);
+
+      if (use_conc_bin) {
+         /* Flush VSC streams out of UCHE and increment BV_counter so BR can
+          * start rendering this pass as soon as it finishes the previous one! */
+         advk_cs_emit_event_bv_br<CHIP>(cs, seqno_va, FD_CACHE_FLUSH_TS,
+                                        /*inc_bv=*/true, /*inc_br=*/false);
+         advk_cs_emit_pkt7(cs, CP_SET_MODE, 1);
+         advk_cs_emit(cs, 0);
+         advk_cs_emit_marker<CHIP>(cs, RM7_BIN_VISIBILITY_END, false);
+
+         /* Switch back to BR and wait until BV finishes binning THIS pass. */
+         advk_cs_emit_thread_control(cs, CP_SET_THREAD_BR, false);
+         advk_cs_emit_bv_br_op(cs, PIPE_BR_WAIT_FOR_BV);
+      } else {
+         if (rs->lrz_enabled)
+            advk_cs_emit_event<CHIP>(cs, seqno_va, FD_LRZ_FLUSH);
+         advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_CLEAN);
+         advk_cs_emit_wfi(cs);
+         advk_cs_emit_wfm(cs);
+         advk_cs_emit_marker<CHIP>(cs, RM7_BIN_VISIBILITY_END, false);
+      }
 
       advk_cs_emit_pkt7(cs, CP_SET_VISIBILITY_OVERRIDE, 1);
       advk_cs_emit(cs, 0);
       advk_cs_emit_pkt7(cs, CP_SET_MODE, 1);
       advk_cs_emit(cs, 0);
-      advk_cs_emit_marker<CHIP>(cs, RM7_BIN_VISIBILITY_END, false);
 
       advk_emit_gmem_bin_size<CHIP>(cs, cmd, rs, rs->tile_w, rs->tile_h,
                                     /*binning_pass=*/false, /*use_hw_bin=*/true);
@@ -1605,21 +1828,22 @@ advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
       advk_cs_emit(cs, 0);
    }
 
-   /* Determine packed D24S8 vs separate depth/stencil slots. */
-   struct advk_image_view *dv = rs->depth.iview;
+   /* Determine packed D24S8 vs separate depth/stencil GMEM slots (skipped when
+    * Hybrid GMEM/Sysmem keeps depth/stencil directly in Sysmem). */
+   struct advk_image_view *dv = rs->depth_in_sysmem ? NULL : rs->depth.iview;
    bool is_d24s8 = false;
    bool d24s8_from_stencil = false;
    if (dv && dv->image) {
       enum pipe_format dpfmt = vk_format_to_pipe_format(dv->vk.format);
       is_d24s8 = (dpfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT || dpfmt == PIPE_FORMAT_Z24X8_UNORM);
-   } else if (rs->stencil.iview && rs->stencil.iview->image &&
+   } else if (!rs->depth_in_sysmem && rs->stencil.iview && rs->stencil.iview->image &&
               vk_format_to_pipe_format(rs->stencil.iview->vk.format) == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
       dv = rs->stencil.iview;
       is_d24s8 = true;
       d24s8_from_stencil = true;
    }
    bool sep_stencil =
-      rs->stencil.iview && rs->stencil.iview->image && !is_d24s8 &&
+      !rs->depth_in_sysmem && rs->stencil.iview && rs->stencil.iview->image && !is_d24s8 &&
       (vk_format_to_pipe_format(rs->stencil.iview->vk.format) == PIPE_FORMAT_S8_UINT ||
        vk_format_to_pipe_format(rs->stencil.iview->vk.format) == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT);
 
@@ -1748,8 +1972,11 @@ advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
          if (emitted_clear)
             advk_cs_emit_raw_event(cs, CCU_END_RESOLVE_GROUP);
 
-         /* ---- 3. Replay Recorded Draws (skip empty tiles via VSC predicate!) ---- */
-         if (use_hw_bin && rs->gmem_clear_count == 0 && total_draw_ibs > 0) {
+         /* ---- 3. Replay Recorded Draws (skip empty tiles via VSC predicate!) ----
+          * Under concurrent binning, BV for the NEXT pass may already overwrite
+          * the VSC_CHANNEL_VISIBILITY register, so rely on per-slot CP_SET_BIN_DATA5
+          * + CP_SKIP_IB2_ENABLE_LOCAL(1) + USE_VISIBILITY directly! */
+         if (use_hw_bin && !use_conc_bin && rs->gmem_clear_count == 0 && total_draw_ibs > 0) {
             if (advk_cs_ensure(cs, 5u + 4u * total_draw_ibs)) {
                advk_cs_emit_pkt7(cs, CP_REG_TEST, 1);
                advk_cs_emit(cs, A6XX_CP_REG_TEST_0(
@@ -1854,8 +2081,20 @@ advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
       advk_cs_emit(cs, 0);
    }
 
-   /* Flush LRZ + clean blit/UCHE caches once at pass end (no duplicate EndCB flush). */
+   /* Signal BR completion for concurrent binning so BV can safely recycle
+    * this pass's VSC BO slot after all tiles' draws & resolves have retired. */
+   if (use_conc_bin) {
+      advk_cs_emit_event_bv_br<CHIP>(cs, seqno_va, FD_RB_DONE,
+                                     /*inc_bv=*/false, /*inc_br=*/true);
+   }
+
+   /* Flush LRZ + clean blit/depth/UCHE caches once at pass end (no duplicate EndCB flush). */
    advk_emit_lrz_flush_end<CHIP>(cmd, cs);
+   if (rs->depth_in_sysmem &&
+       ((rs->depth.iview && rs->depth.store_op == VK_ATTACHMENT_STORE_OP_STORE) ||
+        (rs->stencil.iview && rs->stencil.store_op == VK_ATTACHMENT_STORE_OP_STORE))) {
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_CLEAN_DEPTH);
+   }
    advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_CLEAN_BLIT_CACHE);
    advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_CLEAN);
    advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
@@ -1892,10 +2131,12 @@ advk_sysmem_emit_load_clears(struct advk_cmd_buffer *cmd, bool init_dont_care_ub
          did_a2d = true;
       } else if (init_dont_care_ubwc &&
                  rs->color[i].load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
-                 iv->image->ubwc_enabled) {
+                 iv->image->ubwc_enabled &&
+                 iv->image->ubwc_needs_init) {
          advk_init_ubwc_flag_buffer(cmd, iv->image,
                                     iv->vk.base_array_layer,
                                     iv->vk.layer_count);
+         iv->image->ubwc_needs_init = false;
       }
    }
 
@@ -1919,10 +2160,12 @@ advk_sysmem_emit_load_clears(struct advk_cmd_buffer *cmd, bool init_dont_care_ub
          cleared_ds = dv;
       } else if (init_dont_care_ubwc &&
                  rs->depth.load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
-                 dv->image->ubwc_enabled) {
+                 dv->image->ubwc_enabled &&
+                 dv->image->ubwc_needs_init) {
          advk_init_ubwc_flag_buffer(cmd, dv->image,
                                     dv->vk.base_array_layer,
                                     dv->vk.layer_count);
+         dv->image->ubwc_needs_init = false;
       }
    }
    if (rs->stencil.iview && rs->stencil.iview->image && rs->stencil.iview != cleared_ds &&
@@ -2009,8 +2252,9 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    if (cmd->device->instance->debug_flags & ADVK_DEBUG_CS) {
       struct advk_image_view *c0 = (rs->color_count > 0) ? rs->color_views[0] : NULL;
-      mesa_logi("[ADVK:CS] BeginRendering mode=%s%s%s tile=%ux%u (%ux%u tiles) area=(%d,%d %ux%u) colors=%u c0(fmt=%d tile=%u pitch=%u va=0x%" PRIx64 ") depth=%d stencil=%d",
+      mesa_logi("[ADVK:CS] BeginRendering mode=%s%s%s%s tile=%ux%u (%ux%u tiles) area=(%d,%d %ux%u) colors=%u c0(fmt=%d tile=%u ubwc=%u pitch=%u ld=%u st=%u) depth=%d(ubwc=%u ld=%u st=%u) stencil=%d",
                 rs->use_gmem ? "GMEM" : "SYSMEM",
+                rs->depth_in_sysmem ? "+HYBDS" : "",
                 rs->can_hw_bin ? "+BIN" : "",
                 rs->lrz_enabled ? "+LRZ" : "",
                 rs->tile_w, rs->tile_h,
@@ -2020,9 +2264,55 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                 rs->color_count,
                 c0 ? (int)c0->vk.format : -1,
                 c0 && c0->image ? (unsigned)fdl_tile_mode(&c0->image->layout[0], c0->vk.base_mip_level) : 0u,
+                c0 && c0->image ? (unsigned)c0->image->ubwc_enabled : 0u,
                 c0 && c0->image ? fdl_pitch(&c0->image->layout[0], c0->vk.base_mip_level) : 0u,
-                c0 && c0->image ? c0->image->iova : UINT64_C(0),
-                rs->depth_view != NULL, rs->stencil_view != NULL);
+                rs->color_count > 0 ? (unsigned)rs->color[0].load_op : 0u,
+                rs->color_count > 0 ? (unsigned)rs->color[0].store_op : 0u,
+                rs->depth_view != NULL,
+                rs->depth_view && rs->depth_view->image ? (unsigned)rs->depth_view->image->ubwc_enabled : 0u,
+                (unsigned)rs->depth.load_op, (unsigned)rs->depth.store_op,
+                rs->stencil_view != NULL);
+   }
+
+   /* Materialize deferred UBWC flag initialization if an attachment is loaded
+    * or partially rendered; full-image clear overwrites UBWC flags cleanly. */
+   for (uint32_t i = 0; i < rs->color_count; i++) {
+      struct advk_image_view *iv = rs->color[i].iview;
+      if (iv && iv->image && iv->image->ubwc_needs_init) {
+         bool full_clear =
+            (rs->color[i].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) &&
+            (rs->render_area.offset.x == 0 && rs->render_area.offset.y == 0 &&
+             rs->render_area.extent.width == iv->image->vk.extent.width &&
+             rs->render_area.extent.height == iv->image->vk.extent.height);
+         if (!full_clear) {
+            advk_init_ubwc_flag_buffer(cmd, iv->image, 0, iv->image->vk.array_layers);
+            uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
+            if (cmd->device->pdev->chip >= A8XX)
+               advk_cs_emit_event<A8XX>(&cmd->cs, seqno_va, FD_CACHE_INVALIDATE);
+            else
+               advk_cs_emit_event<A7XX>(&cmd->cs, seqno_va, FD_CACHE_INVALIDATE);
+            advk_cs_emit_wfi(&cmd->cs);
+         }
+         iv->image->ubwc_needs_init = false;
+      }
+   }
+   if (rs->depth.iview && rs->depth.iview->image && rs->depth.iview->image->ubwc_needs_init) {
+      struct advk_image *dimg = rs->depth.iview->image;
+      bool full_clear =
+         (rs->depth.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) &&
+         (rs->render_area.offset.x == 0 && rs->render_area.offset.y == 0 &&
+          rs->render_area.extent.width == dimg->vk.extent.width &&
+          rs->render_area.extent.height == dimg->vk.extent.height);
+      if (!full_clear) {
+         advk_init_ubwc_flag_buffer(cmd, dimg, 0, dimg->vk.array_layers);
+         uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
+         if (cmd->device->pdev->chip >= A8XX)
+            advk_cs_emit_event<A8XX>(&cmd->cs, seqno_va, FD_CACHE_INVALIDATE);
+         else
+            advk_cs_emit_event<A7XX>(&cmd->cs, seqno_va, FD_CACHE_INVALIDATE);
+         advk_cs_emit_wfi(&cmd->cs);
+      }
+      dimg->ubwc_needs_init = false;
    }
 
    if (rs->use_gmem) {
@@ -2037,7 +2327,9 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cmd->graphics_pipeline_dirty = true;
    cmd->graphics_desc.dirty = true;
    cmd->last_gfx_desc_valid = false;
+   cmd->vfd_offsets_valid = false;
    cmd->graphics_push_dirty = true;
+   cmd->gfx_push_dirty_dwords = ~0ull;
    cmd->vfd_dirty = true;
    cmd->index_type_dirty = true;
    vk_dynamic_graphics_state_dirty_all(&cmd->vk.dynamic_graphics_state);
@@ -2117,7 +2409,25 @@ advk_CmdEndRendering(VkCommandBuffer commandBuffer)
    bool has_draws = (rs->draw_cs_start_entry != cmd->draw_cs.entry_count) ||
                     (cmd->draw_cs.cur != cmd->draw_cs.start);
 
-   if (rs->use_gmem && rs->force_sysmem) {
+   /* Auto-Sysmem for trivial multi-tile fullscreen blit/filter passes
+    * (LOAD_OP_DONT_CARE only, no depth/stencil, no blending, 1-2 draws):
+    * skips GMEM binning/tiling/resolve with ZERO A2D clear overhead! */
+   bool auto_sysmem = false;
+   if (rs->use_gmem && !rs->force_sysmem && has_draws &&
+       !(cmd->device->instance->debug_flags & ADVK_DEBUG_GMEM) &&
+       !rs->any_blend && rs->gmem_clear_count == 0 &&
+       rs->color_count == 1 && rs->color[0].iview &&
+       !rs->depth.iview && !rs->stencil.iview &&
+       rs->color[0].load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
+       rs->vsc_draw_count > 0 && rs->vsc_draw_count <= 2 &&
+       rs->vsc_prim_count <= 10000) {
+      uint32_t nbins = (rs->tile_x_end - rs->tile_x_start) *
+                       (rs->tile_y_end - rs->tile_y_start);
+      if (nbins >= 2)
+         auto_sysmem = true;
+   }
+
+   if (rs->use_gmem && (rs->force_sysmem || auto_sysmem)) {
       advk_replay_gmem_as_sysmem(cmd);
       cmd->need_cache_flush = false;
    } else if (rs->use_gmem && !has_draws && rs->gmem_clear_count == 0) {
@@ -2183,6 +2493,12 @@ advk_CmdEndRendering(VkCommandBuffer commandBuffer)
       ADVK_CALLX(cmd->device, advk_emit_end_rendering_hw)(cmd);
       cmd->need_cache_flush = false;
    }
+   if (cmd->device->instance->debug_flags & ADVK_DEBUG_CS) {
+      mesa_logi("[ADVK:CS] EndRendering draws=%u prims=%" PRIu64 " desc_emits=%u push_emits=%u any_blend=%u lrz_valid=%u",
+                rs->vsc_draw_count, rs->vsc_prim_count,
+                rs->diag_desc_emits, rs->diag_push_emits,
+                (unsigned)rs->any_blend, (unsigned)rs->lrz_valid);
+   }
    rs->active = false;
    rs->use_gmem = false;
    rs->force_sysmem = false;
@@ -2204,6 +2520,10 @@ advk_CmdClearAttachments(VkCommandBuffer commandBuffer,
       if (pAttachments[a].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
          cmd->render.lrz_valid = false;
          vk_dynamic_graphics_state_dirty_all(&cmd->vk.dynamic_graphics_state);
+      }
+      if (cmd->render.use_gmem && cmd->render.depth_in_sysmem &&
+          (pAttachments[a].aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))) {
+         cmd->render.force_sysmem = true;
       }
    }
 
@@ -2444,6 +2764,9 @@ advk_emit_prog_config(struct advk_cs *cs,
 
    uint32_t vs_constlen = bs ? MAX2(vs->constlen, bs->constlen) : vs->constlen;
    uint32_t vs_nsamp = bs ? MAX2(vs->num_samp, bs->num_samp) : vs->num_samp;
+   bool vs_reads_sc = (pipe->vs && pipe->vs->push_consts_dwords > 0) ||
+                      (pipe->bs && pipe->bs->push_consts_dwords > 0);
+   bool fs_reads_sc = (pipe->fs && pipe->fs->push_consts_dwords > 0);
 
    /* Reset pending shader state loads BEFORE const/UBO uploads. */
    if constexpr (CHIP >= A8XX) {
@@ -2457,7 +2780,11 @@ advk_emit_prog_config(struct advk_cs *cs,
    }
 
    advk_cs_emit_regs(cs,
-      SP_VS_CONST_CONFIG(CHIP, .constlen = vs_constlen, .enabled = true),
+      SP_VS_CONST_CONFIG(CHIP,
+         .constlen = vs_constlen,
+         .enabled = true,
+         .read_imm_shared_consts = vs_reads_sc,
+      ),
       A6XX_SP_VS_CONFIG(
          .bindless_tex = vs->bindless_tex || (bs && bs->bindless_tex),
          .bindless_samp = vs->bindless_samp || (bs && bs->bindless_samp),
@@ -2474,7 +2801,11 @@ advk_emit_prog_config(struct advk_cs *cs,
       A6XX_SP_DS_CONFIG(.enabled = false),
       SP_GS_CONST_CONFIG(CHIP, .constlen = 0, .enabled = false),
       A6XX_SP_GS_CONFIG(.enabled = false),
-      SP_PS_CONST_CONFIG(CHIP, .constlen = fs ? fs->constlen : 0, .enabled = fs != NULL),
+      SP_PS_CONST_CONFIG(CHIP,
+         .constlen = fs ? fs->constlen : 0,
+         .enabled = fs != NULL,
+         .read_imm_shared_consts = fs_reads_sc,
+      ),
       A6XX_SP_PS_CONFIG(
          .bindless_tex = fs && fs->bindless_tex,
          .bindless_samp = fs && fs->bindless_samp,
@@ -3217,16 +3548,20 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE);
 
-   /* Viewport */
+   /* Viewport & Hardware Guardband */
    if (vp_dirty) {
       uint32_t vp_cnt = MAX2(dyn->vp.viewport_count, 1u);
       bool zero_one_zclamp = !dyn->rs.depth_clamp_enable;
+      uint32_t gb_horz = MAX_GB;
+      uint32_t gb_vert = MAX_GB;
       for (uint32_t i = 0; i < vp_cnt; i++) {
          const VkViewport *vp = &dyn->vp.viewports[i];
          float xscale = vp->width * 0.5f;
          float xoff = vp->x + xscale;
          float yscale = vp->height * 0.5f;
          float yoff = vp->y + yscale;
+         gb_horz = MIN2(gb_horz, fd_calc_guardband(xoff, xscale, false));
+         gb_vert = MIN2(gb_vert, fd_calc_guardband(yoff, yscale, false));
          float zscale = dyn->vp.depth_clip_negative_one_to_one
                            ? 0.5f * (vp->maxDepth - vp->minDepth)
                            : (vp->maxDepth - vp->minDepth);
@@ -3271,6 +3606,9 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
             );
          }
       }
+      advk_cs_emit_regs(cs,
+         GRAS_CL_GUARDBAND_CLIP_ADJ(CHIP, .horz = gb_horz, .vert = gb_vert),
+      );
    }
 
    /* Scissor */
@@ -3329,7 +3667,6 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
             .zero_gb_scale_z = !dyn->vp.depth_clip_negative_one_to_one,
             .vp_clip_code_ignore = true,
          ),
-         GRAS_CL_GUARDBAND_CLIP_ADJ(CHIP, .horz = 0x1ff, .vert = 0x1ff),
          GRAS_SU_CNTL(CHIP,
             .cull_front = (dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT) != 0,
             .cull_back = (dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT) != 0,
@@ -3549,8 +3886,7 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
 
          /* Blended / dst-reading draws MUST NOT write LRZ during the binning
           * pass (would reject earlier back-to-front blended geometry!), but
-          * keep LRZ testing active against prior opaque depth without
-          * invalidating the entire LRZ buffer. */
+          * keep LRZ testing & in-order RENDERING_PASS LRZ feedback active! */
          if (any_reads_dst)
             lrz_wr = false;
 
@@ -3587,6 +3923,9 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
          zmode = A6XX_EARLY_Z;
       }
 
+      enum a6xx_lrz_dir_status hw_dir =
+         lrz_en ? (lrz_greater ? LRZ_DIR_GE : LRZ_DIR_LE)
+                : static_cast<enum a6xx_lrz_dir_status>(0);
       advk_cs_emit_regs(cs,
          GRAS_LRZ_CNTL(CHIP,
             .enable = lrz_en,
@@ -3594,6 +3933,8 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd, bool pipe_changed)
             .greater = lrz_greater,
             .z_write_enable = lrz_z_test,
             .z_bounds_enable = lrz_z_bounds,
+            .dir = hw_dir,
+            .z_func = zfunc,
          ),
          A6XX_RB_LRZ_CNTL(.enable = lrz_en),
          GRAS_SU_DEPTH_PLANE_CNTL(CHIP, .z_mode = zmode),
@@ -3755,23 +4096,32 @@ advk_emit_draw_common(struct advk_cmd_buffer *cmd,
 
    advk_emit_dynamic_gfx_state<CHIP>(cmd, pipe_changed);
 
-   /* Push constants for VS (and Binning VS) & FS. */
-   if (cmd->graphics_push_dirty) {
-      if (pipe->vs && pipe->vs->push_consts_vec4 > 0) {
-         uint32_t vs_clen = pipe->bs
-                               ? MAX2(pipe->vs->variant->constlen, pipe->bs->variant->constlen)
-                               : pipe->vs->variant->constlen;
-         uint32_t n = MIN2(pipe->vs->push_consts_vec4, vs_clen);
-         advk_gfx_load_consts_direct(cs, CP_LOAD_STATE6_GEOM, SB6_VS_SHADER, 0,
-                                     reinterpret_cast<const uint32_t *>(cmd->push_constants), n);
+   /* A7xx/A8xx Native Immediate Shared Constants (`SP_SHARED_CONSTANT_GFX` +
+    * IR-Next Early Preamble `stsc.u32`): single dirty-range PKT4 shared by
+    * VS, BVS, and FS, with hardware persistence across all draws! */
+   uint32_t need_dw = 0;
+   if (pipe->vs) need_dw = MAX2(need_dw, pipe->vs->push_consts_dwords);
+   if (pipe->bs) need_dw = MAX2(need_dw, pipe->bs->push_consts_dwords);
+   if (pipe->fs) need_dw = MAX2(need_dw, pipe->fs->push_consts_dwords);
+   if (need_dw > 0) {
+      uint64_t need_mask = (need_dw >= 64u) ? ~0ull : ((1ull << need_dw) - 1ull);
+      uint64_t todo = cmd->gfx_push_dirty_dwords & need_mask;
+      if (todo) {
+         uint32_t lo = (uint32_t)__builtin_ctzll(todo);
+         uint32_t hi = 64u - (uint32_t)__builtin_clzll(todo);
+         uint32_t cnt = hi - lo;
+         uint32_t reg_base = (CHIP >= A8XX) ? REG_A8XX_SP_SHARED_CONSTANT_GFX(0)
+                                            : REG_A7XX_SP_SHARED_CONSTANT_GFX(0);
+         advk_cs_emit_pkt4(cs, reg_base + lo, cnt);
+         advk_cs_emit_array(cs,
+                            reinterpret_cast<const uint32_t *>(cmd->push_constants) + lo,
+                            cnt);
+         uint64_t cleared = (cnt >= 64u) ? ~0ull : (((1ull << cnt) - 1ull) << lo);
+         cmd->gfx_push_dirty_dwords &= ~cleared;
+         cmd->render.diag_push_emits++;
       }
-      if (pipe->fs && pipe->fs->push_consts_vec4 > 0) {
-         uint32_t n = MIN2(pipe->fs->push_consts_vec4, (uint32_t)pipe->fs->variant->constlen);
-         advk_gfx_load_consts_direct(cs, CP_LOAD_STATE6_FRAG, SB6_FS_SHADER, 0,
-                                     reinterpret_cast<const uint32_t *>(cmd->push_constants), n);
-      }
-      cmd->graphics_push_dirty = false;
    }
+   cmd->graphics_push_dirty = false;
 
    /* VS Driver Params UBO if needed (base_vertex, base_instance, draw_id, is_indexed). */
    int32_t vs_dp_idx = pipe->vs ? pipe->vs->const_state.driver_params_ubo.idx : -1;
@@ -3824,15 +4174,24 @@ advk_emit_draw_common(struct advk_cmd_buffer *cmd,
             advk_cs_emit_bindless_invalidate<CHIP>(cs, true, false);
             memcpy(cmd->last_gfx_desc_va, va, sizeof(va));
             cmd->last_gfx_desc_valid = true;
+            cmd->render.diag_desc_emits++;
          }
          cmd->graphics_desc.dirty = false;
       }
    }
 
-   advk_cs_emit_regs(cs,
-      A6XX_VFD_INDEX_OFFSET((uint32_t)vertex_offset),
-      A6XX_VFD_INSTANCE_START_OFFSET(first_instance),
-   );
+   uint32_t voff = (uint32_t)vertex_offset;
+   if (!cmd->vfd_offsets_valid ||
+       cmd->last_vertex_offset != voff ||
+       cmd->last_first_instance != first_instance) {
+      advk_cs_emit_regs(cs,
+         A6XX_VFD_INDEX_OFFSET(voff),
+         A6XX_VFD_INSTANCE_START_OFFSET(first_instance),
+      );
+      cmd->last_vertex_offset = voff;
+      cmd->last_first_instance = first_instance;
+      cmd->vfd_offsets_valid = true;
+   }
 }
 
 template <chip CHIP>

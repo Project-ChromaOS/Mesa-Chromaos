@@ -79,6 +79,7 @@ advk_parse_debug_flags(void)
       { "nolrz",   ADVK_DEBUG_NOLRZ   },
       { "nobin",   ADVK_DEBUG_NOBIN   },
       { "gmem",    ADVK_DEBUG_GMEM    },
+      { "concb",   ADVK_DEBUG_CONCB   },
       { NULL, 0 },
    };
    return (uint32_t)parse_debug_string(os_get_option("ADVK_DEBUG"), flags);

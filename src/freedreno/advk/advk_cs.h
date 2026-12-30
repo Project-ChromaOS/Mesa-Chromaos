@@ -189,11 +189,30 @@ advk_cs_emit_wfm(struct advk_cs *cs)
 }
 
 static inline void
-advk_cs_emit_thread_control(struct advk_cs *cs, enum cp_thread thread, bool disable_cb = false)
+advk_cs_emit_thread_control(struct advk_cs *cs,
+                            enum cp_thread thread,
+                            bool disable_cb = false,
+                            bool sync_threads = false)
 {
    advk_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
    advk_cs_emit(cs, CP_THREAD_CONTROL_0_THREAD(thread) |
-                    COND(disable_cb, CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE));
+                    COND(disable_cb, CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE) |
+                    COND(sync_threads, CP_THREAD_CONTROL_0_SYNC_THREADS));
+}
+
+static inline void
+advk_cs_emit_bv_br_op(struct advk_cs *cs, enum pipe_count_op op)
+{
+   advk_cs_emit_pkt7(cs, CP_BV_BR_COUNT_OPS, 1);
+   advk_cs_emit(cs, CP_BV_BR_COUNT_OPS_0_OP(op));
+}
+
+static inline void
+advk_cs_emit_bv_br_offset(struct advk_cs *cs, uint32_t offset)
+{
+   advk_cs_emit_pkt7(cs, CP_BV_BR_COUNT_OPS, 2);
+   advk_cs_emit(cs, CP_BV_BR_COUNT_OPS_0_OP(PIPE_SET_BR_OFFSET));
+   advk_cs_emit(cs, CP_BV_BR_COUNT_OPS_1_BR_OFFSET(offset));
 }
 
 template <chip CHIP>
@@ -205,6 +224,31 @@ advk_cs_emit_event(struct advk_cs *cs, uint64_t seqno_iova, enum fd_gpu_event ev
    advk_cs_emit_pkt7(cs, CP_EVENT_WRITE7, info.needs_seqno ? 4 : 1);
    advk_cs_emit(cs, CP_EVENT_WRITE7_0(
       .event = info.raw_event,
+      .write_src = EV_WRITE_USER_32B,
+      .write_dst = EV_DST_RAM,
+      .write_enabled = info.needs_seqno,
+   ).value);
+   if (info.needs_seqno) {
+      advk_cs_emit_qw(cs, seqno_iova);
+      advk_cs_emit(cs, 0);
+   }
+}
+
+template <chip CHIP>
+static inline void
+advk_cs_emit_event_bv_br(struct advk_cs *cs,
+                         uint64_t seqno_iova,
+                         enum fd_gpu_event ev,
+                         bool inc_bv,
+                         bool inc_br)
+{
+   struct fd_gpu_event_info info = fd_gpu_events<CHIP>[ev];
+   assert(info.raw_event);
+   advk_cs_emit_pkt7(cs, CP_EVENT_WRITE7, info.needs_seqno ? 4 : 1);
+   advk_cs_emit(cs, CP_EVENT_WRITE7_0(
+      .event = info.raw_event,
+      .inc_bv_count = inc_bv,
+      .inc_br_count = inc_br,
       .write_src = EV_WRITE_USER_32B,
       .write_dst = EV_DST_RAM,
       .write_enabled = info.needs_seqno,

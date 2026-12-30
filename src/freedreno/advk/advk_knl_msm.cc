@@ -700,9 +700,10 @@ advk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       int ret = drmCommandWriteRead(dev->fd, DRM_MSM_GEM_SUBMIT, &req, sizeof(req));
       simple_mtx_unlock(&dev->bo_list_mtx);
 
-      if (dev->instance->debug_flags & ADVK_DEBUG_CS) {
-         mesa_logi("[ADVK:CS] submit legacy cmds=%u bos=%u in_sync=%u out_sync=%u ret=%d fence=%u",
-                   total_entries, req.nr_bos, submit->wait_count, submit->signal_count, ret, req.fence);
+      if (dev->instance->debug_flags & ADVK_DEBUG_SYNC) {
+         mesa_logi("[ADVK:SYNC] submit legacy cmds=%u bos=%u impl_sync=%u in_sync=%u out_sync=%u ret=%d fence=%u",
+                   total_entries, req.nr_bos, dev->implicit_sync_bo_count,
+                   submit->wait_count, submit->signal_count, ret, req.fence);
       }
 
       if (out_syncs != stack_out)
