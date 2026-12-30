@@ -306,8 +306,30 @@ advk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    advk_cmd_buffer_reset(&cmd->vk, 0);
    cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
 
-   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
       ADVK_CALLX(cmd->device, advk_init_hw)(cmd);
+   } else if ((pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) &&
+              pBeginInfo->pInheritanceInfo) {
+      const VkCommandBufferInheritanceRenderingInfo *iri =
+         vk_find_struct_const(pBeginInfo->pInheritanceInfo->pNext,
+                              COMMAND_BUFFER_INHERITANCE_RENDERING_INFO);
+      if (iri) {
+         struct advk_render_state *rs = &cmd->render;
+         memset(rs, 0, sizeof(*rs));
+         rs->active = true;
+         rs->use_gmem = false;
+         rs->inherited = true;
+         rs->layer_count = 1;
+         rs->color_count = MIN2(iri->colorAttachmentCount, (uint32_t)ADVK_MAX_RTS);
+         for (uint32_t i = 0; i < rs->color_count; i++) {
+            rs->color_formats[i] = iri->pColorAttachmentFormats
+                                      ? iri->pColorAttachmentFormats[i]
+                                      : VK_FORMAT_UNDEFINED;
+         }
+         rs->depth_format = iri->depthAttachmentFormat;
+         rs->stencil_format = iri->stencilAttachmentFormat;
+      }
+   }
 
    return VK_SUCCESS;
 }
@@ -974,13 +996,39 @@ advk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
                         const VkCommandBuffer *pCommandBuffers)
 {
    VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
-   struct advk_cs *cs = &cmd->cs;
+   struct advk_cs *cs = advk_draw_cs(cmd);
 
    for (uint32_t i = 0; i < commandBufferCount; i++) {
       VK_FROM_HANDLE(advk_cmd_buffer, sec, pCommandBuffers[i]);
       if (!sec)
          continue;
-      for (uint32_t e = 0; e < sec->cs.entry_count; e++) {
+      uint32_t cur_entry = 0;
+      uint32_t clear_cnt = sec->render.inherited ? sec->render.gmem_clear_count : 0u;
+      for (uint32_t c = 0; c < clear_cnt; c++) {
+         const struct advk_gmem_clear_op *cop = &sec->render.gmem_clears[c];
+         for (uint32_t e = cur_entry; e < cop->draw_cs_end_entry && e < sec->cs.entry_count; e++) {
+            const struct advk_cs_entry *ent = &sec->cs.entries[e];
+            if (!ent->bo || ent->size == 0)
+               continue;
+            advk_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
+            advk_cs_emit_qw(cs, ent->bo->iova + ent->offset);
+            advk_cs_emit(cs, ent->size / 4u);
+         }
+         cur_entry = cop->draw_cs_end_entry;
+
+         VkClearAttachment att = {
+            .aspectMask = cop->aspect_mask,
+            .colorAttachment = cop->color_attachment,
+            .clearValue = cop->clear_value,
+         };
+         VkClearRect rect = {
+            .rect = cop->rect,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+         };
+         advk_CmdClearAttachments(commandBuffer, 1, &att, 1, &rect);
+      }
+      for (uint32_t e = cur_entry; e < sec->cs.entry_count; e++) {
          const struct advk_cs_entry *ent = &sec->cs.entries[e];
          if (!ent->bo || ent->size == 0)
             continue;
@@ -991,6 +1039,15 @@ advk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       if (sec->need_cache_flush)
          cmd->need_cache_flush = true;
    }
+
+   /* Secondary command buffers clobber GPU state; force primary re-emission. */
+   cmd->graphics_pipeline_dirty = true;
+   cmd->graphics_desc.dirty = true;
+   cmd->graphics_push_dirty = true;
+   cmd->compute_pipeline_dirty = true;
+   cmd->compute_desc.dirty = true;
+   cmd->compute_push_dirty = true;
+   vk_dynamic_graphics_state_dirty_all(&cmd->vk.dynamic_graphics_state);
 }
 
 VKAPI_ATTR void VKAPI_CALL

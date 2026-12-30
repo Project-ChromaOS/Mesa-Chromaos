@@ -404,8 +404,9 @@ advk_emit_sysmem_render_targets(struct advk_cmd_buffer *cmd)
       uint32_t mip = iview->vk.base_mip_level;
       enum pipe_format pfmt = vk_format_to_pipe_format(iview->vk.format);
       enum a6xx_tile_mode tm = (enum a6xx_tile_mode)fdl_tile_mode(l, mip);
-      enum a6xx_format hw_fmt = fd6_color_format(pfmt, tm);
-      enum a3xx_color_swap swap = fd6_color_swap(pfmt, tm, false);
+      enum a6xx_tile_mode base_tm = (enum a6xx_tile_mode)l->tile_mode;
+      enum a6xx_format hw_fmt = fd6_color_format(pfmt, base_tm);
+      enum a3xx_color_swap swap = fd6_color_swap(pfmt, base_tm, l->is_mutable);
       uint64_t va = img->iova + fdl_surface_offset(l, mip, iview->vk.base_array_layer);
       uint32_t pitch = fdl_pitch(l, mip);
       uint32_t layer_stride = fdl_layer_stride(l, mip);
@@ -940,8 +941,9 @@ advk_emit_gmem_render_targets(struct advk_cmd_buffer *cmd)
       uint32_t mip = iview->vk.base_mip_level;
       enum pipe_format pfmt = vk_format_to_pipe_format(iview->vk.format);
       enum a6xx_tile_mode tm = (enum a6xx_tile_mode)fdl_tile_mode(l, mip);
-      enum a6xx_format hw_fmt = fd6_color_format(pfmt, tm);
-      enum a3xx_color_swap swap = fd6_color_swap(pfmt, tm, false);
+      enum a6xx_tile_mode base_tm = (enum a6xx_tile_mode)l->tile_mode;
+      enum a6xx_format hw_fmt = fd6_color_format(pfmt, base_tm);
+      enum a3xx_color_swap swap = fd6_color_swap(pfmt, base_tm, l->is_mutable);
       uint64_t va = img->iova + fdl_surface_offset(l, mip, iview->vk.base_array_layer);
 
       if (i == 0)
@@ -1437,6 +1439,7 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       const VkRenderingAttachmentInfo *att = &pRenderingInfo->pColorAttachments[i];
       VK_FROM_HANDLE(advk_image_view, iview, att->imageView);
       rs->color_views[i] = iview;
+      rs->color_formats[i] = iview ? iview->vk.format : VK_FORMAT_UNDEFINED;
       rs->color[i] = (struct advk_render_attachment){
          .iview = iview,
          .load_op = att->loadOp,
@@ -1449,6 +1452,7 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       const VkRenderingAttachmentInfo *da = pRenderingInfo->pDepthAttachment;
       VK_FROM_HANDLE(advk_image_view, dv, da->imageView);
       rs->depth_view = dv;
+      rs->depth_format = dv->vk.format;
       rs->depth = (struct advk_render_attachment){
          .iview = dv,
          .load_op = da->loadOp,
@@ -1461,6 +1465,7 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       const VkRenderingAttachmentInfo *sa = pRenderingInfo->pStencilAttachment;
       VK_FROM_HANDLE(advk_image_view, sv, sa->imageView);
       rs->stencil_view = sv;
+      rs->stencil_format = sv->vk.format;
       rs->stencil = (struct advk_render_attachment){
          .iview = sv,
          .load_op = sa->loadOp,
@@ -1492,32 +1497,36 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       advk_cs_end_entry(&cmd->draw_cs);
       rs->draw_cs_start_entry = cmd->draw_cs.entry_count;
    } else {
-      /* Sysmem path: execute LOAD_OP_CLEAR via hardware A2D before RM6_DIRECT_RENDER. */
-      for (uint32_t i = 0; i < rs->color_count; i++) {
-         if (rs->color[i].iview && rs->color[i].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-            advk_a2d_clear_color_iview(cmd, rs->color[i].iview,
-                                       &rs->color[i].clear_value.color,
-                                       &pRenderingInfo->renderArea);
+      /* Sysmem path: execute LOAD_OP_CLEAR via hardware A2D before RM6_DIRECT_RENDER,
+       * unless VK_RENDERING_RESUMING_BIT is set (spec: loadOps are ignored when resuming). */
+      bool resuming = (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) != 0;
+      if (!resuming) {
+         for (uint32_t i = 0; i < rs->color_count; i++) {
+            if (rs->color[i].iview && rs->color[i].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+               advk_a2d_clear_color_iview(cmd, rs->color[i].iview,
+                                          &rs->color[i].clear_value.color,
+                                          &pRenderingInfo->renderArea);
+            }
          }
-      }
-      struct advk_image_view *cleared_ds = NULL;
-      if (rs->depth.iview) {
-         bool clear_d = (rs->depth.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
-         bool clear_s = (rs->stencil.iview == rs->depth.iview) &&
-                        (rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
-         uint32_t sval = clear_s ? rs->stencil.clear_value.depthStencil.stencil : 0u;
-         if (clear_d || clear_s) {
-            advk_a2d_clear_depth_iview(cmd, rs->depth.iview,
-                                       rs->depth.clear_value.depthStencil.depth, sval,
-                                       clear_d, clear_s, &pRenderingInfo->renderArea);
-            cleared_ds = rs->depth.iview;
+         struct advk_image_view *cleared_ds = NULL;
+         if (rs->depth.iview) {
+            bool clear_d = (rs->depth.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
+            bool clear_s = (rs->stencil.iview == rs->depth.iview) &&
+                           (rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
+            uint32_t sval = clear_s ? rs->stencil.clear_value.depthStencil.stencil : 0u;
+            if (clear_d || clear_s) {
+               advk_a2d_clear_depth_iview(cmd, rs->depth.iview,
+                                          rs->depth.clear_value.depthStencil.depth, sval,
+                                          clear_d, clear_s, &pRenderingInfo->renderArea);
+               cleared_ds = rs->depth.iview;
+            }
          }
-      }
-      if (rs->stencil.iview && rs->stencil.iview != cleared_ds &&
-          rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-         advk_a2d_clear_depth_iview(cmd, rs->stencil.iview, 0.0f,
-                                    rs->stencil.clear_value.depthStencil.stencil,
-                                    false, true, &pRenderingInfo->renderArea);
+         if (rs->stencil.iview && rs->stencil.iview != cleared_ds &&
+             rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+            advk_a2d_clear_depth_iview(cmd, rs->stencil.iview, 0.0f,
+                                       rs->stencil.clear_value.depthStencil.stencil,
+                                       false, true, &pRenderingInfo->renderArea);
+         }
       }
       ADVK_CALLX(cmd->device, advk_emit_sysmem_render_targets)(cmd);
    }
@@ -1565,10 +1574,11 @@ advk_CmdClearAttachments(VkCommandBuffer commandBuffer,
    if (!cmd->render.active)
       return;
 
-   if (cmd->render.use_gmem) {
+   if (cmd->render.use_gmem || cmd->render.inherited) {
       struct advk_render_state *rs = &cmd->render;
-      advk_cs_end_entry(&cmd->draw_cs);
-      uint32_t end_entry = cmd->draw_cs.entry_count;
+      struct advk_cs *target_cs = cmd->render.use_gmem ? &cmd->draw_cs : &cmd->cs;
+      advk_cs_end_entry(target_cs);
+      uint32_t end_entry = target_cs->entry_count;
       for (uint32_t a = 0; a < attachmentCount; a++) {
          const VkClearAttachment *att = &pAttachments[a];
          for (uint32_t r = 0; r < rectCount; r++) {
@@ -2100,7 +2110,7 @@ advk_emit_vs_fs_and_linkage(struct advk_cmd_buffer *cmd)
       uint8_t slot = fs->outputs[o].slot;
       if (slot >= FRAG_RESULT_DATA0 && slot < FRAG_RESULT_DATA0 + ADVK_MAX_RTS) {
          uint32_t rt = slot - FRAG_RESULT_DATA0;
-         if (rt < mrt_count && cmd->render.color_views[rt]) {
+         if (rt < mrt_count && cmd->render.color_formats[rt] != VK_FORMAT_UNDEFINED) {
             mrt_reg[rt] = fs->outputs[o].regid;
             mrt_half[rt] = fs->outputs[o].half;
             aliased_mask |= (uint32_t)fs->outputs[o].aliased_components << (rt * 4);
@@ -2557,7 +2567,7 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd)
    }
 
    /* Depth & Stencil */
-   bool has_depth = (cmd->render.depth_view != NULL);
+   bool has_depth = (cmd->render.depth_format != VK_FORMAT_UNDEFINED);
    bool z_test = has_depth && dyn->ds.depth.test_enable;
    bool z_write = z_test && dyn->ds.depth.write_enable;
    bool z_bounds = has_depth && dyn->ds.depth.bounds_test.enable;
@@ -2571,9 +2581,21 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd)
    const struct ir3_shader_variant *fs = cmd->graphics_pipeline->fs
                                             ? cmd->graphics_pipeline->fs->variant
                                             : NULL;
-   enum a6xx_ztest_mode zmode = (fs && fs->no_earlyz) ? A6XX_LATE_Z : A6XX_EARLY_Z;
+   bool force_late_z = fs && (fs->no_earlyz || fs->has_kill || fs->writes_pos ||
+                              fs->writes_smask || fs->writes_stencilref);
+   if (fs && !force_late_z) {
+      for (unsigned o = 0; o < fs->outputs_count; o++) {
+         uint8_t slot = fs->outputs[o].slot;
+         if (slot == FRAG_RESULT_DEPTH || slot == FRAG_RESULT_SAMPLE_MASK ||
+             slot == FRAG_RESULT_STENCIL) {
+            force_late_z = true;
+            break;
+         }
+      }
+   }
+   enum a6xx_ztest_mode zmode = force_late_z ? A6XX_LATE_Z : A6XX_EARLY_Z;
 
-   bool has_stencil = (cmd->render.stencil_view != NULL);
+   bool has_stencil = (cmd->render.stencil_format != VK_FORMAT_UNDEFINED);
    bool s_test = has_stencil && dyn->ds.stencil.test_enable;
 
    advk_cs_emit_regs(cs,
@@ -2629,9 +2651,10 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd)
    uint32_t blend_reads_dest_mask = 0;
    uint32_t lrz_color_comp_mask = 0;
    for (uint32_t i = 0; i < ADVK_MAX_RTS; i++) {
-      bool rt_valid = (i < cmd->render.color_count) && (cmd->render.color_views[i] != NULL);
+      bool rt_valid = (i < cmd->render.color_count) &&
+                      (cmd->render.color_formats[i] != VK_FORMAT_UNDEFINED);
       bool rt_is_float = rt_valid &&
-                         util_format_is_float(vk_format_to_pipe_format(cmd->render.color_views[i]->vk.format));
+                         util_format_is_float(vk_format_to_pipe_format(cmd->render.color_formats[i]));
       bool rt_rop_en = rt_valid && logic_op_en && !rt_is_float;
       bool enabled = rt_valid && !logic_op_en &&
                      (i < dyn->cb.attachment_count) && dyn->cb.attachments[i].blend_enable;

@@ -416,12 +416,16 @@ struct advk_gmem_clear_op {
 struct advk_render_state {
    bool active;
    bool use_gmem;
+   bool inherited;
    VkRect2D render_area;
    uint32_t layer_count;
    uint32_t color_count;
    struct advk_image_view *color_views[ADVK_MAX_RTS];
    struct advk_image_view *depth_view;
    struct advk_image_view *stencil_view;
+   VkFormat color_formats[ADVK_MAX_RTS];
+   VkFormat depth_format;
+   VkFormat stencil_format;
 
    struct advk_render_attachment color[ADVK_MAX_RTS];
    struct advk_render_attachment depth;
