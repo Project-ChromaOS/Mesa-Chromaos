@@ -78,6 +78,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_extended_dynamic_state = true;
    ext->EXT_extended_dynamic_state2 = true;
    ext->EXT_external_memory_dma_buf = true;
+   ext->EXT_image_drm_format_modifier = true;
    ext->EXT_index_type_uint8 = true;
    ext->EXT_line_rasterization = true;
    ext->EXT_non_seamless_cube_map = true;
@@ -615,6 +616,56 @@ advk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
          fp3->linearTilingFeatures = linear;
          fp3->optimalTilingFeatures = optimal;
          fp3->bufferFeatures = buffer;
+      } else if (stype == VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT) {
+         auto *list = static_cast<VkDrmFormatModifierPropertiesListEXT *>(ext);
+         VK_OUTARRAY_MAKE_TYPED(VkDrmFormatModifierPropertiesEXT, out,
+                                list->pDrmFormatModifierProperties,
+                                &list->drmFormatModifierCount);
+         if (advk_format_supports_ubwc(pdev, format) &&
+             !(pdev->instance->debug_flags & ADVK_DEBUG_NOUBWC)) {
+            VkFormatFeatureFlags2 ubwc_feat =
+               optimal & ~(VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+                           VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT);
+            if (ubwc_feat) {
+               vk_outarray_append_typed(VkDrmFormatModifierPropertiesEXT, &out, p) {
+                  p->drmFormatModifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
+                  p->drmFormatModifierPlaneCount = 1;
+                  p->drmFormatModifierTilingFeatures = (VkFormatFeatureFlags)ubwc_feat;
+               }
+            }
+         }
+         if (linear) {
+            vk_outarray_append_typed(VkDrmFormatModifierPropertiesEXT, &out, p) {
+               p->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+               p->drmFormatModifierPlaneCount = 1;
+               p->drmFormatModifierTilingFeatures = (VkFormatFeatureFlags)linear;
+            }
+         }
+      } else if (stype == VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT) {
+         auto *list = static_cast<VkDrmFormatModifierPropertiesList2EXT *>(ext);
+         VK_OUTARRAY_MAKE_TYPED(VkDrmFormatModifierProperties2EXT, out,
+                                list->pDrmFormatModifierProperties,
+                                &list->drmFormatModifierCount);
+         if (advk_format_supports_ubwc(pdev, format) &&
+             !(pdev->instance->debug_flags & ADVK_DEBUG_NOUBWC)) {
+            VkFormatFeatureFlags2 ubwc_feat =
+               optimal & ~(VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+                           VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT);
+            if (ubwc_feat) {
+               vk_outarray_append_typed(VkDrmFormatModifierProperties2EXT, &out, p) {
+                  p->drmFormatModifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
+                  p->drmFormatModifierPlaneCount = 1;
+                  p->drmFormatModifierTilingFeatures = ubwc_feat;
+               }
+            }
+         }
+         if (linear) {
+            vk_outarray_append_typed(VkDrmFormatModifierProperties2EXT, &out, p) {
+               p->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+               p->drmFormatModifierPlaneCount = 1;
+               p->drmFormatModifierTilingFeatures = linear;
+            }
+         }
       }
    }
 }
@@ -628,7 +679,33 @@ advk_GetPhysicalDeviceImageFormatProperties2(
    VK_FROM_HANDLE(advk_physical_device, pdev, physicalDevice);
    enum a6xx_tile_mode tm =
       (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR) ? TILE6_LINEAR : TILE6_3;
+   bool is_ubwc_mod = false;
+
+   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+      const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod_info =
+         vk_find_struct_const(pImageFormatInfo->pNext,
+                              PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
+      if (!mod_info)
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if (mod_info->drmFormatModifier == DRM_FORMAT_MOD_LINEAR) {
+         tm = TILE6_LINEAR;
+      } else if (mod_info->drmFormatModifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) {
+         if ((pdev->instance->debug_flags & ADVK_DEBUG_NOUBWC) ||
+             !advk_format_supports_ubwc(pdev, pImageFormatInfo->format) ||
+             pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+         tm = TILE6_3;
+         is_ubwc_mod = true;
+      } else {
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      }
+   }
+
    VkFormatFeatureFlags2 feat = advk_format_features(pdev, pImageFormatInfo->format, tm);
+   if (is_ubwc_mod) {
+      feat &= ~(VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+                VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT);
+   }
    if (feat == 0)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 

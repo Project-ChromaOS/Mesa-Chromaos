@@ -502,13 +502,103 @@ advk_emit_barrier_hw(struct advk_cmd_buffer *cmd,
       advk_cs_emit_wfi(cs);
 }
 
+static void
+advk_fill_iova_u32(struct advk_cmd_buffer *cmd,
+                   uint64_t va,
+                   uint32_t total_dw,
+                   uint32_t data)
+{
+   struct advk_cs *cs = &cmd->cs;
+   if (total_dw == 0)
+      return;
+
+   if (total_dw <= 1024u) {
+      while (total_dw > 0) {
+         uint32_t chunk = MIN2(total_dw, 256u);
+         advk_cs_emit_pkt7(cs, CP_MEM_WRITE, 2 + chunk);
+         advk_cs_emit_qw(cs, va);
+         for (uint32_t i = 0; i < chunk; i++)
+            advk_cs_emit(cs, data);
+         va += (uint64_t)chunk * 4u;
+         total_dw -= chunk;
+      }
+   } else {
+      struct advk_cs_alloc pat = {};
+      if (advk_cs_alloc_data(&cmd->sub_cs, 1024u, 4, &pat) == VK_SUCCESS) {
+         for (uint32_t i = 0; i < 1024u; i++)
+            pat.map[i] = data;
+         while (total_dw > 0) {
+            uint32_t chunk = MIN2(total_dw, 1024u);
+            advk_cs_emit_pkt7(cs, CP_MEMCPY, 5);
+            advk_cs_emit(cs, chunk);
+            advk_cs_emit_qw(cs, pat.iova);
+            advk_cs_emit_qw(cs, va);
+            va += (uint64_t)chunk * 4u;
+            total_dw -= chunk;
+         }
+      }
+   }
+   advk_cs_emit_wfm(cs);
+}
+
+void
+advk_init_ubwc_flag_buffer(struct advk_cmd_buffer *cmd,
+                           struct advk_image *img,
+                           uint32_t base_layer,
+                           uint32_t layer_count)
+{
+   if (!img || !img->ubwc_enabled || !img->iova)
+      return;
+   const struct fdl_layout *l = &img->layout[0];
+   if (l->ubwc_layer_size == 0)
+      return;
+
+   uint64_t start_off;
+   uint64_t bytes;
+   if (img->vk.image_type == VK_IMAGE_TYPE_3D) {
+      start_off = 0;
+      bytes = l->ubwc_layer_size * img->vk.extent.depth;
+   } else {
+      uint32_t max_layers = img->vk.array_layers;
+      if (base_layer >= max_layers)
+         return;
+      uint32_t cnt = MIN2(layer_count, max_layers - base_layer);
+      start_off = (uint64_t)base_layer * l->ubwc_layer_size;
+      bytes = (uint64_t)cnt * l->ubwc_layer_size;
+   }
+
+   /* 0xff marks every UBWC 16x4 tile as uncompressed so stale pooled memory
+    * flag bytes can never corrupt partial A2D/Sysmem updates. */
+   advk_fill_iova_u32(cmd, img->iova + start_off, (uint32_t)(bytes / 4u), 0xffffffffu);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 advk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                          const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
-   (void)pDependencyInfo;
-   /* Clean conservative barrier for Milestone 1: UCHE flush + invalidate + WFI. */
+
+   if (!cmd->render.active && pDependencyInfo && pDependencyInfo->imageMemoryBarrierCount > 0) {
+      bool inited_any = false;
+      for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+         const VkImageMemoryBarrier2 *b = &pDependencyInfo->pImageMemoryBarriers[i];
+         if (b->oldLayout != VK_IMAGE_LAYOUT_UNDEFINED ||
+             b->newLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+             b->newLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+             b->newLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            continue;
+         VK_FROM_HANDLE(advk_image, img, b->image);
+         if (!img || !img->ubwc_enabled)
+            continue;
+         if (!inited_any) {
+            ADVK_CALLX(cmd->device, advk_emit_barrier_hw)(cmd, true, false, true);
+            inited_any = true;
+         }
+         uint32_t layers = vk_image_subresource_layer_count(&img->vk, &b->subresourceRange);
+         advk_init_ubwc_flag_buffer(cmd, img, b->subresourceRange.baseArrayLayer, layers);
+      }
+   }
+
    ADVK_CALLX(cmd->device, advk_emit_barrier_hw)(cmd, true, true, true);
 }
 

@@ -75,6 +75,7 @@ advk_parse_debug_flags(void)
       { "cs",      ADVK_DEBUG_CS      },
       { "sync",    ADVK_DEBUG_SYNC    },
       { "sysmem",  ADVK_DEBUG_SYSMEM  },
+      { "noubwc",  ADVK_DEBUG_NOUBWC  },
       { NULL, 0 },
    };
    return (uint32_t)parse_debug_string(os_get_option("ADVK_DEBUG"), flags);

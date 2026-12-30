@@ -42,6 +42,74 @@ advk_swiz(VkComponentSwizzle sw, unsigned char identity)
    }
 }
 
+bool
+advk_format_supports_ubwc(const struct advk_physical_device *pdev,
+                          VkFormat format)
+{
+   enum pipe_format pfmt = vk_format_to_pipe_format(format);
+   if (pfmt == PIPE_FORMAT_NONE || util_format_is_compressed(pfmt))
+      return false;
+   if (util_format_get_num_planes(pfmt) > 1)
+      return false;
+   if (format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+      return !pdev->info->props.broken_ds_ubwc_quirk;
+   if (util_format_is_depth_or_stencil(pfmt)) {
+      if (pdev->info->props.broken_ds_ubwc_quirk)
+         return false;
+      if (pfmt == PIPE_FORMAT_S8_UINT)
+         return pdev->info->props.has_8bpp_ubwc;
+      return fd6_pipe2depth(pfmt) != (enum a6xx_depth_format)~0;
+   }
+   uint32_t cpp = util_format_get_blocksize(pfmt);
+   if (!util_is_power_of_two_or_zero(cpp) || cpp == 0 || cpp > 32)
+      return false;
+   if (cpp == 1 && !pdev->info->props.has_8bpp_ubwc)
+      return false;
+   return fd6_color_format_supported(pdev->info, pfmt, TILE6_3);
+}
+
+static bool
+advk_image_ubwc_possible(const struct advk_physical_device *pdev,
+                         const VkImageCreateInfo *ci)
+{
+   if (pdev->instance->debug_flags & ADVK_DEBUG_NOUBWC)
+      return false;
+   if (ci->imageType == VK_IMAGE_TYPE_1D)
+      return false;
+   if (ci->imageType == VK_IMAGE_TYPE_3D && ci->mipLevels > 1)
+      return false;
+   if (ci->extent.width < 16)
+      return false;
+   if (!advk_format_supports_ubwc(pdev, ci->format))
+      return false;
+   /* Avoid UAV UBWC coherency quirk on storage images. */
+   if (ci->usage & VK_IMAGE_USAGE_STORAGE_BIT)
+      return false;
+   if (ci->flags & (VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+                    VK_IMAGE_CREATE_EXTENDED_USAGE_BIT))
+      return false;
+
+   if (ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
+      if (pdev->info->props.ubwc_all_formats_compatible)
+         return true;
+      const VkImageFormatListCreateInfo *fmt_list =
+         vk_find_struct_const(ci->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+      if (!fmt_list || fmt_list->viewFormatCount == 0)
+         return false;
+      enum fd6_ubwc_compat_type base =
+         fd6_ubwc_compat_mode(pdev->info, vk_format_to_pipe_format(ci->format));
+      if (base == FD6_UBWC_UNKNOWN_COMPAT)
+         return false;
+      for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
+         enum pipe_format vf = vk_format_to_pipe_format(fmt_list->pViewFormats[i]);
+         if (fd6_ubwc_compat_mode(pdev->info, vf) != base)
+            return false;
+      }
+   }
+
+   return true;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 advk_CreateImage(VkDevice _device,
                  const VkImageCreateInfo *pCreateInfo,
@@ -49,6 +117,7 @@ advk_CreateImage(VkDevice _device,
                  VkImage *pImage)
 {
    VK_FROM_HANDLE(advk_device, dev, _device);
+   struct advk_physical_device *pdev = dev->pdev;
 
    struct advk_image *img = static_cast<struct advk_image *>(
       vk_image_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*img)));
@@ -58,8 +127,65 @@ advk_CreateImage(VkDevice _device,
    enum pipe_format pfmt = vk_format_to_pipe_format(pCreateInfo->format);
    const struct wsi_image_create_info *wsi_info =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
-   bool linear = (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) ||
-                 (wsi_info && wsi_info->scanout);
+
+   bool linear = false;
+   bool ubwc = false;
+   bool force_ubwc = false;
+   struct fdl_explicit_layout explicit_layout = {};
+   const struct fdl_explicit_layout *explicit_ptr = NULL;
+   img->drm_modifier = DRM_FORMAT_MOD_INVALID;
+
+   if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+      const VkImageDrmFormatModifierExplicitCreateInfoEXT *exp_info =
+         vk_find_struct_const(pCreateInfo->pNext,
+                              IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+      const VkImageDrmFormatModifierListCreateInfoEXT *list_info =
+         vk_find_struct_const(pCreateInfo->pNext,
+                              IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
+      uint64_t chosen = DRM_FORMAT_MOD_LINEAR;
+      if (exp_info) {
+         chosen = exp_info->drmFormatModifier;
+         if (exp_info->drmFormatModifierPlaneCount > 0 && exp_info->pPlaneLayouts) {
+            explicit_layout.offset = exp_info->pPlaneLayouts[0].offset;
+            explicit_layout.pitch = exp_info->pPlaneLayouts[0].rowPitch;
+            explicit_ptr = &explicit_layout;
+         }
+      } else if (list_info) {
+         bool has_qcom = false;
+         bool has_lin = false;
+         for (uint32_t i = 0; i < list_info->drmFormatModifierCount; i++) {
+            if (list_info->pDrmFormatModifiers[i] == DRM_FORMAT_MOD_QCOM_COMPRESSED)
+               has_qcom = true;
+            else if (list_info->pDrmFormatModifiers[i] == DRM_FORMAT_MOD_LINEAR)
+               has_lin = true;
+         }
+         if (has_qcom && advk_format_supports_ubwc(pdev, pCreateInfo->format) &&
+             !(pdev->instance->debug_flags & ADVK_DEBUG_NOUBWC)) {
+            chosen = DRM_FORMAT_MOD_QCOM_COMPRESSED;
+         } else if (has_lin) {
+            chosen = DRM_FORMAT_MOD_LINEAR;
+         } else if (list_info->drmFormatModifierCount > 0) {
+            chosen = list_info->pDrmFormatModifiers[0];
+         }
+      }
+      img->drm_modifier = chosen;
+      if (chosen == DRM_FORMAT_MOD_QCOM_COMPRESSED) {
+         linear = false;
+         ubwc = true;
+         force_ubwc = true;
+      } else {
+         linear = true;
+         ubwc = false;
+      }
+   } else if (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR ||
+              (wsi_info && wsi_info->scanout)) {
+      linear = true;
+      ubwc = false;
+   } else {
+      linear = false;
+      ubwc = advk_image_ubwc_possible(pdev, pCreateInfo);
+   }
+
    struct fdl_image_params params = {
       .format = (pCreateInfo->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
                    ? PIPE_FORMAT_Z32_FLOAT : pfmt,
@@ -70,19 +196,25 @@ advk_CreateImage(VkDevice _device,
       .mip_levels = pCreateInfo->mipLevels,
       .array_size = pCreateInfo->arrayLayers,
       .tile_mode = linear ? TILE6_LINEAR : TILE6_3,
-      .ubwc = false, /* Clean uncompressed tiled/linear */
+      .ubwc = ubwc,
+      .force_ubwc = force_ubwc,
       .is_3d = pCreateInfo->imageType == VK_IMAGE_TYPE_3D,
       .is_mutable = !!(pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT),
    };
 
-   fdl6_layout_image(&img->layout[0], dev->pdev->info, &params, NULL);
+   if (!fdl6_layout_image(&img->layout[0], pdev->info, &params, explicit_ptr)) {
+      vk_image_destroy(&dev->vk, pAllocator, &img->vk);
+      return vk_error(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+   }
    img->plane_offset[0] = 0;
    uint64_t total = img->layout[0].size;
    uint32_t align_req = MAX2(img->layout[0].base_align, 4096u);
 
    if (pCreateInfo->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
       params.format = PIPE_FORMAT_S8_UINT;
-      fdl6_layout_image(&img->layout[1], dev->pdev->info, &params, NULL);
+      params.ubwc = false;
+      params.force_ubwc = false;
+      fdl6_layout_image(&img->layout[1], pdev->info, &params, NULL);
       uint32_t s_align = MAX2(img->layout[1].base_align, 4096u);
       img->plane_offset[1] = align64(total, s_align);
       total = img->plane_offset[1] + img->layout[1].size;
@@ -94,6 +226,17 @@ advk_CreateImage(VkDevice _device,
    img->ubwc_enabled = img->layout[0].ubwc;
 
    *pImage = advk_image_to_handle(img);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_GetImageDrmFormatModifierPropertiesEXT(
+   VkDevice _device,
+   VkImage _image,
+   VkImageDrmFormatModifierPropertiesEXT *pProperties)
+{
+   VK_FROM_HANDLE(advk_image, img, _image);
+   pProperties->drmFormatModifier = img->drm_modifier;
    return VK_SUCCESS;
 }
 
@@ -169,6 +312,19 @@ advk_GetImageSubresourceLayout2(VkDevice _device,
    const struct fdl_layout *l = &img->layout[0];
    uint32_t lvl = pSubresource->imageSubresource.mipLevel;
    uint32_t layer = pSubresource->imageSubresource.arrayLayer;
+
+   if (img->ubwc_enabled &&
+       (img->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+        (pSubresource->imageSubresource.aspectMask & VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT))) {
+      pLayout->subresourceLayout = (VkSubresourceLayout){
+         .offset = fdl_ubwc_offset(l, lvl, layer),
+         .size = l->size,
+         .rowPitch = fdl_pitch(l, lvl),
+         .arrayPitch = l->layer_size,
+         .depthPitch = fdl_layer_stride(l, lvl),
+      };
+      return;
+   }
 
    pLayout->subresourceLayout = (VkSubresourceLayout){
       .offset = fdl_surface_offset(l, lvl, layer),

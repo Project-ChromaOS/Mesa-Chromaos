@@ -160,14 +160,47 @@ static void
 advk_a2d_flush_before(struct advk_cmd_buffer *cmd)
 {
    uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
-   advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_CLEAN);
-   advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_CLEAN_COLOR);
-   if (cmd->ccu_mode != ADVK_CCU_SYSMEM) {
+   bool switched_ccu = (cmd->ccu_mode != ADVK_CCU_SYSMEM);
+   if (cmd->need_cache_flush) {
+      advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_CLEAN);
+      advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_CLEAN_COLOR);
+      advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_CLEAN_DEPTH);
+   }
+   if (switched_ccu) {
       advk_emit_ccu_config(cmd, false);
       advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
+      advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_INVALIDATE_DEPTH);
    }
-   advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_INVALIDATE);
-   advk_cs_emit_wfi(&cmd->cs);
+   if (cmd->need_cache_flush || switched_ccu) {
+      advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_INVALIDATE);
+      advk_cs_emit_wfi(&cmd->cs);
+   }
+}
+
+struct advk_a2d_ubwc {
+   bool enabled;
+   bool is_mutable;
+   uint64_t flag_va;
+   uint32_t flag_pitch;
+   uint32_t flag_apitch;
+};
+
+static inline struct advk_a2d_ubwc
+advk_a2d_ubwc_for(const struct advk_image *img,
+                  const struct fdl_layout *l,
+                  uint64_t plane_off,
+                  uint32_t mip,
+                  uint32_t slice)
+{
+   if (!fdl_ubwc_enabled(l, mip))
+      return (struct advk_a2d_ubwc){};
+   return (struct advk_a2d_ubwc){
+      .enabled = true,
+      .is_mutable = l->is_mutable && (fdl_tile_mode(l, mip) == TILE6_3),
+      .flag_va = img->iova + plane_off + fdl_ubwc_offset(l, mip, slice),
+      .flag_pitch = fdl_ubwc_pitch(l, mip),
+      .flag_apitch = (uint32_t)(l->ubwc_layer_size >> 2),
+   };
 }
 
 /* Build a lossless A2D copy format pair for raw buffer <-> image or image <-> image
@@ -244,6 +277,130 @@ advk_a2d_pick_swap_copy_fmt(enum pipe_format pfmt,
    out_dst->srgb = false;
 }
 
+/* Pick a lossless A2D format pair for buffer<->image and image<->image copies.
+ * When either surface uses UBWC, the A2D hardware format MUST belong to the
+ * same UBWC compression family as the image's native format (never FMT6_32_UINT
+ * on an RGBA8_UNORM or Z32_FLOAT UBWC surface!). */
+static void
+advk_a2d_pick_copy_fmt(enum pipe_format pfmt,
+                       enum a6xx_tile_mode src_base_tile,
+                       bool src_mutable,
+                       bool src_ubwc,
+                       enum a6xx_tile_mode dst_base_tile,
+                       bool dst_mutable,
+                       bool dst_ubwc,
+                       struct advk_a2d_fmt *out_src,
+                       struct advk_a2d_fmt *out_dst)
+{
+   if (!src_ubwc && !dst_ubwc) {
+      advk_a2d_pick_swap_copy_fmt(pfmt, src_base_tile, src_mutable,
+                                  dst_base_tile, dst_mutable, out_src, out_dst);
+      return;
+   }
+
+   if (pfmt == PIPE_FORMAT_Z32_FLOAT) {
+      *out_src = (struct advk_a2d_fmt){
+         .pfmt = PIPE_FORMAT_R32_FLOAT,
+         .hw_fmt = FMT6_32_FLOAT,
+         .swap = WZYX,
+         .ifmt = R2D_FLOAT32,
+         .out_type = OUTPUT_IFMT_2D_FLOAT,
+      };
+      *out_dst = *out_src;
+      return;
+   }
+   if (pfmt == PIPE_FORMAT_Z16_UNORM) {
+      *out_src = advk_a2d_color_fmt(PIPE_FORMAT_R16_UNORM, src_base_tile, true, src_mutable);
+      *out_dst = advk_a2d_color_fmt(PIPE_FORMAT_R16_UNORM, dst_base_tile, false, dst_mutable);
+      return;
+   }
+
+   uint32_t cpp = util_format_get_blocksize(pfmt);
+   unsigned ncomp = util_format_get_nr_components(pfmt);
+   unsigned bits0 = util_format_get_component_bits(pfmt, UTIL_FORMAT_COLORSPACE_RGB, 0);
+   enum a3xx_color_swap src_swap = fd6_color_swap(pfmt, src_base_tile, src_mutable);
+   enum a3xx_color_swap dst_swap = fd6_color_swap(pfmt, dst_base_tile, dst_mutable);
+   bool is_float = util_format_is_float(pfmt);
+
+   /* On A7xx/A8xx (ubwc_unorm_snorm_int_compatible), 8-bit and 16-bit uniform-width
+    * non-float formats share UBWC compression with their matching-channel UINT
+    * format while remaining 100% bit-exact (no sRGB / denorm modification). */
+   if (!is_float && bits0 == 8 && cpp == 4 && ncomp >= 3) {
+      *out_src = (struct advk_a2d_fmt){
+         .pfmt = PIPE_FORMAT_R8G8B8A8_UINT,
+         .hw_fmt = FMT6_8_8_8_8_UINT,
+         .swap = src_swap,
+         .ifmt = R2D_INT8,
+         .out_type = OUTPUT_IFMT_2D_UINT,
+      };
+      *out_dst = *out_src;
+      out_dst->swap = dst_swap;
+      return;
+   }
+   if (!is_float && bits0 == 8 && cpp == 2 && ncomp == 2) {
+      *out_src = (struct advk_a2d_fmt){
+         .pfmt = PIPE_FORMAT_R8G8_UINT,
+         .hw_fmt = FMT6_8_8_UINT,
+         .swap = src_swap,
+         .ifmt = R2D_INT8,
+         .out_type = OUTPUT_IFMT_2D_UINT,
+      };
+      *out_dst = *out_src;
+      out_dst->swap = dst_swap;
+      return;
+   }
+   if (!is_float && bits0 == 16 && cpp == 2 && ncomp == 1) {
+      *out_src = (struct advk_a2d_fmt){
+         .pfmt = PIPE_FORMAT_R16_UINT,
+         .hw_fmt = FMT6_16_UINT,
+         .swap = src_swap,
+         .ifmt = R2D_INT16,
+         .out_type = OUTPUT_IFMT_2D_UINT,
+      };
+      *out_dst = *out_src;
+      out_dst->swap = dst_swap;
+      return;
+   }
+   if (!is_float && bits0 == 16 && cpp == 4 && ncomp == 2) {
+      *out_src = (struct advk_a2d_fmt){
+         .pfmt = PIPE_FORMAT_R16G16_UINT,
+         .hw_fmt = FMT6_16_16_UINT,
+         .swap = src_swap,
+         .ifmt = R2D_INT16,
+         .out_type = OUTPUT_IFMT_2D_UINT,
+      };
+      *out_dst = *out_src;
+      out_dst->swap = dst_swap;
+      return;
+   }
+   if (!is_float && bits0 == 16 && cpp == 8 && ncomp >= 3) {
+      *out_src = (struct advk_a2d_fmt){
+         .pfmt = PIPE_FORMAT_R16G16B16A16_UINT,
+         .hw_fmt = FMT6_16_16_16_16_UINT,
+         .swap = src_swap,
+         .ifmt = R2D_INT16,
+         .out_type = OUTPUT_IFMT_2D_UINT,
+      };
+      *out_dst = *out_src;
+      out_dst->swap = dst_swap;
+      return;
+   }
+   if (!is_float && bits0 == 32) {
+      *out_src = advk_a2d_raw_copy_fmt(cpp);
+      out_src->swap = src_swap;
+      *out_dst = *out_src;
+      out_dst->swap = dst_swap;
+      return;
+   }
+
+   /* Float formats and packed formats (R5G6B5, A1R5G5B5, R4G4B4A4, R10G10B10A2,
+    * R11G11B10F, etc.): use native channel format with sRGB disabled. */
+   *out_src = advk_a2d_color_fmt(pfmt, src_base_tile, true, src_mutable);
+   out_src->srgb = false;
+   *out_dst = advk_a2d_color_fmt(pfmt, dst_base_tile, false, dst_mutable);
+   out_dst->srgb = false;
+}
+
 template <chip CHIP>
 static void
 advk_a2d_flush_after(struct advk_cmd_buffer *cmd)
@@ -280,7 +437,9 @@ advk_a2d_emit_copy_2d(struct advk_cmd_buffer *cmd,
                       enum adreno_rb_blend_factor c_dst = FACTOR_ZERO,
                       enum adreno_rb_blend_factor a_src = FACTOR_ZERO,
                       enum adreno_rb_blend_factor a_dst = FACTOR_ZERO,
-                      enum a6xx_rotation rotate = ROTATE_0)
+                      enum a6xx_rotation rotate = ROTATE_0,
+                      struct advk_a2d_ubwc src_ubwc = {},
+                      struct advk_a2d_ubwc dst_ubwc = {})
 {
    struct advk_cs *cs = &cmd->cs;
 
@@ -344,11 +503,13 @@ advk_a2d_emit_copy_2d(struct advk_cmd_buffer *cmd,
          .color_format = src_fmt->hw_fmt,
          .tile_mode = src_tile,
          .color_swap = src_fmt->swap,
+         .flags = src_ubwc.enabled,
          .srgb = src_fmt->srgb,
          .samples = MSAA_ONE,
          .filter = filter_linear,
          .unk20 = true,
          .unk22 = true,
+         .mutableen = src_ubwc.is_mutable,
       ),
       TPL1_A2D_SRC_TEXTURE_SIZE(CHIP,
          .width = src_w,
@@ -356,8 +517,8 @@ advk_a2d_emit_copy_2d(struct advk_cmd_buffer *cmd,
       ),
       TPL1_A2D_SRC_TEXTURE_BASE(CHIP, .qword = src_va),
       TPL1_A2D_SRC_TEXTURE_PITCH(CHIP, .pitch = src_pitch),
-      TPL1_A2D_SRC_TEXTURE_FLAG_BASE(CHIP, .qword = 0),
-      TPL1_A2D_SRC_TEXTURE_FLAG_PITCH(CHIP, 0),
+      TPL1_A2D_SRC_TEXTURE_FLAG_BASE(CHIP, .qword = src_ubwc.flag_va),
+      TPL1_A2D_SRC_TEXTURE_FLAG_PITCH(CHIP, src_ubwc.flag_pitch),
    );
 
    /* Destination surface setup. */
@@ -366,13 +527,18 @@ advk_a2d_emit_copy_2d(struct advk_cmd_buffer *cmd,
          .color_format = dst_fmt->hw_fmt,
          .tile_mode = dst_tile,
          .color_swap = dst_fmt->swap,
+         .flags = dst_ubwc.enabled,
          .srgb = dst_fmt->srgb,
          .samples = MSAA_ONE,
+         .mutableen = dst_ubwc.is_mutable,
       ),
       A6XX_RB_A2D_DEST_BUFFER_BASE(.qword = dst_va),
       A6XX_RB_A2D_DEST_BUFFER_PITCH(dst_pitch),
-      A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE(.qword = 0),
-      A6XX_RB_A2D_DEST_FLAG_BUFFER_PITCH(0),
+      A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE(.qword = dst_ubwc.flag_va),
+      A6XX_RB_A2D_DEST_FLAG_BUFFER_PITCH(
+         .pitch = dst_ubwc.flag_pitch,
+         .array_pitch = dst_ubwc.flag_apitch,
+      ),
       RB_A2D_DEST_BUFFER_ARRAY_PITCH(CHIP, 0),
    );
 
@@ -404,12 +570,14 @@ advk_a2d_emit_clear_2d(struct advk_cmd_buffer *cmd,
                        enum adreno_rb_blend_factor c_src = FACTOR_ZERO,
                        enum adreno_rb_blend_factor c_dst = FACTOR_ZERO,
                        enum adreno_rb_blend_factor a_src = FACTOR_ZERO,
-                       enum adreno_rb_blend_factor a_dst = FACTOR_ZERO)
+                       enum adreno_rb_blend_factor a_dst = FACTOR_ZERO,
+                       struct advk_a2d_ubwc dst_ubwc = {})
 {
    struct advk_cs *cs = &cmd->cs;
 
    advk_cs_emit_marker<CHIP>(cs, RM6_BLIT2DSCALE, false);
 
+   bool is_z24s8_dst = (dst_fmt->hw_fmt == FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8);
    enum a6xx_format sp_out_fmt =
       (dst_fmt->hw_fmt == FMT6_10_10_10_2_UNORM_DEST)
          ? FMT6_16_16_16_16_FLOAT
@@ -419,6 +587,7 @@ advk_a2d_emit_clear_2d(struct advk_cmd_buffer *cmd,
       GRAS_A2D_BLT_CNTL(CHIP,
          .solid_color = true,
          .color_format = dst_fmt->hw_fmt,
+         .is_src_yuv = is_z24s8_dst,
          .mask = 0xf,
          .ifmt = dst_fmt->ifmt,
          .raster_mode = TYPE_TILED,
@@ -426,6 +595,7 @@ advk_a2d_emit_clear_2d(struct advk_cmd_buffer *cmd,
       A6XX_RB_A2D_BLT_CNTL(
          .solid_color = true,
          .color_format = dst_fmt->hw_fmt,
+         .is_src_yuv = is_z24s8_dst,
          .mask = 0xf,
          .ifmt = dst_fmt->ifmt,
          .raster_mode = TYPE_TILED,
@@ -452,13 +622,18 @@ advk_a2d_emit_clear_2d(struct advk_cmd_buffer *cmd,
          .color_format = dst_fmt->hw_fmt,
          .tile_mode = dst_tile,
          .color_swap = dst_fmt->swap,
+         .flags = dst_ubwc.enabled,
          .srgb = dst_fmt->srgb,
          .samples = MSAA_ONE,
+         .mutableen = dst_ubwc.is_mutable,
       ),
       A6XX_RB_A2D_DEST_BUFFER_BASE(.qword = dst_va),
       A6XX_RB_A2D_DEST_BUFFER_PITCH(dst_pitch),
-      A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE(.qword = 0),
-      A6XX_RB_A2D_DEST_FLAG_BUFFER_PITCH(0),
+      A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE(.qword = dst_ubwc.flag_va),
+      A6XX_RB_A2D_DEST_FLAG_BUFFER_PITCH(
+         .pitch = dst_ubwc.flag_pitch,
+         .array_pitch = dst_ubwc.flag_apitch,
+      ),
       RB_A2D_DEST_BUFFER_ARRAY_PITCH(CHIP, 0),
       A6XX_RB_A2D_CLEAR_COLOR_DW0(clear_dw[0]),
       A6XX_RB_A2D_CLEAR_COLOR_DW1(clear_dw[1]),
@@ -631,6 +806,9 @@ advk_copy_buffer_to_image_hw(struct advk_cmd_buffer *cmd,
 
       enum a6xx_tile_mode dst_tile = (enum a6xx_tile_mode)fdl_tile_mode(pl, mip);
       uint32_t dst_pitch = fdl_pitch(pl, mip);
+      bool dst_is_ubwc = fdl_ubwc_enabled(pl, mip);
+      if (is_z24s8 && dst_is_ubwc)
+         r_img_fmt.hw_fmt = FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8;
       uint32_t x_scale = (!is_z24s8 && !is_d32s8 &&
                           (eff_cpp == 3 || eff_cpp == 6 || eff_cpp == 12)) ? 3u : 1u;
       if (x_scale == 3) {
@@ -638,15 +816,20 @@ advk_copy_buffer_to_image_hw(struct advk_cmd_buffer *cmd,
          r_img_fmt = r_buf_fmt;
          w *= 3u;
          dx *= 3u;
+      } else if (is_d32s8 && !d32s8_stencil && dst_is_ubwc) {
+         advk_a2d_pick_copy_fmt(PIPE_FORMAT_Z32_FLOAT, TILE6_LINEAR, false, false,
+                                (enum a6xx_tile_mode)pl->tile_mode, pl->is_mutable, true,
+                                &r_buf_fmt, &r_img_fmt);
       } else if (!is_z24s8 && !is_d32s8) {
-         advk_a2d_pick_swap_copy_fmt(pfmt, TILE6_LINEAR, false,
-                                     (enum a6xx_tile_mode)pl->tile_mode, pl->is_mutable,
-                                     &r_buf_fmt, &r_img_fmt);
+         advk_a2d_pick_copy_fmt(pfmt, TILE6_LINEAR, false, false,
+                                (enum a6xx_tile_mode)pl->tile_mode, pl->is_mutable, dst_is_ubwc,
+                                &r_buf_fmt, &r_img_fmt);
       }
 
       for (uint32_t s = 0; s < slice_count; s++) {
          uint64_t src_va = src->iova + r->bufferOffset + s * buf_slice_bytes;
          uint64_t dst_va = dst->iova + plane_off + fdl_surface_offset(pl, mip, base_slice + s);
+         struct advk_a2d_ubwc dst_ubwc = advk_a2d_ubwc_for(dst, pl, plane_off, mip, base_slice + s);
 
          if ((src_va & 63) == 0 && (buf_row_bytes & 63) == 0) {
             advk_a2d_emit_copy_2d<CHIP>(
@@ -655,7 +838,8 @@ advk_copy_buffer_to_image_hw(struct advk_cmd_buffer *cmd,
                0, 0, (int32_t)(w - 1), (int32_t)(h - 1),
                dst_va, dst_pitch, dst_tile, &r_img_fmt,
                dx, dy, dx + w - 1, dy + h - 1,
-               false, true, pop, FACTOR_ZERO, c_dst, a_src, FACTOR_ZERO);
+               false, true, pop, FACTOR_ZERO, c_dst, a_src, FACTOR_ZERO,
+               ROTATE_0, {}, dst_ubwc);
          } else {
             /* Stage into a 64B-aligned linear strip in sub_cs, then A2D into image. */
             uint32_t aligned_pitch = align(copy_row_bytes, 64u);
@@ -679,7 +863,8 @@ advk_copy_buffer_to_image_hw(struct advk_cmd_buffer *cmd,
                0, 0, (int32_t)(w - 1), (int32_t)(h - 1),
                dst_va, dst_pitch, dst_tile, &r_img_fmt,
                dx, dy, dx + w - 1, dy + h - 1,
-               false, true, pop, FACTOR_ZERO, c_dst, a_src, FACTOR_ZERO);
+               false, true, pop, FACTOR_ZERO, c_dst, a_src, FACTOR_ZERO,
+               ROTATE_0, {}, dst_ubwc);
          }
       }
    }
@@ -760,6 +945,9 @@ advk_copy_image_to_buffer_hw(struct advk_cmd_buffer *cmd,
 
       enum a6xx_tile_mode src_tile = (enum a6xx_tile_mode)fdl_tile_mode(pl, mip);
       uint32_t src_pitch = fdl_pitch(pl, mip);
+      bool src_is_ubwc = fdl_ubwc_enabled(pl, mip);
+      if (is_z24s8 && src_is_ubwc)
+         r_img_fmt.hw_fmt = FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8;
       uint32_t src_w = DIV_ROUND_UP(u_minify(src->vk.extent.width, mip), bw);
       uint32_t src_h = DIV_ROUND_UP(u_minify(src->vk.extent.height, mip), bh);
       uint32_t x_scale = (!is_z24s8 && !is_d32s8 &&
@@ -770,15 +958,22 @@ advk_copy_image_to_buffer_hw(struct advk_cmd_buffer *cmd,
          w *= 3u;
          sx *= 3u;
          src_w *= 3u;
+      } else if (is_d32s8 && !d32s8_stencil && src_is_ubwc) {
+         advk_a2d_pick_copy_fmt(PIPE_FORMAT_Z32_FLOAT,
+                                (enum a6xx_tile_mode)pl->tile_mode, pl->is_mutable, true,
+                                TILE6_LINEAR, false, false,
+                                &r_img_fmt, &r_buf_fmt);
       } else if (!is_z24s8 && !is_d32s8) {
-         advk_a2d_pick_swap_copy_fmt(pfmt, (enum a6xx_tile_mode)pl->tile_mode, pl->is_mutable,
-                                     TILE6_LINEAR, false,
-                                     &r_img_fmt, &r_buf_fmt);
+         advk_a2d_pick_copy_fmt(pfmt,
+                                (enum a6xx_tile_mode)pl->tile_mode, pl->is_mutable, src_is_ubwc,
+                                TILE6_LINEAR, false, false,
+                                &r_img_fmt, &r_buf_fmt);
       }
 
       for (uint32_t s = 0; s < slice_count; s++) {
          uint64_t src_va = src->iova + plane_off + fdl_surface_offset(pl, mip, base_slice + s);
          uint64_t dst_va = dst->iova + r->bufferOffset + s * buf_slice_bytes;
+         struct advk_a2d_ubwc src_ubwc = advk_a2d_ubwc_for(src, pl, plane_off, mip, base_slice + s);
 
          if ((dst_va & 63) == 0 && (buf_row_bytes & 63) == 0) {
             advk_a2d_emit_copy_2d<CHIP>(
@@ -787,7 +982,9 @@ advk_copy_image_to_buffer_hw(struct advk_cmd_buffer *cmd,
                (int32_t)sx, (int32_t)sy, (int32_t)(sx + w - 1), (int32_t)(sy + h - 1),
                dst_va, buf_row_bytes, TILE6_LINEAR, &r_buf_fmt,
                0, 0, w - 1, h - 1,
-               false, true);
+               false, true,
+               PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
+               ROTATE_0, src_ubwc, {});
          } else {
             uint32_t aligned_pitch = align(copy_row_bytes, 64u);
             uint32_t total_bytes = aligned_pitch * h;
@@ -801,7 +998,9 @@ advk_copy_image_to_buffer_hw(struct advk_cmd_buffer *cmd,
                (int32_t)sx, (int32_t)sy, (int32_t)(sx + w - 1), (int32_t)(sy + h - 1),
                stage.iova, aligned_pitch, TILE6_LINEAR, &r_buf_fmt,
                0, 0, w - 1, h - 1,
-               false, true);
+               false, true,
+               PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
+               ROTATE_0, src_ubwc, {});
             advk_a2d_flush_after<CHIP>(cmd);
 
             for (uint32_t y = 0; y < h; y++) {
@@ -884,36 +1083,129 @@ advk_copy_image_hw(struct advk_cmd_buffer *cmd, const VkCopyImageInfo2 *info)
          sw *= 3u;
       }
 
-      if (!is_3comp && !src_d32s8 && !dst_d32s8 && !util_format_is_compressed(spfmt) &&
-          !util_format_is_compressed(dpfmt)) {
+      bool s_ubwc_en = fdl_ubwc_enabled(sl, smip);
+      bool d_ubwc_en = fdl_ubwc_enabled(dl, dmip);
+      if (src_d32s8 && !s_stencil && (s_ubwc_en || d_ubwc_en)) {
+         advk_a2d_pick_copy_fmt(PIPE_FORMAT_Z32_FLOAT,
+                                (enum a6xx_tile_mode)sl->tile_mode, sl->is_mutable, s_ubwc_en,
+                                (enum a6xx_tile_mode)dl->tile_mode, dl->is_mutable, d_ubwc_en,
+                                &sfmt, &dfmt);
+      } else if (!is_3comp && !src_d32s8 && !dst_d32s8 && !util_format_is_compressed(spfmt) &&
+                 !util_format_is_compressed(dpfmt)) {
          enum a6xx_tile_mode s_base = (enum a6xx_tile_mode)sl->tile_mode;
          enum a6xx_tile_mode d_base = (enum a6xx_tile_mode)dl->tile_mode;
-         enum a3xx_color_swap s_lin = fd6_color_swap(spfmt, TILE6_LINEAR, false);
-         enum a3xx_color_swap s_mem = fd6_color_swap(spfmt, s_base, sl->is_mutable);
-         enum a3xx_color_swap d_lin = fd6_color_swap(dpfmt, TILE6_LINEAR, false);
-         enum a3xx_color_swap d_mem = fd6_color_swap(dpfmt, d_base, dl->is_mutable);
-         bool s_swapped = (s_lin != s_mem);
-         bool d_swapped = (d_lin != d_mem);
-         bool s_r8g8 = (cpp == 2 && util_format_get_nr_components(spfmt) == 2 &&
-                        util_format_get_component_bits(spfmt, UTIL_FORMAT_COLORSPACE_RGB, 0) == 8);
-         bool d_r8g8 = (cpp == 2 && util_format_get_nr_components(dpfmt) == 2 &&
-                        util_format_get_component_bits(dpfmt, UTIL_FORMAT_COLORSPACE_RGB, 0) == 8);
-         if (s_r8g8 && d_r8g8) {
-            advk_a2d_pick_swap_copy_fmt(spfmt, s_base, sl->is_mutable,
-                                        d_base, dl->is_mutable, &sfmt, &dfmt);
-         } else if (s_swapped && !d_swapped) {
-            advk_a2d_pick_swap_copy_fmt(spfmt, s_base, sl->is_mutable,
-                                        TILE6_LINEAR, false, &sfmt, &dfmt);
-         } else if (!s_swapped && d_swapped) {
-            advk_a2d_pick_swap_copy_fmt(dpfmt, TILE6_LINEAR, false,
-                                        d_base, dl->is_mutable, &sfmt, &dfmt);
-         } else if (s_swapped && d_swapped && (s_lin != d_lin || s_mem != d_mem)) {
-            advk_a2d_pick_swap_copy_fmt(dpfmt, s_base, sl->is_mutable,
-                                        d_base, dl->is_mutable, &sfmt, &dfmt);
+         if (s_ubwc_en || d_ubwc_en) {
+            struct advk_a2d_fmt dummy;
+            if (s_ubwc_en) {
+               advk_a2d_pick_copy_fmt(spfmt, s_base, sl->is_mutable, true,
+                                      d_base, dl->is_mutable, d_ubwc_en, &sfmt, &dummy);
+            } else {
+               advk_a2d_pick_copy_fmt(dpfmt, s_base, sl->is_mutable, false,
+                                      d_base, dl->is_mutable, true, &sfmt, &dummy);
+            }
+            if (d_ubwc_en) {
+               advk_a2d_pick_copy_fmt(dpfmt, s_base, sl->is_mutable, s_ubwc_en,
+                                      d_base, dl->is_mutable, true, &dummy, &dfmt);
+            } else {
+               advk_a2d_pick_copy_fmt(spfmt, s_base, sl->is_mutable, true,
+                                      d_base, dl->is_mutable, false, &dummy, &dfmt);
+            }
+         } else {
+            enum a3xx_color_swap s_lin = fd6_color_swap(spfmt, TILE6_LINEAR, false);
+            enum a3xx_color_swap s_mem = fd6_color_swap(spfmt, s_base, sl->is_mutable);
+            enum a3xx_color_swap d_lin = fd6_color_swap(dpfmt, TILE6_LINEAR, false);
+            enum a3xx_color_swap d_mem = fd6_color_swap(dpfmt, d_base, dl->is_mutable);
+            bool s_swapped = (s_lin != s_mem);
+            bool d_swapped = (d_lin != d_mem);
+            bool s_r8g8 = (cpp == 2 && util_format_get_nr_components(spfmt) == 2 &&
+                           util_format_get_component_bits(spfmt, UTIL_FORMAT_COLORSPACE_RGB, 0) == 8);
+            bool d_r8g8 = (cpp == 2 && util_format_get_nr_components(dpfmt) == 2 &&
+                           util_format_get_component_bits(dpfmt, UTIL_FORMAT_COLORSPACE_RGB, 0) == 8);
+            if (s_r8g8 && d_r8g8) {
+               advk_a2d_pick_swap_copy_fmt(spfmt, s_base, sl->is_mutable,
+                                           d_base, dl->is_mutable, &sfmt, &dfmt);
+            } else if (s_swapped && !d_swapped) {
+               advk_a2d_pick_swap_copy_fmt(spfmt, s_base, sl->is_mutable,
+                                           TILE6_LINEAR, false, &sfmt, &dfmt);
+            } else if (!s_swapped && d_swapped) {
+               advk_a2d_pick_swap_copy_fmt(dpfmt, TILE6_LINEAR, false,
+                                           d_base, dl->is_mutable, &sfmt, &dfmt);
+            } else if (s_swapped && d_swapped && (s_lin != d_lin || s_mem != d_mem)) {
+               advk_a2d_pick_swap_copy_fmt(dpfmt, s_base, sl->is_mutable,
+                                           d_base, dl->is_mutable, &sfmt, &dfmt);
+            }
+         }
+      }
+
+      bool s_z24s8 = (spfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT || spfmt == PIPE_FORMAT_Z24X8_UNORM);
+      bool d_z24s8 = (dpfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT || dpfmt == PIPE_FORMAT_Z24X8_UNORM);
+      if (s_z24s8 || d_z24s8) {
+         struct advk_a2d_fmt z_unorm = {
+            .pfmt = PIPE_FORMAT_R8G8B8A8_UNORM,
+            .hw_fmt = FMT6_8_8_8_8_UNORM,
+            .swap = WZYX,
+            .ifmt = R2D_UNORM8,
+            .out_type = OUTPUT_IFMT_2D_FLOAT,
+         };
+         sfmt = z_unorm;
+         dfmt = z_unorm;
+         if (s_z24s8 && fdl_ubwc_enabled(sl, smip))
+            sfmt.hw_fmt = FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8;
+         if (d_z24s8 && fdl_ubwc_enabled(dl, dmip))
+            dfmt.hw_fmt = FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8;
+      }
+
+      /* Cross-format raw CopyImage with UBWC (e.g. RGBA8_UNORM <-> R32_UINT):
+       * A2D converts per-channel when src/dst channel layouts differ, so stage
+       * bit-exactly through a linear scratch slice in sub_cs. */
+      bool need_raw_stage = (s_ubwc_en || d_ubwc_en) &&
+                            !s_z24s8 && !d_z24s8 &&
+                            (sfmt.hw_fmt != dfmt.hw_fmt ||
+                             sfmt.ifmt != dfmt.ifmt ||
+                             sfmt.out_type != dfmt.out_type);
+      if (need_raw_stage) {
+         uint32_t stage_pitch = align(w * cpp, 64u);
+         uint32_t stage_bytes = stage_pitch * h;
+         struct advk_cs_alloc stage = {};
+         if (advk_cs_alloc_data(&cmd->sub_cs, DIV_ROUND_UP(stage_bytes, 4u), 16u, &stage) == VK_SUCCESS) {
+            struct advk_a2d_fmt s_lin_fmt = sfmt;
+            s_lin_fmt.swap = fd6_color_swap(spfmt, TILE6_LINEAR, false);
+            struct advk_a2d_fmt d_lin_fmt = dfmt;
+            d_lin_fmt.swap = fd6_color_swap(dpfmt, TILE6_LINEAR, false);
+            for (uint32_t s = 0; s < slices; s++) {
+               struct advk_a2d_ubwc src_ubwc = advk_a2d_ubwc_for(src, sl, s_plane_off, smip, sbase + s);
+               struct advk_a2d_ubwc dst_ubwc = advk_a2d_ubwc_for(dst, dl, d_plane_off, dmip, dbase + s);
+               advk_a2d_emit_copy_2d<CHIP>(
+                  cmd,
+                  src->iova + s_plane_off + fdl_surface_offset(sl, smip, sbase + s),
+                  spitch, sw, sh, stile, &sfmt,
+                  (int32_t)sx, (int32_t)sy, (int32_t)(sx + w - 1), (int32_t)(sy + h - 1),
+                  stage.iova, stage_pitch, TILE6_LINEAR, &s_lin_fmt,
+                  0, 0, w - 1, h - 1,
+                  false, true,
+                  PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
+                  ROTATE_0, src_ubwc, {});
+               advk_a2d_flush_after<CHIP>(cmd);
+               advk_a2d_emit_copy_2d<CHIP>(
+                  cmd,
+                  stage.iova, stage_pitch, w, h, TILE6_LINEAR, &d_lin_fmt,
+                  0, 0, (int32_t)(w - 1), (int32_t)(h - 1),
+                  dst->iova + d_plane_off + fdl_surface_offset(dl, dmip, dbase + s),
+                  dpitch, dtile, &dfmt,
+                  dx, dy, dx + w - 1, dy + h - 1,
+                  false, true,
+                  PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
+                  ROTATE_0, {}, dst_ubwc);
+               if (s + 1 < slices)
+                  advk_a2d_flush_after<CHIP>(cmd);
+            }
+            continue;
          }
       }
 
       for (uint32_t s = 0; s < slices; s++) {
+         struct advk_a2d_ubwc src_ubwc = advk_a2d_ubwc_for(src, sl, s_plane_off, smip, sbase + s);
+         struct advk_a2d_ubwc dst_ubwc = advk_a2d_ubwc_for(dst, dl, d_plane_off, dmip, dbase + s);
          advk_a2d_emit_copy_2d<CHIP>(
             cmd,
             src->iova + s_plane_off + fdl_surface_offset(sl, smip, sbase + s),
@@ -922,7 +1214,9 @@ advk_copy_image_hw(struct advk_cmd_buffer *cmd, const VkCopyImageInfo2 *info)
             dst->iova + d_plane_off + fdl_surface_offset(dl, dmip, dbase + s),
             dpitch, dtile, &dfmt,
             dx, dy, dx + w - 1, dy + h - 1,
-            false, true);
+            false, true,
+            PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
+            ROTATE_0, src_ubwc, dst_ubwc);
       }
    }
 
@@ -1002,6 +1296,8 @@ advk_blit_image_hw(struct advk_cmd_buffer *cmd, const VkBlitImageInfo2 *info)
             uint32_t d_slice = (dst->vk.image_type == VK_IMAGE_TYPE_3D)
                                   ? (uint32_t)(d_z0 + dz)
                                   : r->dstSubresource.baseArrayLayer;
+            struct advk_a2d_ubwc src_ubwc = advk_a2d_ubwc_for(src, sl, 0, smip, s_slice);
+            struct advk_a2d_ubwc dst_ubwc = advk_a2d_ubwc_for(dst, dl, 0, dmip, d_slice);
             advk_a2d_emit_copy_2d<CHIP>(
                cmd,
                src->iova + fdl_surface_offset(sl, smip, s_slice),
@@ -1012,22 +1308,26 @@ advk_blit_image_hw(struct advk_cmd_buffer *cmd, const VkBlitImageInfo2 *info)
                dx0, dy0, dx1_excl - 1, dy1_excl - 1,
                linear, false,
                PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
-               rot);
+               rot, src_ubwc, dst_ubwc);
          }
       } else {
          uint32_t layers = vk_image_subresource_layer_count(&src->vk, &r->srcSubresource);
          for (uint32_t lyr = 0; lyr < layers; lyr++) {
+            uint32_t s_slice = r->srcSubresource.baseArrayLayer + lyr;
+            uint32_t d_slice = r->dstSubresource.baseArrayLayer + lyr;
+            struct advk_a2d_ubwc src_ubwc = advk_a2d_ubwc_for(src, sl, 0, smip, s_slice);
+            struct advk_a2d_ubwc dst_ubwc = advk_a2d_ubwc_for(dst, dl, 0, dmip, d_slice);
             advk_a2d_emit_copy_2d<CHIP>(
                cmd,
-               src->iova + fdl_surface_offset(sl, smip, r->srcSubresource.baseArrayLayer + lyr),
+               src->iova + fdl_surface_offset(sl, smip, s_slice),
                fdl_pitch(sl, smip), sw, sh, stile, &sfmt,
                s_x0, s_y0, s_x1 - 1, s_y1 - 1,
-               dst->iova + fdl_surface_offset(dl, dmip, r->dstSubresource.baseArrayLayer + lyr),
+               dst->iova + fdl_surface_offset(dl, dmip, d_slice),
                fdl_pitch(dl, dmip), dtile, &dfmt,
                dx0, dy0, dx1_excl - 1, dy1_excl - 1,
                linear, false,
                PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
-               rot);
+               rot, src_ubwc, dst_ubwc);
          }
       }
    }
@@ -1072,11 +1372,14 @@ advk_clear_color_image_hw(struct advk_cmd_buffer *cmd,
             uint32_t slice = (img->vk.image_type == VK_IMAGE_TYPE_3D)
                                 ? s
                                 : (r->baseArrayLayer + s);
+            struct advk_a2d_ubwc dst_ubwc = advk_a2d_ubwc_for(img, l, 0, mip, slice);
             advk_a2d_emit_clear_2d<CHIP>(
                cmd,
                img->iova + fdl_surface_offset(l, mip, slice),
                dpitch, dtile, &dfmt,
-               0, 0, w - 1, h - 1, clear_dw);
+               0, 0, w - 1, h - 1, clear_dw,
+               PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
+               dst_ubwc);
          }
       }
    }
@@ -1154,6 +1457,7 @@ advk_a2d_clear_color_iview_hw(struct advk_cmd_buffer *cmd,
    advk_a2d_flush_before<CHIP>(cmd);
    for (uint32_t s = 0; s < iview->vk.layer_count; s++) {
       uint32_t slice = iview->vk.base_array_layer + s;
+      struct advk_a2d_ubwc dst_ubwc = advk_a2d_ubwc_for(img, l, 0, mip, slice);
       advk_a2d_emit_clear_2d<CHIP>(
          cmd,
          img->iova + fdl_surface_offset(l, mip, slice),
@@ -1161,7 +1465,9 @@ advk_a2d_clear_color_iview_hw(struct advk_cmd_buffer *cmd,
          (uint32_t)rect->offset.x, (uint32_t)rect->offset.y,
          (uint32_t)rect->offset.x + rect->extent.width - 1,
          (uint32_t)rect->offset.y + rect->extent.height - 1,
-         clear_dw);
+         clear_dw,
+         PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
+         dst_ubwc);
    }
    advk_a2d_flush_after<CHIP>(cmd);
 }
@@ -1215,17 +1521,32 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
    if (pfmt == PIPE_FORMAT_Z16_UNORM) {
       if (!clear_depth)
          return;
-      dfmt = advk_a2d_raw_copy_fmt(2);
-      clear_dw[0] = advk_pack_unorm_depth(depth, 16);
+      if (fdl_ubwc_enabled(l, mip)) {
+         dfmt = advk_a2d_color_fmt(PIPE_FORMAT_R16_UNORM, (enum a6xx_tile_mode)l->tile_mode, false, l->is_mutable);
+         clear_dw[0] = fui(CLAMP(depth, 0.0f, 1.0f));
+      } else {
+         dfmt = advk_a2d_raw_copy_fmt(2);
+         clear_dw[0] = advk_pack_unorm_depth(depth, 16);
+      }
    } else if (pfmt == PIPE_FORMAT_Z32_FLOAT) {
       if (!clear_depth)
          return;
-      dfmt = advk_a2d_raw_copy_fmt(4);
+      if (fdl_ubwc_enabled(l, mip)) {
+         dfmt = {
+            .pfmt = PIPE_FORMAT_R32_FLOAT,
+            .hw_fmt = FMT6_32_FLOAT,
+            .swap = WZYX,
+            .ifmt = R2D_FLOAT32,
+            .out_type = OUTPUT_IFMT_2D_FLOAT,
+         };
+      } else {
+         dfmt = advk_a2d_raw_copy_fmt(4);
+      }
       clear_dw[0] = fui(depth);
    } else if (pfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT || pfmt == PIPE_FORMAT_Z24X8_UNORM) {
       dfmt = {
          .pfmt = PIPE_FORMAT_R8G8B8A8_UNORM,
-         .hw_fmt = FMT6_8_8_8_8_UNORM,
+         .hw_fmt = fdl_ubwc_enabled(l, mip) ? FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 : FMT6_8_8_8_8_UNORM,
          .swap = WZYX,
          .ifmt = R2D_UNORM8,
          .out_type = OUTPUT_IFMT_2D_FLOAT,
@@ -1249,16 +1570,27 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
    } else if (pfmt == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
       advk_a2d_flush_before<CHIP>(cmd);
       if (clear_depth) {
-         struct advk_a2d_fmt zfmt = advk_a2d_raw_copy_fmt(4);
+         struct advk_a2d_fmt zfmt = fdl_ubwc_enabled(l, mip)
+            ? (struct advk_a2d_fmt){
+                 .pfmt = PIPE_FORMAT_R32_FLOAT,
+                 .hw_fmt = FMT6_32_FLOAT,
+                 .swap = WZYX,
+                 .ifmt = R2D_FLOAT32,
+                 .out_type = OUTPUT_IFMT_2D_FLOAT,
+              }
+            : advk_a2d_raw_copy_fmt(4);
          uint32_t zdw[4] = { fui(depth), 0, 0, 0 };
          for (uint32_t s = 0; s < iview->vk.layer_count; s++) {
             uint32_t slice = iview->vk.base_array_layer + s;
+            struct advk_a2d_ubwc z_ubwc = advk_a2d_ubwc_for(img, l, 0, mip, slice);
             advk_a2d_emit_clear_2d<CHIP>(
                cmd, img->iova + fdl_surface_offset(l, mip, slice),
                dpitch, dtile, &zfmt,
                (uint32_t)rect->offset.x, (uint32_t)rect->offset.y,
                (uint32_t)rect->offset.x + rect->extent.width - 1,
-               (uint32_t)rect->offset.y + rect->extent.height - 1, zdw);
+               (uint32_t)rect->offset.y + rect->extent.height - 1, zdw,
+               PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
+               z_ubwc);
          }
       }
       if (clear_stencil) {
@@ -1291,6 +1623,7 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
    advk_a2d_flush_before<CHIP>(cmd);
    for (uint32_t s = 0; s < iview->vk.layer_count; s++) {
       uint32_t slice = iview->vk.base_array_layer + s;
+      struct advk_a2d_ubwc dst_ubwc = advk_a2d_ubwc_for(img, l, 0, mip, slice);
       advk_a2d_emit_clear_2d<CHIP>(
          cmd,
          img->iova + fdl_surface_offset(l, mip, slice),
@@ -1298,7 +1631,7 @@ advk_a2d_clear_depth_iview_hw(struct advk_cmd_buffer *cmd,
          (uint32_t)rect->offset.x, (uint32_t)rect->offset.y,
          (uint32_t)rect->offset.x + rect->extent.width - 1,
          (uint32_t)rect->offset.y + rect->extent.height - 1,
-         clear_dw, pixel_op, c_src, c_dst, a_src, a_dst);
+         clear_dw, pixel_op, c_src, c_dst, a_src, a_dst, dst_ubwc);
    }
    advk_a2d_flush_after<CHIP>(cmd);
 }
@@ -1376,17 +1709,29 @@ advk_clear_depth_stencil_image_hw(struct advk_cmd_buffer *cmd,
       } else if (pfmt == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
          advk_a2d_flush_before<CHIP>(cmd);
          if (cd) {
-            struct advk_a2d_fmt zfmt = advk_a2d_raw_copy_fmt(4);
             uint32_t zdw[4] = { fui(pDS->depth), 0, 0, 0 };
             for (uint32_t m = 0; m < lvl_cnt; m++) {
                uint32_t mip = r->baseMipLevel + m;
                uint32_t w = u_minify(img->vk.extent.width, mip);
                uint32_t h = u_minify(img->vk.extent.height, mip);
+               struct advk_a2d_fmt zfmt = fdl_ubwc_enabled(l, mip)
+                  ? (struct advk_a2d_fmt){
+                       .pfmt = PIPE_FORMAT_R32_FLOAT,
+                       .hw_fmt = FMT6_32_FLOAT,
+                       .swap = WZYX,
+                       .ifmt = R2D_FLOAT32,
+                       .out_type = OUTPUT_IFMT_2D_FLOAT,
+                    }
+                  : advk_a2d_raw_copy_fmt(4);
                for (uint32_t s = 0; s < lyr_cnt; s++) {
+                  uint32_t slice = r->baseArrayLayer + s;
+                  struct advk_a2d_ubwc z_ubwc = advk_a2d_ubwc_for(img, l, 0, mip, slice);
                   advk_a2d_emit_clear_2d<CHIP>(
-                     cmd, img->iova + fdl_surface_offset(l, mip, r->baseArrayLayer + s),
+                     cmd, img->iova + fdl_surface_offset(l, mip, slice),
                      fdl_pitch(l, mip), (enum a6xx_tile_mode)fdl_tile_mode(l, mip), &zfmt,
-                     0, 0, w - 1, h - 1, zdw);
+                     0, 0, w - 1, h - 1, zdw,
+                     PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
+                     z_ubwc);
                }
             }
          }
@@ -1423,13 +1768,34 @@ advk_clear_depth_stencil_image_hw(struct advk_cmd_buffer *cmd,
          uint32_t h = u_minify(img->vk.extent.height, mip);
          enum a6xx_tile_mode dtile = (enum a6xx_tile_mode)fdl_tile_mode(l, mip);
          uint32_t dpitch = fdl_pitch(l, mip);
+         struct advk_a2d_fmt m_dfmt = dfmt;
+         uint32_t m_clear_dw[4];
+         memcpy(m_clear_dw, clear_dw, sizeof(m_clear_dw));
+         if (fdl_ubwc_enabled(l, mip)) {
+            if (pfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT || pfmt == PIPE_FORMAT_Z24X8_UNORM) {
+               m_dfmt.hw_fmt = FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8;
+            } else if (pfmt == PIPE_FORMAT_Z32_FLOAT) {
+               m_dfmt = {
+                  .pfmt = PIPE_FORMAT_R32_FLOAT,
+                  .hw_fmt = FMT6_32_FLOAT,
+                  .swap = WZYX,
+                  .ifmt = R2D_FLOAT32,
+                  .out_type = OUTPUT_IFMT_2D_FLOAT,
+               };
+            } else if (pfmt == PIPE_FORMAT_Z16_UNORM) {
+               m_dfmt = advk_a2d_color_fmt(PIPE_FORMAT_R16_UNORM, (enum a6xx_tile_mode)l->tile_mode, false, l->is_mutable);
+               m_clear_dw[0] = fui(CLAMP(pDS->depth, 0.0f, 1.0f));
+            }
+         }
          for (uint32_t s = 0; s < lyr_cnt; s++) {
+            uint32_t slice = r->baseArrayLayer + s;
+            struct advk_a2d_ubwc dst_ubwc = advk_a2d_ubwc_for(img, l, 0, mip, slice);
             advk_a2d_emit_clear_2d<CHIP>(
                cmd,
-               img->iova + fdl_surface_offset(l, mip, r->baseArrayLayer + s),
-               dpitch, dtile, &dfmt,
+               img->iova + fdl_surface_offset(l, mip, slice),
+               dpitch, dtile, &m_dfmt,
                0, 0, w - 1, h - 1,
-               clear_dw, pixel_op, c_src, c_dst, a_src, a_dst);
+               m_clear_dw, pixel_op, c_src, c_dst, a_src, a_dst, dst_ubwc);
          }
       }
       advk_a2d_flush_after<CHIP>(cmd);

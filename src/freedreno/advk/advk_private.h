@@ -63,7 +63,9 @@
 #include "ir3/ir3_shader.h"
 #include "ir_next/irn.h"
 
+#include "drm-uapi/drm_fourcc.h"
 #include "drm-uapi/msm_drm.h"
+#include "common/freedreno_ubwc.h"
 
 #include "advk_entrypoints.h"
 
@@ -86,6 +88,7 @@ enum advk_debug_flags {
    ADVK_DEBUG_CS      = 1u << 2,
    ADVK_DEBUG_SYNC    = 1u << 3,
    ADVK_DEBUG_SYSMEM  = 1u << 4,
+   ADVK_DEBUG_NOUBWC  = 1u << 5,
 };
 
 struct advk_instance {
@@ -270,6 +273,7 @@ struct advk_image {
    uint32_t alignment;
    struct advk_bo *bo;
    uint64_t iova;
+   uint64_t drm_modifier;
    bool ubwc_enabled;
 };
 
@@ -569,6 +573,12 @@ void advk_a2d_clear_depth_iview(struct advk_cmd_buffer *cmd,
 /* Command buffer ops & helpers (advk_cmd_buffer.cc). */
 extern const struct vk_command_buffer_ops advk_cmd_buffer_ops;
 void advk_emit_ccu_config(struct advk_cmd_buffer *cmd, bool gmem);
+void advk_init_ubwc_flag_buffer(struct advk_cmd_buffer *cmd,
+                                struct advk_image *img,
+                                uint32_t base_layer,
+                                uint32_t layer_count);
+bool advk_format_supports_ubwc(const struct advk_physical_device *pdev,
+                               VkFormat format);
 
 static inline struct advk_cs *
 advk_draw_cs(struct advk_cmd_buffer *cmd)
