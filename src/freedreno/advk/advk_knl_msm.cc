@@ -195,8 +195,9 @@ advk_msm_probe_device(struct advk_instance *instance,
    pdev->has_cached_coherent =
       (minor >= 8) && msm_common_is_memory_type_supported(fd, page_sz, MSM_BO_CACHED_COHERENT);
 
-   fd6_calc_gmem_cache_offsets(pdev->info, (unsigned)pdev->gmem_size,
-                               &pdev->config_gmem, &pdev->config_sysmem);
+   pdev->usable_gmem_size =
+      fd6_calc_gmem_cache_offsets(pdev->info, (unsigned)pdev->gmem_size,
+                                  &pdev->config_gmem, &pdev->config_sysmem);
 
    pdev->syncobj_type = vk_drm_syncobj_get_type(fd);
    if (!(pdev->syncobj_type.features & VK_SYNC_FEATURE_TIMELINE)) {

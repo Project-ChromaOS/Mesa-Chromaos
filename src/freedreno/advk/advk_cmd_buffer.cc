@@ -29,6 +29,7 @@ advk_cmd_buffer_create(struct vk_command_pool *pool,
    cmd->vk.dynamic_graphics_state.vi = &cmd->vi_state;
    advk_cs_init(&cmd->cs, dev, 65536);
    advk_cs_init(&cmd->sub_cs, dev, 65536);
+   advk_cs_init(&cmd->draw_cs, dev, 65536);
 
    *cmd_buffer_out = &cmd->vk;
    return VK_SUCCESS;
@@ -42,6 +43,7 @@ advk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
    vk_command_buffer_reset(&cmd->vk);
    advk_cs_reset(&cmd->cs);
    advk_cs_reset(&cmd->sub_cs);
+   advk_cs_reset(&cmd->draw_cs);
 
    cmd->hw_initialized = false;
    cmd->compute_pipeline = NULL;
@@ -68,6 +70,7 @@ advk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
    struct advk_cmd_buffer *cmd = container_of(vk_cmd, struct advk_cmd_buffer, vk);
    advk_cs_finish(&cmd->cs);
    advk_cs_finish(&cmd->sub_cs);
+   advk_cs_finish(&cmd->draw_cs);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&cmd->vk.pool->alloc, cmd);
 }
@@ -84,45 +87,68 @@ const struct vk_command_buffer_ops advk_cmd_buffer_ops = {
 
 template <chip CHIP>
 static void
-advk_emit_ccu_sysmem(struct advk_cmd_buffer *cmd)
+advk_emit_ccu_config_hw(struct advk_cmd_buffer *cmd, bool gmem, bool in_both_thread = false)
 {
    struct advk_physical_device *pdev = cmd->device->pdev;
-   const struct fd6_gmem_config *cfg = &pdev->config_sysmem;
+   const struct fd6_gmem_config *cfg = gmem ? &pdev->config_gmem : &pdev->config_sysmem;
    struct advk_cs *cs = &cmd->cs;
 
    advk_cs_emit_wfi(cs);
 
    if constexpr (CHIP >= A8XX) {
-      uint32_t ccu_val =
-         A8XX_RB_CCU_CACHE_CNTL_COLOR_OFFSET(cfg->color_ccu_offset) |
-         A8XX_RB_CCU_CACHE_CNTL_COLOR_CACHE_SIZE(static_cast<enum a6xx_ccu_cache_size>(cfg->color_cache_size)) |
-         A8XX_RB_CCU_CACHE_CNTL_DEPTH_OFFSET(cfg->depth_ccu_offset) |
-         A8XX_RB_CCU_CACHE_CNTL_DEPTH_CACHE_SIZE(static_cast<enum a6xx_ccu_cache_size>(cfg->depth_cache_size));
-      advk_cs_emit_write_reg(cs, REG_A8XX_RB_CCU_CACHE_CNTL, ccu_val);
+      advk_cs_emit_regs(cs,
+         RB_CCU_CACHE_CNTL(CHIP,
+            .depth_cache_size = static_cast<enum a6xx_ccu_cache_size>(cfg->depth_cache_fraction),
+            .depth_offset = cfg->depth_ccu_offset,
+            .color_cache_size = static_cast<enum a6xx_ccu_cache_size>(cfg->color_cache_fraction),
+            .color_offset = cfg->color_ccu_offset,
+         ),
+      );
+      if (!in_both_thread)
+         advk_cs_emit_thread_control(cs, CP_SET_THREAD_BOTH, false);
       advk_cs_emit_regs(cs,
          VPC_ATTR_BUF_GMEM_SIZE(CHIP, cfg->vpc_attr_buf_size),
          VPC_ATTR_BUF_GMEM_BASE(CHIP, cfg->vpc_attr_buf_offset),
+         PC_ATTR_BUF_GMEM_SIZE(CHIP, cfg->vpc_attr_buf_size),
          VPC_POS_BUF_GMEM_SIZE(CHIP, cfg->vpc_pos_buf_size),
          VPC_POS_BUF_GMEM_BASE(CHIP, cfg->vpc_pos_buf_offset),
-         VPC_BV_POS_BUF_GMEM_SIZE(CHIP, cfg->vpc_bv_pos_buf_size),
+         PC_POS_BUF_GMEM_SIZE(CHIP, cfg->vpc_pos_buf_size),
          VPC_BV_POS_BUF_GMEM_BASE(CHIP, cfg->vpc_bv_pos_buf_offset),
-         PC_ATTR_BUF_GMEM_SIZE(CHIP, cfg->vpc_attr_buf_size),
+         VPC_BV_POS_BUF_GMEM_SIZE(CHIP, cfg->vpc_bv_pos_buf_size),
+         PC_BV_POS_BUF_GMEM_SIZE(CHIP, cfg->vpc_bv_pos_buf_size),
       );
+      if (!in_both_thread)
+         advk_cs_emit_thread_control(cs, CP_SET_THREAD_BR, true);
    } else {
+      enum a6xx_ccu_cache_size color_frac = static_cast<enum a6xx_ccu_cache_size>(
+         gmem ? pdev->info->props.gmem_ccu_color_cache_fraction
+              : pdev->info->props.sysmem_ccu_color_cache_fraction);
       uint32_t ccu_val =
          A7XX_RB_CCU_CACHE_CNTL_DEPTH_OFFSET_HI(cfg->depth_ccu_offset >> 21) |
          A7XX_RB_CCU_CACHE_CNTL_COLOR_OFFSET_HI(cfg->color_ccu_offset >> 21) |
-         A7XX_RB_CCU_CACHE_CNTL_DEPTH_CACHE_SIZE(static_cast<enum a6xx_ccu_cache_size>(cfg->depth_cache_size)) |
+         A7XX_RB_CCU_CACHE_CNTL_DEPTH_CACHE_SIZE(static_cast<enum a6xx_ccu_cache_size>(cfg->depth_cache_fraction)) |
          A7XX_RB_CCU_CACHE_CNTL_DEPTH_OFFSET(cfg->depth_ccu_offset) |
-         A7XX_RB_CCU_CACHE_CNTL_COLOR_CACHE_SIZE(static_cast<enum a6xx_ccu_cache_size>(cfg->color_cache_size)) |
+         A7XX_RB_CCU_CACHE_CNTL_COLOR_CACHE_SIZE(color_frac) |
          A7XX_RB_CCU_CACHE_CNTL_COLOR_OFFSET(cfg->color_ccu_offset);
       advk_cs_emit_write_reg(cs, REG_A7XX_RB_CCU_CACHE_CNTL, ccu_val);
-      advk_cs_emit_regs(cs,
-         VPC_ATTR_BUF_GMEM_SIZE(CHIP, cfg->vpc_attr_buf_size),
-         VPC_ATTR_BUF_GMEM_BASE(CHIP, cfg->vpc_attr_buf_offset),
-         PC_ATTR_BUF_GMEM_SIZE(CHIP, cfg->vpc_attr_buf_size),
-      );
+      if (pdev->info->props.has_gmem_vpc_attr_buf) {
+         if (!in_both_thread)
+            advk_cs_emit_thread_control(cs, CP_SET_THREAD_BOTH, false);
+         advk_cs_emit_regs(cs,
+            VPC_ATTR_BUF_GMEM_SIZE(CHIP, cfg->vpc_attr_buf_size),
+            VPC_ATTR_BUF_GMEM_BASE(CHIP, cfg->vpc_attr_buf_offset),
+            PC_ATTR_BUF_GMEM_SIZE(CHIP, cfg->vpc_attr_buf_size),
+         );
+         if (!in_both_thread)
+            advk_cs_emit_thread_control(cs, CP_SET_THREAD_BR, true);
+      }
    }
+}
+
+void
+advk_emit_ccu_config(struct advk_cmd_buffer *cmd, bool gmem)
+{
+   ADVK_CALLX(cmd->device, advk_emit_ccu_config_hw)(cmd, gmem, false);
 }
 
 template <chip CHIP>
@@ -238,7 +264,7 @@ advk_init_hw(struct advk_cmd_buffer *cmd)
       );
    }
 
-   advk_emit_ccu_sysmem<CHIP>(cmd);
+   advk_emit_ccu_config_hw<CHIP>(cmd, false, true);
 
    /* Disable all residual CP draw state groups and IB2 skipping. */
    advk_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
@@ -307,7 +333,11 @@ advk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 
    advk_cs_end_entry(&cmd->cs);
    cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
-   return cmd->cs.status == VK_SUCCESS ? cmd->sub_cs.status : cmd->cs.status;
+   if (cmd->cs.status != VK_SUCCESS)
+      return cmd->cs.status;
+   if (cmd->sub_cs.status != VK_SUCCESS)
+      return cmd->sub_cs.status;
+   return cmd->draw_cs.status;
 }
 
 /* =========================================================================
@@ -405,13 +435,14 @@ advk_emit_barrier_hw(struct advk_cmd_buffer *cmd,
                      bool inv_cache,
                      bool wfi)
 {
+   struct advk_cs *cs = advk_draw_cs(cmd);
    uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
    if (flush_cache)
-      advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_CLEAN);
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_CLEAN);
    if (inv_cache)
-      advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_INVALIDATE);
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_INVALIDATE);
    if (wfi || flush_cache || inv_cache)
-      advk_cs_emit_wfi(&cmd->cs);
+      advk_cs_emit_wfi(cs);
 }
 
 VKAPI_ATTR void VKAPI_CALL

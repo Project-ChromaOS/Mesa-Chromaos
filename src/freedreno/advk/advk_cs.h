@@ -188,6 +188,18 @@ advk_cs_emit_event(struct advk_cs *cs, uint64_t seqno_iova, enum fd_gpu_event ev
    }
 }
 
+static inline void
+advk_cs_emit_raw_event(struct advk_cs *cs, enum vgt_event_type raw_event)
+{
+   advk_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 1);
+   advk_cs_emit(cs, CP_EVENT_WRITE7_0(
+      .event = raw_event,
+      .write_src = EV_WRITE_USER_32B,
+      .write_dst = EV_DST_RAM,
+      .write_enabled = false,
+   ).value);
+}
+
 template <chip CHIP>
 static inline void
 advk_cs_emit_marker(struct advk_cs *cs, enum a6xx_marker mode, bool uses_gmem = false)

@@ -9,6 +9,10 @@
 #include "advk_private.h"
 
 #include "util/format/u_format.h"
+#include "util/format/u_format_pack.h"
+#include "util/format_r11g11b10f.h"
+#include "util/format_rgb9e5.h"
+#include "util/format_srgb.h"
 #include "vk_format.h"
 #include "vk_pipeline.h"
 
@@ -513,6 +517,909 @@ advk_emit_sysmem_render_targets(struct advk_cmd_buffer *cmd)
    }
 }
 
+/* =========================================================================
+ * A7xx/A8xx GMEM Tile-Based Rendering Engine
+ * ========================================================================= */
+
+static uint32_t
+advk_gmem_pack_unorm_depth(float depth, unsigned bits)
+{
+   float v = CLAMP(depth, 0.0f, 1.0f);
+   uint32_t max_val = BITFIELD_MASK(bits);
+   if (v >= 1.0f)
+      return max_val;
+   double scaled = (double)v * (double)max_val + 0.5;
+   return MIN2((uint32_t)scaled, max_val);
+}
+
+static void
+advk_pack_resolve_clear_value(const VkClearValue *val,
+                              enum pipe_format format,
+                              uint32_t clear_dw[4])
+{
+   memset(clear_dw, 0, 16);
+   switch (format) {
+   case PIPE_FORMAT_Z24X8_UNORM:
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+      clear_dw[0] = advk_gmem_pack_unorm_depth(val->depthStencil.depth, 24) |
+                    ((val->depthStencil.stencil & 0xffu) << 24);
+      return;
+   case PIPE_FORMAT_Z16_UNORM:
+      clear_dw[0] = advk_gmem_pack_unorm_depth(val->depthStencil.depth, 16);
+      return;
+   case PIPE_FORMAT_Z32_FLOAT:
+      clear_dw[0] = fui(val->depthStencil.depth);
+      return;
+   case PIPE_FORMAT_S8_UINT:
+      clear_dw[0] = val->depthStencil.stencil & 0xffu;
+      return;
+   default:
+      break;
+   }
+
+   float tmp[4];
+   memcpy(tmp, val->color.float32, 16);
+   if (util_format_is_srgb(format)) {
+      for (int i = 0; i < 3; i++)
+         tmp[i] = util_format_linear_to_srgb_float(tmp[i]);
+   }
+
+#define ADVK_PACK_F(type) util_format_##type##_pack_rgba_float \
+   (reinterpret_cast<uint8_t *>(&clear_dw[0]), 0, tmp, 0, 1, 1)
+   unsigned bits = util_format_get_component_bits(format, UTIL_FORMAT_COLORSPACE_RGB, 0);
+   switch (bits) {
+   case 0:
+      ADVK_PACK_F(a8_unorm);
+      break;
+   case 4:
+      ADVK_PACK_F(r4g4b4a4_unorm);
+      break;
+   case 5:
+      if (util_format_get_component_bits(format, UTIL_FORMAT_COLORSPACE_RGB, 1) == 6)
+         ADVK_PACK_F(r5g6b5_unorm);
+      else
+         ADVK_PACK_F(r5g5b5a1_unorm);
+      break;
+   case 8:
+      if (util_format_is_snorm(format)) {
+         ADVK_PACK_F(r8g8b8a8_snorm);
+      } else if (util_format_is_unorm(format) || util_format_is_srgb(format)) {
+         ADVK_PACK_F(r8g8b8a8_unorm);
+      } else {
+         clear_dw[0] = (val->color.uint32[0] & 0xffu) |
+                       ((val->color.uint32[1] & 0xffu) << 8) |
+                       ((val->color.uint32[2] & 0xffu) << 16) |
+                       ((val->color.uint32[3] & 0xffu) << 24);
+      }
+      break;
+   case 9:
+      clear_dw[0] = float3_to_rgb9e5(val->color.float32);
+      break;
+   case 10:
+      if (util_format_is_pure_integer(format)) {
+         clear_dw[0] = (val->color.uint32[0] & 0x3ffu) |
+                       ((val->color.uint32[1] & 0x3ffu) << 10) |
+                       ((val->color.uint32[2] & 0x3ffu) << 20) |
+                       ((val->color.uint32[3] & 0x3u) << 30);
+      } else {
+         ADVK_PACK_F(r10g10b10a2_unorm);
+      }
+      break;
+   case 11:
+      clear_dw[0] = float3_to_r11g11b10f(val->color.float32);
+      break;
+   case 16:
+      if (util_format_is_snorm(format)) {
+         ADVK_PACK_F(r16g16b16a16_snorm);
+      } else if (util_format_is_unorm(format)) {
+         ADVK_PACK_F(r16g16b16a16_unorm);
+      } else if (util_format_is_float(format)) {
+         ADVK_PACK_F(r16g16b16a16_float);
+      } else {
+         clear_dw[0] = (val->color.uint32[0] & 0xffffu) |
+                       ((val->color.uint32[1] & 0xffffu) << 16);
+         clear_dw[1] = (val->color.uint32[2] & 0xffffu) |
+                       ((val->color.uint32[3] & 0xffffu) << 16);
+      }
+      break;
+   case 32:
+      memcpy(clear_dw, val->color.uint32, 16);
+      break;
+   default:
+      memcpy(clear_dw, val->color.uint32, 16);
+      break;
+   }
+#undef ADVK_PACK_F
+}
+
+static bool
+advk_gmem_render_area_aligned(const struct advk_physical_device *pdev,
+                              const VkRect2D *ra,
+                              const struct advk_image_view *iview)
+{
+   if (!iview || !iview->image)
+      return true;
+   uint32_t gw = MAX2(pdev->info->gmem_align_w, 16u);
+   uint32_t gh = MAX2(pdev->info->gmem_align_h, 4u);
+   uint32_t mip = iview->vk.base_mip_level;
+   uint32_t img_w = u_minify(iview->image->vk.extent.width, mip);
+   uint32_t img_h = u_minify(iview->image->vk.extent.height, mip);
+   uint32_t x0 = (uint32_t)ra->offset.x;
+   uint32_t y0 = (uint32_t)ra->offset.y;
+   uint32_t x1 = x0 + ra->extent.width;
+   uint32_t y1 = y0 + ra->extent.height;
+   if ((x0 % gw) != 0 || (y0 % gh) != 0)
+      return false;
+   if (x1 != img_w && (x1 % gw) != 0)
+      return false;
+   if (y1 != img_h && (y1 % gh) != 0)
+      return false;
+   return true;
+}
+
+static bool
+advk_setup_gmem_tiling(struct advk_cmd_buffer *cmd,
+                       const VkRenderingInfo *pRenderingInfo)
+{
+   struct advk_device *dev = cmd->device;
+   struct advk_physical_device *pdev = dev->pdev;
+   struct advk_render_state *rs = &cmd->render;
+
+   if (dev->instance->debug_flags & ADVK_DEBUG_SYSMEM)
+      return false;
+   if (pRenderingInfo->layerCount > 1 || pRenderingInfo->viewMask != 0)
+      return false;
+   if (pRenderingInfo->flags & (VK_RENDERING_SUSPENDING_BIT |
+                                VK_RENDERING_RESUMING_BIT |
+                                VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT))
+      return false;
+   if (rs->render_area.extent.width == 0 || rs->render_area.extent.height == 0 ||
+       rs->render_area.offset.x < 0 || rs->render_area.offset.y < 0)
+      return false;
+   if (pdev->usable_gmem_size < 65536)
+      return false;
+
+   /* Collect active GMEM slots and validate eligibility. */
+   bool has_any = false;
+   bool has_cpp1 = false;
+   uint32_t slot_cpps[ADVK_MAX_RTS + 2];
+   uint32_t *slot_off_ptrs[ADVK_MAX_RTS + 2];
+   uint32_t slot_count = 0;
+
+   for (uint32_t i = 0; i < rs->color_count; i++) {
+      struct advk_image_view *iv = rs->color[i].iview;
+      if (!iv || !iv->image)
+         continue;
+      if (iv->image->vk.samples > VK_SAMPLE_COUNT_1_BIT ||
+          iv->view.RB_RESOLVE_SYSTEM_BUFFER_INFO == 0 ||
+          !advk_gmem_render_area_aligned(pdev, &rs->render_area, iv))
+         return false;
+      enum pipe_format pfmt = vk_format_to_pipe_format(iv->vk.format);
+      uint32_t cpp = util_format_get_blocksize(pfmt);
+      if (cpp == 0 || cpp > 16 || util_format_is_compressed(pfmt))
+         return false;
+      rs->color[i].cpp = cpp;
+      slot_cpps[slot_count] = cpp;
+      slot_off_ptrs[slot_count] = &rs->color[i].gmem_offset;
+      slot_count++;
+      has_any = true;
+      if (cpp == 1)
+         has_cpp1 = true;
+   }
+
+   /* Depth / packed D24S8 slot */
+   struct advk_image_view *dv = rs->depth.iview;
+   bool packed_d24s8_from_stencil = false;
+   if (!dv && rs->stencil.iview && rs->stencil.iview->image) {
+      enum pipe_format spfmt = vk_format_to_pipe_format(rs->stencil.iview->vk.format);
+      if (spfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
+         dv = rs->stencil.iview;
+         packed_d24s8_from_stencil = true;
+      }
+   }
+   if (dv && dv->image) {
+      if (dv->image->vk.samples > VK_SAMPLE_COUNT_1_BIT ||
+          dv->view.RB_RESOLVE_SYSTEM_BUFFER_INFO == 0 ||
+          !advk_gmem_render_area_aligned(pdev, &rs->render_area, dv))
+         return false;
+      enum pipe_format dpfmt = vk_format_to_pipe_format(dv->vk.format);
+      uint32_t dcpp = (dv->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+                         ? 4u
+                         : util_format_get_blocksize(dpfmt);
+      rs->depth.cpp = dcpp;
+      slot_cpps[slot_count] = dcpp;
+      slot_off_ptrs[slot_count] = &rs->depth.gmem_offset;
+      slot_count++;
+      has_any = true;
+   }
+
+   /* Separate stencil slot (S8_UINT or plane 1 of D32_SFLOAT_S8_UINT) */
+   if (rs->stencil.iview && rs->stencil.iview->image && !packed_d24s8_from_stencil) {
+      enum pipe_format spfmt = vk_format_to_pipe_format(rs->stencil.iview->vk.format);
+      if (spfmt == PIPE_FORMAT_S8_UINT || spfmt == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+         if (rs->stencil.iview->image->vk.samples > VK_SAMPLE_COUNT_1_BIT ||
+             !advk_gmem_render_area_aligned(pdev, &rs->render_area, rs->stencil.iview))
+            return false;
+         rs->stencil.cpp = 1;
+         slot_cpps[slot_count] = 1;
+         slot_off_ptrs[slot_count] = &rs->stencil.gmem_offset;
+         slot_count++;
+         has_any = true;
+         has_cpp1 = true;
+      }
+   }
+
+   if (!has_any)
+      return false;
+
+   /* Compute tile dimensions & GMEM offsets fitting within usable_gmem_size.
+    * Note: Adreno 830 (3-slice) has tile_align_w = 96 (non-power-of-two!), so
+    * ALL tile width and GMEM block alignments MUST use ALIGN_NPOT! */
+   uint32_t align_w = MAX2(pdev->info->tile_align_w, 32u);
+   uint32_t align_h = MAX2(pdev->info->tile_align_h, 16u);
+   if (has_cpp1 && (align_w % 64) != 0)
+      align_w *= 2;
+   uint32_t gmem_align = MAX2(4096u, 8u * pdev->info->tile_align_w * pdev->info->tile_align_h);
+   gmem_align = ALIGN_NPOT(gmem_align, 4096u);
+
+   uint32_t rx0 = (uint32_t)rs->render_area.offset.x;
+   uint32_t ry0 = (uint32_t)rs->render_area.offset.y;
+   uint32_t rx1 = rx0 + rs->render_area.extent.width;
+   uint32_t ry1 = ry0 + rs->render_area.extent.height;
+
+   uint32_t max_w = pdev->info->tile_max_w ? pdev->info->tile_max_w : 1024u;
+   uint32_t max_h = pdev->info->tile_max_h ? pdev->info->tile_max_h : 1024u;
+   max_w = (max_w / align_w) * align_w;
+   max_h = (max_h / align_h) * align_h;
+   uint32_t tile_w = MAX2(MIN2(ALIGN_NPOT(rx1, align_w), max_w), align_w);
+   uint32_t tile_h = MAX2(MIN2(ALIGN_NPOT(ry1, align_h), max_h), align_h);
+
+   uint32_t offsets[ADVK_MAX_RTS + 2] = {};
+   for (;;) {
+      uint64_t off = 0;
+      for (uint32_t s = 0; s < slot_count; s++) {
+         uint64_t salign = ALIGN_NPOT(
+            MAX2((uint64_t)gmem_align,
+                 (uint64_t)slot_cpps[s] * pdev->info->tile_align_w * pdev->info->tile_align_h),
+            (uint64_t)gmem_align);
+         off = ALIGN_NPOT(off, salign);
+         offsets[s] = (uint32_t)off;
+         off += ALIGN_NPOT((uint64_t)tile_w * tile_h * slot_cpps[s], salign);
+      }
+      if (off <= pdev->usable_gmem_size)
+         break;
+
+      if (tile_w >= tile_h && tile_w > align_w) {
+         tile_w = ALIGN_NPOT(MAX2(tile_w / 2, align_w), align_w);
+      } else if (tile_h > align_h) {
+         tile_h = ALIGN_NPOT(MAX2(tile_h / 2, align_h), align_h);
+      } else if (tile_w > align_w) {
+         tile_w = ALIGN_NPOT(MAX2(tile_w / 2, align_w), align_w);
+      } else {
+         return false;
+      }
+   }
+
+   for (uint32_t s = 0; s < slot_count; s++)
+      *slot_off_ptrs[s] = offsets[s];
+
+   /* If stencil shares packed D24S8 with depth, mirror its gmem_offset. */
+   if (rs->stencil.iview && rs->stencil.iview->image &&
+       vk_format_to_pipe_format(rs->stencil.iview->vk.format) == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
+      rs->stencil.gmem_offset = rs->depth.gmem_offset;
+   }
+
+   rs->tile_w = tile_w;
+   rs->tile_h = tile_h;
+   rs->tile_x_start = rx0 / tile_w;
+   rs->tile_y_start = ry0 / tile_h;
+   rs->tile_x_end = DIV_ROUND_UP(rx1, tile_w);
+   rs->tile_y_end = DIV_ROUND_UP(ry1, tile_h);
+   return true;
+}
+
+template <chip CHIP>
+static void
+advk_emit_gmem_bin_size(struct advk_cs *cs,
+                        const struct advk_render_state *rs,
+                        uint32_t bin_w,
+                        uint32_t bin_h)
+{
+   advk_cs_emit_regs(cs,
+      GRAS_SC_BIN_CNTL(CHIP,
+         .binw = bin_w,
+         .binh = bin_h,
+         .render_mode = RENDERING_PASS,
+         .force_lrz_write_dis = true,
+         .buffers_location = BUFFERS_IN_GMEM,
+         .lrz_feedback_zmode_mask = LRZ_FEEDBACK_NONE,
+         .force_lrz_dis = true,
+      ),
+      RB_CNTL(CHIP,
+         .binw = bin_w,
+         .binh = bin_h,
+         .render_mode = RENDERING_PASS,
+         .force_lrz_write_dis = true,
+         .buffers_location = BUFFERS_IN_GMEM,
+         .lrz_feedback_zmode_mask = LRZ_FEEDBACK_NONE,
+      ),
+      RB_RESOLVE_CNTL_3(CHIP, .binw = bin_w, .binh = bin_h),
+   );
+
+   if constexpr (CHIP >= A8XX) {
+      advk_cs_emit_regs(cs,
+         TPL1_BIN_SIZE(CHIP, .binw = bin_w, .binh = bin_h),
+         TPL1_A2D_BIN_SIZE(CHIP, .binw = bin_w, .binh = bin_h),
+         SP_BIN_SIZE(CHIP, .binw = bin_w, .binh = bin_h),
+         RB_DEPTH_GMEM_DIMENSION(CHIP,
+            .width = rs->depth.cpp ? bin_w : 0,
+            .height = rs->depth.cpp ? bin_h : 0,
+         ),
+         RB_STENCIL_GMEM_DIMENSION(CHIP,
+            .width = (rs->depth.cpp || rs->stencil.cpp) ? bin_w : 0,
+            .height = (rs->depth.cpp || rs->stencil.cpp) ? bin_h : 0,
+         ),
+      );
+      for (uint32_t i = 0; i < ADVK_MAX_RTS; i++) {
+         bool active = (i < rs->color_count) && (rs->color[i].cpp > 0);
+         advk_cs_emit_regs(cs,
+            RB_MRT_GMEM_DIMENSION_REG(CHIP, i,
+               .width = active ? bin_w : 0,
+               .height = active ? bin_h : 0,
+            ));
+      }
+   }
+}
+
+template <chip CHIP>
+static void
+advk_emit_gmem_render_targets(struct advk_cmd_buffer *cmd)
+{
+   struct advk_cs *cs = &cmd->cs;
+   struct advk_render_state *rs = &cmd->render;
+
+   advk_cs_emit_thread_control(cs, CP_SET_THREAD_BR, true);
+
+   advk_cs_emit_regs(cs,
+      RB_BUFFER_CNTL(CHIP, 0),
+      RB_CLEAR_TARGET(CHIP, .clear_mode = CLEAR_MODE_GMEM),
+   );
+
+   advk_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
+   advk_cs_emit(cs, 0);
+
+   if (cmd->device->pdev->info->props.has_hw_bin_scaling) {
+      advk_cs_emit_regs(cs,
+         GRAS_BIN_FOVEAT(CHIP),
+         RB_BIN_FOVEAT(CHIP),
+      );
+   }
+
+   advk_cs_emit_regs(cs,
+      GRAS_SC_CNTL(CHIP,
+         .single_prim_mode = NO_FLUSH,
+         .ccusinglecachelinesize = 2,
+      ),
+      A6XX_TPL1_RAS_MSAA_CNTL(.samples = MSAA_ONE),
+      A6XX_TPL1_DEST_MSAA_CNTL(.samples = MSAA_ONE, .msaa_disable = true),
+      GRAS_SC_RAS_MSAA_CNTL(CHIP, .samples = MSAA_ONE),
+      GRAS_SC_DEST_MSAA_CNTL(CHIP, .samples = MSAA_ONE, .msaa_disable = true),
+      A6XX_RB_RAS_MSAA_CNTL(.samples = MSAA_ONE),
+      A6XX_RB_DEST_MSAA_CNTL(.samples = MSAA_ONE, .msaa_disable = true),
+      GRAS_SC_MSAA_SAMPLE_POS_CNTL(CHIP, .location_enable = false),
+      A6XX_RB_MSAA_SAMPLE_POS_CNTL(.location_enable = false),
+      A6XX_RB_PS_SAMPLEFREQ_CNTL(.per_samp_mode = false),
+      A6XX_RB_DITHER_CNTL(),
+      SP_DITHER_CNTL(CHIP),
+      A6XX_RB_VRS_CONFIG(),
+      SP_VRS_CONFIG(CHIP),
+      GRAS_VRS_CONFIG(CHIP),
+      GRAS_LRZ_CNTL(CHIP),
+   );
+
+   uint32_t srgb_mask = 0;
+   enum a6xx_format mrt0_fmt = FMT6_NONE;
+   for (uint32_t i = 0; i < ADVK_MAX_RTS; i++) {
+      struct advk_image_view *iview = (i < rs->color_count) ? rs->color_views[i] : NULL;
+      if (!iview || !iview->image) {
+         advk_cs_emit_regs(cs,
+            RB_MRT_BUF_INFO(CHIP, i, .color_format = FMT6_NONE),
+            A6XX_RB_MRT_PITCH(i, 0),
+            A6XX_RB_MRT_ARRAY_PITCH(i, 0),
+            A6XX_RB_MRT_BASE(i, .qword = 0),
+            A6XX_RB_MRT_BASE_GMEM(i, 0),
+            A6XX_SP_PS_MRT_REG(i, .color_format = FMT6_NONE),
+            A6XX_RB_COLOR_FLAG_BUFFER_ADDR(i, .qword = 0),
+            A6XX_RB_COLOR_FLAG_BUFFER_PITCH(i, 0),
+         );
+         continue;
+      }
+
+      struct advk_image *img = iview->image;
+      const struct fdl_layout *l = &img->layout[0];
+      uint32_t mip = iview->vk.base_mip_level;
+      enum pipe_format pfmt = vk_format_to_pipe_format(iview->vk.format);
+      enum a6xx_tile_mode tm = (enum a6xx_tile_mode)fdl_tile_mode(l, mip);
+      enum a6xx_format hw_fmt = fd6_color_format(pfmt, tm);
+      enum a3xx_color_swap swap = fd6_color_swap(pfmt, tm, false);
+      uint64_t va = img->iova + fdl_surface_offset(l, mip, iview->vk.base_array_layer);
+
+      if (i == 0)
+         mrt0_fmt = hw_fmt;
+      if (util_format_is_srgb(pfmt))
+         srgb_mask |= (1u << i);
+
+      advk_cs_emit_regs(cs,
+         RB_MRT_BUF_INFO(CHIP, i,
+            .color_format = hw_fmt,
+            .color_tile_mode = tm,
+            .color_swap = swap,
+         ),
+         A6XX_RB_MRT_PITCH(i, fdl_pitch(l, mip)),
+         A6XX_RB_MRT_ARRAY_PITCH(i, fdl_layer_stride(l, mip)),
+         A6XX_RB_MRT_BASE(i, .qword = va),
+         A6XX_RB_MRT_BASE_GMEM(i, rs->color[i].gmem_offset),
+         A6XX_SP_PS_MRT_REG(i,
+            .color_format = hw_fmt,
+            .color_sint = util_format_is_pure_sint(pfmt),
+            .color_uint = util_format_is_pure_uint(pfmt),
+         ),
+         A6XX_RB_COLOR_FLAG_BUFFER_ADDR(i, .qword = 0),
+         A6XX_RB_COLOR_FLAG_BUFFER_PITCH(i, 0),
+      );
+   }
+
+   advk_cs_emit_regs(cs, GRAS_LRZ_MRT_BUFFER_INFO_0(CHIP, .color_format = mrt0_fmt));
+   advk_cs_emit_write_reg(cs, REG_A6XX_RB_SRGB_CNTL, srgb_mask);
+   advk_cs_emit_write_reg(cs, REG_A6XX_SP_SRGB_CNTL, srgb_mask);
+
+   struct advk_image_view *dv = rs->depth_view;
+   bool sep_stencil_only = false;
+   if (!dv && rs->stencil_view && rs->stencil_view->image) {
+      enum pipe_format spfmt = vk_format_to_pipe_format(rs->stencil_view->vk.format);
+      if (spfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT)
+         dv = rs->stencil_view;
+      else if (spfmt == PIPE_FORMAT_S8_UINT || spfmt == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+         sep_stencil_only = true;
+   }
+   if (dv && dv->image) {
+      struct advk_image *img = dv->image;
+      const struct fdl_layout *l = &img->layout[0];
+      uint32_t mip = dv->vk.base_mip_level;
+      enum pipe_format pfmt = vk_format_to_pipe_format(dv->vk.format);
+      enum a6xx_tile_mode tm = (enum a6xx_tile_mode)fdl_tile_mode(l, mip);
+      enum a6xx_depth_format dfmt = fd6_pipe2depth(pfmt);
+      uint64_t va = img->iova + fdl_surface_offset(l, mip, dv->vk.base_array_layer);
+
+      advk_cs_emit_regs(cs,
+         GRAS_SU_DEPTH_BUFFER_INFO(CHIP, .depth_format = dfmt),
+         RB_DEPTH_BUFFER_INFO(CHIP, .depth_format = dfmt, .tilemode = tm),
+         A6XX_RB_DEPTH_BUFFER_PITCH(fdl_pitch(l, mip)),
+         A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(fdl_layer_stride(l, mip)),
+         A6XX_RB_DEPTH_BUFFER_BASE(.qword = va),
+         A6XX_RB_DEPTH_GMEM_BASE(rs->depth.gmem_offset),
+         A6XX_RB_DEPTH_FLAG_BUFFER_BASE(.qword = 0),
+         A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(0),
+      );
+   } else if (sep_stencil_only) {
+      advk_cs_emit_regs(cs,
+         GRAS_SU_DEPTH_BUFFER_INFO(CHIP, .depth_format = DEPTH6_32),
+         RB_DEPTH_BUFFER_INFO(CHIP, .depth_format = DEPTH6_32, .tilemode = TILE6_3),
+         A6XX_RB_DEPTH_BUFFER_PITCH(0),
+         A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(0),
+         A6XX_RB_DEPTH_BUFFER_BASE(.qword = 0),
+         A6XX_RB_DEPTH_GMEM_BASE(0),
+      );
+   } else {
+      advk_cs_emit_regs(cs,
+         GRAS_SU_DEPTH_BUFFER_INFO(CHIP, .depth_format = DEPTH6_NONE),
+         RB_DEPTH_BUFFER_INFO(CHIP, .depth_format = DEPTH6_NONE),
+         A6XX_RB_DEPTH_BUFFER_PITCH(0),
+         A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(0),
+         A6XX_RB_DEPTH_BUFFER_BASE(.qword = 0),
+         A6XX_RB_DEPTH_GMEM_BASE(0),
+      );
+   }
+
+   if (rs->stencil_view && rs->stencil_view->image) {
+      struct advk_image_view *sv = rs->stencil_view;
+      enum pipe_format spfmt = vk_format_to_pipe_format(sv->vk.format);
+      if (spfmt == PIPE_FORMAT_S8_UINT || spfmt == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+         struct advk_image *img = sv->image;
+         bool is_d32s8 = (img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT);
+         const struct fdl_layout *sl = is_d32s8 ? &img->layout[1] : &img->layout[0];
+         uint64_t plane_off = is_d32s8 ? img->plane_offset[1] : 0;
+         uint32_t mip = sv->vk.base_mip_level;
+         enum a6xx_tile_mode tm = (enum a6xx_tile_mode)fdl_tile_mode(sl, mip);
+         uint64_t va = img->iova + plane_off + fdl_surface_offset(sl, mip, sv->vk.base_array_layer);
+         advk_cs_emit_regs(cs,
+            RB_STENCIL_BUFFER_INFO(CHIP, .separate_stencil = true, .tilemode = tm),
+            A6XX_RB_STENCIL_BUFFER_PITCH(fdl_pitch(sl, mip)),
+            A6XX_RB_STENCIL_BUFFER_ARRAY_PITCH(fdl_layer_stride(sl, mip)),
+            A6XX_RB_STENCIL_BUFFER_BASE(.qword = va),
+            A6XX_RB_STENCIL_GMEM_BASE(rs->stencil.gmem_offset),
+         );
+      } else {
+         advk_cs_emit_regs(cs, RB_STENCIL_BUFFER_INFO(CHIP, 0));
+      }
+   } else {
+      advk_cs_emit_regs(cs, RB_STENCIL_BUFFER_INFO(CHIP, 0));
+   }
+}
+
+template <chip CHIP>
+static void
+advk_emit_gmem_blit_event(struct advk_cmd_buffer *cmd,
+                          struct advk_cs *cs,
+                          struct advk_image_view *iview,
+                          bool sep_stencil_plane,
+                          uint32_t gmem_offset,
+                          uint32_t buffer_id,
+                          enum a6xx_blit_event_type op_type,
+                          uint32_t clear_mask,
+                          const VkClearValue *clear_val,
+                          uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+   struct advk_image *img = iview->image;
+   bool is_d32s8 = (img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT);
+   const struct fdl_layout *l = (is_d32s8 && sep_stencil_plane) ? &img->layout[1] : &img->layout[0];
+   uint64_t plane_off = (is_d32s8 && sep_stencil_plane) ? img->plane_offset[1] : 0;
+   uint32_t mip = iview->vk.base_mip_level;
+   uint32_t layer = iview->vk.base_array_layer;
+   enum pipe_format pfmt = vk_format_to_pipe_format(iview->vk.format);
+   if (is_d32s8)
+      pfmt = sep_stencil_plane ? PIPE_FORMAT_S8_UINT : PIPE_FORMAT_Z32_FLOAT;
+
+   bool is_zs = util_format_is_depth_or_stencil(pfmt);
+   bool is_int = util_format_is_pure_integer(pfmt);
+   enum a6xx_tile_mode tm = (enum a6xx_tile_mode)fdl_tile_mode(l, mip);
+   uint32_t sys_info;
+   if (sep_stencil_plane) {
+      sys_info = A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_TILE_MODE(tm) |
+                 A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_SAMPLES(MSAA_ONE) |
+                 A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_COLOR_FORMAT(FMT6_8_UINT) |
+                 A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_COLOR_SWAP(WZYX);
+   } else {
+      sys_info = iview->view.RB_RESOLVE_SYSTEM_BUFFER_INFO;
+   }
+
+   advk_cs_emit_regs(cs,
+      A6XX_RB_RESOLVE_CNTL_0(0),
+      A6XX_RB_RESOLVE_CNTL_1(.x = x0, .y = y0),
+      A6XX_RB_RESOLVE_CNTL_2(.x = x1, .y = y1),
+      A6XX_RB_RESOLVE_GMEM_BUFFER_INFO(.samples = MSAA_ONE),
+      A6XX_RB_RESOLVE_GMEM_BUFFER_BASE(gmem_offset),
+      A6XX_RB_RESOLVE_OPERATION(
+         .type = op_type,
+         .sample_0 = is_int || is_zs,
+         .depth = is_zs,
+         .clear_mask = clear_mask,
+         .buffer_id = buffer_id,
+      ),
+   );
+
+   if (op_type == BLIT_EVENT_CLEAR) {
+      /* GMEM stores channels in canonical WZYX order; clear uses only COLOR_FORMAT. */
+      uint32_t fmt_only = sys_info & A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_COLOR_FORMAT__MASK;
+      advk_cs_emit_write_reg(cs, REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO, fmt_only);
+      advk_cs_emit_regs(cs,
+         A6XX_RB_RESOLVE_SYSTEM_BUFFER_BASE(.qword = 0),
+         A6XX_RB_RESOLVE_SYSTEM_BUFFER_PITCH(0),
+         A6XX_RB_RESOLVE_SYSTEM_BUFFER_ARRAY_PITCH(0),
+         A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE(.qword = 0),
+         A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_PITCH(0),
+      );
+
+      uint32_t cdw[4] = {};
+      if (clear_val)
+         advk_pack_resolve_clear_value(clear_val, pfmt, cdw);
+      advk_cs_emit_pkt4(cs, REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0, 4);
+      advk_cs_emit_array(cs, cdw, 4);
+   } else {
+      uint64_t va = img->iova + plane_off + fdl_surface_offset(l, mip, layer);
+      advk_cs_emit_write_reg(cs, REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO, sys_info);
+      advk_cs_emit_regs(cs,
+         A6XX_RB_RESOLVE_SYSTEM_BUFFER_BASE(.qword = va),
+         A6XX_RB_RESOLVE_SYSTEM_BUFFER_PITCH(fdl_pitch(l, mip)),
+         A6XX_RB_RESOLVE_SYSTEM_BUFFER_ARRAY_PITCH(fdl_layer_stride(l, mip)),
+         A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE(.qword = 0),
+         A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_PITCH(0),
+      );
+   }
+
+   advk_cs_emit_event<CHIP>(cs, advk_global_iova(cmd->device, seqno_dummy), FD_CCU_RESOLVE);
+}
+
+template <chip CHIP>
+static void
+advk_emit_gmem_clear_op(struct advk_cmd_buffer *cmd,
+                        struct advk_cs *cs,
+                        const struct advk_gmem_clear_op *cop,
+                        uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+   struct advk_render_state *rs = &cmd->render;
+   bool emitted = false;
+
+   if ((cop->aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) &&
+       cop->color_attachment < rs->color_count &&
+       rs->color[cop->color_attachment].iview) {
+      advk_emit_gmem_blit_event<CHIP>(
+         cmd, cs, rs->color[cop->color_attachment].iview, false,
+         rs->color[cop->color_attachment].gmem_offset,
+         cop->color_attachment, BLIT_EVENT_CLEAR, 0xf,
+         &cop->clear_value, x0, y0, x1, y1);
+      emitted = true;
+   }
+
+   bool cd = (cop->aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+   bool cs_bit = (cop->aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+   if (cd || cs_bit) {
+      struct advk_image_view *dv = rs->depth.iview;
+      bool is_d24s8 = dv && dv->image &&
+                      (vk_format_to_pipe_format(dv->vk.format) == PIPE_FORMAT_Z24_UNORM_S8_UINT ||
+                       vk_format_to_pipe_format(dv->vk.format) == PIPE_FORMAT_Z24X8_UNORM);
+      if (!is_d24s8 && !dv && rs->stencil.iview && rs->stencil.iview->image &&
+          vk_format_to_pipe_format(rs->stencil.iview->vk.format) == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
+         dv = rs->stencil.iview;
+         is_d24s8 = true;
+      }
+      if (is_d24s8 && dv) {
+         uint32_t cmask = (cd ? 0x1u : 0u) | (cs_bit ? 0x2u : 0u);
+         advk_emit_gmem_blit_event<CHIP>(
+            cmd, cs, dv, false, rs->depth.gmem_offset,
+            0x8, BLIT_EVENT_CLEAR, cmask, &cop->clear_value, x0, y0, x1, y1);
+         emitted = true;
+      } else {
+         if (cd && rs->depth.iview) {
+            advk_emit_gmem_blit_event<CHIP>(
+               cmd, cs, rs->depth.iview, false, rs->depth.gmem_offset,
+               0x8, BLIT_EVENT_CLEAR, 0xf, &cop->clear_value, x0, y0, x1, y1);
+            emitted = true;
+         }
+         if (cs_bit && rs->stencil.iview) {
+            advk_emit_gmem_blit_event<CHIP>(
+               cmd, cs, rs->stencil.iview,
+               rs->stencil.iview->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT,
+               rs->stencil.gmem_offset, 0x9, BLIT_EVENT_CLEAR, 0xf,
+               &cop->clear_value, x0, y0, x1, y1);
+            emitted = true;
+         }
+      }
+   }
+
+   if (emitted) {
+      advk_cs_emit_raw_event(cs, CCU_END_RESOLVE_GROUP);
+      advk_cs_emit_wfi(cs);
+   }
+}
+
+template <chip CHIP>
+static void
+advk_emit_gmem_end_rendering_hw(struct advk_cmd_buffer *cmd)
+{
+   struct advk_cs *cs = &cmd->cs;
+   struct advk_render_state *rs = &cmd->render;
+   uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
+
+   /* Finalize the draw command stream entries recorded during this render pass. */
+   advk_cs_end_entry(&cmd->draw_cs);
+
+   /* Clean/invalidate sysmem caches and switch CCU to GMEM partition. */
+   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_CLEAN);
+   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_CLEAN_COLOR);
+   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_CLEAN_DEPTH);
+   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
+   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_DEPTH);
+   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_LRZ_INVALIDATE);
+   advk_cs_emit_wfi(cs);
+
+   advk_emit_ccu_config(cmd, true);
+   advk_emit_gmem_render_targets<CHIP>(cmd);
+
+   /* Determine packed D24S8 vs separate depth/stencil slots. */
+   struct advk_image_view *dv = rs->depth.iview;
+   bool is_d24s8 = false;
+   bool d24s8_from_stencil = false;
+   if (dv && dv->image) {
+      enum pipe_format dpfmt = vk_format_to_pipe_format(dv->vk.format);
+      is_d24s8 = (dpfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT || dpfmt == PIPE_FORMAT_Z24X8_UNORM);
+   } else if (rs->stencil.iview && rs->stencil.iview->image &&
+              vk_format_to_pipe_format(rs->stencil.iview->vk.format) == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
+      dv = rs->stencil.iview;
+      is_d24s8 = true;
+      d24s8_from_stencil = true;
+   }
+   bool sep_stencil =
+      rs->stencil.iview && rs->stencil.iview->image && !is_d24s8 &&
+      (vk_format_to_pipe_format(rs->stencil.iview->vk.format) == PIPE_FORMAT_S8_UINT ||
+       vk_format_to_pipe_format(rs->stencil.iview->vk.format) == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT);
+
+   uint32_t rx0 = (uint32_t)rs->render_area.offset.x;
+   uint32_t ry0 = (uint32_t)rs->render_area.offset.y;
+   uint32_t rx1 = rx0 + rs->render_area.extent.width;
+   uint32_t ry1 = ry0 + rs->render_area.extent.height;
+
+   for (uint32_t ty = rs->tile_y_start; ty < rs->tile_y_end; ty++) {
+      for (uint32_t tx = rs->tile_x_start; tx < rs->tile_x_end; tx++) {
+         uint32_t x0 = tx * rs->tile_w;
+         uint32_t y0 = ty * rs->tile_h;
+         uint32_t x1 = x0 + rs->tile_w - 1;
+         uint32_t y1 = y0 + rs->tile_h - 1;
+         uint32_t cx0 = MAX2(x0, rx0);
+         uint32_t cy0 = MAX2(y0, ry0);
+         uint32_t cx1 = MIN2(x1, rx1 - 1);
+         uint32_t cy1 = MIN2(y1, ry1 - 1);
+         if (cx0 > cx1 || cy0 > cy1)
+            continue;
+
+         advk_cs_emit_marker<CHIP>(cs, RM6_BIN_RENDER_START, true);
+         advk_emit_gmem_bin_size<CHIP>(cs, rs, rs->tile_w, rs->tile_h);
+         advk_cs_emit_regs(cs,
+            A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS),
+            GRAS_SC_WINDOW_SCISSOR_TL(CHIP, .x = cx0, .y = cy0),
+            GRAS_SC_WINDOW_SCISSOR_BR(CHIP, .x = cx1, .y = cy1),
+            GRAS_A2D_SCISSOR_TL(CHIP, .x = cx0, .y = cy0),
+            GRAS_A2D_SCISSOR_BR(CHIP, .x = cx1, .y = cy1),
+            A6XX_RB_WINDOW_OFFSET(.x = x0, .y = y0),
+            A6XX_RB_RESOLVE_WINDOW_OFFSET(.x = x0, .y = y0),
+            SP_WINDOW_OFFSET(CHIP, .x = x0, .y = y0),
+            A6XX_TPL1_WINDOW_OFFSET(.x = x0, .y = y0),
+            TPL1_A2D_WINDOW_OFFSET(CHIP, .x = x0, .y = y0),
+         );
+         advk_cs_emit_pkt7(cs, CP_SET_VISIBILITY_OVERRIDE, 1);
+         advk_cs_emit(cs, 1);
+         advk_cs_emit_pkt7(cs, CP_SET_MODE, 1);
+         advk_cs_emit(cs, 0);
+
+         /* ---- 1. GMEM Load Phase ---- */
+         bool emitted_load = false;
+         for (uint32_t i = 0; i < rs->color_count; i++) {
+            if (rs->color[i].iview && rs->color[i].load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
+               advk_emit_gmem_blit_event<CHIP>(
+                  cmd, cs, rs->color[i].iview, false, rs->color[i].gmem_offset,
+                  i, BLIT_EVENT_LOAD, 0, NULL, cx0, cy0, cx1, cy1);
+               emitted_load = true;
+            }
+         }
+         if (dv) {
+            bool load_d = !d24s8_from_stencil && rs->depth.load_op == VK_ATTACHMENT_LOAD_OP_LOAD;
+            bool load_s = is_d24s8 && rs->stencil.iview &&
+                          rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_LOAD;
+            if (load_d || load_s) {
+               advk_emit_gmem_blit_event<CHIP>(
+                  cmd, cs, dv, false, rs->depth.gmem_offset,
+                  0x8, BLIT_EVENT_LOAD, 0, NULL, cx0, cy0, cx1, cy1);
+               emitted_load = true;
+            }
+         }
+         if (sep_stencil && rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
+            advk_emit_gmem_blit_event<CHIP>(
+               cmd, cs, rs->stencil.iview,
+               rs->stencil.iview->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT,
+               rs->stencil.gmem_offset, 0x9, BLIT_EVENT_LOAD, 0, NULL, cx0, cy0, cx1, cy1);
+            emitted_load = true;
+         }
+         if (emitted_load) {
+            advk_cs_emit_raw_event(cs, CCU_END_RESOLVE_GROUP);
+            advk_cs_emit_wfi(cs);
+         }
+
+         /* ---- 2. GMEM Clear Phase ---- */
+         bool emitted_clear = false;
+         for (uint32_t i = 0; i < rs->color_count; i++) {
+            if (rs->color[i].iview && rs->color[i].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+               advk_emit_gmem_blit_event<CHIP>(
+                  cmd, cs, rs->color[i].iview, false, rs->color[i].gmem_offset,
+                  i, BLIT_EVENT_CLEAR, 0xf, &rs->color[i].clear_value, cx0, cy0, cx1, cy1);
+               emitted_clear = true;
+            }
+         }
+         if (dv) {
+            bool clear_d = !d24s8_from_stencil && rs->depth.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+            bool clear_s = is_d24s8 && rs->stencil.iview &&
+                           rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+            if (clear_d || clear_s) {
+               VkClearValue ds_val = {};
+               ds_val.depthStencil.depth = clear_d ? rs->depth.clear_value.depthStencil.depth : 0.0f;
+               ds_val.depthStencil.stencil = clear_s ? rs->stencil.clear_value.depthStencil.stencil : 0u;
+               uint32_t cmask = is_d24s8 ? ((clear_d ? 0x1u : 0u) | (clear_s ? 0x2u : 0u)) : 0xfu;
+               advk_emit_gmem_blit_event<CHIP>(
+                  cmd, cs, dv, false, rs->depth.gmem_offset,
+                  0x8, BLIT_EVENT_CLEAR, cmask, &ds_val, cx0, cy0, cx1, cy1);
+               emitted_clear = true;
+            }
+         }
+         if (sep_stencil && rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+            advk_emit_gmem_blit_event<CHIP>(
+               cmd, cs, rs->stencil.iview,
+               rs->stencil.iview->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT,
+               rs->stencil.gmem_offset, 0x9, BLIT_EVENT_CLEAR, 0xf,
+               &rs->stencil.clear_value, cx0, cy0, cx1, cy1);
+            emitted_clear = true;
+         }
+         if (emitted_clear) {
+            advk_cs_emit_raw_event(cs, CCU_END_RESOLVE_GROUP);
+            advk_cs_emit_wfi(cs);
+         }
+
+         /* ---- 3. Replay Recorded Draws (and interleaved tile-clipped clears) into GMEM ---- */
+         uint32_t cur_entry = rs->draw_cs_start_entry;
+         for (uint32_t c = 0; c < rs->gmem_clear_count; c++) {
+            const struct advk_gmem_clear_op *cop = &rs->gmem_clears[c];
+            for (uint32_t e = cur_entry; e < cop->draw_cs_end_entry; e++) {
+               const struct advk_cs_entry *ent = &cmd->draw_cs.entries[e];
+               if (!ent->bo || ent->size == 0)
+                  continue;
+               advk_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
+               advk_cs_emit_qw(cs, ent->bo->iova + ent->offset);
+               advk_cs_emit(cs, ent->size / 4u);
+            }
+            cur_entry = cop->draw_cs_end_entry;
+
+            int32_t rx_a = MAX2(cop->rect.offset.x, (int32_t)cx0);
+            int32_t ry_a = MAX2(cop->rect.offset.y, (int32_t)cy0);
+            int32_t rx_b = MIN2(cop->rect.offset.x + (int32_t)cop->rect.extent.width - 1, (int32_t)cx1);
+            int32_t ry_b = MIN2(cop->rect.offset.y + (int32_t)cop->rect.extent.height - 1, (int32_t)cy1);
+            if (rx_a <= rx_b && ry_a <= ry_b) {
+               advk_cs_emit_wfi(cs);
+               advk_emit_gmem_clear_op<CHIP>(
+                  cmd, cs, cop, (uint32_t)rx_a, (uint32_t)ry_a, (uint32_t)rx_b, (uint32_t)ry_b);
+            }
+         }
+         for (uint32_t e = cur_entry; e < cmd->draw_cs.entry_count; e++) {
+            const struct advk_cs_entry *ent = &cmd->draw_cs.entries[e];
+            if (!ent->bo || ent->size == 0)
+               continue;
+            advk_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
+            advk_cs_emit_qw(cs, ent->bo->iova + ent->offset);
+            advk_cs_emit(cs, ent->size / 4u);
+         }
+
+         /* ---- 4. GMEM Store Phase (Resolve GMEM -> Sysmem) ---- */
+         advk_cs_emit_marker<CHIP>(cs, RM6_BIN_RESOLVE, true);
+         bool emitted_store = false;
+         for (uint32_t i = 0; i < rs->color_count; i++) {
+            if (rs->color[i].iview && rs->color[i].store_op == VK_ATTACHMENT_STORE_OP_STORE) {
+               advk_emit_gmem_blit_event<CHIP>(
+                  cmd, cs, rs->color[i].iview, false, rs->color[i].gmem_offset,
+                  i, BLIT_EVENT_STORE, 0, NULL, cx0, cy0, cx1, cy1);
+               emitted_store = true;
+            }
+         }
+         if (dv) {
+            bool store_d = !d24s8_from_stencil && rs->depth.store_op == VK_ATTACHMENT_STORE_OP_STORE;
+            bool store_s = is_d24s8 && rs->stencil.iview &&
+                           rs->stencil.store_op == VK_ATTACHMENT_STORE_OP_STORE;
+            if (store_d || store_s) {
+               advk_emit_gmem_blit_event<CHIP>(
+                  cmd, cs, dv, false, rs->depth.gmem_offset,
+                  0x8, BLIT_EVENT_STORE, 0, NULL, cx0, cy0, cx1, cy1);
+               emitted_store = true;
+            }
+         }
+         if (sep_stencil && rs->stencil.store_op == VK_ATTACHMENT_STORE_OP_STORE) {
+            advk_emit_gmem_blit_event<CHIP>(
+               cmd, cs, rs->stencil.iview,
+               rs->stencil.iview->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT,
+               rs->stencil.gmem_offset, 0x9, BLIT_EVENT_STORE, 0, NULL, cx0, cy0, cx1, cy1);
+            emitted_store = true;
+         }
+         if (emitted_store) {
+            advk_cs_emit_raw_event(cs, CCU_END_RESOLVE_GROUP);
+         }
+         advk_cs_emit_wfi(cs);
+         advk_cs_emit_marker<CHIP>(cs, RM6_BIN_RENDER_END, false);
+      }
+   }
+
+   /* Invalidate caches and restore CCU to Sysmem config for subsequent A2D/compute. */
+   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
+   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CCU_INVALIDATE_DEPTH);
+   advk_cs_emit_event<CHIP>(cs, seqno_va, FD_CACHE_INVALIDATE);
+   advk_cs_emit_wfi(cs);
+   advk_emit_ccu_config(cmd, false);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                        const VkRenderingInfo *pRenderingInfo)
@@ -526,47 +1433,51 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    rs->layer_count = MAX2(pRenderingInfo->layerCount, 1u);
    rs->color_count = MIN2(pRenderingInfo->colorAttachmentCount, (uint32_t)ADVK_MAX_RTS);
 
-   /* Handle LOAD_OP_CLEAR via hardware A2D BEFORE entering RM6_DIRECT_RENDER! */
    for (uint32_t i = 0; i < rs->color_count; i++) {
       const VkRenderingAttachmentInfo *att = &pRenderingInfo->pColorAttachments[i];
       VK_FROM_HANDLE(advk_image_view, iview, att->imageView);
       rs->color_views[i] = iview;
-      if (iview && att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-         advk_a2d_clear_color_iview(cmd, iview, &att->clearValue.color,
-                                    &pRenderingInfo->renderArea);
-      }
+      rs->color[i] = (struct advk_render_attachment){
+         .iview = iview,
+         .load_op = att->loadOp,
+         .store_op = att->storeOp,
+         .clear_value = att->clearValue,
+      };
    }
 
-   struct advk_image_view *cleared_ds = NULL;
    if (pRenderingInfo->pDepthAttachment && pRenderingInfo->pDepthAttachment->imageView) {
       const VkRenderingAttachmentInfo *da = pRenderingInfo->pDepthAttachment;
       VK_FROM_HANDLE(advk_image_view, dv, da->imageView);
       rs->depth_view = dv;
-      bool clear_d = (da->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
-      bool clear_s = pRenderingInfo->pStencilAttachment &&
-                     pRenderingInfo->pStencilAttachment->imageView == da->imageView &&
-                     pRenderingInfo->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
-      uint32_t sval = clear_s ? pRenderingInfo->pStencilAttachment->clearValue.depthStencil.stencil : 0;
-      if (clear_d || clear_s) {
-         advk_a2d_clear_depth_iview(cmd, dv, da->clearValue.depthStencil.depth, sval,
-                                    clear_d, clear_s, &pRenderingInfo->renderArea);
-         cleared_ds = dv;
-      }
+      rs->depth = (struct advk_render_attachment){
+         .iview = dv,
+         .load_op = da->loadOp,
+         .store_op = da->storeOp,
+         .clear_value = da->clearValue,
+      };
    }
 
    if (pRenderingInfo->pStencilAttachment && pRenderingInfo->pStencilAttachment->imageView) {
       const VkRenderingAttachmentInfo *sa = pRenderingInfo->pStencilAttachment;
       VK_FROM_HANDLE(advk_image_view, sv, sa->imageView);
       rs->stencil_view = sv;
-      if (sv != cleared_ds && sa->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-         advk_a2d_clear_depth_iview(cmd, sv, 0.0f, sa->clearValue.depthStencil.stencil,
-                                    false, true, &pRenderingInfo->renderArea);
-      }
+      rs->stencil = (struct advk_render_attachment){
+         .iview = sv,
+         .load_op = sa->loadOp,
+         .store_op = sa->storeOp,
+         .clear_value = sa->clearValue,
+      };
    }
+
+   rs->use_gmem = advk_setup_gmem_tiling(cmd, pRenderingInfo);
 
    if (cmd->device->instance->debug_flags & ADVK_DEBUG_CS) {
       struct advk_image_view *c0 = (rs->color_count > 0) ? rs->color_views[0] : NULL;
-      mesa_logi("[ADVK:CS] BeginRendering area=(%d,%d %ux%u) colors=%u c0(fmt=%d tile=%u pitch=%u va=0x%" PRIx64 ") depth=%d stencil=%d",
+      mesa_logi("[ADVK:CS] BeginRendering mode=%s tile=%ux%u (%ux%u tiles) area=(%d,%d %ux%u) colors=%u c0(fmt=%d tile=%u pitch=%u va=0x%" PRIx64 ") depth=%d stencil=%d",
+                rs->use_gmem ? "GMEM" : "SYSMEM",
+                rs->tile_w, rs->tile_h,
+                rs->tile_x_end - rs->tile_x_start,
+                rs->tile_y_end - rs->tile_y_start,
                 pRenderingInfo->renderArea.offset.x, pRenderingInfo->renderArea.offset.y,
                 pRenderingInfo->renderArea.extent.width, pRenderingInfo->renderArea.extent.height,
                 rs->color_count,
@@ -576,7 +1487,41 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                 c0 && c0->image ? c0->image->iova : UINT64_C(0),
                 rs->depth_view != NULL, rs->stencil_view != NULL);
    }
-   ADVK_CALLX(cmd->device, advk_emit_sysmem_render_targets)(cmd);
+
+   if (rs->use_gmem) {
+      advk_cs_end_entry(&cmd->draw_cs);
+      rs->draw_cs_start_entry = cmd->draw_cs.entry_count;
+   } else {
+      /* Sysmem path: execute LOAD_OP_CLEAR via hardware A2D before RM6_DIRECT_RENDER. */
+      for (uint32_t i = 0; i < rs->color_count; i++) {
+         if (rs->color[i].iview && rs->color[i].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+            advk_a2d_clear_color_iview(cmd, rs->color[i].iview,
+                                       &rs->color[i].clear_value.color,
+                                       &pRenderingInfo->renderArea);
+         }
+      }
+      struct advk_image_view *cleared_ds = NULL;
+      if (rs->depth.iview) {
+         bool clear_d = (rs->depth.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
+         bool clear_s = (rs->stencil.iview == rs->depth.iview) &&
+                        (rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
+         uint32_t sval = clear_s ? rs->stencil.clear_value.depthStencil.stencil : 0u;
+         if (clear_d || clear_s) {
+            advk_a2d_clear_depth_iview(cmd, rs->depth.iview,
+                                       rs->depth.clear_value.depthStencil.depth, sval,
+                                       clear_d, clear_s, &pRenderingInfo->renderArea);
+            cleared_ds = rs->depth.iview;
+         }
+      }
+      if (rs->stencil.iview && rs->stencil.iview != cleared_ds &&
+          rs->stencil.load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         advk_a2d_clear_depth_iview(cmd, rs->stencil.iview, 0.0f,
+                                    rs->stencil.clear_value.depthStencil.stencil,
+                                    false, true, &pRenderingInfo->renderArea);
+      }
+      ADVK_CALLX(cmd->device, advk_emit_sysmem_render_targets)(cmd);
+   }
+
    cmd->graphics_pipeline_dirty = true;
    cmd->graphics_desc.dirty = true;
    cmd->graphics_push_dirty = true;
@@ -599,8 +1544,13 @@ VKAPI_ATTR void VKAPI_CALL
 advk_CmdEndRendering(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
-   ADVK_CALLX(cmd->device, advk_emit_end_rendering_hw)(cmd);
+   if (cmd->render.use_gmem) {
+      ADVK_CALLX(cmd->device, advk_emit_gmem_end_rendering_hw)(cmd);
+   } else {
+      ADVK_CALLX(cmd->device, advk_emit_end_rendering_hw)(cmd);
+   }
    cmd->render.active = false;
+   cmd->render.use_gmem = false;
    cmd->need_cache_flush = true;
 }
 
@@ -615,6 +1565,30 @@ advk_CmdClearAttachments(VkCommandBuffer commandBuffer,
    if (!cmd->render.active)
       return;
 
+   if (cmd->render.use_gmem) {
+      struct advk_render_state *rs = &cmd->render;
+      advk_cs_end_entry(&cmd->draw_cs);
+      uint32_t end_entry = cmd->draw_cs.entry_count;
+      for (uint32_t a = 0; a < attachmentCount; a++) {
+         const VkClearAttachment *att = &pAttachments[a];
+         for (uint32_t r = 0; r < rectCount; r++) {
+            const VkRect2D *rect = &pRects[r].rect;
+            if (rect->extent.width == 0 || rect->extent.height == 0)
+               continue;
+            if (rs->gmem_clear_count < ADVK_MAX_GMEM_CLEARS) {
+               rs->gmem_clears[rs->gmem_clear_count++] = (struct advk_gmem_clear_op){
+                  .draw_cs_end_entry = end_entry,
+                  .aspect_mask = att->aspectMask,
+                  .color_attachment = att->colorAttachment,
+                  .clear_value = att->clearValue,
+                  .rect = *rect,
+               };
+            }
+         }
+      }
+      return;
+   }
+
    for (uint32_t a = 0; a < attachmentCount; a++) {
       const VkClearAttachment *att = &pAttachments[a];
       for (uint32_t r = 0; r < rectCount; r++) {
@@ -624,15 +1598,27 @@ advk_CmdClearAttachments(VkCommandBuffer commandBuffer,
             advk_a2d_clear_color_iview(cmd, cmd->render.color_views[att->colorAttachment],
                                        &att->clearValue.color, rect);
          }
-         if ((att->aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) &&
-             cmd->render.depth_view) {
-            advk_a2d_clear_depth_iview(
-               cmd, cmd->render.depth_view,
-               att->clearValue.depthStencil.depth,
-               att->clearValue.depthStencil.stencil,
-               (att->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0,
-               (att->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0,
-               rect);
+         bool cd = (att->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+         bool cs_bit = (att->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+         if (cd || cs_bit) {
+            struct advk_image_view *cleared_ds = NULL;
+            if (cmd->render.depth_view) {
+               bool same_s = (cmd->render.stencil_view == cmd->render.depth_view);
+               if (cd || (cs_bit && same_s)) {
+                  advk_a2d_clear_depth_iview(
+                     cmd, cmd->render.depth_view,
+                     att->clearValue.depthStencil.depth,
+                     att->clearValue.depthStencil.stencil,
+                     cd, cs_bit && same_s, rect);
+                  cleared_ds = cmd->render.depth_view;
+               }
+            }
+            if (cs_bit && cmd->render.stencil_view && cmd->render.stencil_view != cleared_ds) {
+               advk_a2d_clear_depth_iview(
+                  cmd, cmd->render.stencil_view, 0.0f,
+                  att->clearValue.depthStencil.stencil,
+                  false, true, rect);
+            }
          }
       }
    }
@@ -761,7 +1747,7 @@ advk_emit_vs_fs_and_linkage(struct advk_cmd_buffer *cmd)
    struct advk_shader *fs_sh = pipe->fs;
    const struct ir3_shader_variant *vs = vs_sh->variant;
    const struct ir3_shader_variant *fs = fs_sh ? fs_sh->variant : NULL;
-   struct advk_cs *cs = &cmd->cs;
+   struct advk_cs *cs = advk_draw_cs(cmd);
 
    /* Reset pending shader state loads. */
    if constexpr (CHIP >= A8XX) {
@@ -1337,7 +2323,7 @@ advk_emit_vfd(struct advk_cmd_buffer *cmd)
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    const struct vk_vertex_input_state *vi = dyn->vi;
    const struct ir3_shader_variant *vs = cmd->graphics_pipeline->vs->variant;
-   struct advk_cs *cs = &cmd->cs;
+   struct advk_cs *cs = advk_draw_cs(cmd);
 
    uint32_t vtx_reg = advk_find_sysval_regid(vs, SYSTEM_VALUE_VERTEX_ID);
    uint32_t inst_reg = advk_find_sysval_regid(vs, SYSTEM_VALUE_INSTANCE_ID);
@@ -1430,7 +2416,7 @@ static void
 advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd)
 {
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
-   struct advk_cs *cs = &cmd->cs;
+   struct advk_cs *cs = advk_draw_cs(cmd);
 
    /* Viewport & Scissor */
    uint32_t vp_cnt = MAX2(dyn->vp.viewport_count, 1u);
@@ -1720,7 +2706,7 @@ advk_emit_draw_common(struct advk_cmd_buffer *cmd,
                       bool indexed)
 {
    struct advk_pipeline *pipe = cmd->graphics_pipeline;
-   struct advk_cs *cs = &cmd->cs;
+   struct advk_cs *cs = advk_draw_cs(cmd);
 
    if (cmd->graphics_pipeline_dirty) {
       advk_emit_vs_fs_and_linkage<CHIP>(cmd);
@@ -1811,7 +2797,7 @@ advk_draw_hw(struct advk_cmd_buffer *cmd,
       CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
       CP_DRAW_INDX_OFFSET_0_VIS_CULL(IGNORE_VISIBILITY);
 
-   struct advk_cs *cs = &cmd->cs;
+   struct advk_cs *cs = advk_draw_cs(cmd);
    advk_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 3);
    advk_cs_emit(cs, initiator);
    advk_cs_emit(cs, instance_count);
@@ -1851,7 +2837,7 @@ advk_draw_indexed_hw(struct advk_cmd_buffer *cmd,
       CP_DRAW_INDX_OFFSET_0_VIS_CULL(IGNORE_VISIBILITY) |
       CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(advk_index_size(cmd->index_type));
 
-   struct advk_cs *cs = &cmd->cs;
+   struct advk_cs *cs = advk_draw_cs(cmd);
    advk_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 7);
    advk_cs_emit(cs, initiator);
    advk_cs_emit(cs, instance_count);
@@ -1916,7 +2902,7 @@ advk_draw_indirect_hw(struct advk_cmd_buffer *cmd,
       max_indices = cmd->index_size / advk_index_stride_bytes(cmd->index_type);
    }
 
-   struct advk_cs *cs = &cmd->cs;
+   struct advk_cs *cs = advk_draw_cs(cmd);
    if (count_va) {
       enum a6xx_draw_indirect_opcode op =
          indexed ? INDIRECT_OP_INDIRECT_COUNT_INDEXED : INDIRECT_OP_INDIRECT_COUNT;

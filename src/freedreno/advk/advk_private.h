@@ -165,6 +165,7 @@ struct advk_physical_device {
 
    uint64_t gmem_size;
    uint64_t gmem_base;
+   uint32_t usable_gmem_size;
    uint64_t uche_trap_base;
    struct fdl_ubwc_config ubwc_config;
    struct fd6_gmem_config config_gmem;
@@ -393,22 +394,56 @@ struct advk_vertex_buffer_binding {
    uint32_t stride;
 };
 
+struct advk_render_attachment {
+   struct advk_image_view *iview;
+   VkAttachmentLoadOp load_op;
+   VkAttachmentStoreOp store_op;
+   VkClearValue clear_value;
+   uint32_t gmem_offset;
+   uint32_t cpp;
+};
+
+#define ADVK_MAX_GMEM_CLEARS 64
+
+struct advk_gmem_clear_op {
+   uint32_t draw_cs_end_entry;
+   VkImageAspectFlags aspect_mask;
+   uint32_t color_attachment;
+   VkClearValue clear_value;
+   VkRect2D rect;
+};
+
 struct advk_render_state {
    bool active;
+   bool use_gmem;
    VkRect2D render_area;
    uint32_t layer_count;
    uint32_t color_count;
    struct advk_image_view *color_views[ADVK_MAX_RTS];
    struct advk_image_view *depth_view;
    struct advk_image_view *stencil_view;
+
+   struct advk_render_attachment color[ADVK_MAX_RTS];
+   struct advk_render_attachment depth;
+   struct advk_render_attachment stencil;
+   uint32_t draw_cs_start_entry;
+   struct advk_gmem_clear_op gmem_clears[ADVK_MAX_GMEM_CLEARS];
+   uint32_t gmem_clear_count;
+   uint32_t tile_w;
+   uint32_t tile_h;
+   uint32_t tile_x_start;
+   uint32_t tile_y_start;
+   uint32_t tile_x_end;
+   uint32_t tile_y_end;
 };
 
 struct advk_cmd_buffer {
    struct vk_command_buffer vk;
    struct advk_device *device;
 
-   struct advk_cs cs;     /* Primary IB1 command stream */
-   struct advk_cs sub_cs; /* Inline constant / dynamic descriptor data stream */
+   struct advk_cs cs;      /* Primary IB1 command stream */
+   struct advk_cs sub_cs;  /* Inline constant / dynamic descriptor data stream */
+   struct advk_cs draw_cs; /* Per-renderpass draw stream replayed across GMEM tiles */
 
    bool hw_initialized;
    struct advk_pipeline *compute_pipeline;
@@ -511,8 +546,15 @@ void advk_a2d_clear_depth_iview(struct advk_cmd_buffer *cmd,
                                 bool clear_stencil,
                                 const VkRect2D *rect);
 
-/* Command buffer ops (advk_cmd_buffer.cc). */
+/* Command buffer ops & helpers (advk_cmd_buffer.cc). */
 extern const struct vk_command_buffer_ops advk_cmd_buffer_ops;
+void advk_emit_ccu_config(struct advk_cmd_buffer *cmd, bool gmem);
+
+static inline struct advk_cs *
+advk_draw_cs(struct advk_cmd_buffer *cmd)
+{
+   return (cmd->render.active && cmd->render.use_gmem) ? &cmd->draw_cs : &cmd->cs;
+}
 
 /* Helper: global BO GPU virtual address of a field. */
 #define advk_global_iova(dev, field) \
