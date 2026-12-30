@@ -19,6 +19,8 @@
 #include "util/os_misc.h"
 #include "vk_format.h"
 
+uint64_t advk_total_mem_usage = 0;
+
 static void
 advk_get_device_extensions(const struct advk_physical_device *pdev,
                            struct vk_device_extension_table *ext)
@@ -27,14 +29,29 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
 #ifdef ADVK_USE_WSI_PLATFORM
    ext->KHR_swapchain = true;
    ext->KHR_swapchain_mutable_format = true;
+   ext->KHR_incremental_present = true;
+   ext->KHR_present_id = true;
+   ext->KHR_present_id2 = true;
+   ext->KHR_present_wait = true;
+   ext->KHR_present_wait2 = true;
+   ext->KHR_swapchain_maintenance1 = true;
+   ext->EXT_swapchain_maintenance1 = true;
+   ext->EXT_hdr_metadata = true;
+   ext->EXT_image_compression_control_swapchain = true;
+#endif
+#ifdef VK_USE_PLATFORM_DISPLAY_KHR
+   ext->EXT_display_control = true;
 #endif
    ext->KHR_16bit_storage = pdev->info->props.storage_16bit;
    ext->KHR_8bit_storage = pdev->info->props.storage_8bit;
    ext->KHR_bind_memory2 = true;
    ext->KHR_buffer_device_address = true;
+   ext->KHR_compute_shader_derivatives = true;
    ext->KHR_copy_commands2 = true;
    ext->KHR_create_renderpass2 = true;
    ext->KHR_dedicated_allocation = true;
+   ext->KHR_deferred_host_operations = true;
+   ext->KHR_depth_clamp_zero_one = true;
    ext->KHR_descriptor_update_template = true;
    ext->KHR_device_group = true;
    ext->KHR_draw_indirect_count = true;
@@ -46,49 +63,123 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->KHR_external_memory_fd = true;
    ext->KHR_external_semaphore = true;
    ext->KHR_external_semaphore_fd = true;
+   ext->KHR_format_feature_flags2 = true;
    ext->KHR_get_memory_requirements2 = true;
+   ext->KHR_global_priority = true;
+   ext->KHR_image_format_list = true;
+   ext->KHR_imageless_framebuffer = true;
    ext->KHR_index_type_uint8 = true;
    ext->KHR_line_rasterization = true;
+   ext->KHR_load_store_op_none = true;
    ext->KHR_maintenance1 = true;
    ext->KHR_maintenance2 = true;
    ext->KHR_maintenance3 = true;
    ext->KHR_maintenance4 = true;
    ext->KHR_maintenance5 = true;
    ext->KHR_map_memory2 = true;
+   ext->KHR_pipeline_library = true;
    ext->KHR_relaxed_block_layout = true;
    ext->KHR_robustness2 = true;
    ext->KHR_sampler_mirror_clamp_to_edge = true;
+   ext->KHR_separate_depth_stencil_layouts = true;
+   ext->KHR_shader_atomic_int64 = true;
    ext->KHR_shader_draw_parameters = true;
+   ext->KHR_shader_expect_assume = true;
    ext->KHR_shader_float16_int8 = true;
+   ext->KHR_shader_float_controls = true;
+   ext->KHR_shader_float_controls2 = true;
+   ext->KHR_shader_fma = true;
+   ext->KHR_shader_integer_dot_product = true;
+   ext->KHR_shader_maximal_reconvergence = true;
    ext->KHR_shader_non_semantic_info = true;
+   ext->KHR_shader_quad_control = true;
+   ext->KHR_shader_relaxed_extended_instruction = true;
    ext->KHR_shader_subgroup_extended_types = true;
+   ext->KHR_shader_subgroup_rotate = true;
+   ext->KHR_shader_subgroup_uniform_control_flow = true;
    ext->KHR_shader_terminate_invocation = true;
    ext->KHR_spirv_1_4 = true;
    ext->KHR_storage_buffer_storage_class = true;
    ext->KHR_synchronization2 = true;
    ext->KHR_timeline_semaphore = true;
+   ext->KHR_unified_image_layouts = true;
    ext->KHR_uniform_buffer_standard_layout = true;
    ext->KHR_variable_pointers = true;
    ext->KHR_vertex_attribute_divisor = true;
    ext->KHR_vulkan_memory_model = true;
+   ext->KHR_workgroup_memory_explicit_layout = true;
    ext->KHR_zero_initialize_workgroup_memory = true;
+   ext->EXT_4444_formats = true;
+   ext->EXT_border_color_swizzle = true;
+   ext->EXT_buffer_device_address = true;
    ext->EXT_color_write_enable = true;
    ext->EXT_custom_border_color = true;
+   ext->EXT_depth_clamp_zero_one = true;
+   ext->EXT_depth_clip_control = true;
    ext->EXT_depth_clip_enable = true;
+   ext->EXT_depth_range_unrestricted = true;
+   ext->EXT_dynamic_rendering_unused_attachments = true;
    ext->EXT_extended_dynamic_state = true;
    ext->EXT_extended_dynamic_state2 = true;
+   ext->EXT_external_memory_acquire_unmodified = true;
    ext->EXT_external_memory_dma_buf = true;
+   ext->EXT_global_priority = true;
+   ext->EXT_global_priority_query = true;
+   ext->EXT_host_query_reset = true;
+   ext->EXT_image_2d_view_of_3d = true;
+   ext->EXT_image_compression_control = true;
    ext->EXT_image_drm_format_modifier = true;
+   ext->EXT_image_robustness = true;
+   ext->EXT_image_sliced_view_of_3d = true;
+   ext->EXT_image_view_min_lod = true;
    ext->EXT_index_type_uint8 = true;
+   ext->EXT_legacy_vertex_attributes = true;
    ext->EXT_line_rasterization = true;
+   ext->EXT_load_store_op_none = true;
+   ext->EXT_memory_budget = true;
+   ext->EXT_memory_priority = true;
    ext->EXT_non_seamless_cube_map = true;
+   ext->EXT_physical_device_drm = true;
+   ext->EXT_pipeline_creation_cache_control = true;
+   ext->EXT_pipeline_creation_feedback = true;
+   ext->EXT_pipeline_robustness = true;
    ext->EXT_primitive_topology_list_restart = true;
+   ext->EXT_private_data = true;
    ext->EXT_provoking_vertex = true;
+   ext->EXT_queue_family_foreign = true;
    ext->EXT_robustness2 = true;
+   ext->EXT_sampler_filter_minmax = true;
    ext->EXT_scalar_block_layout = true;
+   ext->EXT_separate_stencil_usage = true;
+   ext->EXT_shader_atomic_float = true;
+   ext->EXT_shader_atomic_float2 = true;
    ext->EXT_shader_demote_to_helper_invocation = true;
+   ext->EXT_shader_early_and_late_fragment_tests = true;
+   ext->EXT_shader_module_identifier = true;
+   ext->EXT_shader_replicated_composites = true;
+   ext->EXT_shader_stencil_export = true;
+   ext->EXT_shader_subgroup_ballot = true;
+   ext->EXT_shader_subgroup_vote = true;
    ext->EXT_subgroup_size_control = true;
+   ext->EXT_texel_buffer_alignment = true;
+   ext->EXT_texture_compression_astc_hdr = true;
+   ext->EXT_tooling_info = true;
+   ext->EXT_vertex_address_binding_unrestricted = true;
    ext->EXT_vertex_attribute_divisor = true;
+   ext->EXT_vertex_attribute_robustness = true;
+   ext->EXT_zero_initialize_device_memory = true;
+   ext->AMD_draw_indirect_count = true;
+   ext->AMD_gcn_shader = true;
+   ext->AMD_gpu_shader_half_float = true;
+   ext->AMD_gpu_shader_int16 = true;
+   ext->AMD_shader_ballot = true;
+   ext->AMD_shader_early_and_late_fragment_tests = true;
+   ext->GOOGLE_decorate_string = true;
+   ext->GOOGLE_hlsl_functionality1 = true;
+   ext->GOOGLE_user_type = true;
+   ext->NV_compute_shader_derivatives = true;
+   ext->QCOM_render_pass_store_ops = true;
+   ext->QCOM_tile_properties = true;
 }
 
 static void
@@ -146,20 +237,37 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->bufferDeviceAddress = true;
    f->vulkanMemoryModel = true;
    f->vulkanMemoryModelDeviceScope = true;
+   f->vulkanMemoryModelAvailabilityVisibilityChains = true;
    f->hostQueryReset = true;
+   f->samplerMirrorClampToEdge = true;
+   f->samplerFilterMinmax = true;
+   f->imagelessFramebuffer = true;
+   f->separateDepthStencilLayouts = true;
+   f->subgroupBroadcastDynamicId = true;
+   f->shaderBufferInt64Atomics = true;
 
    /* Vulkan 1.3 */
+   f->robustImageAccess = true;
+   f->pipelineCreationCacheControl = true;
    f->synchronization2 = true;
    f->dynamicRendering = true;
    f->maintenance4 = true;
    f->shaderDemoteToHelperInvocation = true;
    f->shaderTerminateInvocation = true;
    f->shaderZeroInitializeWorkgroupMemory = true;
+   f->shaderIntegerDotProduct = true;
    f->subgroupSizeControl = true;
    f->computeFullSubgroups = true;
    f->privateData = true;
+   f->textureCompressionASTC_HDR = true;
 
-   /* Vulkan 1.4 & Zink-critical EXT/KHR features */
+   /* Vulkan 1.4 & EXT/KHR features */
+   f->globalPriorityQuery = true;
+   f->shaderSubgroupRotate = true;
+   f->shaderSubgroupRotateClustered = true;
+   f->shaderFloatControls2 = true;
+   f->shaderExpectAssume = true;
+   f->pipelineRobustness = true;
    f->maintenance5 = true;
    f->indexTypeUint8 = true;
    f->rectangularLines = true;
@@ -171,14 +279,62 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->provokingVertexLast = true;
    f->colorWriteEnable = true;
    f->depthClipEnable = true;
+   f->depthClipControl = true;
+   f->depthClampZeroOne = true;
    f->customBorderColors = true;
    f->customBorderColorWithoutFormat = true;
+   f->borderColorSwizzle = true;
+   f->borderColorSwizzleFromImage = false;
    f->primitiveTopologyListRestart = true;
    f->nonSeamlessCubeMap = true;
    f->robustBufferAccess2 = true;
    f->robustImageAccess2 = true;
    f->nullDescriptor = true;
    f->hostImageCopy = false;
+   f->formatA4R4G4B4 = true;
+   f->formatA4B4G4R4 = true;
+   f->image2DViewOf3D = true;
+   f->imageSlicedViewOf3D = true;
+   f->minLod = true;
+   f->imageCompressionControl = true;
+   f->imageCompressionControlSwapchain = true;
+   f->texelBufferAlignment = true;
+   f->shaderModuleIdentifier = true;
+   f->shaderReplicatedComposites = true;
+   f->shaderEarlyAndLateFragmentTests = true;
+   f->shaderEarlyAndLateFragmentTestsAMD = true;
+   f->shaderFmaFloat16 = true;
+   f->shaderFmaFloat32 = true;
+   f->shaderMaximalReconvergence = true;
+   f->shaderQuadControl = true;
+   f->shaderRelaxedExtendedInstruction = true;
+   f->shaderSubgroupUniformControlFlow = true;
+   f->workgroupMemoryExplicitLayout = true;
+   f->workgroupMemoryExplicitLayoutScalarBlockLayout = true;
+   f->workgroupMemoryExplicitLayout8BitAccess = pdev->info->props.storage_8bit;
+   f->workgroupMemoryExplicitLayout16BitAccess = pdev->info->props.storage_16bit;
+   f->shaderBufferFloat32Atomics = true;
+   f->shaderBufferFloat32AtomicAdd = true;
+   f->shaderBufferFloat32AtomicMinMax = true;
+   f->shaderSharedFloat32Atomics = true;
+   f->shaderSharedFloat32AtomicAdd = true;
+   f->shaderSharedFloat32AtomicMinMax = true;
+   f->computeDerivativeGroupQuads = true;
+   f->computeDerivativeGroupLinear = true;
+   f->dynamicRenderingUnusedAttachments = true;
+   f->unifiedImageLayouts = true;
+   f->legacyVertexAttributes = true;
+   f->vertexAttributeRobustness = true;
+   f->memoryPriority = true;
+   f->zeroInitializeDeviceMemory = true;
+   f->tileProperties = true;
+#ifdef ADVK_USE_WSI_PLATFORM
+   f->presentId = true;
+   f->presentId2 = true;
+   f->presentWait = true;
+   f->presentWait2 = true;
+   f->swapchainMaintenance1 = true;
+#endif
 }
 
 static void
@@ -309,12 +465,15 @@ advk_get_properties(const struct advk_physical_device *pdev,
       VK_SUBGROUP_FEATURE_BALLOT_BIT |
       VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
       VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
-      VK_SUBGROUP_FEATURE_QUAD_BIT;
+      VK_SUBGROUP_FEATURE_QUAD_BIT |
+      VK_SUBGROUP_FEATURE_ROTATE_BIT |
+      VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT;
    p->subgroupQuadOperationsInAllStages = true;
+   p->quadDivergentImplicitLod = true;
    p->maxMemoryAllocationSize = pdev->heap_size;
    p->maxPerSetDescriptors = 1024;
 
-   /* Vulkan 1.2 / Driver identity */
+   /* Vulkan 1.2 / Driver identity & float controls & minmax */
    p->driverID = VK_DRIVER_ID_MESA_TURNIP;
    snprintf(p->driverName, sizeof(p->driverName), "ADVK");
    snprintf(p->driverInfo, sizeof(p->driverInfo),
@@ -322,16 +481,40 @@ advk_get_properties(const struct advk_physical_device *pdev,
             pdev->info->chip);
    p->conformanceVersion = (VkConformanceVersion){ 1, 4, 0, 0 };
    p->maxTimelineSemaphoreValueDifference = UINT64_MAX;
+   p->filterMinmaxSingleComponentFormats = true;
+   p->filterMinmaxImageComponentMapping = true;
+   p->denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
+   p->roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
+   p->shaderSignedZeroInfNanPreserveFloat16 = true;
+   p->shaderSignedZeroInfNanPreserveFloat32 = true;
+   p->shaderDenormPreserveFloat16 = true;
+   p->shaderDenormPreserveFloat32 = true;
+   p->shaderDenormFlushToZeroFloat16 = true;
+   p->shaderDenormFlushToZeroFloat32 = true;
+   p->shaderRoundingModeRTEFloat16 = true;
+   p->shaderRoundingModeRTEFloat32 = true;
+   p->shaderRoundingModeRTZFloat16 = true;
+   p->shaderRoundingModeRTZFloat32 = true;
 
-   /* Vulkan 1.3 / Subgroup Size Control & EXT properties */
+   /* Vulkan 1.3 / 1.4 / EXT properties */
    p->minSubgroupSize = pdev->info->threadsize_base;
    p->maxSubgroupSize = pdev->info->threadsize_base *
                         (pdev->info->props.supports_double_threadsize ? 2 : 1);
    p->maxComputeWorkgroupSubgroups = pdev->info->max_wg_waves;
    p->requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
    p->maxBufferSize = pdev->heap_size;
+   p->storageTexelBufferOffsetAlignmentBytes = 64;
+   p->storageTexelBufferOffsetSingleTexelAlignment = true;
+   p->uniformTexelBufferOffsetAlignmentBytes = 64;
+   p->uniformTexelBufferOffsetSingleTexelAlignment = true;
    p->robustStorageBufferAccessSizeAlignment = 4;
    p->robustUniformBufferAccessSizeAlignment = 64;
+   p->defaultRobustnessStorageBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED;
+   p->defaultRobustnessUniformBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED;
+   p->defaultRobustnessVertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED;
+   p->defaultRobustnessImages = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2;
+   memcpy(p->shaderModuleIdentifierAlgorithmUUID,
+          vk_shaderModuleIdentifierAlgorithmUUID, VK_UUID_SIZE);
    p->maxVertexAttribDivisor = UINT32_MAX;
    p->supportsNonZeroFirstInstance = true;
    p->lineSubPixelPrecisionBits = 8;
@@ -481,6 +664,7 @@ advk_GetPhysicalDeviceQueueFamilyProperties2(
    uint32_t *pQueueFamilyPropertyCount,
    VkQueueFamilyProperties2 *pQueueFamilyProperties)
 {
+   VK_FROM_HANDLE(advk_physical_device, pdev, physicalDevice);
    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2, out,
                           pQueueFamilyProperties, pQueueFamilyPropertyCount);
    vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p) {
@@ -490,6 +674,22 @@ advk_GetPhysicalDeviceQueueFamilyProperties2(
          .timestampValidBits = 48,
          .minImageTransferGranularity = { 1, 1, 1 },
       };
+      vk_foreach_struct(stype, ext, p->pNext) {
+         if (stype == VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES) {
+            auto *gp = static_cast<VkQueueFamilyGlobalPriorityProperties *>(ext);
+            if (pdev->submitqueue_priority_count >= 3) {
+               gp->priorityCount = 4;
+               gp->priorities[0] = VK_QUEUE_GLOBAL_PRIORITY_LOW;
+               gp->priorities[1] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
+               gp->priorities[2] = VK_QUEUE_GLOBAL_PRIORITY_HIGH;
+               gp->priorities[3] = VK_QUEUE_GLOBAL_PRIORITY_REALTIME;
+            } else {
+               gp->priorityCount = 2;
+               gp->priorities[0] = VK_QUEUE_GLOBAL_PRIORITY_LOW;
+               gp->priorities[1] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
+            }
+         }
+      }
    }
 }
 
@@ -524,6 +724,21 @@ advk_GetPhysicalDeviceMemoryProperties2(
       };
       mp->memoryTypeCount = 2;
    }
+
+   vk_foreach_struct(stype, ext, pMemoryProperties->pNext) {
+      if (stype == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
+         auto *b = static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT *>(ext);
+         memset(b->heapBudget, 0, sizeof(b->heapBudget));
+         memset(b->heapUsage, 0, sizeof(b->heapUsage));
+         uint64_t usage = p_atomic_read(&advk_total_mem_usage);
+         uint64_t avail = 0;
+         if (!os_get_available_system_memory(&avail))
+            avail = pdev->heap_size;
+         uint64_t budget = MIN2(avail + usage, pdev->heap_size);
+         b->heapUsage[0] = usage;
+         b->heapBudget[0] = MAX2(budget, usage);
+      }
+   }
 }
 
 static VkFormatFeatureFlags2
@@ -546,8 +761,10 @@ advk_format_features(const struct advk_physical_device *pdev,
                  VK_FORMAT_FEATURE_2_BLIT_DST_BIT |
                  VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
                  VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
-         if (util_format_has_depth(util_format_description(pfmt)))
-            feat |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+         if (util_format_has_depth(util_format_description(pfmt))) {
+            feat |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                    VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
+         }
       }
       return feat;
    }
@@ -556,7 +773,8 @@ advk_format_features(const struct advk_physical_device *pdev,
       feat |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
               VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
               VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
-              VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
+              VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
+              VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
       if (!util_format_is_compressed(pfmt) && !util_format_is_srgb(pfmt)) {
          feat |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
                  VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
@@ -741,6 +959,20 @@ advk_GetPhysicalDeviceImageFormatProperties2(
       .sampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxResourceSize = UINT32_MAX,
    };
+   vk_foreach_struct(stype, ext, pImageFormatProperties->pNext) {
+      if (stype == VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT) {
+         auto *cp = static_cast<VkImageCompressionPropertiesEXT *>(ext);
+         bool ubwc_ok = (tm == TILE6_3) &&
+                        !(pdev->instance->debug_flags & ADVK_DEBUG_NOUBWC) &&
+                        advk_format_supports_ubwc(pdev, pImageFormatInfo->format) &&
+                        !(usage & VK_IMAGE_USAGE_STORAGE_BIT);
+         cp->imageCompressionFlags = ubwc_ok
+            ? VK_IMAGE_COMPRESSION_DEFAULT_EXT
+            : VK_IMAGE_COMPRESSION_DISABLED_EXT;
+         cp->imageCompressionFixedRateFlags = VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
+      }
+   }
+
    return VK_SUCCESS;
 }
 

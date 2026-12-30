@@ -103,7 +103,11 @@ advk_CreateDevice(VkPhysicalDevice physicalDevice,
             goto fail_bos;
          dev->queue.device = dev;
          dev->queue.vk.driver_submit = advk_queue_submit;
-         res = advk_msm_queue_init(dev, &dev->queue);
+         const VkDeviceQueueGlobalPriorityCreateInfo *gp =
+            vk_find_struct_const(qci->pNext, DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO);
+         VkQueueGlobalPriority prio =
+            gp ? gp->globalPriority : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
+         res = advk_msm_queue_init(dev, &dev->queue, prio);
          if (res != VK_SUCCESS) {
             vk_queue_finish(&dev->queue.vk);
             goto fail_bos;
@@ -249,6 +253,7 @@ advk_AllocateMemory(VkDevice _device,
       return vk_error(dev, res);
    }
 
+   p_atomic_add(&advk_total_mem_usage, mem->bo->size);
    *pMemory = advk_device_memory_to_handle(mem);
    return VK_SUCCESS;
 }
@@ -263,6 +268,8 @@ advk_FreeMemory(VkDevice _device,
    if (!mem)
       return;
 
+   if (mem->bo)
+      __atomic_sub_fetch(&advk_total_mem_usage, mem->bo->size, __ATOMIC_RELAXED);
    advk_bo_unref(dev, mem->bo);
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
 }

@@ -285,15 +285,37 @@ advk_msm_device_finish(struct advk_device *dev)
 }
 
 VkResult
-advk_msm_queue_init(struct advk_device *dev, struct advk_queue *queue)
+advk_msm_queue_init(struct advk_device *dev, struct advk_queue *queue,
+                    VkQueueGlobalPriority global_priority)
 {
+   uint32_t max_prio = MAX2(dev->pdev->submitqueue_priority_count, 1u);
+   uint32_t prio = max_prio / 2;
+   switch (global_priority) {
+   case VK_QUEUE_GLOBAL_PRIORITY_REALTIME:
+      prio = 0;
+      break;
+   case VK_QUEUE_GLOBAL_PRIORITY_HIGH:
+      prio = (max_prio > 2) ? 1 : 0;
+      break;
+   case VK_QUEUE_GLOBAL_PRIORITY_LOW:
+      prio = max_prio - 1;
+      break;
+   case VK_QUEUE_GLOBAL_PRIORITY_MEDIUM:
+   default:
+      prio = max_prio / 2;
+      break;
+   }
    struct drm_msm_submitqueue req = {
       .flags = dev->pdev->has_preemption ? MSM_SUBMITQUEUE_ALLOW_PREEMPT : 0u,
-      .prio = dev->pdev->submitqueue_priority_count / 2,
+      .prio = prio,
    };
-   if (drmCommandWriteRead(dev->fd, DRM_MSM_SUBMITQUEUE_NEW, &req, sizeof(req)) != 0)
-      return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
-                       "ADVK DRM_MSM_SUBMITQUEUE_NEW failed: %m");
+   if (drmCommandWriteRead(dev->fd, DRM_MSM_SUBMITQUEUE_NEW, &req, sizeof(req)) != 0) {
+      /* Retry with default medium priority if CAP_SYS_NICE was required. */
+      req.prio = max_prio / 2;
+      if (drmCommandWriteRead(dev->fd, DRM_MSM_SUBMITQUEUE_NEW, &req, sizeof(req)) != 0)
+         return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+                          "ADVK DRM_MSM_SUBMITQUEUE_NEW failed: %m");
+   }
    queue->msm_queue_id = req.id;
    return VK_SUCCESS;
 }

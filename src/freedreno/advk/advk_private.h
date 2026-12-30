@@ -563,7 +563,8 @@ VkResult advk_msm_probe_device(struct advk_instance *instance,
                                struct advk_physical_device **out_pdev);
 VkResult advk_msm_device_init(struct advk_device *dev);
 void advk_msm_device_finish(struct advk_device *dev);
-VkResult advk_msm_queue_init(struct advk_device *dev, struct advk_queue *queue);
+VkResult advk_msm_queue_init(struct advk_device *dev, struct advk_queue *queue,
+                             VkQueueGlobalPriority global_priority);
 void advk_msm_queue_finish(struct advk_device *dev, struct advk_queue *queue);
 VkResult advk_bo_alloc(struct advk_device *dev,
                        uint64_t size,
@@ -583,6 +584,7 @@ VkResult advk_queue_submit(struct vk_queue *vk_queue,
 VkResult advk_msm_device_check_status(struct advk_device *dev);
 
 /* Physical device & WSI hooks. */
+extern uint64_t advk_total_mem_usage;
 VkResult advk_create_drm_physical_device(struct vk_instance *vk_instance,
                                          struct _drmDevice *drm_device,
                                          struct vk_physical_device **out);

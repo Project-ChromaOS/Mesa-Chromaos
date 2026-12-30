@@ -14,6 +14,7 @@
 #include "util/format_r11g11b10f.h"
 #include "util/format_rgb9e5.h"
 #include "util/format_srgb.h"
+#include "util/os_time.h"
 #include "vk_format.h"
 #include "vk_pipeline.h"
 
@@ -189,6 +190,27 @@ advk_CreateGraphicsPipelines(VkDevice _device,
    for (uint32_t i = 0; i < createInfoCount; i++) {
       const VkGraphicsPipelineCreateInfo *ci = &pCreateInfos[i];
       VK_FROM_HANDLE(vk_pipeline_layout, layout, ci->layout);
+      VkPipelineCreateFlags2KHR flags = vk_graphics_pipeline_create_flags(ci);
+
+      const VkPipelineCreationFeedbackCreateInfo *fb =
+         vk_find_struct_const(ci->pNext, PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
+      int64_t t0 = fb ? os_time_get_nano() : 0;
+
+      if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) {
+         if (fb && fb->pPipelineCreationFeedback) {
+            fb->pPipelineCreationFeedback->flags = 0;
+            fb->pPipelineCreationFeedback->duration = 0;
+         }
+         pPipelines[i] = VK_NULL_HANDLE;
+         if (final_res == VK_SUCCESS)
+            final_res = VK_PIPELINE_COMPILE_REQUIRED;
+         if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT) {
+            for (uint32_t j = i + 1; j < createInfoCount; j++)
+               pPipelines[j] = VK_NULL_HANDLE;
+            break;
+         }
+         continue;
+      }
 
       struct advk_pipeline *pipe = static_cast<struct advk_pipeline *>(
          vk_object_zalloc(&dev->vk, pAllocator, sizeof(*pipe),
@@ -220,7 +242,6 @@ advk_CreateGraphicsPipelines(VkDevice _device,
       pipe->dynamic_state.vi = &pipe->vi_storage;
       vk_dynamic_graphics_state_fill(&pipe->dynamic_state, &state);
 
-      VkPipelineCreateFlags2KHR flags = vk_graphics_pipeline_create_flags(ci);
       const VkPipelineShaderStageCreateInfo *vs_si = NULL;
       const VkPipelineShaderStageCreateInfo *fs_si = NULL;
       for (uint32_t s = 0; s < ci->stageCount; s++) {
@@ -251,10 +272,55 @@ advk_CreateGraphicsPipelines(VkDevice _device,
          continue;
       }
 
+      if (fb) {
+         uint64_t dur = (uint64_t)MAX2(os_time_get_nano() - t0, INT64_C(0));
+         if (fb->pPipelineCreationFeedback) {
+            fb->pPipelineCreationFeedback->flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+            fb->pPipelineCreationFeedback->duration = dur;
+         }
+         for (uint32_t s = 0; s < fb->pipelineStageCreationFeedbackCount; s++) {
+            fb->pPipelineStageCreationFeedbacks[s].flags =
+               VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+            fb->pPipelineStageCreationFeedbacks[s].duration = dur;
+         }
+      }
+
       pPipelines[i] = advk_pipeline_to_handle(pipe);
    }
 
    return final_res;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_GetFramebufferTilePropertiesQCOM(VkDevice _device,
+                                      VkFramebuffer framebuffer,
+                                      uint32_t *pPropertiesCount,
+                                      VkTilePropertiesQCOM *pProperties)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   (void)framebuffer;
+   VK_OUTARRAY_MAKE_TYPED(VkTilePropertiesQCOM, out, pProperties, pPropertiesCount);
+   vk_outarray_append_typed(VkTilePropertiesQCOM, &out, p) {
+      p->tileSize = { MAX2(dev->pdev->info->tile_align_w, 32u),
+                      MAX2(dev->pdev->info->tile_align_h, 16u), 1 };
+      p->apronSize = { 0, 0 };
+      p->origin = { 0, 0 };
+   }
+   return vk_outarray_status(&out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_GetDynamicRenderingTilePropertiesQCOM(VkDevice _device,
+                                           const VkRenderingInfo *pRenderingInfo,
+                                           VkTilePropertiesQCOM *pProperties)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   (void)pRenderingInfo;
+   pProperties->tileSize = { MAX2(dev->pdev->info->tile_align_w, 32u),
+                             MAX2(dev->pdev->info->tile_align_h, 16u), 1 };
+   pProperties->apronSize = { 0, 0 };
+   pProperties->origin = { 0, 0 };
+   return VK_SUCCESS;
 }
 
 /* =========================================================================

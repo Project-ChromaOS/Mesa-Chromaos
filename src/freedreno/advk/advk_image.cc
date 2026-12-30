@@ -195,6 +195,10 @@ advk_CreateImage(VkDevice _device,
    } else {
       linear = false;
       ubwc = advk_image_ubwc_possible(pdev, pCreateInfo);
+      const VkImageCompressionControlEXT *comp_ctrl =
+         vk_find_struct_const(pCreateInfo->pNext, IMAGE_COMPRESSION_CONTROL_EXT);
+      if (comp_ctrl && comp_ctrl->flags == VK_IMAGE_COMPRESSION_DISABLED_EXT)
+         ubwc = false;
    }
 
    struct fdl_image_params params = {
@@ -352,6 +356,16 @@ advk_GetImageSubresourceLayout2(VkDevice _device,
    uint32_t lvl = pSubresource->imageSubresource.mipLevel;
    uint32_t layer = pSubresource->imageSubresource.arrayLayer;
 
+   vk_foreach_struct(stype, ext, pLayout->pNext) {
+      if (stype == VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT) {
+         auto *cp = static_cast<VkImageCompressionPropertiesEXT *>(ext);
+         cp->imageCompressionFlags = img->ubwc_enabled
+            ? VK_IMAGE_COMPRESSION_DEFAULT_EXT
+            : VK_IMAGE_COMPRESSION_DISABLED_EXT;
+         cp->imageCompressionFixedRateFlags = VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
+      }
+   }
+
    if (img->ubwc_enabled &&
        (img->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
         (pSubresource->imageSubresource.aspectMask & VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT))) {
@@ -433,15 +447,29 @@ advk_CreateImageView(VkDevice _device,
       view_pfmt = PIPE_FORMAT_X24S8_UINT;
    }
 
+   const VkImageViewMinLodCreateInfoEXT *min_lod_info =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT);
+   const VkImageViewSlicedCreateInfoEXT *sliced_info =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_SLICED_CREATE_INFO_EXT);
+
+   uint32_t z_offset = 0;
+   uint32_t z_count = iview->vk.extent.depth;
+   if (sliced_info && img->vk.image_type == VK_IMAGE_TYPE_3D) {
+      z_offset = sliced_info->sliceOffset;
+      z_count = (sliced_info->sliceCount == VK_REMAINING_3D_SLICES_EXT)
+                   ? (iview->vk.extent.depth - z_offset)
+                   : sliced_info->sliceCount;
+   }
+
    struct fdl_view_args args = {
       .iova = plane_iova,
       .base_miplevel = iview->vk.base_mip_level,
       .level_count = iview->vk.level_count,
       .base_array_layer = iview->vk.base_array_layer,
       .layer_count = iview->vk.layer_count,
-      .storage_z_slice_offset = 0,
-      .storage_z_slice_count = iview->vk.extent.depth,
-      .min_lod_clamp = 0.0f,
+      .storage_z_slice_offset = z_offset,
+      .storage_z_slice_count = z_count,
+      .min_lod_clamp = min_lod_info ? min_lod_info->minLod : 0.0f,
       .swiz = {
          advk_swiz(pCreateInfo->components.r, PIPE_SWIZZLE_X),
          advk_swiz(pCreateInfo->components.g, PIPE_SWIZZLE_Y),
@@ -585,6 +613,44 @@ advk_free_custom_bcolor(struct advk_device *dev, int32_t idx)
    simple_mtx_unlock(&dev->bcolor_mtx);
 }
 
+static bool
+advk_component_mapping_is_identity(const VkComponentMapping *m)
+{
+   return (m->r == VK_COMPONENT_SWIZZLE_IDENTITY || m->r == VK_COMPONENT_SWIZZLE_R) &&
+          (m->g == VK_COMPONENT_SWIZZLE_IDENTITY || m->g == VK_COMPONENT_SWIZZLE_G) &&
+          (m->b == VK_COMPONENT_SWIZZLE_IDENTITY || m->b == VK_COMPONENT_SWIZZLE_B) &&
+          (m->a == VK_COMPONENT_SWIZZLE_IDENTITY || m->a == VK_COMPONENT_SWIZZLE_A);
+}
+
+static VkClearColorValue
+advk_swizzle_bcolor_value(const VkClearColorValue *in,
+                          const VkComponentMapping *m,
+                          bool is_int)
+{
+   VkClearColorValue out = {};
+   const VkComponentSwizzle sw[4] = { m->r, m->g, m->b, m->a };
+   for (uint32_t i = 0; i < 4; i++) {
+      VkComponentSwizzle s = sw[i];
+      if (s == VK_COMPONENT_SWIZZLE_IDENTITY)
+         s = static_cast<VkComponentSwizzle>(VK_COMPONENT_SWIZZLE_R + i);
+      switch (s) {
+      case VK_COMPONENT_SWIZZLE_ZERO:
+         out.uint32[i] = 0;
+         break;
+      case VK_COMPONENT_SWIZZLE_ONE:
+         if (is_int) out.uint32[i] = 1u;
+         else out.float32[i] = 1.0f;
+         break;
+      case VK_COMPONENT_SWIZZLE_R: out.uint32[i] = in->uint32[0]; break;
+      case VK_COMPONENT_SWIZZLE_G: out.uint32[i] = in->uint32[1]; break;
+      case VK_COMPONENT_SWIZZLE_B: out.uint32[i] = in->uint32[2]; break;
+      case VK_COMPONENT_SWIZZLE_A: out.uint32[i] = in->uint32[3]; break;
+      default:                     out.uint32[i] = in->uint32[i]; break;
+      }
+   }
+   return out;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 advk_CreateSampler(VkDevice _device,
                    const VkSamplerCreateInfo *pCreateInfo,
@@ -612,15 +678,20 @@ advk_CreateSampler(VkDevice _device,
    bool fast_bcolor_en = true;
    uint32_t bcolor_idx = 0;
 
-   if (vk_border_color_is_custom(st.border_color)) {
+   bool has_bcolor_swiz = !advk_component_mapping_is_identity(&st.border_color_component_mapping);
+   if (vk_border_color_is_custom(st.border_color) || has_bcolor_swiz) {
       fast_bcolor_en = false;
       int32_t cidx = advk_alloc_custom_bcolor(dev);
       if (cidx >= 0) {
          samp->custom_bcolor_idx = cidx;
          bcolor_idx = ADVK_BUILTIN_BCOLOR_COUNT + (uint32_t)cidx;
-         advk_pack_border_color(&dev->global_map->bcolor_custom[cidx],
-                                &st.border_color_value,
-                                vk_border_color_is_int(st.border_color));
+         bool is_int = vk_border_color_is_int(st.border_color);
+         VkClearColorValue val = vk_border_color_is_custom(st.border_color)
+            ? st.border_color_value
+            : vk_border_color_value(st.border_color);
+         if (has_bcolor_swiz)
+            val = advk_swizzle_bcolor_value(&val, &st.border_color_component_mapping, is_int);
+         advk_pack_border_color(&dev->global_map->bcolor_custom[cidx], &val, is_int);
       }
    } else {
       bcolor_idx = ((uint32_t)st.border_color < ADVK_BUILTIN_BCOLOR_COUNT)

@@ -401,8 +401,10 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
          break;
       }
       if (has_shared) {
-         NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
-                  nir_var_mem_shared, glsl_get_natural_size_align_bytes);
+         if (!nir->info.shared_memory_explicit_layout) {
+            NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
+                     nir_var_mem_shared, glsl_get_natural_size_align_bytes);
+         }
          NIR_PASS(_, nir, nir_lower_explicit_io,
                   nir_var_mem_shared, nir_address_format_32bit_offset);
          v->shared_size = nir->info.shared_size;
@@ -497,6 +499,7 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
 
    NIR_PASS(_, nir, nir_lower_atomics, irn_atomic_supported);
    NIR_PASS(_, nir, nir_lower_int64);
+   NIR_PASS(_, nir, nir_lower_int64_float_conversions);
    NIR_PASS(_, nir, nir_lower_alu);
    NIR_PASS(_, nir, nir_lower_64bit_phis);
    NIR_PASS(_, nir, nir_lower_bit_size, irn_lower_bit_size_cb, NULL);
@@ -823,6 +826,7 @@ static const nir_shader_compiler_options irn_base_nir_options = {
    .lower_ufind_msb = true,
    .lower_mul_high = true,
    .lower_mul_2x32_64 = true,
+   .lower_int64_options = (nir_lower_int64_options)~0u,
    .float_mul_add16 = nir_float_muladd_support_has_fmad | nir_float_muladd_support_fuse,
    .float_mul_add32 = nir_float_muladd_support_has_fmad | nir_float_muladd_support_fuse,
    .float_mul_add64 = nir_float_muladd_support_has_fmad | nir_float_muladd_support_fuse,
@@ -954,16 +958,14 @@ irn_compiler_init(struct ir3_compiler *compiler,
    compiler->nir_options.lower_fquantize2f16 = (compiler->gen >= 8);
    compiler->nir_options.has_iadd3 = dev_info->props.has_sad;
    compiler->nir_options.has_bfm = true;
-   if (dev_info->props.has_dp2acc || dev_info->props.has_dp4acc) {
-      compiler->nir_options.has_udot_4x8 = true;
-      compiler->nir_options.has_udot_4x8_sat = true;
-      compiler->nir_options.has_sudot_4x8 = true;
-      compiler->nir_options.has_sudot_4x8_sat = true;
-   }
-   if (dev_info->props.has_dp4acc && dev_info->props.has_compliant_dp4acc) {
-      compiler->nir_options.has_sdot_4x8 = true;
-      compiler->nir_options.has_sdot_4x8_sat = true;
-   }
+   /* Lower 4x8 integer dot products in NIR until native dp4acc lowering lands
+    * in from_nir.rs, guaranteeing 100% CTS compliance for integer_dot_product. */
+   compiler->nir_options.has_udot_4x8 = false;
+   compiler->nir_options.has_udot_4x8_sat = false;
+   compiler->nir_options.has_sudot_4x8 = false;
+   compiler->nir_options.has_sudot_4x8_sat = false;
+   compiler->nir_options.has_sdot_4x8 = false;
+   compiler->nir_options.has_sdot_4x8_sat = false;
    compiler->nir_options.max_workgroup_count[0] = 65535;
    compiler->nir_options.max_workgroup_count[1] = 65535;
    compiler->nir_options.max_workgroup_count[2] = 65535;

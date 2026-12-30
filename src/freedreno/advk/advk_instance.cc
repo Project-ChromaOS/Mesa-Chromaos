@@ -16,7 +16,10 @@ advk_get_instance_extensions(void)
 #ifdef ADVK_USE_WSI_PLATFORM
    t.KHR_get_surface_capabilities2 = true;
    t.KHR_surface = true;
+   t.KHR_surface_maintenance1 = true;
    t.KHR_surface_protected_capabilities = true;
+   t.EXT_surface_maintenance1 = true;
+   t.EXT_swapchain_colorspace = true;
 #endif
 #ifdef VK_USE_PLATFORM_WAYLAND_KHR
    t.KHR_wayland_surface = true;
@@ -31,6 +34,11 @@ advk_get_instance_extensions(void)
    t.KHR_display = true;
    t.KHR_get_display_properties2 = true;
    t.EXT_direct_mode_display = true;
+   t.EXT_display_surface_counter = true;
+   t.EXT_acquire_drm_display = true;
+#ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
+   t.EXT_acquire_xlib_display = true;
+#endif
 #endif
    t.KHR_device_group_creation = true;
    t.KHR_external_fence_capabilities = true;

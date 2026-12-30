@@ -12,6 +12,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/spirv/nir_spirv.h"
+#include "util/os_time.h"
 #include "util/ralloc.h"
 #include "vk_pipeline.h"
 
@@ -855,6 +856,27 @@ advk_CreateComputePipelines(VkDevice _device,
    for (uint32_t i = 0; i < createInfoCount; i++) {
       const VkComputePipelineCreateInfo *ci = &pCreateInfos[i];
       VK_FROM_HANDLE(vk_pipeline_layout, layout, ci->layout);
+      VkPipelineCreateFlags2KHR flags = vk_compute_pipeline_create_flags(ci);
+
+      const VkPipelineCreationFeedbackCreateInfo *fb =
+         vk_find_struct_const(ci->pNext, PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
+      int64_t t0 = fb ? os_time_get_nano() : 0;
+
+      if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) {
+         if (fb && fb->pPipelineCreationFeedback) {
+            fb->pPipelineCreationFeedback->flags = 0;
+            fb->pPipelineCreationFeedback->duration = 0;
+         }
+         pPipelines[i] = VK_NULL_HANDLE;
+         if (final_res == VK_SUCCESS)
+            final_res = VK_PIPELINE_COMPILE_REQUIRED;
+         if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT) {
+            for (uint32_t j = i + 1; j < createInfoCount; j++)
+               pPipelines[j] = VK_NULL_HANDLE;
+            break;
+         }
+         continue;
+      }
 
       struct advk_pipeline *pipe = static_cast<struct advk_pipeline *>(
          vk_object_zalloc(&dev->vk, pAllocator, sizeof(*pipe),
@@ -871,13 +893,26 @@ advk_CreateComputePipelines(VkDevice _device,
          advk_compute_dynamic_slot_layout(layout, pipe->dynamic_slot_base);
 
       VkResult res = advk_compile_stage(
-         dev, vk_compute_pipeline_create_flags(ci), &ci->stage, layout,
+         dev, flags, &ci->stage, layout,
          pipe->dynamic_slot_base, pipe->push_constant_size, &pipe->cs);
       if (res != VK_SUCCESS) {
          vk_object_free(&dev->vk, pAllocator, pipe);
          pPipelines[i] = VK_NULL_HANDLE;
          final_res = res;
          continue;
+      }
+
+      if (fb) {
+         uint64_t dur = (uint64_t)MAX2(os_time_get_nano() - t0, INT64_C(0));
+         if (fb->pPipelineCreationFeedback) {
+            fb->pPipelineCreationFeedback->flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+            fb->pPipelineCreationFeedback->duration = dur;
+         }
+         for (uint32_t s = 0; s < fb->pipelineStageCreationFeedbackCount; s++) {
+            fb->pPipelineStageCreationFeedbacks[s].flags =
+               VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+            fb->pPipelineStageCreationFeedbacks[s].duration = dur;
+         }
       }
 
       pPipelines[i] = advk_pipeline_to_handle(pipe);
