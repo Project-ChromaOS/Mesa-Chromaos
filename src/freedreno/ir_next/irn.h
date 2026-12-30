@@ -17,10 +17,22 @@ struct ir3_compiler;
 struct ir3_shader_variant;
 struct ir3_shader_options;
 struct nir_shader;
+struct fd_dev_id;
+struct fd_dev_info;
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/**
+ * Initialize an Adreno A7xx/A8xx `ir3_compiler` descriptor directly from
+ * `fd_dev_info` with ZERO runtime dependency on `libfreedreno_ir3` (used by ADVK).
+ */
+void irn_compiler_init(struct ir3_compiler *compiler,
+                       const struct fd_dev_id *dev_id,
+                       const struct fd_dev_info *dev_info,
+                       bool storage_16bit,
+                       bool storage_8bit);
 
 /**
  * Returns true if IR-Next should attempt to compile this shader stage on the

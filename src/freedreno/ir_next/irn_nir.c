@@ -728,3 +728,194 @@ irn_log_err(const char *msg)
    if (msg)
       mesa_loge("%s", msg);
 }
+
+static bool
+irn_lower_convert_alu_types(nir_intrinsic_instr *conv)
+{
+   if (nir_src_is_const(conv->src[0]))
+      return true;
+   nir_alu_type src_type = nir_intrinsic_src_type(conv);
+   nir_alu_type dest_type = nir_intrinsic_dest_type(conv);
+   nir_rounding_mode rounding = nir_intrinsic_rounding_mode(conv);
+   if (rounding == nir_rounding_mode_undef && !nir_intrinsic_saturate(conv))
+      return true;
+   nir_alu_type sb = nir_alu_type_get_base_type(src_type);
+   nir_alu_type db = nir_alu_type_get_base_type(dest_type);
+   unsigned sbits = nir_alu_type_get_type_size(src_type);
+   unsigned dbits = nir_alu_type_get_type_size(dest_type);
+   if (sb != nir_type_float && db != nir_type_float)
+      return true;
+   if (sb == nir_type_float && db == nir_type_float && dbits > sbits)
+      return true;
+   if (dbits > 32 || sbits > 32 || dbits < 16 || sbits < 16)
+      return true;
+   return false;
+}
+
+static const nir_shader_compiler_options irn_base_nir_options = {
+   .compact_arrays = true,
+   .lower_fpow = true,
+   .lower_scmp = true,
+   .lower_flrp16 = true,
+   .lower_flrp32 = true,
+   .lower_flrp64 = true,
+   .lower_ffract = true,
+   .lower_fmod = true,
+   .lower_fdiv = true,
+   .lower_isign = true,
+   .lower_find_lsb = true,
+   .lower_ifind_msb = true,
+   .lower_ufind_msb = true,
+   .lower_mul_high = true,
+   .lower_mul_2x32_64 = true,
+   .float_mul_add16 = nir_float_muladd_support_has_fmad | nir_float_muladd_support_fuse,
+   .float_mul_add32 = nir_float_muladd_support_has_fmad | nir_float_muladd_support_fuse,
+   .float_mul_add64 = nir_float_muladd_support_has_fmad | nir_float_muladd_support_fuse,
+   .vertex_id_zero_based = false,
+   .lower_extract_byte = true,
+   .lower_extract_word = true,
+   .lower_insert_byte = true,
+   .lower_insert_word = true,
+   .lower_helper_invocation = true,
+   .lower_bitfield_insert = true,
+   .lower_bitfield_extract = true,
+   .lower_bitfield_extract8 = true,
+   .lower_bitfield_extract16 = true,
+   .lower_pack_half_2x16 = true,
+   .lower_pack_snorm_4x8 = true,
+   .lower_pack_snorm_2x16 = true,
+   .lower_pack_unorm_4x8 = true,
+   .lower_pack_unorm_2x16 = true,
+   .lower_unpack_half_2x16 = true,
+   .lower_unpack_snorm_4x8 = true,
+   .lower_unpack_snorm_2x16 = true,
+   .lower_unpack_unorm_4x8 = true,
+   .lower_unpack_unorm_2x16 = true,
+   .lower_pack_split = true,
+   .lower_pack_64_4x16 = true,
+   .lower_to_scalar = true,
+   .has_find_msb_rev = true,
+   .has_imad8 = true,
+   .has_imad16 = true,
+   .has_imul24 = true,
+   .has_umul24 = true,
+   .has_umad24 = true,
+   .has_umul_16x16 = false,
+   .has_umul_32x16 = true,
+   .has_icsel_eqz32 = true,
+   .has_icsel_eqz16 = true,
+   .has_fsub = true,
+   .has_isub = true,
+   .force_indirect_unrolling = nir_var_all,
+   .force_indirect_unrolling_sampler = true,
+   .lower_uniforms_to_ubo = true,
+   .max_unroll_iterations = 32,
+   .max_samples = 4,
+   .has_fmulz = true,
+   .lower_fmulz_with_abs_min = true,
+   .lower_cs_local_index_to_id = true,
+   .lower_wpos_pntc = true,
+   .lower_hadd = true,
+   .lower_hadd64 = true,
+   .lower_fisnormal = true,
+   .lower_bfloat16_conversions = true,
+   .lower_device_index_to_zero = true,
+   .instance_id_includes_base_index = true,
+   .has_bit_test = true,
+   .support_16bit_alu = true,
+   .lower_convert_alu_types = irn_lower_convert_alu_types,
+};
+
+void
+irn_compiler_init(struct ir3_compiler *compiler,
+                  const struct fd_dev_id *dev_id,
+                  const struct fd_dev_info *dev_info,
+                  bool storage_16bit,
+                  bool storage_8bit)
+{
+   memset(compiler, 0, sizeof(*compiler));
+   compiler->dev_id = dev_id;
+   compiler->info = dev_info;
+   compiler->gen = dev_info->chip;
+   compiler->is_64bit = true;
+   compiler->options.storage_16bit = storage_16bit;
+   compiler->options.storage_8bit = storage_8bit;
+   compiler->options.push_ubo_with_preamble = true;
+   compiler->options.disable_cache = true;
+
+   compiler->branchstack_size = dev_info->props.has_dual_wave_dispatch ? 512 : 256;
+   compiler->max_branchstack = 64;
+   compiler->num_predicates = 4;
+   compiler->bitops_can_write_predicates = true;
+   compiler->has_branch_and_or = true;
+   compiler->has_predication = true;
+   compiler->has_rpt_bary_f = true;
+   compiler->has_shfl = true;
+   compiler->mergedregs = true;
+   compiler->has_alias_tex = (compiler->gen >= 7);
+   compiler->has_clip_cull = true;
+   compiler->has_preamble = true;
+   compiler->samgq_workaround = true;
+   compiler->shared_consts_base_offset = -1;
+
+   compiler->max_const_pipeline = 512;
+   compiler->max_const_frag = 512;
+   compiler->max_const_geom = 512;
+   compiler->max_const_safe = 100;
+   compiler->max_const_compute = 512;
+
+   if (compiler->gen == 7) {
+      compiler->delay_slots.alu_to_alu = 2;
+      compiler->delay_slots.non_alu = 5;
+      compiler->delay_slots.cat3_src2_read = 1;
+   } else {
+      compiler->delay_slots.alu_to_alu = 3;
+      compiler->delay_slots.non_alu = 6;
+      compiler->delay_slots.cat3_src2_read = 2;
+   }
+
+   compiler->compute_lb_size = dev_info->compute_lb_size
+      ? dev_info->compute_lb_size
+      : (compiler->max_const_compute * 16 * dev_info->wave_granularity +
+         dev_info->cs_shared_mem_size);
+
+   compiler->pvtmem_per_fiber_align = 512;
+   compiler->max_pvtmem_size = 128 * compiler->pvtmem_per_fiber_align;
+   compiler->has_isam_ssbo = true;
+   compiler->reg_size_vec4 = dev_info->props.reg_size_vec4;
+   compiler->flat_bypass = true;
+   compiler->levels_add_one = false;
+   compiler->unminify_coords = false;
+   compiler->txf_ms_with_isam = false;
+   compiler->array_index_add_half = true;
+   compiler->instr_align = 16;
+   compiler->const_upload_unit = 4;
+   compiler->bool_type = TYPE_U16;
+   compiler->has_shared_regfile = true;
+   compiler->has_ldc_ubos = true;
+   compiler->has_bitwise_triops = true;
+
+   compiler->nir_options = irn_base_nir_options;
+   compiler->nir_options.lower_fquantize2f16 = (compiler->gen >= 8);
+   compiler->nir_options.has_iadd3 = dev_info->props.has_sad;
+   compiler->nir_options.has_bfm = true;
+   if (dev_info->props.has_dp2acc || dev_info->props.has_dp4acc) {
+      compiler->nir_options.has_udot_4x8 = true;
+      compiler->nir_options.has_udot_4x8_sat = true;
+      compiler->nir_options.has_sudot_4x8 = true;
+      compiler->nir_options.has_sudot_4x8_sat = true;
+   }
+   if (dev_info->props.has_dp4acc && dev_info->props.has_compliant_dp4acc) {
+      compiler->nir_options.has_sdot_4x8 = true;
+      compiler->nir_options.has_sdot_4x8_sat = true;
+   }
+   compiler->nir_options.max_workgroup_count[0] = 65535;
+   compiler->nir_options.max_workgroup_count[1] = 65535;
+   compiler->nir_options.max_workgroup_count[2] = 65535;
+   compiler->nir_options.max_workgroup_invocations =
+      dev_info->threadsize_base * dev_info->max_wg_waves *
+      (dev_info->props.supports_double_threadsize ? 2 : 1);
+   compiler->max_variable_workgroup_size =
+      compiler->nir_options.max_workgroup_invocations;
+   compiler->nir_options.cb_data = compiler;
+}
