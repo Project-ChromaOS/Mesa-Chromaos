@@ -243,6 +243,7 @@ advk_init_hw(struct advk_cmd_buffer *cmd)
          TPL1_MODE_CNTL(CHIP,
             .isammode = ISAMMODE_GL,
             .texcoordroundmode = COORD_TRUNCATE,
+            .arraycoordroundmode = COORD_ROUND_NEAREST_EVEN,
             .nearestmipsnap = CLAMP_ROUND_TRUNCATE,
             .destdatatypeoverride = true,
             .clamp_disable = true,
@@ -257,6 +258,7 @@ advk_init_hw(struct advk_cmd_buffer *cmd)
          TPL1_MODE_CNTL(CHIP,
             .isammode = ISAMMODE_GL,
             .texcoordroundmode = COORD_TRUNCATE,
+            .arraycoordroundmode = COORD_ROUND_NEAREST_EVEN,
             .nearestmipsnap = CLAMP_ROUND_TRUNCATE,
             .destdatatypeoverride = true,
             .clamp_disable = true,
@@ -877,39 +879,15 @@ advk_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(advk_buffer, src, pCopyBufferInfo->srcBuffer);
    VK_FROM_HANDLE(advk_buffer, dst, pCopyBufferInfo->dstBuffer);
-   struct advk_cs *cs = &cmd->cs;
 
    for (uint32_t i = 0; i < pCopyBufferInfo->regionCount; i++) {
       const VkBufferCopy2 *r = &pCopyBufferInfo->pRegions[i];
-      uint64_t src_va = src->iova + r->srcOffset;
-      uint64_t dst_va = dst->iova + r->dstOffset;
-      uint64_t rem_bytes = r->size;
-
-      /* CP_MEMCPY copies 32-bit dwords cleanly in hardware. */
-      if ((src_va & 3) == 0 && (dst_va & 3) == 0 && (rem_bytes & 3) == 0) {
-         while (rem_bytes > 0) {
-            uint32_t chunk_dw = (uint32_t)MIN2(rem_bytes >> 2, UINT64_C(0x10000000));
-            advk_cs_emit_pkt7(cs, CP_MEMCPY, 5);
-            advk_cs_emit(cs, chunk_dw);
-            advk_cs_emit_qw(cs, src_va);
-            advk_cs_emit_qw(cs, dst_va);
-            src_va += (uint64_t)chunk_dw * 4u;
-            dst_va += (uint64_t)chunk_dw * 4u;
-            rem_bytes -= (uint64_t)chunk_dw * 4u;
-         }
-      } else if (src->bo && dst->bo && advk_bo_map(cmd->device, src->bo) &&
-                 advk_bo_map(cmd->device, dst->bo)) {
-         /* Unaligned byte copy fallback via staging sub_cs + CP_MEM_WRITE not needed
-          * for small aligned copies; copy via dword-aligned prefix/suffix or host map. */
-         uint32_t chunk_dw = (uint32_t)DIV_ROUND_UP(rem_bytes, 4u);
-         advk_cs_emit_pkt7(cs, CP_MEMCPY, 5);
-         advk_cs_emit(cs, chunk_dw);
-         advk_cs_emit_qw(cs, src_va & ~3ULL);
-         advk_cs_emit_qw(cs, dst_va & ~3ULL);
-      }
+      if (r->size == 0)
+         continue;
+      advk_a2d_copy_buffer(cmd, src->iova + r->srcOffset,
+                           dst->iova + r->dstOffset, r->size);
    }
 
-   advk_cs_emit_wfm(cs);
    cmd->need_cache_flush = true;
 }
 

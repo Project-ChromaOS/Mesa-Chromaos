@@ -360,6 +360,7 @@ struct advk_shader {
    uint32_t const_data_offset;
    uint32_t const_data_size;
    uint32_t push_consts_vec4;
+   bool early_fragment_tests;
 };
 
 struct advk_pipeline {
@@ -538,6 +539,10 @@ void advk_pack_border_color(struct advk_bcolor_entry *bcolor,
 void advk_materialize_dynamic_set(struct advk_cmd_buffer *cmd,
                                   struct advk_pipeline *pipe,
                                   struct advk_descriptor_state *ds);
+void advk_a2d_copy_buffer(struct advk_cmd_buffer *cmd,
+                          uint64_t src_va,
+                          uint64_t dst_va,
+                          uint64_t bytes);
 void advk_a2d_clear_color_iview(struct advk_cmd_buffer *cmd,
                                 struct advk_image_view *iview,
                                 const VkClearColorValue *color,

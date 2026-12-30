@@ -401,8 +401,18 @@ advk_compile_stage(struct advk_device *dev,
    NIR_PASS(_, nir, nir_lower_explicit_io,
             nir_var_mem_global,
             nir_address_format_64bit_global);
-   NIR_PASS(_, nir, nir_opt_copy_prop);
-   NIR_PASS(_, nir, nir_opt_dce);
+
+   /* Unroll small constant loops (e.g. push-constant array loops) so constant
+    * offsets fold cleanly for IR-Next's direct constant-file load_push_constant. */
+   bool loop_progress;
+   do {
+      loop_progress = false;
+      NIR_PASS(loop_progress, nir, nir_opt_copy_prop);
+      NIR_PASS(loop_progress, nir, nir_opt_constant_folding);
+      NIR_PASS(loop_progress, nir, nir_opt_algebraic);
+      NIR_PASS(loop_progress, nir, nir_opt_dce);
+      NIR_PASS(loop_progress, nir, nir_opt_loop_unroll);
+   } while (loop_progress);
 
    struct advk_shader *shader = static_cast<struct advk_shader *>(
       vk_zalloc(&dev->vk.alloc, sizeof(*shader), 8,
@@ -413,6 +423,8 @@ advk_compile_stage(struct advk_device *dev,
    }
 
    shader->stage = nir->info.stage;
+   shader->early_fragment_tests =
+      (nir->info.stage == MESA_SHADER_FRAGMENT) && nir->info.fs.early_fragment_tests;
    shader->variant = rzalloc(NULL, struct ir3_shader_variant);
    if (!shader->variant) {
       vk_free(&dev->vk.alloc, shader);

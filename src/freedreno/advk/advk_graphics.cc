@@ -668,6 +668,8 @@ advk_setup_gmem_tiling(struct advk_cmd_buffer *cmd,
 
    if (dev->instance->debug_flags & ADVK_DEBUG_SYSMEM)
       return false;
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      return false;
    if (pRenderingInfo->layerCount > 1 || pRenderingInfo->viewMask != 0)
       return false;
    if (pRenderingInfo->flags & (VK_RENDERING_SUSPENDING_BIT |
@@ -2593,7 +2595,9 @@ advk_emit_dynamic_gfx_state(struct advk_cmd_buffer *cmd)
          }
       }
    }
-   enum a6xx_ztest_mode zmode = force_late_z ? A6XX_LATE_Z : A6XX_EARLY_Z;
+   bool force_early_z = cmd->graphics_pipeline->fs &&
+                        cmd->graphics_pipeline->fs->early_fragment_tests;
+   enum a6xx_ztest_mode zmode = (!force_early_z && force_late_z) ? A6XX_LATE_Z : A6XX_EARLY_Z;
 
    bool has_stencil = (cmd->render.stencil_format != VK_FORMAT_UNDEFINED);
    bool s_test = has_stencil && dyn->ds.stencil.test_enable;
