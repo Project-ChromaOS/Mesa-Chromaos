@@ -316,6 +316,7 @@ endif
 with_intel_vk = _vulkan_drivers.contains('intel')
 with_intel_hasvk = _vulkan_drivers.contains('intel_hasvk')
 with_amd_vk = _vulkan_drivers.contains('amd')
+with_advk_vk = _vulkan_drivers.contains('advk')
 with_freedreno_vk = _vulkan_drivers.contains('freedreno')
 with_panfrost_vk = _vulkan_drivers.contains('panfrost')
 with_swrast_vk = _vulkan_drivers.contains('swrast')
@@ -938,7 +939,7 @@ endif
 _rtti = get_option('cpp_rtti')
 
 with_panfrost_rust = with_any_panfrost and get_option('panfrost-rust')
-with_freedreno_ir_next = (with_gallium_freedreno or with_freedreno_vk) and get_option('freedreno-ir-next')
+with_freedreno_ir_next = with_advk_vk or ((with_gallium_freedreno or with_freedreno_vk) and get_option('freedreno-ir-next'))
 
 with_gallium_rusticl = get_option('gallium-rusticl')
 if with_gallium_rusticl
