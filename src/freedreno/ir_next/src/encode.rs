@@ -55,7 +55,7 @@ fn preamble_needs_trailing_sync_nop(shader: &Shader) -> bool {
     shader
         .preamble_instrs
         .iter()
-        .any(|i| matches!(i.op, Op::LdcK { .. }))
+        .any(|i| matches!(i.op, Op::LdcK { .. } | Op::Stc { .. }))
 }
 
 /// Exact number of 64-bit hardware preamble instructions emitted before `program.instrs[0]`.
@@ -1645,11 +1645,13 @@ pub fn encode_variant(
                 .encode(),
             );
             if emit_general_preamble {
-                // `stsc.u32` writes push constants into c[0..N] asynchronously on the
-                // `(ss)` pipe; wait before any hoisted preamble ALU reads them!
+                // `stsc.u32` is a Cat6 instruction writing push constants into c[0..N]
+                // asynchronously; synchronize both `(sy)` and `(ss)` before hoisted
+                // preamble ALU instructions read them!
                 pre_body.push(
                     isa::EncNop {
                         ss: true,
+                        sy: true,
                         ..Default::default()
                     }
                     .encode(),

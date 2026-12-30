@@ -664,65 +664,6 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
 
     let ldc_k_end: u16 = next_const_comp;
 
-    // On tiled Adreno GPUs (GMEM), a Draw Vertex Shader with body `Cat5` texture
-    // fetches (e.g. vertex displacement `saml`) executes far fewer waves per tile
-    // than a Fragment Shader and already has a 60+ cycle `saml` latency shadow in
-    // its body. Keeping only Phase 1 bulk `ldc.k` avoids serializing multi-`(sy)`
-    // UBO/ALU chains in the VS preamble before `saml` launches, letting remaining
-    // UBO loads overlap with `saml` under a single `(sy)`!
-    let vs_has_tex = shader.stage == compiler::bindings::MESA_SHADER_VERTEX
-        && !variant.binning_pass
-        && shader
-            .blocks
-            .iter()
-            .any(|b| b.instrs.iter().any(|i| matches!(i.op, Op::Cat5 { .. })));
-    if vs_has_tex {
-        if !hoisted_ldc_ssa.is_empty() {
-            for (bi, b) in shader.blocks.iter_mut().enumerate() {
-                for (ii, ins) in b.instrs.iter_mut().enumerate() {
-                    if hoisted_indices.contains(&(bi, ii)) {
-                        if let Dst::Ssa(SsaId(dst_id)) = ins.dst {
-                            if let Some(&(base_c, comps)) = hoisted_ldc_ssa.get(&dst_id) {
-                                ins.op = if comps == 1 {
-                                    Op::Mov {
-                                        src_ty: HwType::U32,
-                                        dst_ty: HwType::U32,
-                                        src: Src::Const(base_c),
-                                        round: 0,
-                                    }
-                                } else {
-                                    Op::Undef
-                                };
-                            }
-                        }
-                        continue;
-                    }
-                    if let Op::Split {
-                        src: Src::Ssa(SsaId(vec_id)),
-                        comp,
-                    } = ins.op
-                    {
-                        if let Some(&(base_c, _)) = hoisted_ldc_ssa.get(&vec_id) {
-                            ins.op = Op::Mov {
-                                src_ty: HwType::U32,
-                                dst_ty: HwType::U32,
-                                src: Src::Const(base_c + comp as u16),
-                                round: 0,
-                            };
-                        }
-                    }
-                }
-            }
-            crate::opt::dce(shader);
-            if ldc_k_end > 0 {
-                shader.record_const_comp(ldc_k_end - 1);
-            }
-            shader.preamble_instrs.extend(legalize_preamble_sync(new_preamble));
-            shader.has_early_preamble = true;
-        }
-        return;
-    }
-
     // -------------------------------------------------------------------------
     // Phase 2: Entry-block `ldc.u` + Cross-Block Uniform Scalar ALU & Cat4 SFU
     // Hoisting (including Loop-Invariant Code Motion into Early Preamble!).
@@ -2381,7 +2322,7 @@ fn legalize_preamble_sync(raw_instrs: Vec<Instr>) -> Vec<Instr> {
                         if needs_ss_reg[slot] {
                             req_ss = true;
                         }
-                        if !is_scalar_alu && needs_ss_scalar_reg[slot] {
+                        if needs_ss_scalar_reg[slot] {
                             req_ss = true;
                         }
                     }
@@ -2458,9 +2399,7 @@ fn legalize_preamble_sync(raw_instrs: Vec<Instr>) -> Vec<Instr> {
                     if needs_ss_reg[slot] || needs_ss_war[slot] {
                         req_ss = true;
                     }
-                    if !is_scalar_alu
-                        && (needs_ss_scalar_reg[slot] || needs_ss_scalar_war[slot])
-                    {
+                    if needs_ss_scalar_reg[slot] || needs_ss_scalar_war[slot] {
                         req_ss = true;
                     }
                 }

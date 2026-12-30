@@ -265,6 +265,58 @@ irn_scan_cs_needs_linear_dispatch(nir_shader *nir)
    return false;
 }
 
+static nir_def *
+irn_build_push_const_tree(nir_builder *b,
+                          nir_def *dw_idx,
+                          uint32_t base_bytes,
+                          uint32_t lo,
+                          uint32_t hi,
+                          unsigned num_components)
+{
+   if (lo >= hi) {
+      return nir_load_push_constant(b, num_components, 32,
+                                    nir_imm_int(b, lo * 4u),
+                                    .base = base_bytes,
+                                    .range = num_components * 4u);
+   }
+   uint32_t mid = lo + (hi - lo) / 2u;
+   nir_def *left = irn_build_push_const_tree(b, dw_idx, base_bytes, lo, mid, num_components);
+   nir_def *right = irn_build_push_const_tree(b, dw_idx, base_bytes, mid + 1u, hi, num_components);
+   return nir_bcsel(b, nir_ule_imm(b, dw_idx, mid), left, right);
+}
+
+static bool
+irn_lower_dynamic_push_const_filter(const nir_instr *instr, const void *unused)
+{
+   (void)unused;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   return intr->intrinsic == nir_intrinsic_load_push_constant &&
+          !nir_src_is_const(intr->src[0]) &&
+          intr->def.bit_size == 32;
+}
+
+static nir_def *
+irn_lower_dynamic_push_const_cb(nir_builder *b, nir_instr *instr, void *data)
+{
+   const struct ir3_shader_variant *v = data;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   uint32_t base = nir_intrinsic_base(intr);
+   uint32_t range = nir_intrinsic_range(intr);
+   uint32_t max_bytes = v->shader_options.push_consts_dwords
+                           ? v->shader_options.push_consts_dwords * 4u
+                           : 256u;
+   if (range == 0 || base + range > max_bytes)
+      range = (base < max_bytes) ? (max_bytes - base) : 4u;
+   range = MIN2(range, 256u);
+   unsigned ncomp = intr->def.num_components;
+   uint32_t total_dw = MAX2(ncomp, DIV_ROUND_UP(range, 4u));
+   uint32_t max_idx = (total_dw > ncomp) ? (total_dw - ncomp) : 0u;
+   nir_def *dw_idx = nir_ushr_imm(b, intr->src[0].ssa, 2);
+   return irn_build_push_const_tree(b, dw_idx, base, 0, max_idx, ncomp);
+}
+
 int
 irn_nir_prepare_shader(const struct ir3_compiler *compiler,
                        struct nir_shader *nir,
@@ -359,10 +411,13 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
 
    const nir_lower_mem_access_bit_sizes_options mem_bs_opts = {
       .modes = nir_var_mem_constant | nir_var_mem_ubo | nir_var_mem_global |
-               nir_var_mem_shared | nir_var_function_temp | nir_var_mem_ssbo,
+               nir_var_mem_shared | nir_var_function_temp | nir_var_mem_ssbo |
+               nir_var_mem_push_const,
       .callback = irn_mem_access_size_align,
    };
    NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &mem_bs_opts);
+   NIR_PASS(_, nir, nir_shader_lower_instructions,
+            irn_lower_dynamic_push_const_filter, irn_lower_dynamic_push_const_cb, v);
 
    NIR_PASS(_, nir, nir_lower_flrp, 16 | 32, false);
    NIR_PASS(_, nir, nir_lower_ubo_vec4);

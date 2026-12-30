@@ -160,6 +160,12 @@ pub extern "C" fn irn_compile_shader(
         return -ENOTSUP;
     }
 
+    // Ensure `v->shader_options` mirrors `*options` for both NIR preparation
+    // (`irn_nir_prepare_shader`) and final machine-code emission (`encode.rs`).
+    unsafe {
+        std::ptr::copy_nonoverlapping(options, &mut (*v).shader_options, 1);
+    }
+
     // 1. Clean A7xx/A8xx core NIR preparation (ZERO legacy ir3_nir_* calls).
     let prep_ret = unsafe { irn_nir_prepare_shader(compiler, nir, v) };
     if prep_ret != 0 {
