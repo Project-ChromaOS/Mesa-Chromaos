@@ -10,6 +10,7 @@
 #include "util/format/u_format_pack.h"
 #include "util/format/u_format_zs.h"
 #include "vk_format.h"
+#include <stdlib.h>
 
 static enum fdl_view_type
 advk_view_type(VkImageViewType t)
@@ -84,6 +85,8 @@ advk_image_ubwc_possible(const struct advk_physical_device *pdev,
       return false;
    if (!advk_format_supports_ubwc(pdev, ci->format))
       return false;
+   if (ci->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT)
+      return false;
    /* Avoid UAV UBWC coherency quirk on storage images. */
    if (ci->usage & VK_IMAGE_USAGE_STORAGE_BIT)
       return false;
@@ -123,6 +126,50 @@ advk_init_lrz_layout_hw(struct fdl_lrz_layout *lrz_layout,
    fdl6_lrz_layout_init<CHIP>(lrz_layout, layout, 0, 0, info, lrz_offset, array_layers);
 }
 
+static bool
+advk_host_copy_needs_linear(const struct advk_physical_device *pdev,
+                            const VkImageCreateInfo *ci)
+{
+   if (pdev->ubwc_config.macrotile_mode == FDL_MACROTILE_INVALID)
+      return true;
+   if (ci->samples > VK_SAMPLE_COUNT_1_BIT)
+      return true;
+   if (vk_format_get_plane_count(ci->format) > 1)
+      return true;
+   if (ci->format == VK_FORMAT_D24_UNORM_S8_UINT ||
+       ci->format == VK_FORMAT_X8_D24_UNORM_PACK32)
+      return true;
+   if (ci->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+      return false;
+   enum pipe_format pfmt = vk_format_to_pipe_format(ci->format);
+   if (pfmt == PIPE_FORMAT_NONE)
+      return true;
+   uint32_t cpp = util_format_get_blocksize(pfmt);
+   if (cpp != 1 && cpp != 2 && cpp != 4 && cpp != 8 && cpp != 16)
+      return true;
+   bool is_mutable = (ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0;
+   /* Avoid special single-sampled non-mutable R8G8 tile swizzle unsupported by fdl6_memcpy. */
+   if (cpp == 2 && util_format_get_nr_components(pfmt) == 2 && !is_mutable)
+      return true;
+   /* Avoid channel-order mismatch on non-mutable tiled BGRA/ARGB/ABGR formats. */
+   if (fd6_color_swap(pfmt, TILE6_LINEAR, false) !=
+       fd6_color_swap(pfmt, TILE6_3, is_mutable))
+      return true;
+   return false;
+}
+
+static uint32_t
+advk_aspect_to_plane(const struct advk_image *img, VkImageAspectFlags aspect)
+{
+   if (img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+      return (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) ? 1u : 0u;
+   if (aspect & VK_IMAGE_ASPECT_PLANE_2_BIT)
+      return MIN2(2u, img->plane_count - 1u);
+   if (aspect & VK_IMAGE_ASPECT_PLANE_1_BIT)
+      return MIN2(1u, img->plane_count - 1u);
+   return 0u;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 advk_CreateImage(VkDevice _device,
                  const VkImageCreateInfo *pCreateInfo,
@@ -138,8 +185,12 @@ advk_CreateImage(VkDevice _device,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    enum pipe_format pfmt = vk_format_to_pipe_format(pCreateInfo->format);
+   const struct vk_format_ycbcr_info *ycbcr_info =
+      vk_format_get_ycbcr_info(pCreateInfo->format);
    const struct wsi_image_create_info *wsi_info =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+   const VkImageAlignmentControlCreateInfoMESA *align_ctrl =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_ALIGNMENT_CONTROL_CREATE_INFO_MESA);
 
    bool linear = false;
    bool ubwc = false;
@@ -147,6 +198,7 @@ advk_CreateImage(VkDevice _device,
    struct fdl_explicit_layout explicit_layout = {};
    const struct fdl_explicit_layout *explicit_ptr = NULL;
    img->drm_modifier = DRM_FORMAT_MOD_INVALID;
+   img->plane_count = 1;
 
    if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       const VkImageDrmFormatModifierExplicitCreateInfoEXT *exp_info =
@@ -191,7 +243,8 @@ advk_CreateImage(VkDevice _device,
          ubwc = false;
       }
    } else if (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR ||
-              (wsi_info && wsi_info->scanout)) {
+              (wsi_info && wsi_info->scanout) ||
+              ycbcr_info != NULL) {
       linear = true;
       ubwc = false;
    } else {
@@ -201,70 +254,123 @@ advk_CreateImage(VkDevice _device,
          vk_find_struct_const(pCreateInfo->pNext, IMAGE_COMPRESSION_CONTROL_EXT);
       if (comp_ctrl && comp_ctrl->flags == VK_IMAGE_COMPRESSION_DISABLED_EXT)
          ubwc = false;
-   }
-
-   struct fdl_image_params params = {
-      .format = (pCreateInfo->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
-                   ? PIPE_FORMAT_Z32_FLOAT : pfmt,
-      .nr_samples = pCreateInfo->samples,
-      .width0 = pCreateInfo->extent.width,
-      .height0 = pCreateInfo->extent.height,
-      .depth0 = pCreateInfo->extent.depth,
-      .mip_levels = pCreateInfo->mipLevels,
-      .array_size = pCreateInfo->arrayLayers,
-      .tile_mode = linear ? TILE6_LINEAR : TILE6_3,
-      .ubwc = ubwc,
-      .force_ubwc = force_ubwc,
-      .is_3d = pCreateInfo->imageType == VK_IMAGE_TYPE_3D,
-      .is_mutable = !!(pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT),
-   };
-
-   if (!fdl6_layout_image(&img->layout[0], pdev->info, &params, explicit_ptr)) {
-      vk_image_destroy(&dev->vk, pAllocator, &img->vk);
-      return vk_error(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
-   }
-   img->plane_offset[0] = 0;
-   uint64_t total = img->layout[0].size;
-   uint32_t align_req = MAX2(img->layout[0].base_align, 4096u);
-
-   if (pCreateInfo->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-      params.format = PIPE_FORMAT_S8_UINT;
-      params.ubwc = false;
-      params.force_ubwc = false;
-      fdl6_layout_image(&img->layout[1], pdev->info, &params, NULL);
-      uint32_t s_align = MAX2(img->layout[1].base_align, 4096u);
-      img->plane_offset[1] = align64(total, s_align);
-      total = img->plane_offset[1] + img->layout[1].size;
-      align_req = MAX2(align_req, s_align);
-   }
-
-   /* Allocate A7xx/A8xx LRZ early-Z buffer + fast-clear metadata for tiled 2D
-    * single-sample depth images. */
-   bool has_depth_aspect =
-      (pCreateInfo->format == VK_FORMAT_D32_SFLOAT_S8_UINT) ||
-      (pfmt != PIPE_FORMAT_S8_UINT && util_format_has_depth(util_format_description(pfmt)) &&
-       fd6_pipe2depth(pfmt) != (enum a6xx_depth_format)~0);
-   if (has_depth_aspect && !linear &&
-       !(pdev->instance->debug_flags & ADVK_DEBUG_NOLRZ) &&
-       pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
-       pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
-       pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT &&
-       (pCreateInfo->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
-       pdev->info->props.enable_lrz_fast_clear &&
-       total < (UINT32_MAX - (16u << 20))) {
-      uint32_t lrz_off = (uint32_t)align64(total, 4096);
-      ADVK_CALLX(dev, advk_init_lrz_layout_hw)(
-         &img->lrz_layout, &img->layout[0], pdev->info, lrz_off,
-         pCreateInfo->arrayLayers);
-      if (img->lrz_layout.lrz_total_size > 0 &&
-          fdl6_lrz_fc_fully_covered(&img->lrz_layout)) {
-         img->lrz_enabled = true;
-         total = (uint64_t)lrz_off + img->lrz_layout.lrz_total_size;
-      } else {
-         memset(&img->lrz_layout, 0, sizeof(img->lrz_layout));
-         img->lrz_enabled = false;
+      if ((pCreateInfo->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
+          advk_host_copy_needs_linear(pdev, pCreateInfo)) {
+         linear = true;
+         ubwc = false;
+         img->forced_linear_host = true;
       }
    }
+
+   uint64_t total = 0;
+   uint32_t align_req = 4096u;
+
+   if (ycbcr_info && ycbcr_info->n_planes >= 2) {
+      bool disjoint = (pCreateInfo->flags & VK_IMAGE_CREATE_DISJOINT_BIT) != 0;
+      img->plane_count = ycbcr_info->n_planes;
+      ubwc = false;
+      for (uint32_t p = 0; p < ycbcr_info->n_planes; p++) {
+         struct fdl_image_params pparams = {
+            .format = vk_format_to_pipe_format(ycbcr_info->planes[p].format),
+            .nr_samples = pCreateInfo->samples,
+            .width0 = vk_format_get_plane_width(pCreateInfo->format, p, pCreateInfo->extent.width),
+            .height0 = vk_format_get_plane_height(pCreateInfo->format, p, pCreateInfo->extent.height),
+            .depth0 = pCreateInfo->extent.depth,
+            .mip_levels = pCreateInfo->mipLevels,
+            .array_size = pCreateInfo->arrayLayers,
+            .tile_mode = linear ? TILE6_LINEAR : TILE6_3,
+            .ubwc = false,
+            .force_ubwc = false,
+            .is_3d = pCreateInfo->imageType == VK_IMAGE_TYPE_3D,
+            .is_mutable = !!(pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT),
+            .plane = p,
+         };
+         if (!fdl6_layout_image(&img->layout[p], pdev->info, &pparams, NULL)) {
+            vk_image_destroy(&dev->vk, pAllocator, &img->vk);
+            return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
+         }
+         uint32_t p_align = MAX2(img->layout[p].base_align, 4096u);
+         img->plane_size[p] = align64(MAX2(img->layout[p].size, UINT64_C(4096)), 4096);
+         if (disjoint) {
+            img->plane_offset[p] = 0;
+         } else {
+            img->plane_offset[p] = align64(total, p_align);
+            total = img->plane_offset[p] + img->plane_size[p];
+         }
+         align_req = MAX2(align_req, p_align);
+      }
+      if (disjoint)
+         total = img->plane_size[0];
+   } else {
+      struct fdl_image_params params = {
+         .format = (pCreateInfo->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+                      ? PIPE_FORMAT_Z32_FLOAT : pfmt,
+         .nr_samples = pCreateInfo->samples,
+         .width0 = pCreateInfo->extent.width,
+         .height0 = pCreateInfo->extent.height,
+         .depth0 = pCreateInfo->extent.depth,
+         .mip_levels = pCreateInfo->mipLevels,
+         .array_size = pCreateInfo->arrayLayers,
+         .tile_mode = linear ? TILE6_LINEAR : TILE6_3,
+         .ubwc = ubwc,
+         .force_ubwc = force_ubwc,
+         .is_3d = pCreateInfo->imageType == VK_IMAGE_TYPE_3D,
+         .is_mutable = !!(pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT),
+      };
+
+      if (!fdl6_layout_image(&img->layout[0], pdev->info, &params, explicit_ptr)) {
+         vk_image_destroy(&dev->vk, pAllocator, &img->vk);
+         return vk_error(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+      }
+      img->plane_offset[0] = 0;
+      img->plane_size[0] = align64(MAX2(img->layout[0].size, UINT64_C(4096)), 4096);
+      total = img->layout[0].size;
+      align_req = MAX2(img->layout[0].base_align, 4096u);
+
+      if (pCreateInfo->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+         img->plane_count = 2;
+         params.format = PIPE_FORMAT_S8_UINT;
+         params.ubwc = false;
+         params.force_ubwc = false;
+         fdl6_layout_image(&img->layout[1], pdev->info, &params, NULL);
+         uint32_t s_align = MAX2(img->layout[1].base_align, 4096u);
+         img->plane_offset[1] = align64(total, s_align);
+         img->plane_size[1] = align64(MAX2(img->layout[1].size, UINT64_C(4096)), 4096);
+         total = img->plane_offset[1] + img->layout[1].size;
+         align_req = MAX2(align_req, s_align);
+      }
+
+      /* Allocate A7xx/A8xx LRZ early-Z buffer + fast-clear metadata for tiled 2D
+       * single-sample depth images. */
+      bool has_depth_aspect =
+         (pCreateInfo->format == VK_FORMAT_D32_SFLOAT_S8_UINT) ||
+         (pfmt != PIPE_FORMAT_S8_UINT && util_format_has_depth(util_format_description(pfmt)) &&
+          fd6_pipe2depth(pfmt) != (enum a6xx_depth_format)~0);
+      if (has_depth_aspect && !linear &&
+          !(pdev->instance->debug_flags & ADVK_DEBUG_NOLRZ) &&
+          pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
+          pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
+          pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT &&
+          (pCreateInfo->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+          pdev->info->props.enable_lrz_fast_clear &&
+          total < (UINT32_MAX - (16u << 20))) {
+         uint32_t lrz_off = (uint32_t)align64(total, 4096);
+         ADVK_CALLX(dev, advk_init_lrz_layout_hw)(
+            &img->lrz_layout, &img->layout[0], pdev->info, lrz_off,
+            pCreateInfo->arrayLayers);
+         if (img->lrz_layout.lrz_total_size > 0 &&
+             fdl6_lrz_fc_fully_covered(&img->lrz_layout)) {
+            img->lrz_enabled = true;
+            total = (uint64_t)lrz_off + img->lrz_layout.lrz_total_size;
+         } else {
+            memset(&img->lrz_layout, 0, sizeof(img->lrz_layout));
+            img->lrz_enabled = false;
+         }
+      }
+   }
+
+   if (align_ctrl && align_ctrl->maximumRequestedAlignment >= 4096u)
+      align_req = MIN2(align_req, align_ctrl->maximumRequestedAlignment);
 
    img->total_size = align64(MAX2(total, UINT64_C(4096)), 4096);
    img->alignment = align_req;
@@ -297,6 +403,34 @@ advk_DestroyImage(VkDevice _device,
    vk_image_destroy(&dev->vk, pAllocator, &img->vk);
 }
 
+static void
+advk_fill_image_mem_reqs(struct advk_device *dev,
+                         const struct advk_image *img,
+                         VkImageAspectFlagBits plane_aspect,
+                         VkMemoryRequirements2 *pMemoryRequirements)
+{
+   bool disjoint = (img->vk.create_flags & VK_IMAGE_CREATE_DISJOINT_BIT) != 0;
+   uint64_t sz = img->total_size;
+   uint32_t al = img->alignment;
+   if (disjoint && plane_aspect != 0) {
+      uint32_t p = advk_aspect_to_plane(img, plane_aspect);
+      sz = img->plane_size[p];
+      al = MAX2(img->layout[p].base_align, 4096u);
+   }
+   pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
+      .size = sz,
+      .alignment = al,
+      .memoryTypeBits = dev->pdev->has_cached_coherent ? 0x3u : 0x1u,
+   };
+   vk_foreach_struct(stype, ext, pMemoryRequirements->pNext) {
+      if (stype == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+         auto *ded = static_cast<VkMemoryDedicatedRequirements *>(ext);
+         ded->prefersDedicatedAllocation = VK_FALSE;
+         ded->requiresDedicatedAllocation = VK_FALSE;
+      }
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 advk_GetDeviceImageMemoryRequirements(
    VkDevice _device,
@@ -310,18 +444,7 @@ advk_GetDeviceImageMemoryRequirements(
       return;
    }
    VK_FROM_HANDLE(advk_image, img, tmp_handle);
-   pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
-      .size = img->total_size,
-      .alignment = img->alignment,
-      .memoryTypeBits = dev->pdev->has_cached_coherent ? 0x3u : 0x1u,
-   };
-   vk_foreach_struct(stype, ext, pMemoryRequirements->pNext) {
-      if (stype == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
-         auto *ded = static_cast<VkMemoryDedicatedRequirements *>(ext);
-         ded->prefersDedicatedAllocation = VK_FALSE;
-         ded->requiresDedicatedAllocation = VK_FALSE;
-      }
-   }
+   advk_fill_image_mem_reqs(dev, img, pInfo->planeAspect, pMemoryRequirements);
    advk_DestroyImage(_device, tmp_handle, NULL);
 }
 
@@ -333,18 +456,11 @@ advk_GetImageMemoryRequirements2(
 {
    VK_FROM_HANDLE(advk_device, dev, _device);
    VK_FROM_HANDLE(advk_image, img, pInfo->image);
-   pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
-      .size = img->total_size,
-      .alignment = img->alignment,
-      .memoryTypeBits = dev->pdev->has_cached_coherent ? 0x3u : 0x1u,
-   };
-   vk_foreach_struct(stype, ext, pMemoryRequirements->pNext) {
-      if (stype == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
-         auto *ded = static_cast<VkMemoryDedicatedRequirements *>(ext);
-         ded->prefersDedicatedAllocation = VK_FALSE;
-         ded->requiresDedicatedAllocation = VK_FALSE;
-      }
-   }
+   const VkImagePlaneMemoryRequirementsInfo *plane_info =
+      vk_find_struct_const(pInfo->pNext, IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO);
+   advk_fill_image_mem_reqs(dev, img,
+                            plane_info ? plane_info->planeAspect : (VkImageAspectFlagBits)0,
+                            pMemoryRequirements);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -354,9 +470,12 @@ advk_GetImageSubresourceLayout2(VkDevice _device,
                                 VkSubresourceLayout2 *pLayout)
 {
    VK_FROM_HANDLE(advk_image, img, _image);
-   const struct fdl_layout *l = &img->layout[0];
+   uint32_t plane = advk_aspect_to_plane(img, pSubresource->imageSubresource.aspectMask);
+   const struct fdl_layout *l = &img->layout[plane];
    uint32_t lvl = pSubresource->imageSubresource.mipLevel;
    uint32_t layer = pSubresource->imageSubresource.arrayLayer;
+   bool disjoint = (img->vk.create_flags & VK_IMAGE_CREATE_DISJOINT_BIT) != 0;
+   uint64_t p_off = disjoint ? 0 : img->plane_offset[plane];
 
    vk_foreach_struct(stype, ext, pLayout->pNext) {
       if (stype == VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT) {
@@ -368,7 +487,7 @@ advk_GetImageSubresourceLayout2(VkDevice _device,
       }
    }
 
-   if (img->ubwc_enabled &&
+   if (img->ubwc_enabled && plane == 0 &&
        (img->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
         (pSubresource->imageSubresource.aspectMask & VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT))) {
       pLayout->subresourceLayout = (VkSubresourceLayout){
@@ -376,17 +495,22 @@ advk_GetImageSubresourceLayout2(VkDevice _device,
          .size = l->size,
          .rowPitch = fdl_pitch(l, lvl),
          .arrayPitch = l->layer_size,
-         .depthPitch = fdl_layer_stride(l, lvl),
+         .depthPitch = l->slices[lvl].size0,
       };
       return;
    }
 
+   uint64_t slice_sz = l->slices[lvl].size0;
+   uint64_t sub_sz = (img->vk.image_type == VK_IMAGE_TYPE_3D)
+                        ? (slice_sz * u_minify(img->vk.extent.depth, lvl))
+                        : slice_sz;
+
    pLayout->subresourceLayout = (VkSubresourceLayout){
-      .offset = fdl_surface_offset(l, lvl, layer),
-      .size = fdl_layer_stride(l, lvl),
+      .offset = p_off + fdl_surface_offset(l, lvl, layer),
+      .size = sub_sz,
       .rowPitch = fdl_pitch(l, lvl),
       .arrayPitch = l->layer_size,
-      .depthPitch = fdl_layer_stride(l, lvl),
+      .depthPitch = slice_sz,
    };
 }
 
@@ -398,8 +522,29 @@ advk_BindImageMemory2(VkDevice _device,
    for (uint32_t i = 0; i < bindInfoCount; i++) {
       VK_FROM_HANDLE(advk_image, img, pBindInfos[i].image);
       VK_FROM_HANDLE(advk_device_memory, mem, pBindInfos[i].memory);
-      img->bo = mem->bo;
-      img->iova = mem->bo->iova + pBindInfos[i].memoryOffset;
+      const VkBindImagePlaneMemoryInfo *plane_info =
+         vk_find_struct_const(pBindInfos[i].pNext, BIND_IMAGE_PLANE_MEMORY_INFO);
+      if (plane_info) {
+         uint32_t p = advk_aspect_to_plane(img, plane_info->planeAspect);
+         img->plane_bo[p] = mem->bo;
+         img->plane_bo_offset[p] = pBindInfos[i].memoryOffset;
+         img->plane_iova[p] = mem->bo->iova + pBindInfos[i].memoryOffset;
+         if (p == 0) {
+            img->bo = mem->bo;
+            img->bo_offset = pBindInfos[i].memoryOffset;
+            img->iova = img->plane_iova[0];
+         }
+      } else {
+         img->bo = mem->bo;
+         img->bo_offset = pBindInfos[i].memoryOffset;
+         img->iova = mem->bo->iova + pBindInfos[i].memoryOffset;
+         uint32_t nplanes = MAX2(img->plane_count, 1u);
+         for (uint32_t p = 0; p < nplanes; p++) {
+            img->plane_bo[p] = mem->bo;
+            img->plane_bo_offset[p] = pBindInfos[i].memoryOffset + img->plane_offset[p];
+            img->plane_iova[p] = mem->bo->iova + img->plane_bo_offset[p];
+         }
+      }
       img->ubwc_needs_init = img->ubwc_enabled;
    }
    return VK_SUCCESS;
@@ -407,15 +552,15 @@ advk_BindImageMemory2(VkDevice _device,
 
 template <chip CHIP>
 static void
-advk_init_image_view_hw(struct advk_image_view *iview,
-                        const struct fdl_layout *plane_layout,
-                        const struct fdl_view_args *args,
-                        bool has_z24s8)
+advk_init_fdl_view_hw(struct fdl6_view *out_view,
+                      const struct fdl_layout *plane_layout,
+                      const struct fdl_view_args *args,
+                      bool has_z24s8)
 {
    const struct fdl_layout *layouts[3] = {
       plane_layout, NULL, NULL
    };
-   fdl6_view_init<CHIP>(&iview->view, layouts, args, has_z24s8);
+   fdl6_view_init<CHIP>(out_view, layouts, args, has_z24s8);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -433,21 +578,7 @@ advk_CreateImageView(VkDevice _device,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    iview->image = img;
-   const struct fdl_layout *plane_layout = &img->layout[0];
-   uint64_t plane_iova = img->iova;
-   enum pipe_format view_pfmt = vk_format_to_pipe_format(iview->vk.format);
-   if (img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-      if (iview->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT) {
-         plane_layout = &img->layout[1];
-         plane_iova = img->iova + img->plane_offset[1];
-         view_pfmt = PIPE_FORMAT_S8_UINT;
-      } else {
-         view_pfmt = PIPE_FORMAT_Z32_FLOAT;
-      }
-   } else if (iview->vk.format == VK_FORMAT_D24_UNORM_S8_UINT &&
-              iview->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT) {
-      view_pfmt = PIPE_FORMAT_X24S8_UINT;
-   }
+   iview->plane_count = 1;
 
    const VkImageViewMinLodCreateInfoEXT *min_lod_info =
       vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT);
@@ -463,6 +594,45 @@ advk_CreateImageView(VkDevice _device,
                    : sliced_info->sliceCount;
    }
 
+   const struct vk_format_ycbcr_info *ycbcr_info =
+      vk_format_get_ycbcr_info(iview->vk.format);
+   if (ycbcr_info && ycbcr_info->n_planes >= 2) {
+      iview->plane_count = ycbcr_info->n_planes;
+      for (uint32_t p = 0; p < ycbcr_info->n_planes; p++) {
+         struct fdl_view_args args = {
+            .iova = img->plane_iova[p],
+            .base_miplevel = iview->vk.base_mip_level,
+            .level_count = iview->vk.level_count,
+            .base_array_layer = iview->vk.base_array_layer,
+            .layer_count = iview->vk.layer_count,
+            .storage_z_slice_offset = z_offset,
+            .storage_z_slice_count = z_count,
+            .min_lod_clamp = min_lod_info ? min_lod_info->minLod : 0.0f,
+            .swiz = { PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W },
+            .format = vk_format_to_pipe_format(ycbcr_info->planes[p].format),
+            .type = advk_view_type(iview->vk.view_type),
+         };
+         struct fdl6_view *dst_v = (p == 0) ? &iview->view : &iview->extra_views[p - 1];
+         ADVK_CALLX(dev, advk_init_fdl_view_hw)(
+            dst_v, &img->layout[p], &args, dev->pdev->info->props.has_z24uint_s8uint);
+      }
+      *pView = advk_image_view_to_handle(iview);
+      return VK_SUCCESS;
+   }
+
+   uint32_t plane = advk_aspect_to_plane(img, iview->vk.aspects);
+   const struct fdl_layout *plane_layout = &img->layout[plane];
+   uint64_t plane_iova = img->plane_iova[plane] ? img->plane_iova[plane]
+                                                : (img->iova + img->plane_offset[plane]);
+   enum pipe_format view_pfmt = vk_format_to_pipe_format(iview->vk.format);
+   if (img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+      view_pfmt = (iview->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT)
+                     ? PIPE_FORMAT_S8_UINT : PIPE_FORMAT_Z32_FLOAT;
+   } else if (iview->vk.format == VK_FORMAT_D24_UNORM_S8_UINT &&
+              iview->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT) {
+      view_pfmt = PIPE_FORMAT_X24S8_UINT;
+   }
+
    struct fdl_view_args args = {
       .iova = plane_iova,
       .base_miplevel = iview->vk.base_mip_level,
@@ -473,19 +643,329 @@ advk_CreateImageView(VkDevice _device,
       .storage_z_slice_count = z_count,
       .min_lod_clamp = min_lod_info ? min_lod_info->minLod : 0.0f,
       .swiz = {
-         advk_swiz(pCreateInfo->components.r, PIPE_SWIZZLE_X),
-         advk_swiz(pCreateInfo->components.g, PIPE_SWIZZLE_Y),
-         advk_swiz(pCreateInfo->components.b, PIPE_SWIZZLE_Z),
-         advk_swiz(pCreateInfo->components.a, PIPE_SWIZZLE_W),
+         ycbcr_info ? (unsigned char)PIPE_SWIZZLE_X : advk_swiz(pCreateInfo->components.r, PIPE_SWIZZLE_X),
+         ycbcr_info ? (unsigned char)PIPE_SWIZZLE_Y : advk_swiz(pCreateInfo->components.g, PIPE_SWIZZLE_Y),
+         ycbcr_info ? (unsigned char)PIPE_SWIZZLE_Z : advk_swiz(pCreateInfo->components.b, PIPE_SWIZZLE_Z),
+         ycbcr_info ? (unsigned char)PIPE_SWIZZLE_W : advk_swiz(pCreateInfo->components.a, PIPE_SWIZZLE_W),
       },
       .format = view_pfmt,
       .type = advk_view_type(iview->vk.view_type),
    };
 
-   ADVK_CALLX(dev, advk_init_image_view_hw)(
-      iview, plane_layout, &args, dev->pdev->info->props.has_z24uint_s8uint);
+   ADVK_CALLX(dev, advk_init_fdl_view_hw)(
+      &iview->view, plane_layout, &args, dev->pdev->info->props.has_z24uint_s8uint);
 
    *pView = advk_image_view_to_handle(iview);
+   return VK_SUCCESS;
+}
+
+/* =========================================================================
+ * VK_EXT_host_image_copy (Core Vulkan 1.4)
+ * ========================================================================= */
+
+static uint8_t *
+advk_image_map_plane(struct advk_device *dev, struct advk_image *img, uint32_t plane)
+{
+   struct advk_bo *bo = img->plane_bo[plane] ? img->plane_bo[plane] : img->bo;
+   uint64_t bo_off = img->plane_bo[plane] ? img->plane_bo_offset[plane]
+                                          : (img->bo_offset + img->plane_offset[plane]);
+   if (!bo)
+      return NULL;
+   void *base = advk_bo_map(dev, bo);
+   if (!base)
+      return NULL;
+   return static_cast<uint8_t *>(base) + bo_off;
+}
+
+static void
+advk_host_copy_mem_image_region(struct advk_device *dev,
+                                struct advk_image *img,
+                                void *host_ptr,
+                                uint32_t mem_row_len,
+                                uint32_t mem_img_height,
+                                const VkImageSubresourceLayers *subres,
+                                VkOffset3D offset,
+                                VkExtent3D extent,
+                                VkHostImageCopyFlags flags,
+                                bool mem_to_img)
+{
+   uint32_t plane = advk_aspect_to_plane(img, subres->aspectMask);
+   uint8_t *plane_base = advk_image_map_plane(dev, img, plane);
+   if (!plane_base || !host_ptr)
+      return;
+
+   const struct fdl_layout *l = &img->layout[plane];
+   enum pipe_format pfmt = l->format;
+   uint32_t bw = util_format_get_blockwidth(pfmt);
+   uint32_t bh = util_format_get_blockheight(pfmt);
+   uint32_t cpp = l->cpp;
+   uint32_t mip = subres->mipLevel;
+
+   bool is_z24s8 = (img->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                    img->vk.format == VK_FORMAT_X8_D24_UNORM_PACK32);
+   bool z24_depth_only = is_z24s8 && (subres->aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT);
+   bool z24_stencil_only = is_z24s8 && (subres->aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT);
+   uint32_t mem_cpp = z24_stencil_only ? 1u : cpp;
+
+   bool is_3d = (img->vk.image_type == VK_IMAGE_TYPE_3D);
+   uint32_t base_slice = is_3d ? (uint32_t)offset.z : subres->baseArrayLayer;
+   uint32_t slice_count = is_3d ? extent.depth
+                                : vk_image_subresource_layer_count(&img->vk, subres);
+   uint8_t *host = static_cast<uint8_t *>(host_ptr);
+
+   if (flags & VK_HOST_IMAGE_COPY_MEMCPY_BIT) {
+      uint64_t slice_sz = l->slices[mip].size0;
+      for (uint32_t s = 0; s < slice_count; s++) {
+         uint8_t *img_p = plane_base + fdl_surface_offset(l, mip, base_slice + s);
+         uint8_t *mem_p = host + s * slice_sz;
+         if (mem_to_img)
+            memcpy(img_p, mem_p, slice_sz);
+         else
+            memcpy(mem_p, img_p, slice_sz);
+      }
+      return;
+   }
+
+   uint32_t w = DIV_ROUND_UP(extent.width, bw);
+   uint32_t h = DIV_ROUND_UP(extent.height, bh);
+   uint32_t x = (uint32_t)offset.x / bw;
+   uint32_t y = (uint32_t)offset.y / bh;
+   if (w == 0 || h == 0)
+      return;
+
+   uint32_t row_blocks = mem_row_len ? DIV_ROUND_UP(mem_row_len, bw) : w;
+   uint32_t img_rows = mem_img_height ? DIV_ROUND_UP(mem_img_height, bh) : h;
+   uint32_t mem_pitch = row_blocks * mem_cpp;
+   uint64_t mem_slice_stride = (uint64_t)mem_pitch * img_rows;
+   uint32_t img_pitch = fdl_pitch(l, mip);
+   bool tiled = (fdl_tile_mode(l, mip) != TILE6_LINEAR);
+
+   for (uint32_t s = 0; s < slice_count; s++) {
+      uint8_t *img_slice = plane_base + fdl_surface_offset(l, mip, base_slice + s);
+      uint8_t *mem_slice = host + s * mem_slice_stride;
+
+      if (z24_stencil_only) {
+         for (uint32_t row = 0; row < h; row++) {
+            uint8_t *ip = img_slice + (size_t)(y + row) * img_pitch + (size_t)x * 4u;
+            uint8_t *mp = mem_slice + (size_t)row * mem_pitch;
+            for (uint32_t col = 0; col < w; col++) {
+               if (mem_to_img)
+                  ip[col * 4u + 3u] = mp[col];
+               else
+                  mp[col] = ip[col * 4u + 3u];
+            }
+         }
+      } else if (z24_depth_only) {
+         for (uint32_t row = 0; row < h; row++) {
+            uint8_t *ip = img_slice + (size_t)(y + row) * img_pitch + (size_t)x * 4u;
+            uint8_t *mp = mem_slice + (size_t)row * mem_pitch;
+            for (uint32_t col = 0; col < w; col++) {
+               if (mem_to_img) {
+                  ip[col * 4u + 0u] = mp[col * 4u + 0u];
+                  ip[col * 4u + 1u] = mp[col * 4u + 1u];
+                  ip[col * 4u + 2u] = mp[col * 4u + 2u];
+               } else {
+                  mp[col * 4u + 0u] = ip[col * 4u + 0u];
+                  mp[col * 4u + 1u] = ip[col * 4u + 1u];
+                  mp[col * 4u + 2u] = ip[col * 4u + 2u];
+                  mp[col * 4u + 3u] = 0;
+               }
+            }
+         }
+      } else if (tiled) {
+         if (mem_to_img) {
+            fdl6_memcpy_linear_to_tiled(
+               x, y, w, h,
+               reinterpret_cast<char *>(img_slice),
+               reinterpret_cast<const char *>(mem_slice),
+               l, mip, mem_pitch, &dev->pdev->ubwc_config);
+         } else {
+            fdl6_memcpy_tiled_to_linear(
+               x, y, w, h,
+               reinterpret_cast<char *>(mem_slice),
+               reinterpret_cast<const char *>(img_slice),
+               l, mip, mem_pitch, &dev->pdev->ubwc_config);
+         }
+      } else {
+         uint32_t row_bytes = w * cpp;
+         for (uint32_t row = 0; row < h; row++) {
+            uint8_t *ip = img_slice + (size_t)(y + row) * img_pitch + (size_t)x * cpp;
+            uint8_t *mp = mem_slice + (size_t)row * mem_pitch;
+            if (mem_to_img)
+               memcpy(ip, mp, row_bytes);
+            else
+               memcpy(mp, ip, row_bytes);
+         }
+      }
+   }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_TransitionImageLayout(VkDevice _device,
+                           uint32_t transitionCount,
+                           const VkHostImageLayoutTransitionInfo *pTransitions)
+{
+   (void)_device;
+   (void)transitionCount;
+   (void)pTransitions;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_CopyMemoryToImage(VkDevice _device,
+                       const VkCopyMemoryToImageInfo *pCopyMemoryToImageInfo)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   VK_FROM_HANDLE(advk_image, dst, pCopyMemoryToImageInfo->dstImage);
+   for (uint32_t i = 0; i < pCopyMemoryToImageInfo->regionCount; i++) {
+      const VkMemoryToImageCopy *r = &pCopyMemoryToImageInfo->pRegions[i];
+      advk_host_copy_mem_image_region(
+         dev, dst, const_cast<void *>(r->pHostPointer),
+         r->memoryRowLength, r->memoryImageHeight,
+         &r->imageSubresource, r->imageOffset, r->imageExtent,
+         pCopyMemoryToImageInfo->flags, true);
+   }
+   __sync_synchronize();
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_CopyImageToMemory(VkDevice _device,
+                       const VkCopyImageToMemoryInfo *pCopyImageToMemoryInfo)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   VK_FROM_HANDLE(advk_image, src, pCopyImageToMemoryInfo->srcImage);
+   __sync_synchronize();
+   for (uint32_t i = 0; i < pCopyImageToMemoryInfo->regionCount; i++) {
+      const VkImageToMemoryCopy *r = &pCopyImageToMemoryInfo->pRegions[i];
+      advk_host_copy_mem_image_region(
+         dev, src, r->pHostPointer,
+         r->memoryRowLength, r->memoryImageHeight,
+         &r->imageSubresource, r->imageOffset, r->imageExtent,
+         pCopyImageToMemoryInfo->flags, false);
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_CopyImageToImage(VkDevice _device,
+                      const VkCopyImageToImageInfo *pCopyImageToImageInfo)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   VK_FROM_HANDLE(advk_image, src, pCopyImageToImageInfo->srcImage);
+   VK_FROM_HANDLE(advk_image, dst, pCopyImageToImageInfo->dstImage);
+   __sync_synchronize();
+
+   for (uint32_t i = 0; i < pCopyImageToImageInfo->regionCount; i++) {
+      const VkImageCopy2 *r = &pCopyImageToImageInfo->pRegions[i];
+      uint32_t s_plane = advk_aspect_to_plane(src, r->srcSubresource.aspectMask);
+      uint32_t d_plane = advk_aspect_to_plane(dst, r->dstSubresource.aspectMask);
+      uint8_t *s_base = advk_image_map_plane(dev, src, s_plane);
+      uint8_t *d_base = advk_image_map_plane(dev, dst, d_plane);
+      if (!s_base || !d_base)
+         continue;
+
+      const struct fdl_layout *sl = &src->layout[s_plane];
+      const struct fdl_layout *dl = &dst->layout[d_plane];
+      uint32_t smip = r->srcSubresource.mipLevel;
+      uint32_t dmip = r->dstSubresource.mipLevel;
+      uint32_t sbw = util_format_get_blockwidth(sl->format);
+      uint32_t sbh = util_format_get_blockheight(sl->format);
+      uint32_t dbw = util_format_get_blockwidth(dl->format);
+      uint32_t dbh = util_format_get_blockheight(dl->format);
+      uint32_t w = DIV_ROUND_UP(r->extent.width, sbw);
+      uint32_t h = DIV_ROUND_UP(r->extent.height, sbh);
+      if (w == 0 || h == 0)
+         continue;
+
+      uint32_t sx = (uint32_t)r->srcOffset.x / sbw;
+      uint32_t sy = (uint32_t)r->srcOffset.y / sbh;
+      uint32_t dx = (uint32_t)r->dstOffset.x / dbw;
+      uint32_t dy = (uint32_t)r->dstOffset.y / dbh;
+      bool s3d = (src->vk.image_type == VK_IMAGE_TYPE_3D);
+      bool d3d = (dst->vk.image_type == VK_IMAGE_TYPE_3D);
+      uint32_t sbase = s3d ? (uint32_t)r->srcOffset.z : r->srcSubresource.baseArrayLayer;
+      uint32_t dbase = d3d ? (uint32_t)r->dstOffset.z : r->dstSubresource.baseArrayLayer;
+      uint32_t slices = (s3d || d3d) ? r->extent.depth
+                                     : vk_image_subresource_layer_count(&src->vk, &r->srcSubresource);
+
+      bool s_tiled = (fdl_tile_mode(sl, smip) != TILE6_LINEAR);
+      bool d_tiled = (fdl_tile_mode(dl, dmip) != TILE6_LINEAR);
+      uint32_t spitch = fdl_pitch(sl, smip);
+      uint32_t dpitch = fdl_pitch(dl, dmip);
+      uint32_t cpp = sl->cpp;
+
+      bool s_z24 = (src->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                    src->vk.format == VK_FORMAT_X8_D24_UNORM_PACK32);
+      bool d_z24 = (dst->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                    dst->vk.format == VK_FORMAT_X8_D24_UNORM_PACK32);
+      bool partial_z24 = (s_z24 || d_z24) &&
+                         (r->srcSubresource.aspectMask != (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+
+      uint8_t *tmp = NULL;
+      uint32_t tmp_pitch = w * cpp;
+      if (s_tiled && d_tiled) {
+         tmp = static_cast<uint8_t *>(malloc((size_t)tmp_pitch * h));
+         if (!tmp)
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      for (uint32_t s = 0; s < slices; s++) {
+         uint8_t *s_slice = s_base + fdl_surface_offset(sl, smip, sbase + s);
+         uint8_t *d_slice = d_base + fdl_surface_offset(dl, dmip, dbase + s);
+
+         if (partial_z24 && !s_tiled && !d_tiled) {
+            bool do_d = (r->dstSubresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+            bool do_s = (r->dstSubresource.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+            for (uint32_t row = 0; row < h; row++) {
+               uint8_t *sp = s_slice + (size_t)(sy + row) * spitch + (size_t)sx * 4u;
+               uint8_t *dp = d_slice + (size_t)(dy + row) * dpitch + (size_t)dx * 4u;
+               for (uint32_t col = 0; col < w; col++) {
+                  if (do_d) {
+                     dp[col * 4u + 0u] = sp[col * 4u + 0u];
+                     dp[col * 4u + 1u] = sp[col * 4u + 1u];
+                     dp[col * 4u + 2u] = sp[col * 4u + 2u];
+                  }
+                  if (do_s)
+                     dp[col * 4u + 3u] = sp[col * 4u + 3u];
+               }
+            }
+         } else if (!s_tiled && !d_tiled) {
+            uint32_t row_bytes = w * cpp;
+            for (uint32_t row = 0; row < h; row++) {
+               memcpy(d_slice + (size_t)(dy + row) * dpitch + (size_t)dx * cpp,
+                      s_slice + (size_t)(sy + row) * spitch + (size_t)sx * cpp,
+                      row_bytes);
+            }
+         } else if (s_tiled && !d_tiled) {
+            fdl6_memcpy_tiled_to_linear(
+               sx, sy, w, h,
+               reinterpret_cast<char *>(d_slice + (size_t)dy * dpitch + (size_t)dx * cpp),
+               reinterpret_cast<const char *>(s_slice),
+               sl, smip, dpitch, &dev->pdev->ubwc_config);
+         } else if (!s_tiled && d_tiled) {
+            fdl6_memcpy_linear_to_tiled(
+               dx, dy, w, h,
+               reinterpret_cast<char *>(d_slice),
+               reinterpret_cast<const char *>(s_slice + (size_t)sy * spitch + (size_t)sx * cpp),
+               dl, dmip, spitch, &dev->pdev->ubwc_config);
+         } else {
+            fdl6_memcpy_tiled_to_linear(
+               sx, sy, w, h,
+               reinterpret_cast<char *>(tmp),
+               reinterpret_cast<const char *>(s_slice),
+               sl, smip, tmp_pitch, &dev->pdev->ubwc_config);
+            fdl6_memcpy_linear_to_tiled(
+               dx, dy, w, h,
+               reinterpret_cast<char *>(d_slice),
+               reinterpret_cast<const char *>(tmp),
+               dl, dmip, tmp_pitch, &dev->pdev->ubwc_config);
+         }
+      }
+      free(tmp);
+   }
+
+   __sync_synchronize();
    return VK_SUCCESS;
 }
 

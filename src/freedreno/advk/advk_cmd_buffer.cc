@@ -100,6 +100,7 @@ advk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
    cmd->cond_render_active = false;
    cmd->cond_render_inverted = false;
    cmd->cond_render_iova = 0;
+   cmd->active_external_queries = 0;
    memset(&cmd->render, 0, sizeof(cmd->render));
    memset(&cmd->vi_state, 0, sizeof(cmd->vi_state));
    memset(cmd->vbs, 0, sizeof(cmd->vbs));
@@ -961,10 +962,10 @@ advk_emit_compute_state(struct advk_cmd_buffer *cmd,
       uint32_t shared_size_reg = v->shared_size > 0
                                     ? MIN2(DIV_ROUND_UP(v->shared_size, 1024u) - 1u, 31u)
                                     : 0u;
-      uint32_t pvt_per_fiber = v->pvtmem_size
-                                  ? MAX2(align(v->pvtmem_size, 512u), 512u)
-                                  : dev->pvtmem_per_fiber_size;
-      uint32_t pvt_per_sp = align(pvt_per_fiber * pdev->info->fibers_per_sp, 1u << 12);
+      uint64_t pvt_iova = 0;
+      uint32_t pvt_per_fiber = 512, pvt_per_sp = 0;
+      advk_device_get_pvtmem(dev, cmd, v->pvtmem_size, v->pvtmem_per_wave,
+                             &pvt_iova, &pvt_per_fiber, &pvt_per_sp);
 
       uint32_t local_id_reg = v->cs.local_invocation_id;
       uint32_t wg_id_const = v->cs.work_group_id;
@@ -1004,12 +1005,12 @@ advk_emit_compute_state(struct advk_cmd_buffer *cmd,
             .memsizeperitem = pvt_per_fiber,
             .hwstacksizeperthread = 0,
          ),
-         A6XX_SP_CS_PVT_MEM_BASE(.qword = dev->pvtmem_bo->iova),
+         A6XX_SP_CS_PVT_MEM_BASE(.qword = pvt_iova),
          A6XX_SP_CS_PVT_MEM_SIZE(
-            .totalpvtmemsize = MIN2(pvt_per_sp, dev->pvtmem_per_sp_size),
+            .totalpvtmemsize = pvt_per_sp,
             .perwavememlayout = v->pvtmem_per_wave,
          ),
-         A6XX_SP_CS_PVT_MEM_STACK_OFFSET(.offset = 0),
+         A6XX_SP_CS_PVT_MEM_STACK_OFFSET(.offset = pvt_per_sp),
          SP_CS_VGS_CNTL(CHIP, 0),
          A6XX_SP_CS_CNTL_1(
             .shared_size = shared_size_reg,
@@ -1481,6 +1482,7 @@ advk_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
    cmd->cond_render_active = false;
    cmd->cond_render_inverted = false;
    cmd->cond_render_iova = 0;
+   cmd->active_external_queries = 0;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1554,68 +1556,487 @@ advk_CmdWaitEvents2(VkCommandBuffer commandBuffer,
       cmd->need_cache_flush = false;
 }
 
+/* =========================================================================
+ * A7xx / A8xx Hardware Queries & AMD Buffer Markers
+ * ========================================================================= */
+
+template <chip CHIP>
+static inline void
+advk_emit_counter_barrier(struct advk_cs *cs)
+{
+   advk_cs_emit_wfi(cs);
+   if constexpr (CHIP >= A8XX) {
+      advk_cs_emit_pkt7(cs, CP_BARRIER, 1);
+      advk_cs_emit(cs, 1);
+   }
+}
+
+template <chip CHIP>
+static inline uint32_t
+advk_alwayson_reg(void)
+{
+   if constexpr (CHIP >= A8XX)
+      return REG_A8XX_CP_ALWAYS_ON_COUNTER;
+   else
+      return REG_A6XX_CP_ALWAYS_ON_COUNTER;
+}
+
+template <chip CHIP>
+static uint32_t
+advk_pipestat_reg(uint32_t vk_bit)
+{
+   if constexpr (CHIP >= A8XX) {
+      switch (vk_bit) {
+      case 0:  return REG_A8XX_RBBM_PIPESTAT_IAVERTICES;
+      case 1:  return REG_A8XX_RBBM_PIPESTAT_IAPRIMITIVES;
+      case 2:  return REG_A8XX_RBBM_PIPESTAT_VSINVOCATIONS;
+      case 3:  return REG_A8XX_RBBM_PIPESTAT_GSINVOCATIONS;
+      case 4:  return REG_A8XX_RBBM_PIPESTAT_GSPRIMITIVES;
+      case 5:  return REG_A8XX_RBBM_PIPESTAT_CINVOCATIONS;
+      case 6:  return REG_A8XX_RBBM_PIPESTAT_CPRIMITIVES;
+      case 7:  return REG_A8XX_RBBM_PIPESTAT_PSINVOCATIONS;
+      case 8:  return REG_A8XX_RBBM_PIPESTAT_HSINVOCATIONS;
+      case 9:  return REG_A8XX_RBBM_PIPESTAT_DSINVOCATIONS;
+      case 10: return REG_A8XX_RBBM_PIPESTAT_CSINVOCATIONS;
+      default: return REG_A8XX_RBBM_PIPESTAT_CINVOCATIONS;
+      }
+   } else {
+      switch (vk_bit) {
+      case 0:  return REG_A6XX_RBBM_PIPESTAT_IAVERTICES;
+      case 1:  return REG_A6XX_RBBM_PIPESTAT_IAPRIMITIVES;
+      case 2:  return REG_A6XX_RBBM_PIPESTAT_VSINVOCATIONS;
+      case 3:  return REG_A6XX_RBBM_PIPESTAT_GSINVOCATIONS;
+      case 4:  return REG_A6XX_RBBM_PIPESTAT_GSPRIMITIVES;
+      case 5:  return REG_A6XX_RBBM_PIPESTAT_CINVOCATIONS;
+      case 6:  return REG_A6XX_RBBM_PIPESTAT_CPRIMITIVES;
+      case 7:  return REG_A6XX_RBBM_PIPESTAT_PSINVOCATIONS;
+      case 8:  return REG_A6XX_RBBM_PIPESTAT_HSINVOCATIONS;
+      case 9:  return REG_A6XX_RBBM_PIPESTAT_DSINVOCATIONS;
+      case 10: return REG_A6XX_RBBM_PIPESTAT_CSINVOCATIONS;
+      default: return REG_A6XX_RBBM_PIPESTAT_CINVOCATIONS;
+      }
+   }
+}
+
+static inline void
+advk_emit_reg_to_mem64(struct advk_cs *cs, uint32_t reg, uint64_t dst_va)
+{
+   advk_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
+   advk_cs_emit(cs, CP_REG_TO_MEM_0_REG(reg) |
+                    CP_REG_TO_MEM_0_CNT(2) |
+                    CP_REG_TO_MEM_0_IS_64B);
+   advk_cs_emit_qw(cs, dst_va);
+}
+
+static inline void
+advk_emit_accum_diff64(struct advk_cs *cs,
+                       uint64_t res_va,
+                       uint64_t stop_va,
+                       uint64_t start_va)
+{
+   advk_cs_emit_pkt7(cs, CP_MEM_TO_MEM, 9);
+   advk_cs_emit(cs, CP_MEM_TO_MEM_0_NEG_C |
+                    CP_MEM_TO_MEM_0_DOUBLE |
+                    CP_MEM_TO_MEM_0_WAIT_FOR_MEM_WRITES);
+   advk_cs_emit_qw(cs, res_va);
+   advk_cs_emit_qw(cs, res_va);
+   advk_cs_emit_qw(cs, stop_va);
+   advk_cs_emit_qw(cs, start_va);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 advk_CmdResetQueryPool(VkCommandBuffer commandBuffer,
-                       VkQueryPool queryPool,
+                       VkQueryPool _queryPool,
                        uint32_t firstQuery,
                        uint32_t queryCount)
 {
-   (void)commandBuffer;
-   (void)queryPool;
-   (void)firstQuery;
-   (void)queryCount;
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_query_pool, pool, _queryPool);
+   if (!pool || queryCount == 0 || firstQuery >= pool->vk.query_count)
+      return;
+
+   uint32_t cnt = MIN2(queryCount, pool->vk.query_count - firstQuery);
+   advk_cmd_ref_bo(cmd, pool->bo);
+   advk_cs_emit_wfi(&cmd->cs);
+   uint64_t va = pool->iova + (uint64_t)firstQuery * pool->stride;
+   advk_fill_iova_u32(cmd, va, (cnt * pool->stride) / 4u, 0);
+   advk_cs_emit_pkt7(&cmd->cs, CP_WAIT_MEM_WRITES, 0);
+   advk_cs_emit_wfm(&cmd->cs);
+}
+
+template <chip CHIP>
+static void
+advk_cmd_begin_query_hw(struct advk_cmd_buffer *cmd,
+                        struct advk_query_pool *pool,
+                        uint32_t query,
+                        uint32_t index)
+{
+   if (cmd->render.active) {
+      if (cmd->render.use_gmem)
+         cmd->render.force_sysmem = true;
+      if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION)
+         cmd->render.lrz_valid = false;
+   } else {
+      cmd->active_external_queries++;
+   }
+
+   advk_cmd_ref_bo(cmd, pool->bo);
+   struct advk_cs *cs = advk_draw_cs(cmd);
+   uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
+   uint64_t slot_va = pool->iova + (uint64_t)query * pool->stride;
+
+   switch (pool->vk.query_type) {
+   case VK_QUERY_TYPE_OCCLUSION: {
+      uint64_t start_va = slot_va + 16;
+      advk_cs_emit_regs(cs, A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
+      if (cmd->device->pdev->info->props.has_event_write_sample_count) {
+         advk_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 3);
+         advk_cs_emit(cs, CP_EVENT_WRITE7_0(
+            .event = ZPASS_DONE,
+            .write_sample_count = true,
+         ).value);
+         advk_cs_emit_qw(cs, start_va);
+      } else {
+         advk_cs_emit_regs(cs, A6XX_RB_SAMPLE_COUNTER_BASE(.qword = start_va));
+         advk_cs_emit_event<CHIP>(cs, seqno_va, FD_ZPASS_DONE);
+      }
+      break;
+   }
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
+      if (index > 0)
+         break;
+      advk_emit_counter_barrier<CHIP>(cs);
+      advk_cs_emit_event<CHIP>(cs, seqno_va, FD_START_PRIMITIVE_CTRS);
+      advk_emit_reg_to_mem64(cs, advk_pipestat_reg<CHIP>(5), slot_va + 16);
+      break;
+   }
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+      advk_emit_counter_barrier<CHIP>(cs);
+      bool need_prim = false, need_frag = false, need_comp = false;
+      for (uint32_t s = 0; s < pool->stat_count; s++) {
+         uint32_t b = pool->stat_bits[s];
+         if (b == 7) need_frag = true;
+         else if (b == 10) need_comp = true;
+         else need_prim = true;
+      }
+      if (need_prim)
+         advk_cs_emit_event<CHIP>(cs, seqno_va, FD_START_PRIMITIVE_CTRS);
+      if (need_frag)
+         advk_cs_emit_event<CHIP>(cs, seqno_va, FD_START_FRAGMENT_CTRS);
+      if (need_comp)
+         advk_cs_emit_event<CHIP>(cs, seqno_va, FD_START_COMPUTE_CTRS);
+      for (uint32_t s = 0; s < pool->stat_count; s++) {
+         advk_emit_reg_to_mem64(cs, advk_pipestat_reg<CHIP>(pool->stat_bits[s]),
+                                slot_va + 16 + s * 32);
+      }
+      break;
+   }
+   default:
+      break;
+   }
+}
+
+template <chip CHIP>
+static void
+advk_cmd_end_query_hw(struct advk_cmd_buffer *cmd,
+                      struct advk_query_pool *pool,
+                      uint32_t query,
+                      uint32_t index)
+{
+   if (!cmd->render.active && cmd->active_external_queries > 0)
+      cmd->active_external_queries--;
+
+   advk_cmd_ref_bo(cmd, pool->bo);
+   struct advk_cs *cs = advk_draw_cs(cmd);
+   uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
+   uint64_t slot_va = pool->iova + (uint64_t)query * pool->stride;
+
+   switch (pool->vk.query_type) {
+   case VK_QUERY_TYPE_OCCLUSION: {
+      uint64_t start_va = slot_va + 16;
+      uint64_t res_va = slot_va + 24;
+      uint64_t stop_va = slot_va + 32;
+      advk_cs_emit_regs(cs, A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
+      if (cmd->device->pdev->info->props.has_event_write_sample_count) {
+         advk_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 3);
+         advk_cs_emit(cs, CP_EVENT_WRITE7_0(
+            .event = ZPASS_DONE,
+            .write_sample_count = true,
+         ).value);
+         advk_cs_emit_qw(cs, stop_va);
+      } else {
+         advk_cs_emit_regs(cs, A6XX_RB_SAMPLE_COUNTER_BASE(.qword = stop_va));
+         advk_cs_emit_event<CHIP>(cs, seqno_va, FD_ZPASS_DONE);
+      }
+      advk_emit_counter_barrier<CHIP>(cs);
+      advk_emit_accum_diff64(cs, res_va, stop_va, start_va);
+      break;
+   }
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
+      if (index == 0) {
+         advk_emit_counter_barrier<CHIP>(cs);
+         advk_emit_reg_to_mem64(cs, advk_pipestat_reg<CHIP>(5), slot_va + 32);
+         advk_cs_emit_event<CHIP>(cs, seqno_va, FD_STOP_PRIMITIVE_CTRS);
+         advk_emit_accum_diff64(cs, slot_va + 24, slot_va + 32, slot_va + 16);
+      }
+      break;
+   }
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+      advk_emit_counter_barrier<CHIP>(cs);
+      bool need_prim = false, need_frag = false, need_comp = false;
+      for (uint32_t s = 0; s < pool->stat_count; s++) {
+         uint32_t b = pool->stat_bits[s];
+         if (b == 7) need_frag = true;
+         else if (b == 10) need_comp = true;
+         else need_prim = true;
+         advk_emit_reg_to_mem64(cs, advk_pipestat_reg<CHIP>(b),
+                                slot_va + 16 + s * 32 + 16);
+      }
+      if (need_prim)
+         advk_cs_emit_event<CHIP>(cs, seqno_va, FD_STOP_PRIMITIVE_CTRS);
+      if (need_frag)
+         advk_cs_emit_event<CHIP>(cs, seqno_va, FD_STOP_FRAGMENT_CTRS);
+      if (need_comp)
+         advk_cs_emit_event<CHIP>(cs, seqno_va, FD_STOP_COMPUTE_CTRS);
+      for (uint32_t s = 0; s < pool->stat_count; s++) {
+         uint64_t base = slot_va + 16 + s * 32;
+         advk_emit_accum_diff64(cs, base + 8, base + 16, base);
+      }
+      break;
+   }
+   default:
+      break;
+   }
+
+   advk_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+   uint32_t mv_cnt = (cmd->render.active && cmd->render.view_mask)
+                        ? (uint32_t)util_bitcount(cmd->render.view_mask) : 1u;
+   for (uint32_t m = 0; m < mv_cnt && query + m < pool->vk.query_count; m++) {
+      uint64_t avail_va = pool->iova + (uint64_t)(query + m) * pool->stride;
+      advk_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
+      advk_cs_emit_qw(cs, avail_va);
+      advk_cs_emit(cs, 1);
+      advk_cs_emit(cs, 0);
+   }
+   advk_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
 }
 
 VKAPI_ATTR void VKAPI_CALL
 advk_CmdBeginQuery(VkCommandBuffer commandBuffer,
-                   VkQueryPool queryPool,
+                   VkQueryPool _queryPool,
                    uint32_t query,
                    VkQueryControlFlags flags)
 {
-   (void)commandBuffer;
-   (void)queryPool;
-   (void)query;
    (void)flags;
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_query_pool, pool, _queryPool);
+   if (!pool || query >= pool->vk.query_count)
+      return;
+   ADVK_CALLX(cmd->device, advk_cmd_begin_query_hw)(cmd, pool, query, 0);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer,
+                             VkQueryPool _queryPool,
+                             uint32_t query,
+                             VkQueryControlFlags flags,
+                             uint32_t index)
+{
+   (void)flags;
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_query_pool, pool, _queryPool);
+   if (!pool || query >= pool->vk.query_count)
+      return;
+   ADVK_CALLX(cmd->device, advk_cmd_begin_query_hw)(cmd, pool, query, index);
 }
 
 VKAPI_ATTR void VKAPI_CALL
 advk_CmdEndQuery(VkCommandBuffer commandBuffer,
-                 VkQueryPool queryPool,
+                 VkQueryPool _queryPool,
                  uint32_t query)
 {
-   (void)commandBuffer;
-   (void)queryPool;
-   (void)query;
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_query_pool, pool, _queryPool);
+   if (!pool || query >= pool->vk.query_count)
+      return;
+   ADVK_CALLX(cmd->device, advk_cmd_end_query_hw)(cmd, pool, query, 0);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer,
+                           VkQueryPool _queryPool,
+                           uint32_t query,
+                           uint32_t index)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_query_pool, pool, _queryPool);
+   if (!pool || query >= pool->vk.query_count)
+      return;
+   ADVK_CALLX(cmd->device, advk_cmd_end_query_hw)(cmd, pool, query, index);
+}
+
+template <chip CHIP>
+static void
+advk_cmd_write_timestamp2_hw(struct advk_cmd_buffer *cmd,
+                             VkPipelineStageFlags2 stage,
+                             struct advk_query_pool *pool,
+                             uint32_t query)
+{
+   if (cmd->render.active && cmd->render.use_gmem)
+      cmd->render.force_sysmem = true;
+
+   advk_cmd_ref_bo(cmd, pool->bo);
+   struct advk_cs *cs = advk_draw_cs(cmd);
+   if (stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)
+      advk_emit_counter_barrier<CHIP>(cs);
+
+   uint32_t mv_cnt = (cmd->render.active && cmd->render.view_mask)
+                        ? (uint32_t)util_bitcount(cmd->render.view_mask) : 1u;
+   for (uint32_t m = 0; m < mv_cnt && query + m < pool->vk.query_count; m++) {
+      uint64_t slot_va = pool->iova + (uint64_t)(query + m) * pool->stride;
+      advk_emit_reg_to_mem64(cs, advk_alwayson_reg<CHIP>(), slot_va + 16);
+      advk_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+      advk_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
+      advk_cs_emit_qw(cs, slot_va);
+      advk_cs_emit(cs, 1);
+      advk_cs_emit(cs, 0);
+   }
+   advk_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
 }
 
 VKAPI_ATTR void VKAPI_CALL
 advk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
                         VkPipelineStageFlags2 stage,
-                        VkQueryPool queryPool,
+                        VkQueryPool _queryPool,
                         uint32_t query)
 {
-   (void)commandBuffer;
-   (void)stage;
-   (void)queryPool;
-   (void)query;
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_query_pool, pool, _queryPool);
+   if (!pool || query >= pool->vk.query_count)
+      return;
+   ADVK_CALLX(cmd->device, advk_cmd_write_timestamp2_hw)(cmd, stage, pool, query);
 }
 
 VKAPI_ATTR void VKAPI_CALL
 advk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
-                             VkQueryPool queryPool,
+                             VkQueryPool _queryPool,
                              uint32_t firstQuery,
                              uint32_t queryCount,
-                             VkBuffer dstBuffer,
+                             VkBuffer _dstBuffer,
                              VkDeviceSize dstOffset,
                              VkDeviceSize stride,
                              VkQueryResultFlags flags)
 {
-   (void)commandBuffer;
-   (void)queryPool;
-   (void)firstQuery;
-   (void)queryCount;
-   (void)dstBuffer;
-   (void)dstOffset;
-   (void)stride;
-   (void)flags;
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(advk_query_pool, pool, _queryPool);
+   VK_FROM_HANDLE(advk_buffer, dst, _dstBuffer);
+   if (!pool || !dst || queryCount == 0 || firstQuery >= pool->vk.query_count)
+      return;
+
+   advk_cmd_ref_bo(cmd, pool->bo);
+   struct advk_cs *cs = &cmd->cs;
+   const bool wait = (flags & VK_QUERY_RESULT_WAIT_BIT) != 0;
+   const bool partial = (flags & VK_QUERY_RESULT_PARTIAL_BIT) != 0;
+   const bool with_avail = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
+   const bool is_64 = (flags & VK_QUERY_RESULT_64_BIT) != 0;
+   const uint32_t val_dw = is_64 ? 2u : 1u;
+   const uint32_t val_bytes = val_dw * 4u;
+   const uint32_t num_vals = (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS)
+                                ? pool->stat_count : 1u;
+
+   advk_cs_emit_wfi(cs);
+   advk_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+   advk_cs_emit_wfm(cs);
+
+   for (uint32_t i = 0; i < queryCount; i++) {
+      uint32_t q = firstQuery + i;
+      if (q >= pool->vk.query_count)
+         break;
+      uint64_t slot_va = pool->iova + (uint64_t)q * pool->stride;
+      uint64_t dst_va = dst->iova + dstOffset + i * stride;
+
+      if (wait) {
+         advk_cs_emit_pkt7(cs, CP_WAIT_REG_MEM, 6);
+         advk_cs_emit(cs, CP_WAIT_REG_MEM_0_FUNCTION(WRITE_NE) |
+                          CP_WAIT_REG_MEM_0_POLL(POLL_MEMORY));
+         advk_cs_emit_qw(cs, slot_va);
+         advk_cs_emit(cs, 0);
+         advk_cs_emit(cs, ~0u);
+         advk_cs_emit(cs, 16);
+      }
+
+      if (!wait && !partial) {
+         /* Keep CP_COND_EXEC + all CP_MEMCPY packets contiguous in the same BO. */
+         uint32_t body_dw = 6u * num_vals;
+         if (!advk_cs_ensure(cs, 7u + body_dw))
+            return;
+         advk_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
+         advk_cs_emit_qw(cs, slot_va);
+         advk_cs_emit_qw(cs, advk_global_iova(cmd->device, seqno_dummy));
+         advk_cs_emit(cs, 1);
+         advk_cs_emit(cs, body_dw);
+      }
+
+      for (uint32_t s = 0; s < num_vals; s++) {
+         uint64_t src_val_va;
+         if (pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP)
+            src_val_va = slot_va + 16;
+         else if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS)
+            src_val_va = slot_va + 16 + s * 32 + 8;
+         else
+            src_val_va = slot_va + 24;
+
+         advk_cs_emit_pkt7(cs, CP_MEMCPY, 5);
+         advk_cs_emit(cs, val_dw);
+         advk_cs_emit_qw(cs, src_val_va);
+         advk_cs_emit_qw(cs, dst_va + (uint64_t)s * val_bytes);
+      }
+
+      if (with_avail) {
+         advk_cs_emit_pkt7(cs, CP_MEMCPY, 5);
+         advk_cs_emit(cs, val_dw);
+         advk_cs_emit_qw(cs, slot_va);
+         advk_cs_emit_qw(cs, dst_va + (uint64_t)num_vals * val_bytes);
+      }
+   }
+
+   advk_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+   advk_cs_emit_wfm(cs);
+   cmd->need_cache_flush = true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer,
+                               const VkMemoryMarkerInfoAMD *pInfo)
+{
+   VK_FROM_HANDLE(advk_cmd_buffer, cmd, commandBuffer);
+   if (!pInfo || !pInfo->dstRange.address)
+      return;
+   struct advk_cs *cs = advk_draw_cs(cmd);
+   if (pInfo->stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)
+      advk_cs_emit_wfi(cs);
+   advk_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
+   advk_cs_emit_qw(cs, pInfo->dstRange.address);
+   advk_cs_emit(cs, pInfo->marker);
+   advk_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+   cmd->need_cache_flush = true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+advk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
+                              VkPipelineStageFlags2 stage,
+                              VkBuffer dstBuffer,
+                              VkDeviceSize dstOffset,
+                              uint32_t marker)
+{
+   VK_FROM_HANDLE(advk_buffer, buf, dstBuffer);
+   if (!buf || !buf->iova)
+      return;
+   VkMemoryMarkerInfoAMD info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_MARKER_INFO_AMD,
+      .stage = stage,
+      .dstRange = { .address = buf->iova + dstOffset, .size = 4 },
+      .marker = marker,
+   };
+   advk_CmdWriteMarkerToMemoryAMD(commandBuffer, &info);
 }

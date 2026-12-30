@@ -14,6 +14,7 @@
 #include "compiler/spirv/nir_spirv.h"
 #include "util/os_time.h"
 #include "util/ralloc.h"
+#include "vk_nir_convert_ycbcr.h"
 #include "vk_pipeline.h"
 
 struct advk_desc_lower_ctx {
@@ -41,7 +42,8 @@ advk_resolve_binding(const struct advk_desc_lower_ctx *ctx,
                      uint32_t *out_hw_set,
                      uint32_t *out_base_slot,
                      uint32_t *out_stride_slots,
-                     VkDescriptorType *out_type)
+                     VkDescriptorType *out_type,
+                     bool *out_has_ycbcr = NULL)
 {
    struct advk_descriptor_set_layout *sl = advk_get_set_layout(ctx->layout, set);
    if (!sl || binding >= sl->binding_count)
@@ -49,6 +51,8 @@ advk_resolve_binding(const struct advk_desc_lower_ctx *ctx,
    const struct advk_desc_binding *b = &sl->bindings[binding];
    *out_type = b->type;
    *out_stride_slots = MAX2(1u, b->stride_dwords / ADVK_DESC_STRIDE_DWORDS);
+   if (out_has_ycbcr)
+      *out_has_ycbcr = b->has_ycbcr_samplers;
    if (b->dynamic_slot_offset >= 0) {
       *out_hw_set = ADVK_DYNAMIC_SET_IDX;
       *out_base_slot = ctx->dynamic_slot_base[set] + (uint32_t)b->dynamic_slot_offset;
@@ -57,6 +61,25 @@ advk_resolve_binding(const struct advk_desc_lower_ctx *ctx,
       *out_base_slot = b->offset_dwords / ADVK_DESC_STRIDE_DWORDS;
    }
    return true;
+}
+
+static const struct vk_ycbcr_conversion_state *
+advk_lookup_ycbcr_conversion(const void *data,
+                             uint32_t set,
+                             uint32_t binding,
+                             uint32_t array_index)
+{
+   const auto *layout = static_cast<const struct vk_pipeline_layout *>(data);
+   struct advk_descriptor_set_layout *sl = advk_get_set_layout(layout, set);
+   if (!sl || binding >= sl->binding_count)
+      return NULL;
+   const struct advk_desc_binding *b = &sl->bindings[binding];
+   if (!b->has_immutable_samplers || !b->immutable_samplers || array_index >= b->array_size)
+      return NULL;
+   struct advk_sampler *samp = b->immutable_samplers[array_index];
+   if (!samp || !samp->vk.ycbcr_conversion)
+      return NULL;
+   return &samp->vk.ycbcr_conversion->state;
 }
 
 static nir_def *
@@ -126,6 +149,14 @@ advk_lower_desc_instr(nir_builder *b, nir_instr *instr, void *cb_data)
          progress = true;
       }
 
+      uint32_t plane = 0;
+      int plane_idx = nir_tex_instr_src_index(tex, nir_tex_src_plane);
+      if (plane_idx >= 0) {
+         plane = nir_src_as_uint(tex->src[plane_idx].src);
+         nir_tex_instr_remove_src(tex, plane_idx);
+         progress = true;
+      }
+
       int tex_deref_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
       if (tex_deref_idx >= 0) {
          nir_deref_instr *deref = nir_src_as_deref(tex->src[tex_deref_idx].src);
@@ -133,9 +164,11 @@ advk_lower_desc_instr(nir_builder *b, nir_instr *instr, void *cb_data)
          nir_variable *var = advk_deref_get_var_and_index(b, deref, &arr);
          uint32_t hw_set = 0, base_slot = 0, stride_slots = 1;
          VkDescriptorType dtype = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+         bool has_ycbcr = false;
          if (var && advk_resolve_binding(ctx, var->data.descriptor_set, var->data.binding,
-                                         &hw_set, &base_slot, &stride_slots, &dtype)) {
-            nir_def *h = advk_build_bindless_handle(b, hw_set, base_slot, stride_slots, arr, 0);
+                                         &hw_set, &base_slot, &stride_slots, &dtype, &has_ycbcr)) {
+            uint32_t sub = has_ycbcr ? MIN2(plane, 2u) : 0u;
+            nir_def *h = advk_build_bindless_handle(b, hw_set, base_slot, stride_slots, arr, sub);
             tex->src[tex_deref_idx].src_type = nir_tex_src_texture_handle;
             nir_src_rewrite(&tex->src[tex_deref_idx].src, h);
             progress = true;
@@ -149,9 +182,11 @@ advk_lower_desc_instr(nir_builder *b, nir_instr *instr, void *cb_data)
          nir_variable *var = advk_deref_get_var_and_index(b, deref, &arr);
          uint32_t hw_set = 0, base_slot = 0, stride_slots = 1;
          VkDescriptorType dtype = VK_DESCRIPTOR_TYPE_SAMPLER;
+         bool has_ycbcr = false;
          if (var && advk_resolve_binding(ctx, var->data.descriptor_set, var->data.binding,
-                                         &hw_set, &base_slot, &stride_slots, &dtype)) {
-            uint32_t sub = (dtype == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) ? 1u : 0u;
+                                         &hw_set, &base_slot, &stride_slots, &dtype, &has_ycbcr)) {
+            uint32_t sub = (dtype == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                              ? (has_ycbcr ? 3u : 1u) : 0u;
             nir_def *h = advk_build_bindless_handle(b, hw_set, base_slot, stride_slots, arr, sub);
             tex->src[samp_deref_idx].src_type = nir_tex_src_sampler_handle;
             nir_src_rewrite(&tex->src[samp_deref_idx].src, h);
@@ -272,6 +307,20 @@ advk_lower_desc_instr(nir_builder *b, nir_instr *instr, void *cb_data)
                                   .range_base = nir_intrinsic_base(intr),
                                   .range = nir_intrinsic_range(intr));
       nir_def_replace(&intr->def, val);
+      return true;
+   }
+
+   case nir_intrinsic_shader_clock: {
+      nir_def *addr = nir_imm_int64(b, ctx->pdev->uche_trap_base);
+      nir_def *clk = nir_load_global(
+         b, 2, 32, addr,
+         .access = static_cast<enum gl_access_qualifier>(ACCESS_VOLATILE | ACCESS_COHERENT));
+      nir_def *lo = nir_read_first_invocation(b, nir_channel(b, clk, 0));
+      nir_def *hi = nir_read_first_invocation(b, nir_channel(b, clk, 1));
+      nir_def *rep = (intr->def.bit_size == 64)
+                        ? nir_pack_64_2x32_split(b, lo, hi)
+                        : nir_vec2(b, lo, hi);
+      nir_def_replace(&intr->def, rep);
       return true;
    }
 
@@ -424,7 +473,7 @@ advk_run_nir_opt_loop(nir_shader *nir)
    } while (loop_progress && loop_iter < 8);
 }
 
-static VkResult
+VkResult
 advk_parse_stage_to_nir(struct advk_device *dev,
                         VkPipelineCreateFlags2KHR pipeline_flags,
                         const VkPipelineShaderStageCreateInfo *stage_info,
@@ -615,6 +664,17 @@ advk_lower_and_compile_nir(struct advk_device *dev,
       dctx.consts_ubo_idx = 0;
    }
 
+   /* Lower multi-plane YCbCr texture sampling to per-plane nir_tex_instr +
+    * chroma reconstruction & color-space conversion prior to bindless lowering. */
+   if (layout) {
+      bool ycbcr_progress = false;
+      NIR_PASS(ycbcr_progress, nir, nir_vk_lower_ycbcr_tex,
+               advk_lookup_ycbcr_conversion, layout);
+      if (ycbcr_progress) {
+         advk_run_nir_opt_loop(nir);
+      }
+   }
+
    /* Use nir_shader_instructions_pass for clean in-place descriptor lowering. */
    nir_shader_instructions_pass(nir, advk_lower_desc_instr,
                                 nir_metadata_control_flow, &dctx);
@@ -663,8 +723,14 @@ advk_lower_and_compile_nir(struct advk_device *dev,
    }
 
    struct ir3_shader_options ir3_opts = {};
-   ir3_opts.api_wavesize = IR3_SINGLE_OR_DOUBLE;
-   ir3_opts.real_wavesize = IR3_SINGLE_OR_DOUBLE;
+   uint32_t base_sg = dev->pdev->info->threadsize_base;
+   enum ir3_wavesize_option ws_opt = IR3_SINGLE_OR_DOUBLE;
+   if (nir->info.max_subgroup_size && nir->info.max_subgroup_size <= base_sg)
+      ws_opt = IR3_SINGLE_ONLY;
+   else if (nir->info.min_subgroup_size && nir->info.min_subgroup_size > base_sg)
+      ws_opt = IR3_DOUBLE_ONLY;
+   ir3_opts.api_wavesize = ws_opt;
+   ir3_opts.real_wavesize = ws_opt;
    ir3_opts.push_consts_type = pc_type;
    ir3_opts.push_consts_base = 0;
    ir3_opts.push_consts_dwords = used_push_dwords;
@@ -742,41 +808,32 @@ advk_compile_stage(struct advk_device *dev,
 }
 
 VkResult
-advk_compile_graphics_stages(struct advk_device *dev,
-                             VkPipelineCreateFlags2KHR pipeline_flags,
-                             const VkPipelineShaderStageCreateInfo *vs_info,
-                             const VkPipelineShaderStageCreateInfo *fs_info,
-                             const struct vk_pipeline_layout *layout,
-                             const uint32_t dynamic_slot_base[ADVK_MAX_SETS],
-                             uint32_t push_constant_size,
-                             struct advk_shader **out_vs,
-                             struct advk_shader **out_bs,
-                             struct advk_shader **out_fs,
-                             bool is_multiview)
+advk_compile_graphics_nirs(struct advk_device *dev,
+                           nir_shader *vs_nir_in,
+                           nir_shader *fs_nir_in,
+                           const struct vk_pipeline_layout *layout,
+                           const uint32_t dynamic_slot_base[ADVK_MAX_SETS],
+                           uint32_t push_constant_size,
+                           struct advk_shader **out_vs,
+                           struct advk_shader **out_bs,
+                           struct advk_shader **out_fs,
+                           bool is_multiview)
 {
    *out_vs = NULL;
    *out_bs = NULL;
    *out_fs = NULL;
 
+   if (!vs_nir_in)
+      return VK_ERROR_UNKNOWN;
+
    void *mem_ctx = ralloc_context(NULL);
    if (!mem_ctx)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   nir_shader *vs_nir = NULL;
-   nir_shader *fs_nir = NULL;
-   VkResult res = advk_parse_stage_to_nir(dev, pipeline_flags, vs_info, mem_ctx, &vs_nir);
-   if (res != VK_SUCCESS) {
-      ralloc_free(mem_ctx);
-      return res;
-   }
+   nir_shader *vs_nir = nir_shader_clone(mem_ctx, vs_nir_in);
+   nir_shader *fs_nir = fs_nir_in ? nir_shader_clone(mem_ctx, fs_nir_in) : NULL;
 
-   if (fs_info) {
-      res = advk_parse_stage_to_nir(dev, pipeline_flags, fs_info, mem_ctx, &fs_nir);
-      if (res != VK_SUCCESS) {
-         ralloc_free(mem_ctx);
-         return res;
-      }
-
+   if (fs_nir) {
       /* Split VS outputs and FS inputs to scalar components before linking so
        * unused channels of vec4 varyings (e.g. .zw of texcoord, .w of normals
        * and light vectors) are eliminated completely, then compact surviving
@@ -803,8 +860,8 @@ advk_compile_graphics_stages(struct advk_device *dev,
    if (!(dev->instance->debug_flags & ADVK_DEBUG_NOBIN))
       bs_nir = nir_shader_clone(mem_ctx, vs_nir);
 
-   res = advk_lower_and_compile_nir(dev, vs_nir, layout, dynamic_slot_base,
-                                    push_constant_size, out_vs, false, NULL, is_multiview);
+   VkResult res = advk_lower_and_compile_nir(dev, vs_nir, layout, dynamic_slot_base,
+                                             push_constant_size, out_vs, false, NULL, is_multiview);
    if (res == VK_SUCCESS && bs_nir) {
       struct advk_shader *bs = NULL;
       if (advk_lower_and_compile_nir(dev, bs_nir, layout, dynamic_slot_base,
@@ -826,6 +883,57 @@ advk_compile_graphics_stages(struct advk_device *dev,
 
    ralloc_free(mem_ctx);
    return res;
+}
+
+VkResult
+advk_compile_graphics_stages(struct advk_device *dev,
+                             VkPipelineCreateFlags2KHR pipeline_flags,
+                             const VkPipelineShaderStageCreateInfo *vs_info,
+                             const VkPipelineShaderStageCreateInfo *fs_info,
+                             const struct vk_pipeline_layout *layout,
+                             const uint32_t dynamic_slot_base[ADVK_MAX_SETS],
+                             uint32_t push_constant_size,
+                             struct advk_shader **out_vs,
+                             struct advk_shader **out_bs,
+                             struct advk_shader **out_fs,
+                             bool is_multiview)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   if (!mem_ctx)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   nir_shader *vs_nir = NULL;
+   nir_shader *fs_nir = NULL;
+   VkResult res = advk_parse_stage_to_nir(dev, pipeline_flags, vs_info, mem_ctx, &vs_nir);
+   if (res == VK_SUCCESS && fs_info)
+      res = advk_parse_stage_to_nir(dev, pipeline_flags, fs_info, mem_ctx, &fs_nir);
+   if (res == VK_SUCCESS) {
+      res = advk_compile_graphics_nirs(dev, vs_nir, fs_nir, layout,
+                                       dynamic_slot_base, push_constant_size,
+                                       out_vs, out_bs, out_fs, is_multiview);
+   }
+   ralloc_free(mem_ctx);
+   return res;
+}
+
+void
+advk_compute_pipeline_uuid(struct advk_pipeline *pipe)
+{
+   struct mesa_blake3 ctx;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, &pipe->bind_point, sizeof(pipe->bind_point));
+   auto hash_shader = [&](struct advk_shader *sh) {
+      if (sh && sh->variant && sh->variant->bin && sh->variant->info.size > 0) {
+         _mesa_blake3_update(&ctx, &sh->stage, sizeof(sh->stage));
+         _mesa_blake3_update(&ctx, sh->variant->bin, sh->variant->info.size);
+      }
+   };
+   hash_shader(pipe->cs);
+   hash_shader(pipe->vs);
+   hash_shader(pipe->fs);
+   uint8_t digest[BLAKE3_OUT_LEN];
+   _mesa_blake3_final(&ctx, digest);
+   memcpy(pipe->pipeline_uuid, digest, VK_UUID_SIZE);
 }
 
 uint32_t
@@ -932,6 +1040,7 @@ advk_CreateComputePipelines(VkDevice _device,
          }
       }
 
+      advk_compute_pipeline_uuid(pipe);
       pPipelines[i] = advk_pipeline_to_handle(pipe);
    }
 
@@ -948,6 +1057,12 @@ advk_DestroyPipeline(VkDevice _device,
    if (!pipe)
       return;
 
+   if (pipe->saved_state_alloc)
+      vk_free2(&dev->vk.alloc, pAllocator, pipe->saved_state_alloc);
+   if (pipe->nir_mem_ctx)
+      ralloc_free(pipe->nir_mem_ctx);
+   if (pipe->saved_layout)
+      vk_pipeline_layout_unref(&dev->vk, pipe->saved_layout);
    advk_shader_destroy(dev, pipe->cs);
    advk_shader_destroy(dev, pipe->bs);
    advk_shader_destroy(dev, pipe->vs);

@@ -179,6 +179,31 @@ advk_CreateDescriptorSetLayout(VkDevice _device,
       dst->array_size = b->descriptorCount;
       dst->stride_dwords = advk_desc_stride_dwords(dev->pdev, b->descriptorType);
 
+      if ((b->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+           b->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
+          b->pImmutableSamplers && b->descriptorCount > 0) {
+         dst->has_immutable_samplers = true;
+         dst->immutable_samplers = static_cast<struct advk_sampler **>(
+            vk_zalloc(&dev->vk.alloc,
+                      b->descriptorCount * sizeof(struct advk_sampler *), 8,
+                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
+         if (!dst->immutable_samplers) {
+            free(sorted);
+            advk_descriptor_set_layout_destroy(&dev->vk, &layout->vk);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         for (uint32_t s = 0; s < b->descriptorCount; s++) {
+            dst->immutable_samplers[s] = advk_sampler_from_handle(b->pImmutableSamplers[s]);
+            if (b->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+                dst->immutable_samplers[s] &&
+                dst->immutable_samplers[s]->vk.ycbcr_conversion != NULL) {
+               dst->has_ycbcr_samplers = true;
+            }
+         }
+         if (dst->has_ycbcr_samplers)
+            dst->stride_dwords = 4 * ADVK_DESC_STRIDE_DWORDS;
+      }
+
       if (flags_info && flags_info->pBindingFlags) {
          for (uint32_t orig = 0; orig < pCreateInfo->bindingCount && orig < flags_info->bindingCount; orig++) {
             if (pCreateInfo->pBindings[orig].binding == b->binding) {
@@ -206,23 +231,6 @@ advk_CreateDescriptorSetLayout(VkDevice _device,
       } else if (!dst->is_variable) {
          dst->offset_dwords = offset_dwords;
          offset_dwords += b->descriptorCount * dst->stride_dwords;
-      }
-
-      if ((b->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
-           b->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
-          b->pImmutableSamplers && b->descriptorCount > 0) {
-         dst->has_immutable_samplers = true;
-         dst->immutable_samplers = static_cast<struct advk_sampler **>(
-            vk_zalloc(&dev->vk.alloc,
-                      b->descriptorCount * sizeof(struct advk_sampler *), 8,
-                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
-         if (!dst->immutable_samplers) {
-            free(sorted);
-            advk_descriptor_set_layout_destroy(&dev->vk, &layout->vk);
-            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-         }
-         for (uint32_t s = 0; s < b->descriptorCount; s++)
-            dst->immutable_samplers[s] = advk_sampler_from_handle(b->pImmutableSamplers[s]);
       }
    }
 
@@ -338,6 +346,10 @@ advk_CreateDescriptorPool(VkDevice _device,
          bo_size += align64((uint64_t)pCreateInfo->pPoolSizes[i].descriptorCount,
                             ADVK_DESC_STRIDE_BYTES) +
                     (uint64_t)pCreateInfo->maxSets * ADVK_DESC_STRIDE_BYTES;
+      } else if (pCreateInfo->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+         /* Reserve up to 4 slots per combined sampler to cover 3-plane YCbCr sets. */
+         bo_size += (uint64_t)pCreateInfo->pPoolSizes[i].descriptorCount *
+                    (4u * ADVK_DESC_STRIDE_BYTES);
       } else {
          uint32_t stride_bytes =
             advk_desc_stride_dwords(dev->pdev, pCreateInfo->pPoolSizes[i].type) * 4u;
@@ -480,7 +492,8 @@ advk_AllocateDescriptorSets(VkDevice _device,
          uint32_t eff_cnt = bind->is_variable ? MIN2(var_count, bind->array_size) : bind->array_size;
          uint32_t samp_suboff =
             (bind->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-               ? ADVK_DESC_STRIDE_DWORDS
+               ? (bind->has_ycbcr_samplers ? (3u * ADVK_DESC_STRIDE_DWORDS)
+                                           : ADVK_DESC_STRIDE_DWORDS)
                : 0u;
          for (uint32_t e = 0; e < eff_cnt; e++) {
             uint32_t *dst = set->mapped_ptr + bind->offset_dwords +
@@ -609,9 +622,22 @@ advk_write_single_descriptor(struct advk_device *dev,
          memcpy(dst, iview->view.descriptor, ADVK_DESC_STRIDE_BYTES);
       else
          memset(dst, 0, ADVK_DESC_STRIDE_BYTES);
+      if (bind->has_ycbcr_samplers) {
+         if (iview && iview->plane_count > 1)
+            memcpy(dst + ADVK_DESC_STRIDE_DWORDS, iview->extra_views[0].descriptor, ADVK_DESC_STRIDE_BYTES);
+         else
+            memset(dst + ADVK_DESC_STRIDE_DWORDS, 0, ADVK_DESC_STRIDE_BYTES);
+         if (iview && iview->plane_count > 2)
+            memcpy(dst + 2 * ADVK_DESC_STRIDE_DWORDS, iview->extra_views[1].descriptor, ADVK_DESC_STRIDE_BYTES);
+         else
+            memset(dst + 2 * ADVK_DESC_STRIDE_DWORDS, 0, ADVK_DESC_STRIDE_BYTES);
+      }
       if (!bind->has_immutable_samplers) {
          VK_FROM_HANDLE(advk_sampler, samp, ii->sampler);
-         uint32_t *sdst = dst + ADVK_DESC_STRIDE_DWORDS;
+         uint32_t samp_off = bind->has_ycbcr_samplers
+                                ? (3u * ADVK_DESC_STRIDE_DWORDS)
+                                : ADVK_DESC_STRIDE_DWORDS;
+         uint32_t *sdst = dst + samp_off;
          memset(sdst, 0, ADVK_DESC_STRIDE_BYTES);
          if (samp)
             memcpy(sdst, samp->descriptor, 16);
@@ -835,7 +861,9 @@ advk_push_desc_prepare_and_upload(struct advk_cmd_buffer *cmd,
             continue;
          uint32_t samp_suboff =
             (bind->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-               ? ADVK_DESC_STRIDE_DWORDS : 0u;
+               ? (bind->has_ycbcr_samplers ? (3u * ADVK_DESC_STRIDE_DWORDS)
+                                           : ADVK_DESC_STRIDE_DWORDS)
+               : 0u;
          for (uint32_t e = 0; e < bind->array_size; e++) {
             uint32_t *dst = ds->push_desc_shadow + bind->offset_dwords +
                             e * bind->stride_dwords + samp_suboff;

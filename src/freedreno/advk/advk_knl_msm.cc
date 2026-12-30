@@ -485,6 +485,20 @@ advk_bo_map(struct advk_device *dev, struct advk_bo *bo)
    return ptr;
 }
 
+void *
+advk_bo_map_placed(struct advk_device *dev, struct advk_bo *bo, void *addr)
+{
+   uint64_t offset = 0;
+   if (msm_common_gem_info_get(dev->fd, bo->gem_handle, MSM_INFO_GET_OFFSET, &offset) != 0)
+      return NULL;
+
+   void *ptr = mmap(addr, bo->size, PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_FIXED, dev->fd, offset);
+   if (ptr == MAP_FAILED)
+      return NULL;
+   return ptr;
+}
+
 void
 advk_bo_unref(struct advk_device *dev, struct advk_bo *bo)
 {
@@ -536,6 +550,22 @@ advk_msm_device_check_status(struct advk_device *dev)
       return vk_device_set_lost(&dev->vk, "ADVK failed reading GPU fault count");
    if (dev->fault_count != prev)
       return vk_device_set_lost(&dev->vk, "ADVK GPU fault detected");
+   return VK_SUCCESS;
+}
+
+VkResult
+advk_msm_get_timestamp(struct advk_device *dev, uint64_t *ts)
+{
+   if (msm_common_get_param(dev->fd, MSM_PIPE_3D0, MSM_PARAM_TIMESTAMP, ts) != 0)
+      return VK_ERROR_DEVICE_LOST;
+   return VK_SUCCESS;
+}
+
+VkResult
+advk_msm_get_fault_count(struct advk_device *dev, uint64_t *faults)
+{
+   if (msm_common_get_param(dev->fd, MSM_PIPE_3D0, MSM_PARAM_FAULTS, faults) != 0)
+      return VK_ERROR_DEVICE_LOST;
    return VK_SUCCESS;
 }
 

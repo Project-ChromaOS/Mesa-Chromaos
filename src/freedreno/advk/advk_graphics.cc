@@ -9,12 +9,14 @@
 #include "advk_private.h"
 
 #include "common/freedreno_guardband.h"
+#include "compiler/nir/nir.h"
 #include "util/format/u_format.h"
 #include "util/format/u_format_pack.h"
 #include "util/format_r11g11b10f.h"
 #include "util/format_rgb9e5.h"
 #include "util/format_srgb.h"
 #include "util/os_time.h"
+#include "util/ralloc.h"
 #include "vk_format.h"
 #include "vk_pipeline.h"
 #include "vk_common_entrypoints.h"
@@ -230,12 +232,18 @@ advk_CreateGraphicsPipelines(VkDevice _device,
       const VkGraphicsPipelineCreateInfo *ci = &pCreateInfos[i];
       VK_FROM_HANDLE(vk_pipeline_layout, layout, ci->layout);
       VkPipelineCreateFlags2KHR flags = vk_graphics_pipeline_create_flags(ci);
+      bool is_library = (flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
+      const VkGraphicsPipelineLibraryCreateInfoEXT *gpl_ci =
+         vk_find_struct_const(ci->pNext, GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT);
+      const VkPipelineLibraryCreateInfoKHR *lib_info =
+         vk_find_struct_const(ci->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
 
       const VkPipelineCreationFeedbackCreateInfo *fb =
          vk_find_struct_const(ci->pNext, PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
       int64_t t0 = fb ? os_time_get_nano() : 0;
 
-      if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) {
+      if ((flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) &&
+          !is_library) {
          if (fb && fb->pPipelineCreationFeedback) {
             fb->pPipelineCreationFeedback->flags = 0;
             fb->pPipelineCreationFeedback->duration = 0;
@@ -261,9 +269,9 @@ advk_CreateGraphicsPipelines(VkDevice _device,
       }
 
       pipe->bind_point = VK_PIPELINE_BIND_POINT_GRAPHICS;
-      pipe->push_constant_size = advk_compute_push_constant_size(layout);
-      pipe->total_dynamic_slots =
-         advk_compute_dynamic_slot_layout(layout, pipe->dynamic_slot_base);
+      pipe->is_library = is_library;
+      pipe->lib_flags = gpl_ci ? gpl_ci->flags : 0u;
+      pipe->has_feedback_loop = vk_pipeline_flags_feedback_loops(flags) != 0;
 
       struct vk_graphics_pipeline_all_state all = {};
       struct vk_graphics_pipeline_state state = {};
@@ -277,14 +285,47 @@ advk_CreateGraphicsPipelines(VkDevice _device,
          continue;
       }
 
-      vk_dynamic_graphics_state_init(&pipe->dynamic_state);
-      pipe->dynamic_state.vi = &pipe->vi_storage;
-      vk_dynamic_graphics_state_fill(&pipe->dynamic_state, &state);
-      pipe->sample_shading_enable = state.ms ? state.ms->sample_shading_enable : false;
-      pipe->min_sample_shading = state.ms ? state.ms->min_sample_shading : 0.0f;
-      pipe->has_feedback_loop = vk_pipeline_flags_feedback_loops(flags) != 0;
-      pipe->is_multiview = state.mv && (state.mv->view_mask != 0);
+      /* Merge state, NIR stages, and layout from linked GPL libraries. */
+      struct vk_pipeline_layout merged_layout = {};
+      const struct vk_pipeline_layout *eff_layout = layout;
+      struct nir_shader *vs_nir = NULL;
+      struct nir_shader *fs_nir = NULL;
+      uint32_t push_size = advk_compute_push_constant_size(layout);
 
+      if (lib_info && lib_info->libraryCount > 0) {
+         uint32_t max_sets = layout ? layout->set_count : 0u;
+         if (layout)
+            merged_layout = *layout;
+         for (uint32_t l = 0; l < lib_info->libraryCount; l++) {
+            VK_FROM_HANDLE(advk_pipeline, lib, lib_info->pLibraries[l]);
+            if (!lib)
+               continue;
+            vk_graphics_pipeline_state_merge(&state, &lib->saved_state);
+            pipe->lib_flags |= lib->lib_flags;
+            pipe->has_feedback_loop |= lib->has_feedback_loop;
+            push_size = MAX2(push_size, lib->push_constant_size);
+            if (!vs_nir && lib->vs_nir)
+               vs_nir = lib->vs_nir;
+            if (!fs_nir && lib->fs_nir)
+               fs_nir = lib->fs_nir;
+            if (!layout && lib->saved_layout) {
+               const struct vk_pipeline_layout *ll = lib->saved_layout;
+               max_sets = MAX2(max_sets, ll->set_count);
+               for (uint32_t s = 0; s < ll->set_count && s < ARRAY_SIZE(merged_layout.set_layouts); s++) {
+                  if (!merged_layout.set_layouts[s] && ll->set_layouts[s])
+                     merged_layout.set_layouts[s] = ll->set_layouts[s];
+               }
+               if (merged_layout.push_range_count == 0 && ll->push_range_count > 0) {
+                  merged_layout.push_range_count = ll->push_range_count;
+                  memcpy(merged_layout.push_ranges, ll->push_ranges, sizeof(merged_layout.push_ranges));
+               }
+               merged_layout.set_count = max_sets;
+               eff_layout = &merged_layout;
+            }
+         }
+      }
+
+      /* Parse any shader stages directly provided in this CreateInfo. */
       const VkPipelineShaderStageCreateInfo *vs_si = NULL;
       const VkPipelineShaderStageCreateInfo *fs_si = NULL;
       for (uint32_t s = 0; s < ci->stageCount; s++) {
@@ -298,22 +339,100 @@ advk_CreateGraphicsPipelines(VkDevice _device,
             break;
          }
       }
-      if (res == VK_SUCCESS && vs_si) {
-         res = advk_compile_graphics_stages(
-            dev, flags, vs_si, fs_si, layout,
+
+      if (res == VK_SUCCESS && (vs_si || fs_si)) {
+         pipe->nir_mem_ctx = ralloc_context(NULL);
+         if (!pipe->nir_mem_ctx)
+            res = VK_ERROR_OUT_OF_HOST_MEMORY;
+         if (res == VK_SUCCESS && vs_si) {
+            res = advk_parse_stage_to_nir(dev, flags, vs_si, pipe->nir_mem_ctx, &pipe->vs_nir);
+            if (res == VK_SUCCESS)
+               vs_nir = pipe->vs_nir;
+         }
+         if (res == VK_SUCCESS && fs_si) {
+            res = advk_parse_stage_to_nir(dev, flags, fs_si, pipe->nir_mem_ctx, &pipe->fs_nir);
+            if (res == VK_SUCCESS)
+               fs_nir = pipe->fs_nir;
+         }
+      }
+
+      pipe->push_constant_size = push_size;
+      pipe->total_dynamic_slots =
+         advk_compute_dynamic_slot_layout(eff_layout, pipe->dynamic_slot_base);
+
+      if (res == VK_SUCCESS && is_library) {
+         res = vk_graphics_pipeline_state_copy(
+            &dev->vk, &pipe->saved_state, &state, pAllocator,
+            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT, &pipe->saved_state_alloc);
+         if (res == VK_SUCCESS) {
+            if (layout)
+               pipe->saved_layout = vk_pipeline_layout_ref(layout);
+            else if (lib_info && lib_info->libraryCount > 0) {
+               for (uint32_t l = 0; l < lib_info->libraryCount; l++) {
+                  VK_FROM_HANDLE(advk_pipeline, lib, lib_info->pLibraries[l]);
+                  if (lib && lib->saved_layout) {
+                     pipe->saved_layout = vk_pipeline_layout_ref(lib->saved_layout);
+                     break;
+                  }
+               }
+            }
+            /* Preserve merged NIR pointers from sub-libraries if cloned. */
+            if (!pipe->vs_nir && vs_nir) {
+               if (!pipe->nir_mem_ctx)
+                  pipe->nir_mem_ctx = ralloc_context(NULL);
+               pipe->vs_nir = nir_shader_clone(pipe->nir_mem_ctx, vs_nir);
+            }
+            if (!pipe->fs_nir && fs_nir) {
+               if (!pipe->nir_mem_ctx)
+                  pipe->nir_mem_ctx = ralloc_context(NULL);
+               pipe->fs_nir = nir_shader_clone(pipe->nir_mem_ctx, fs_nir);
+            }
+         }
+         if (res != VK_SUCCESS) {
+            advk_DestroyPipeline(_device, advk_pipeline_to_handle(pipe), pAllocator);
+            pPipelines[i] = VK_NULL_HANDLE;
+            final_res = res;
+            continue;
+         }
+         advk_compute_pipeline_uuid(pipe);
+         if (fb && fb->pPipelineCreationFeedback) {
+            fb->pPipelineCreationFeedback->flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+            fb->pPipelineCreationFeedback->duration = (uint64_t)MAX2(os_time_get_nano() - t0, INT64_C(0));
+         }
+         pPipelines[i] = advk_pipeline_to_handle(pipe);
+         continue;
+      }
+
+      vk_dynamic_graphics_state_init(&pipe->dynamic_state);
+      pipe->dynamic_state.vi = &pipe->vi_storage;
+      vk_dynamic_graphics_state_fill(&pipe->dynamic_state, &state);
+      pipe->sample_shading_enable = state.ms ? state.ms->sample_shading_enable : false;
+      pipe->min_sample_shading = state.ms ? state.ms->min_sample_shading : 0.0f;
+      pipe->is_multiview = state.mv && (state.mv->view_mask != 0);
+
+      if (res == VK_SUCCESS && vs_nir) {
+         res = advk_compile_graphics_nirs(
+            dev, vs_nir, fs_nir, eff_layout,
             pipe->dynamic_slot_base, pipe->push_constant_size,
             &pipe->vs, &pipe->bs, &pipe->fs, pipe->is_multiview);
       }
 
+      /* Release temporary parsed NIRs for executable (non-library) pipelines. */
+      if (pipe->nir_mem_ctx) {
+         ralloc_free(pipe->nir_mem_ctx);
+         pipe->nir_mem_ctx = NULL;
+         pipe->vs_nir = NULL;
+         pipe->fs_nir = NULL;
+      }
+
       if (res != VK_SUCCESS || !pipe->vs) {
-         advk_shader_destroy(dev, pipe->bs);
-         advk_shader_destroy(dev, pipe->vs);
-         advk_shader_destroy(dev, pipe->fs);
-         vk_object_free(&dev->vk, pAllocator, pipe);
+         advk_DestroyPipeline(_device, advk_pipeline_to_handle(pipe), pAllocator);
          pPipelines[i] = VK_NULL_HANDLE;
          final_res = res != VK_SUCCESS ? res : VK_ERROR_UNKNOWN;
          continue;
       }
+
+      advk_compute_pipeline_uuid(pipe);
 
       if (fb) {
          uint64_t dur = (uint64_t)MAX2(os_time_get_nano() - t0, INT64_C(0));
@@ -332,6 +451,118 @@ advk_CreateGraphicsPipelines(VkDevice _device,
    }
 
    return final_res;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_GetPipelinePropertiesEXT(VkDevice _device,
+                              const VkPipelineInfoEXT *pPipelineInfo,
+                              VkBaseOutStructure *pPipelineProperties)
+{
+   (void)_device;
+   VK_FROM_HANDLE(advk_pipeline, pipe, pPipelineInfo->pipeline);
+   vk_foreach_struct(stype, ext, pPipelineProperties) {
+      if (stype == VK_STRUCTURE_TYPE_PIPELINE_PROPERTIES_IDENTIFIER_EXT) {
+         auto *id = static_cast<VkPipelinePropertiesIdentifierEXT *>(ext);
+         memcpy(id->pipelineIdentifier, pipe->pipeline_uuid, VK_UUID_SIZE);
+      }
+   }
+   return VK_SUCCESS;
+}
+
+static uint32_t
+advk_pipeline_collect_shaders(struct advk_pipeline *pipe,
+                              struct advk_shader *out[3],
+                              const char *names[3])
+{
+   uint32_t n = 0;
+   if (pipe->cs) { out[n] = pipe->cs; names[n] = "Compute Shader"; n++; }
+   if (pipe->vs) { out[n] = pipe->vs; names[n] = "Vertex Shader"; n++; }
+   if (pipe->fs) { out[n] = pipe->fs; names[n] = "Fragment Shader"; n++; }
+   return n;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_GetPipelineExecutablePropertiesKHR(
+   VkDevice _device,
+   const VkPipelineInfoKHR *pPipelineInfo,
+   uint32_t *pExecutableCount,
+   VkPipelineExecutablePropertiesKHR *pProperties)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   VK_FROM_HANDLE(advk_pipeline, pipe, pPipelineInfo->pipeline);
+   struct advk_shader *shaders[3];
+   const char *names[3];
+   uint32_t n = advk_pipeline_collect_shaders(pipe, shaders, names);
+
+   VK_OUTARRAY_MAKE_TYPED(VkPipelineExecutablePropertiesKHR, out,
+                          pProperties, pExecutableCount);
+   for (uint32_t i = 0; i < n; i++) {
+      const struct ir3_shader_variant *v = shaders[i]->variant;
+      vk_outarray_append_typed(VkPipelineExecutablePropertiesKHR, &out, p) {
+         p->stages = mesa_to_vk_shader_stage(shaders[i]->stage);
+         snprintf(p->name, sizeof(p->name), "%s", names[i]);
+         snprintf(p->description, sizeof(p->description),
+                  "ADVK IR-Next compiled %s", names[i]);
+         p->subgroupSize = dev->pdev->info->threadsize_base *
+                           (v->info.double_threadsize ? 2u : 1u);
+      }
+   }
+   return vk_outarray_status(&out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_GetPipelineExecutableStatisticsKHR(
+   VkDevice _device,
+   const VkPipelineExecutableInfoKHR *pExecutableInfo,
+   uint32_t *pStatisticCount,
+   VkPipelineExecutableStatisticKHR *pStatistics)
+{
+   (void)_device;
+   VK_FROM_HANDLE(advk_pipeline, pipe, pExecutableInfo->pipeline);
+   struct advk_shader *shaders[3];
+   const char *names[3];
+   uint32_t n = advk_pipeline_collect_shaders(pipe, shaders, names);
+   if (pExecutableInfo->executableIndex >= n)
+      return VK_SUCCESS;
+
+   const struct ir3_shader_variant *v = shaders[pExecutableInfo->executableIndex]->variant;
+   VK_OUTARRAY_MAKE_TYPED(VkPipelineExecutableStatisticKHR, out,
+                          pStatistics, pStatisticCount);
+   auto add_u64 = [&](const char *name, const char *desc, uint64_t val) {
+      vk_outarray_append_typed(VkPipelineExecutableStatisticKHR, &out, s) {
+         snprintf(s->name, sizeof(s->name), "%s", name);
+         snprintf(s->description, sizeof(s->description), "%s", desc);
+         s->format = VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR;
+         s->value.u64 = val;
+      }
+   };
+   add_u64("Instruction Count", "Number of 64-bit Adreno ISA instructions emitted by IR-Next",
+           v->info.size / 8u);
+   add_u64("Full Registers", "32-bit full register footprint",
+           (uint64_t)(v->info.max_reg + 1));
+   add_u64("Half Registers", "16-bit half register footprint",
+           (uint64_t)(v->info.max_half_reg + 1));
+   add_u64("Constant RAM (bytes)", "Allocated constant RAM size in bytes",
+           (uint64_t)v->constlen * 16u);
+   add_u64("Private Memory (bytes)", "Per-fiber scratch/spill memory in bytes",
+           (uint64_t)v->pvtmem_size);
+   add_u64("Shared Memory (bytes)", "Workgroup shared memory in bytes",
+           (uint64_t)v->shared_size);
+   return vk_outarray_status(&out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_GetPipelineExecutableInternalRepresentationsKHR(
+   VkDevice _device,
+   const VkPipelineExecutableInfoKHR *pExecutableInfo,
+   uint32_t *pInternalRepresentationCount,
+   VkPipelineExecutableInternalRepresentationKHR *pInternalRepresentations)
+{
+   (void)_device;
+   (void)pExecutableInfo;
+   (void)pInternalRepresentations;
+   *pInternalRepresentationCount = 0;
+   return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -2435,7 +2666,8 @@ advk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    for (uint32_t i = 0; i < ADVK_MAX_RTS; i++)
       cmd->vk.dynamic_graphics_state.cal.color_map[i] = i;
 
-   rs->use_gmem = advk_setup_gmem_tiling(cmd, pRenderingInfo);
+   rs->use_gmem = (cmd->active_external_queries == 0) &&
+                  advk_setup_gmem_tiling(cmd, pRenderingInfo);
    rs->lrz_enabled = advk_render_lrz_eligible(cmd, pRenderingInfo);
    rs->lrz_valid = rs->lrz_enabled;
    rs->lrz_dir = ADVK_LRZ_DIR_UNKNOWN;
@@ -3238,8 +3470,10 @@ advk_emit_prog_body(struct advk_cmd_buffer *cmd,
    stride_in_vpc = MAX2(stride_in_vpc, 4u);
 
    /* ---- Vertex Shader Program ---- */
-   uint32_t vs_pvt_fiber = vs->pvtmem_size ? MAX2(align(vs->pvtmem_size, 512u), 512u) : dev->pvtmem_per_fiber_size;
-   uint32_t vs_pvt_sp = MIN2(align(vs_pvt_fiber * pdev->info->fibers_per_sp, 1u << 12), dev->pvtmem_per_sp_size);
+   uint64_t vs_pvt_iova = 0;
+   uint32_t vs_pvt_fiber = 512, vs_pvt_sp = 0;
+   advk_device_get_pvtmem(dev, cmd, vs->pvtmem_size, vs->pvtmem_per_wave,
+                          &vs_pvt_iova, &vs_pvt_fiber, &vs_pvt_sp);
 
    uint32_t vm = cmd->render.view_mask;
    bool mv = (vm != 0);
@@ -3258,7 +3492,7 @@ advk_emit_prog_body(struct advk_cmd_buffer *cmd,
       A6XX_SP_VS_PROGRAM_COUNTER_OFFSET(0),
       A6XX_SP_VS_BASE(.qword = vs_sh->binary_iova),
       A6XX_SP_VS_PVT_MEM_PARAM(.memsizeperitem = vs_pvt_fiber),
-      A6XX_SP_VS_PVT_MEM_BASE(.qword = dev->pvtmem_bo->iova),
+      A6XX_SP_VS_PVT_MEM_BASE(.qword = vs_pvt_iova),
       A6XX_SP_VS_PVT_MEM_SIZE(
          .totalpvtmemsize = vs_pvt_sp,
          .perwavememlayout = vs->pvtmem_per_wave,
@@ -3432,8 +3666,10 @@ advk_emit_prog_body(struct advk_cmd_buffer *cmd,
       return;
    }
 
-   uint32_t fs_pvt_fiber = fs->pvtmem_size ? MAX2(align(fs->pvtmem_size, 512u), 512u) : dev->pvtmem_per_fiber_size;
-   uint32_t fs_pvt_sp = MIN2(align(fs_pvt_fiber * pdev->info->fibers_per_sp, 1u << 12), dev->pvtmem_per_sp_size);
+   uint64_t fs_pvt_iova = 0;
+   uint32_t fs_pvt_fiber = 512, fs_pvt_sp = 0;
+   advk_device_get_pvtmem(dev, cmd, fs->pvtmem_size, fs->pvtmem_per_wave,
+                          &fs_pvt_iova, &fs_pvt_fiber, &fs_pvt_sp);
    enum a6xx_threadsize thrsz = fs->info.double_threadsize ? THREAD128 : THREAD64;
 
    uint32_t face_reg = advk_find_sysval_regid(fs, SYSTEM_VALUE_FRONT_FACE);
@@ -3563,7 +3799,7 @@ advk_emit_prog_body(struct advk_cmd_buffer *cmd,
       A6XX_SP_PS_PROGRAM_COUNTER_OFFSET(0),
       A6XX_SP_PS_BASE(.qword = fs_sh->binary_iova),
       A6XX_SP_PS_PVT_MEM_PARAM(.memsizeperitem = fs_pvt_fiber),
-      A6XX_SP_PS_PVT_MEM_BASE(.qword = dev->pvtmem_bo->iova),
+      A6XX_SP_PS_PVT_MEM_BASE(.qword = fs_pvt_iova),
       A6XX_SP_PS_PVT_MEM_SIZE(
          .totalpvtmemsize = fs_pvt_sp,
          .perwavememlayout = fs->pvtmem_per_wave,

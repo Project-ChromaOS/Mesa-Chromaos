@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 
 use compiler::bindings::MESA_SHADER_VERTEX;
-use ir_next_bindings::{ir3_compiler, ir3_shader_options, IR3_SINGLE_ONLY};
+use ir_next_bindings::{ir3_compiler, ir3_shader_options, IR3_DOUBLE_ONLY, IR3_SINGLE_ONLY};
 
 use crate::ir::{
     BlockId, Cat5Op, Dst, Instr, Op, Reg, RegFile, Shader, Src, SsaId, TexPrefetchDesc,
@@ -115,10 +115,13 @@ struct RegPools {
     rr_full: usize,
     rr_half: usize,
     rr_full_window: usize,
+    /// When true, prefer allocating Full registers in r24..r47 first so r0..r23
+    /// (which aliases hr0..hr47) remains free for high-pressure Half shaders.
+    prefer_high_full: bool,
 }
 
 impl RegPools {
-    fn new(rr_full_window: usize) -> Self {
+    fn new(rr_full_window: usize, prefer_high_full: bool) -> Self {
         Self {
             rf_units: [false; MAX_HALF_UNITS],
             shared_used: [false; MAX_SHARED_SCALARS],
@@ -126,6 +129,7 @@ impl RegPools {
             rr_full: 0,
             rr_half: 0,
             rr_full_window,
+            prefer_high_full,
         }
     }
 
@@ -326,6 +330,31 @@ impl RegPools {
                 // Full scalar `f` uses half-units `[2*f .. 2*(f+c)]`.
                 // Reserve the top 2 full scalars (190..191) for cycle-breaking scratch.
                 let limit = max_full_limit.min(MAX_FULL_SCALARS - 2);
+                if self.prefer_high_full && limit >= c {
+                    let half_full_split = (MAX_HALF_SCALARS / 2).min(limit);
+                    for f in half_full_split..=limit.saturating_sub(c) {
+                        let u0 = f * 2;
+                        let u1 = (f + c) * 2;
+                        if self.rf_units[u0..u1].iter().all(|&b| !b) {
+                            for u in u0..u1 {
+                                self.rf_units[u] = true;
+                            }
+                            return Some(Reg::full(f as u16));
+                        }
+                    }
+                    // Fall back to low Full regs (highest-down) only if r24..r47 is full.
+                    for f in (0..=half_full_split.saturating_sub(c)).rev() {
+                        let u0 = f * 2;
+                        let u1 = (f + c) * 2;
+                        if self.rf_units[u0..u1].iter().all(|&b| !b) {
+                            for u in u0..u1 {
+                                self.rf_units[u] = true;
+                            }
+                            return Some(Reg::full(f as u16));
+                        }
+                    }
+                    return None;
+                }
                 // First try round-robin inside the free max-occupancy window (zero occupancy cost!).
                 let win = self.rr_full_window.min(limit);
                 if win >= c {
@@ -423,14 +452,40 @@ pub fn allocate_regs(
 ) -> Result<(), String> {
     // Allow up to 6 spill/rewrite passes (3 for very large >3500-SSA shaders to keep
     // compile time and memory bounded) so high-pressure shaders spill cleanly via stp/ldp.
-    let max_passes = if shader.ssa.len() > 3500 { 3 } else { 6 };
+    let max_passes = 10;
+    let mut prefer_high_full = false;
+    let mut allow_loop_coalesce = true;
     for spill_iter in 0..max_passes {
-        match try_allocate_regs(shader, compiler, options) {
+        match try_allocate_regs(shader, compiler, options, prefer_high_full, allow_loop_coalesce) {
             Ok(()) => return Ok(()),
+            Err(RaError::RetryHighFull) if !prefer_high_full => {
+                prefer_high_full = true;
+                // Retry immediately without spilling or wasting a spill pass.
+                match try_allocate_regs(
+                    shader,
+                    compiler,
+                    options,
+                    prefer_high_full,
+                    allow_loop_coalesce,
+                ) {
+                    Ok(()) => return Ok(()),
+                    Err(RaError::NeedSpill(victims)) if spill_iter + 1 < max_passes => {
+                        allow_loop_coalesce = false;
+                        spill_ssa_values(shader, &victims);
+                    }
+                    Err(RaError::NeedSpill(_)) | Err(RaError::RetryHighFull) => {
+                        return Err(format!(
+                            "register spill did not converge within {max_passes} passes"
+                        ));
+                    }
+                    Err(RaError::Fatal(msg)) => return Err(msg),
+                }
+            }
             Err(RaError::NeedSpill(victims)) if spill_iter + 1 < max_passes => {
+                allow_loop_coalesce = false;
                 spill_ssa_values(shader, &victims);
             }
-            Err(RaError::NeedSpill(_)) => {
+            Err(RaError::NeedSpill(_)) | Err(RaError::RetryHighFull) => {
                 return Err(format!("register spill did not converge within {max_passes} passes"));
             }
             Err(RaError::Fatal(msg)) => return Err(msg),
@@ -440,6 +495,7 @@ pub fn allocate_regs(
 }
 
 enum RaError {
+    RetryHighFull,
     NeedSpill(Vec<u32>),
     Fatal(String),
 }
@@ -448,16 +504,53 @@ fn spill_ssa_values(shader: &mut Shader, victims: &[u32]) {
     if victims.is_empty() {
         return;
     }
-    // Allocate aligned private-memory byte offsets for each spilled SSA ID.
+
+    // Detect cheap immediate `Op::Mov` victims that can be rematerialized directly
+    // before each use with ZERO private memory (`pvtmem`) and ZERO `stp`/`ldp`!
+    let mut remat_map: HashMap<u32, (HwType, HwType, Src, u8, RegFile)> = HashMap::new();
+    let victim_set: std::collections::HashSet<u32> = victims.iter().copied().collect();
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            if let Dst::Ssa(SsaId(sid)) = ins.dst {
+                if victim_set.contains(&sid) {
+                    if let Op::Mov {
+                        src_ty,
+                        dst_ty,
+                        src,
+                        round,
+                    } = &ins.op
+                    {
+                        if matches!(*src, Src::ImmU(_) | Src::ImmI(_) | Src::Flut(_))
+                            && shader.ssa[sid as usize].comps == 1
+                        {
+                            remat_map.insert(
+                                sid,
+                                (*src_ty, *dst_ty, *src, *round, shader.ssa[sid as usize].file),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Allocate aligned private-memory byte offsets only for non-rematerializable victims.
     let mut slot_map: HashMap<u32, (u32, RegFile, u8)> = HashMap::with_capacity(victims.len());
     for &sid in victims {
+        if remat_map.contains_key(&sid) || slot_map.contains_key(&sid) {
+            continue;
+        }
         let info = shader.ssa[sid as usize];
         let elem_bytes: u32 = if info.file.is_half() { 2 } else { 4 };
         let total_bytes = elem_bytes * (info.comps as u32);
         let align = total_bytes.max(4);
         let off = shader.pvtmem_size.div_ceil(align) * align;
         shader.pvtmem_size = off + total_bytes;
-        shader.pvtmem_per_wave = false;
+        if total_bytes > 4 {
+            // Hardware per-fiber pvtmem layout only supports <= 1 dword accesses;
+            // multi-dword vector spills must use per-wave layout!
+            shader.pvtmem_per_wave = true;
+        }
         slot_map.insert(sid, (off, info.file, info.comps));
     }
 
@@ -480,14 +573,58 @@ fn spill_ssa_values(shader: &mut Shader, victims: &[u32]) {
         (addr, disp)
     };
 
-    // Collect spilled Phi incoming uses that need reloads at predecessor block exits.
+    // Identify spilled Phis eligible for Direct Phi Spilling: a Phi `P` in block `bi`
+    // can be directly spilled (each predecessor stores its incoming value into `P`'s
+    // spill slot before its terminator and the `Phi` is deleted) whenever no predecessor
+    // has another successor where `P` is already live (true for ALL forward if/else and
+    // if-without-else diamonds where every predecessor `pred_id < bi`!).
+    let mut direct_phi_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    // Per-predecessor list of `(phi_off, file, comps, incoming_src)` to store before terminator.
+    let mut pred_direct_stores: HashMap<u32, Vec<(u32, RegFile, u8, Src)>> = HashMap::new();
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        for ins in &b.instrs {
+            let Op::Phi(srcs) = &ins.op else { break };
+            let Dst::Ssa(SsaId(pid)) = ins.dst else { continue };
+            let Some(&(off, file, comps)) = slot_map.get(&pid) else { continue };
+            // Safe when every predecessor either has sole successor `bi` OR is strictly
+            // before `bi` (`pred_id < bi`, so `bi` does not dominate any other successor
+            // of `pred_id` and `P` cannot be live there in valid SSA!).
+            let can_direct = !srcs.is_empty()
+                && srcs.iter().all(|&(BlockId(pred_id), _)| {
+                    let p = pred_id as usize;
+                    p != bi
+                        && (p < bi
+                            || (shader.blocks[p].succs.len() == 1
+                                && shader.blocks[p].succs[0] == BlockId(bi as u32)))
+                });
+            if can_direct {
+                direct_phi_ids.insert(pid);
+                for &(BlockId(pred_id), s) in srcs {
+                    pred_direct_stores
+                        .entry(pred_id)
+                        .or_default()
+                        .push((off, file, comps, s));
+                }
+            }
+        }
+    }
+
+    // Collect spilled Phi incoming uses (for NON-direct-spilled Phis) that need reloads
+    // at predecessor block exits.
     let mut pred_phi_keys: Vec<(u32, u32)> = Vec::new();
     for b in &shader.blocks {
         for ins in &b.instrs {
             if let Op::Phi(srcs) = &ins.op {
+                if let Dst::Ssa(SsaId(pid)) = ins.dst {
+                    if direct_phi_ids.contains(&pid) {
+                        continue;
+                    }
+                }
                 for &(BlockId(pred_id), s) in srcs {
                     if let Src::Ssa(SsaId(sid)) = s {
-                        if slot_map.contains_key(&sid) && !pred_phi_keys.contains(&(pred_id, sid)) {
+                        if (slot_map.contains_key(&sid) || remat_map.contains_key(&sid))
+                            && !pred_phi_keys.contains(&(pred_id, sid))
+                        {
                             pred_phi_keys.push((pred_id, sid));
                         }
                     }
@@ -497,13 +634,23 @@ fn spill_ssa_values(shader: &mut Shader, victims: &[u32]) {
     }
     let mut pred_phi_reloads: HashMap<(u32, u32), SsaId> = HashMap::new();
     for (pred_id, sid) in pred_phi_keys {
-        let (_, file, comps) = slot_map[&sid];
+        let (file, comps) = if let Some(&(_, _, _, _, f)) = remat_map.get(&sid) {
+            (f, 1u8)
+        } else {
+            let (_, f, c) = slot_map[&sid];
+            (f, c)
+        };
         let rel = shader.new_ssa(file, comps);
         pred_phi_reloads.insert((pred_id, sid), rel);
     }
     for b in &mut shader.blocks {
         for ins in &mut b.instrs {
             if let Op::Phi(srcs) = &mut ins.op {
+                if let Dst::Ssa(SsaId(pid)) = ins.dst {
+                    if direct_phi_ids.contains(&pid) {
+                        continue;
+                    }
+                }
                 for (BlockId(pred_id), s) in srcs {
                     if let Src::Ssa(SsaId(sid)) = *s {
                         if let Some(&rel) = pred_phi_reloads.get(&(*pred_id, sid)) {
@@ -544,6 +691,10 @@ fn spill_ssa_values(shader: &mut Shader, victims: &[u32]) {
 
             if is_phi {
                 if let Dst::Ssa(SsaId(sid)) = ins.dst {
+                    if direct_phi_ids.contains(&sid) {
+                        // Direct-spilled Phi: values are stored by each predecessor.
+                        continue;
+                    }
                     if let Some(&(off, file, comps)) = slot_map.get(&sid) {
                         let tmp_def = shader.new_ssa(file, comps);
                         ins.dst = Dst::Ssa(tmp_def);
@@ -554,11 +705,37 @@ fn spill_ssa_values(shader: &mut Shader, victims: &[u32]) {
                 continue;
             }
 
-            // Reload any spilled SSA read by this instruction right before it.
+            // Drop original definitions of rematerialized immediate `Op::Mov`s.
+            if let Dst::Ssa(SsaId(sid)) = ins.dst {
+                if remat_map.contains_key(&sid) {
+                    continue;
+                }
+            }
+
+            // Reload/rematerialize any spilled SSA read by this instruction right before it.
             let mut local_reloads: Vec<(u32, SsaId)> = Vec::new();
             ins.for_each_src_mut(|s| {
                 if let Src::Ssa(SsaId(sid)) = *s {
-                    if let Some(&(off, file, comps)) = slot_map.get(&sid) {
+                    if let Some(&(src_ty, dst_ty, imm_src, round, file)) = remat_map.get(&sid) {
+                        if let Some(&(_, existing)) =
+                            local_reloads.iter().find(|&&(k, _)| k == sid)
+                        {
+                            *s = Src::Ssa(existing);
+                        } else {
+                            let rel = shader.new_ssa(file, 1);
+                            new_instrs.push(Instr::new(
+                                Dst::Ssa(rel),
+                                Op::Mov {
+                                    src_ty,
+                                    dst_ty,
+                                    src: imm_src,
+                                    round,
+                                },
+                            ));
+                            local_reloads.push((sid, rel));
+                            *s = Src::Ssa(rel);
+                        }
+                    } else if let Some(&(off, file, comps)) = slot_map.get(&sid) {
                         if let Some(&(_, existing)) =
                             local_reloads.iter().find(|&&(k, _)| k == sid)
                         {
@@ -633,14 +810,17 @@ fn spill_ssa_values(shader: &mut Shader, victims: &[u32]) {
             }
         }
 
-        // Insert any predecessor reloads needed for successor Phi nodes before terminator.
+        // Insert any predecessor reloads (for normal Phis) and direct Phi stores
+        // right before the block terminator. Read all spilled incoming values first
+        // so simultaneous Phi swaps never clobber each other's slots!
         let mut exit_reloads: Vec<(u32, SsaId)> = Vec::new();
         for (&(pred_id, sid), &rel_ssa) in &pred_phi_reloads {
             if pred_id == bi as u32 {
                 exit_reloads.push((sid, rel_ssa));
             }
         }
-        if !exit_reloads.is_empty() {
+        let direct_stores = pred_direct_stores.remove(&(bi as u32)).unwrap_or_default();
+        if !exit_reloads.is_empty() || !direct_stores.is_empty() {
             let term = if matches!(
                 new_instrs.last().map(|i| &i.op),
                 Some(Op::Jump { .. } | Op::Br { .. } | Op::Ball { .. } | Op::Bany { .. } | Op::End)
@@ -649,20 +829,100 @@ fn spill_ssa_values(shader: &mut Shader, victims: &[u32]) {
             } else {
                 None
             };
-            for (sid, rel_ssa) in exit_reloads {
-                let (off, file, comps) = slot_map[&sid];
-                let (addr, disp) = make_addr(shader, &mut new_instrs, off);
+            // Materialize all direct-store values before issuing any `Stp`.
+            let mut mat_stores: Vec<(u32, RegFile, u8, SsaId)> =
+                Vec::with_capacity(direct_stores.len());
+            for (phi_off, file, comps, src) in direct_stores {
                 let ty = if file.is_half() { HwType::U16 } else { HwType::U32 };
-                new_instrs.push(Instr::with_comps(
-                    Dst::Ssa(rel_ssa),
-                    comps,
-                    Op::Ldp {
+                let val_ssa = match src {
+                    Src::Ssa(SsaId(sid)) => {
+                        if let Some(&(src_ty, dst_ty, imm_src, round, rfile)) = remat_map.get(&sid) {
+                            let tmp = shader.new_ssa(rfile, 1);
+                            new_instrs.push(Instr::new(
+                                Dst::Ssa(tmp),
+                                Op::Mov {
+                                    src_ty,
+                                    dst_ty,
+                                    src: imm_src,
+                                    round,
+                                },
+                            ));
+                            tmp
+                        } else if let Some(&(s_off, s_file, s_comps)) = slot_map.get(&sid) {
+                            let (addr, disp) = make_addr(shader, &mut new_instrs, s_off);
+                            let sty = if s_file.is_half() { HwType::U16 } else { HwType::U32 };
+                            let tmp = shader.new_ssa(s_file, s_comps);
+                            new_instrs.push(Instr::with_comps(
+                                Dst::Ssa(tmp),
+                                s_comps,
+                                Op::Ldp {
+                                    ty: sty,
+                                    size: s_comps,
+                                    addr: Src::Ssa(addr),
+                                    offset: disp,
+                                },
+                            ));
+                            tmp
+                        } else {
+                            SsaId(sid)
+                        }
+                    }
+                    other => {
+                        let tmp = shader.new_ssa(file, 1);
+                        new_instrs.push(Instr::new(
+                            Dst::Ssa(tmp),
+                            Op::Mov {
+                                src_ty: ty,
+                                dst_ty: ty,
+                                src: other,
+                                round: 0,
+                            },
+                        ));
+                        tmp
+                    }
+                };
+                mat_stores.push((phi_off, file, comps, val_ssa));
+            }
+            for (phi_off, file, comps, val_ssa) in mat_stores {
+                let (addr, disp) = make_addr(shader, &mut new_instrs, phi_off);
+                let ty = if file.is_half() { HwType::U16 } else { HwType::U32 };
+                new_instrs.push(Instr::new(
+                    Dst::None,
+                    Op::Stp {
                         ty,
                         size: comps,
                         addr: Src::Ssa(addr),
+                        data: Src::Ssa(val_ssa),
                         offset: disp,
                     },
                 ));
+            }
+            for (sid, rel_ssa) in exit_reloads {
+                if let Some(&(src_ty, dst_ty, imm_src, round, _)) = remat_map.get(&sid) {
+                    new_instrs.push(Instr::new(
+                        Dst::Ssa(rel_ssa),
+                        Op::Mov {
+                            src_ty,
+                            dst_ty,
+                            src: imm_src,
+                            round,
+                        },
+                    ));
+                } else {
+                    let (off, file, comps) = slot_map[&sid];
+                    let (addr, disp) = make_addr(shader, &mut new_instrs, off);
+                    let ty = if file.is_half() { HwType::U16 } else { HwType::U32 };
+                    new_instrs.push(Instr::with_comps(
+                        Dst::Ssa(rel_ssa),
+                        comps,
+                        Op::Ldp {
+                            ty,
+                            size: comps,
+                            addr: Src::Ssa(addr),
+                            offset: disp,
+                        },
+                    ));
+                }
             }
             if let Some(t) = term {
                 new_instrs.push(t);
@@ -677,6 +937,8 @@ fn try_allocate_regs(
     shader: &mut Shader,
     compiler: &ir3_compiler,
     options: &ir3_shader_options,
+    prefer_high_full: bool,
+    allow_loop_coalesce: bool,
 ) -> Result<(), RaError> {
     let n_ssa = shader.ssa.len();
     let n_blk = shader.blocks.len();
@@ -839,10 +1101,19 @@ fn try_allocate_regs(
         }
     }
 
+    // Track genuine HW tied roots (e.g., `atomic.b.*`) separately from optional
+    // loop-latch Phi coalescing so register spilling can always release Phi roots.
+    let mut is_hw_tied_root = vec![false; n_ssa];
+    for &t in &tied_to {
+        if let Some(r) = t {
+            is_hw_tied_root[r as usize] = true;
+        }
+    }
+
     // 2b2. Loop-Latch Phi Coalescing: coalesce a loop-carried scalar Phi `P` with
     //      its back-edge ALU update `B` (`P = mad.f32(..., P)`, `i = add.f(i, 1.0)`)
     //      when `P` is never read after `B` is defined, eliminating loop-latch `mov`s!
-    {
+    if allow_loop_coalesce {
         let mut ssa_def_loc: Vec<Option<(usize, usize)>> = vec![None; n_ssa];
         let mut non_phi_uses: Vec<Vec<(usize, usize, bool)>> = vec![Vec::new(); n_ssa];
         let mut phi_inc_cnt: Vec<u32> = vec![0; n_ssa];
@@ -1030,7 +1301,10 @@ fn try_allocate_regs(
                     {
                         if let Some((e_blk, e_idx)) = ssa_def_loc[e_id as usize] {
                             let e_ins = &shader.blocks[e_blk].instrs[e_idx];
-                            if e_blk < h
+                            // Only coalesce immediate-preheader defs so we never stretch a
+                            // local loop Phi live range all the way back to bb0 across
+                            // unrelated loops (which blows up register pressure in multi-loop shaders!).
+                            if e_blk + 1 == h
                                 && matches!(
                                     e_ins.op,
                                     Op::Cat2 { .. } | Op::Cat3 { .. } | Op::Mov { .. }
@@ -1345,6 +1619,8 @@ fn try_allocate_regs(
     // 3. Linear-scan allocation over unified mergedregs physical RF!
     let ra_full_limit = if crate::config().spill_test {
         10usize // Force real ldp/stp spilling even on tiny shaders for silicon verification!
+    } else if options.real_wavesize == IR3_DOUBLE_ONLY && shader.stage != MESA_SHADER_VERTEX {
+        24 * 4 // Cap to 24 full vec4s so Wave128 (`double_threadsize`) is guaranteed!
     } else {
         MAX_FULL_SCALARS
     };
@@ -1362,7 +1638,7 @@ fn try_allocate_regs(
         let free_vec4s = (compiler.reg_size_vec4 / denom).clamp(3, 12) as usize;
         (free_vec4s * 4).min(ra_full_limit.saturating_sub(2))
     };
-    let mut pools = RegPools::new(rr_window);
+    let mut pools = RegPools::new(rr_window, prefer_high_full);
     let mut active: Vec<(u32, u32, Reg, u8, bool)> = Vec::new(); // (end, ssa, reg, comps, fixed)
     let mut assign: Vec<Option<Reg>> = vec![None; n_ssa];
 
@@ -1411,6 +1687,24 @@ fn try_allocate_regs(
         srcs.iter()
             .any(|&s| s != u32::MAX && group[..len].contains(&s))
     };
+
+    let mut is_remat_imm = vec![false; n_ssa];
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            if let (
+                Dst::Ssa(SsaId(id)),
+                Op::Mov {
+                    src: Src::ImmU(_) | Src::ImmI(_) | Src::Flut(_),
+                    ..
+                },
+            ) = (ins.dst, &ins.op)
+            {
+                if shader.ssa[id as usize].comps == 1 {
+                    is_remat_imm[id as usize] = true;
+                }
+            }
+        }
+    }
 
     let mut spill_victims: Vec<u32> = Vec::new();
     // `(blk, op_key, last_reg, run_len, group_ssas)` capped at 4 and broken on RAW!
@@ -1638,54 +1932,95 @@ fn try_allocate_regs(
         } {
             r
         } else {
-            // Register pressure exceeded: choose best spill victims (furthest end)
-            // among active non-fixed, non-tied, non-aliased GPR intervals!
+            // Register pressure exceeded: if Half ran out of r0..r23 while Full regs
+            // are occupying r0..r23, retry once with Full preferring r24..r47 before spilling!
+            if iv.file == RegFile::Half && !prefer_high_full && !crate::config().spill_test {
+                return Err(RaError::RetryHighFull);
+            }
+            // Choose best spill victims (furthest end) among active GPR intervals
+            // that actually overlap the needed register file region, evicting until
+            // `iv` fits so all excess pressure across the shader is collected in 1 pass!
             if matches!(iv.file, RegFile::Full | RegFile::Half) {
-                let mut cands: Vec<(u32, u32, usize)> = active
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &(_, sid, r, _, fixed))| {
-                        !fixed
-                            && !is_tied_root[sid as usize]
-                            && !is_stage_output[sid as usize]
-                            && !is_tex_prefetch[sid as usize]
-                            && !split_aliased_parent[sid as usize]
-                            && !is_collect_coalesced[sid as usize]
-                            && matches!(r.file, RegFile::Full | RegFile::Half)
-                            && (end_pt[sid as usize].saturating_sub(start_pt[sid as usize]) > 3)
-                            && !spill_victims.contains(&sid)
-                    })
-                    .map(|(ai, &(end, sid, _, _, _))| (end, sid, ai))
-                    .collect();
-                // Fallback: if all active intervals are coalesced vectors, allow spilling them too.
-                if cands.is_empty() {
-                    cands = active
+                let half_limit = MAX_HALF_SCALARS.min(ra_full_limit * 2);
+                let overlaps_target = |r: Reg| -> bool {
+                    match iv.file {
+                        RegFile::Half => match r.file {
+                            RegFile::Half => (r.idx as usize) < half_limit,
+                            RegFile::Full => (r.idx as usize) * 2 < half_limit,
+                            _ => false,
+                        },
+                        RegFile::Full => matches!(r.file, RegFile::Full | RegFile::Half),
+                        _ => false,
+                    }
+                };
+                let mut allocated: Option<Reg> = None;
+                let mut evicted_here = 0usize;
+                for _ in 0..32 {
+                    let best = active
                         .iter()
                         .enumerate()
                         .filter(|&(_, &(_, sid, r, _, fixed))| {
                             !fixed
-                                && !is_tied_root[sid as usize]
+                                && !is_hw_tied_root[sid as usize]
                                 && !is_stage_output[sid as usize]
                                 && !is_tex_prefetch[sid as usize]
-                                && matches!(r.file, RegFile::Full | RegFile::Half)
+                                && overlaps_target(r)
                                 && !spill_victims.contains(&sid)
                         })
-                        .map(|(ai, &(end, sid, _, _, _))| (end, sid, ai))
-                        .collect();
-                }
-                cands.sort_by(|a, b| b.0.cmp(&a.0));
-                if let Some(&(_, victim_ssa, ai)) = cands.first() {
+                        .max_by_key(|&(_, &(end, sid, _, _, _))| {
+                            let len = end_pt[sid as usize].saturating_sub(start_pt[sid as usize]);
+                            // Prefer rematerializable immediate `Mov`s FIRST (zero pvtmem cost!),
+                            // then long-lived non-tied values!
+                            let tier: u8 = if is_remat_imm[sid as usize] && len > 2 {
+                                4
+                            } else if !is_tied_root[sid as usize]
+                                && !split_aliased_parent[sid as usize]
+                                && !is_collect_coalesced[sid as usize]
+                                && len > 3
+                            {
+                                3
+                            } else if !is_tied_root[sid as usize] && len > 2 {
+                                2
+                            } else if len > 2 {
+                                1
+                            } else {
+                                0
+                            };
+                            (tier, end)
+                        });
+                    let Some((ai, &(_, victim_ssa, vreg, vcomps, _))) = best else {
+                        break;
+                    };
+                    let was_remat = is_remat_imm[victim_ssa as usize];
                     spill_victims.push(victim_ssa);
-                    let (_, _, vreg, vcomps, _) = active.swap_remove(ai);
-                    pools.mark(vreg, vcomps, false);
-                    if let Some(r2) = pools.alloc(iv.file, iv.comps, ra_full_limit) {
-                        r2
-                    } else {
-                        if let Some(&(_, v2, _)) = cands.get(1) {
-                            spill_victims.push(v2);
+                    evicted_here += 1;
+                    if split_aliased_parent[victim_ssa as usize] {
+                        let mut k = 0;
+                        while k < active.len() {
+                            if active[k].1 == victim_ssa {
+                                let (_, _, lr, lc, _) = active.swap_remove(k);
+                                pools.mark(lr, lc, false);
+                            } else {
+                                k += 1;
+                            }
                         }
-                        return Err(RaError::NeedSpill(spill_victims));
+                    } else {
+                        active.swap_remove(ai);
+                        pools.mark(vreg, vcomps, false);
                     }
+                    if allocated.is_none() {
+                        allocated = pools.alloc(iv.file, iv.comps, ra_full_limit);
+                    }
+                    // Keep evicting cheap rematerializable immediates (up to 32) or at least
+                    // 4 regular spill victims so we converge in 1-2 passes with zero pvtmem bloat!
+                    if allocated.is_some() && !was_remat && evicted_here >= 4 {
+                        break;
+                    }
+                }
+                if let Some(r2) = allocated {
+                    r2
+                } else if !spill_victims.is_empty() {
+                    return Err(RaError::NeedSpill(spill_victims));
                 } else {
                     return Err(RaError::Fatal(format!(
                         "no spillable candidate for {:?} comps={}",
@@ -1740,6 +2075,42 @@ fn try_allocate_regs(
     }
 
     if !spill_victims.is_empty() {
+        // If any spilled victim feeds a Phi across a non-critical merge jump, also
+        // spill that Phi so Direct Phi Spilling eliminates the long if/else-diamond
+        // live range in 1 single pass instead of re-spilling `pred_phi_reloads`!
+        let mut extra_phis: Vec<u32> = Vec::new();
+        for (bi, b) in shader.blocks.iter().enumerate() {
+            for ins in &b.instrs {
+                let Op::Phi(srcs) = &ins.op else { break };
+                let Dst::Ssa(SsaId(pid)) = ins.dst else { continue };
+                if spill_victims.contains(&pid) || extra_phis.contains(&pid) {
+                    continue;
+                }
+                let pinfo = shader.ssa[pid as usize];
+                if !matches!(pinfo.file, RegFile::Full | RegFile::Half)
+                    || pinfo.fixed_reg.is_some()
+                    || is_stage_output[pid as usize]
+                    || is_hw_tied_root[pid as usize]
+                {
+                    continue;
+                }
+                let feeds_victim = srcs.iter().any(|&(_, s)| {
+                    matches!(s, Src::Ssa(SsaId(sid)) if spill_victims.contains(&sid))
+                });
+                let can_direct = !srcs.is_empty()
+                    && srcs.iter().all(|&(BlockId(pred_id), _)| {
+                        let p = pred_id as usize;
+                        p != bi
+                            && (p < bi
+                                || (shader.blocks[p].succs.len() == 1
+                                    && shader.blocks[p].succs[0] == BlockId(bi as u32)))
+                    });
+                if feeds_victim && can_direct {
+                    extra_phis.push(pid);
+                }
+            }
+        }
+        spill_victims.extend(extra_phis);
         return Err(RaError::NeedSpill(spill_victims));
     }
 

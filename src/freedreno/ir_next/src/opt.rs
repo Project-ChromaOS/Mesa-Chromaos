@@ -1644,7 +1644,14 @@ pub fn trim_dead_tex_channels(shader: &mut Shader) {
                 Op::Cat5 { op, wrmask, .. }
                     if !matches!(
                         op,
-                        Cat5Op::Dsx | Cat5Op::Dsy | Cat5Op::Dsxpp1 | Cat5Op::Dsypp1
+                        Cat5Op::Dsx
+                            | Cat5Op::Dsy
+                            | Cat5Op::Dsxpp1
+                            | Cat5Op::Dsypp1
+                            | Cat5Op::Getsize
+                            | Cat5Op::Getbuf
+                            | Cat5Op::Getinfo
+                            | Cat5Op::Getlod
                     ) && *wrmask > 0
                         && *wrmask <= 0xf =>
                 {

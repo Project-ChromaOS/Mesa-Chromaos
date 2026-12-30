@@ -46,6 +46,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->KHR_8bit_storage = pdev->info->props.storage_8bit;
    ext->KHR_bind_memory2 = true;
    ext->KHR_buffer_device_address = true;
+   ext->KHR_calibrated_timestamps = true;
    ext->KHR_compute_shader_derivatives = true;
    ext->KHR_copy_commands2 = true;
    ext->KHR_create_renderpass2 = true;
@@ -54,6 +55,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->KHR_depth_clamp_zero_one = true;
    ext->KHR_depth_stencil_resolve = true;
    ext->KHR_descriptor_update_template = true;
+   ext->KHR_device_fault = true;
    ext->KHR_device_group = true;
    ext->KHR_draw_indirect_count = true;
    ext->KHR_driver_properties = true;
@@ -89,13 +91,16 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->KHR_maintenance12 = true;
    ext->KHR_map_memory2 = true;
    ext->KHR_multiview = true;
+   ext->KHR_pipeline_executable_properties = true;
    ext->KHR_pipeline_library = true;
    ext->KHR_push_descriptor = true;
    ext->KHR_relaxed_block_layout = true;
    ext->KHR_robustness2 = true;
    ext->KHR_sampler_mirror_clamp_to_edge = true;
+   ext->KHR_sampler_ycbcr_conversion = true;
    ext->KHR_separate_depth_stencil_layouts = true;
    ext->KHR_shader_atomic_int64 = true;
+   ext->KHR_shader_clock = true;
    ext->KHR_shader_draw_parameters = true;
    ext->KHR_shader_expect_assume = true;
    ext->KHR_shader_float16_int8 = true;
@@ -127,6 +132,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_attachment_feedback_loop_layout = true;
    ext->EXT_border_color_swizzle = true;
    ext->EXT_buffer_device_address = true;
+   ext->EXT_calibrated_timestamps = true;
    ext->EXT_color_write_enable = true;
    ext->EXT_conditional_rendering = true;
    ext->EXT_custom_border_color = true;
@@ -138,15 +144,19 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_depth_clip_enable = true;
    ext->EXT_depth_range_unrestricted = true;
    ext->EXT_descriptor_indexing = true;
+   ext->EXT_device_fault = true;
    ext->EXT_dynamic_rendering_unused_attachments = true;
    ext->EXT_extended_dynamic_state = true;
    ext->EXT_extended_dynamic_state2 = true;
    ext->EXT_extended_dynamic_state3 = true;
    ext->EXT_external_memory_acquire_unmodified = true;
    ext->EXT_external_memory_dma_buf = true;
+   ext->EXT_external_semaphore_drm_syncobj = true;
    ext->EXT_filter_cubic = true;
    ext->EXT_global_priority = true;
    ext->EXT_global_priority_query = true;
+   ext->EXT_graphics_pipeline_library = true;
+   ext->EXT_host_image_copy = true;
    ext->EXT_host_query_reset = true;
    ext->EXT_image_2d_view_of_3d = true;
    ext->EXT_image_compression_control = true;
@@ -160,6 +170,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_legacy_vertex_attributes = true;
    ext->EXT_line_rasterization = true;
    ext->EXT_load_store_op_none = true;
+   ext->EXT_map_memory_placed = true;
    ext->EXT_memory_budget = true;
    ext->EXT_memory_priority = true;
    ext->EXT_multi_draw = true;
@@ -169,10 +180,12 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_physical_device_drm = true;
    ext->EXT_pipeline_creation_cache_control = true;
    ext->EXT_pipeline_creation_feedback = true;
+   ext->EXT_pipeline_properties = true;
    ext->EXT_pipeline_protected_access = true;
    ext->EXT_pipeline_robustness = true;
    ext->EXT_primitive_restart_index = true;
    ext->EXT_primitive_topology_list_restart = true;
+   ext->EXT_primitives_generated_query = true;
    ext->EXT_private_data = true;
    ext->EXT_provoking_vertex = true;
    ext->EXT_queue_family_foreign = true;
@@ -201,6 +214,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_vertex_attribute_robustness = true;
    ext->EXT_vertex_input_dynamic_state = true;
    ext->EXT_zero_initialize_device_memory = true;
+   ext->AMD_buffer_marker = true;
    ext->AMD_draw_indirect_count = true;
    ext->AMD_gcn_shader = true;
    ext->AMD_gpu_shader_half_float = true;
@@ -212,10 +226,12 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->GOOGLE_hlsl_functionality1 = true;
    ext->GOOGLE_user_type = true;
    ext->IMG_filter_cubic = true;
+   ext->MESA_image_alignment_control = true;
    ext->NV_compute_shader_derivatives = true;
    ext->QCOM_multiview_per_view_render_areas = true;
    ext->QCOM_multiview_per_view_viewports = true;
    ext->QCOM_render_pass_store_ops = true;
+   ext->QCOM_rotated_copy_commands = true;
    ext->QCOM_tile_properties = true;
    ext->VALVE_mutable_descriptor_type = true;
 }
@@ -246,6 +262,8 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->textureCompressionETC2 = true;
    f->textureCompressionASTC_LDR = true;
    f->textureCompressionBC = true;
+   f->occlusionQueryPrecise = true;
+   f->pipelineStatisticsQuery = true;
    f->fragmentStoresAndAtomics = true;
    f->shaderImageGatherExtended = true;
    f->shaderStorageImageExtendedFormats = true;
@@ -262,6 +280,7 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->shaderInt16 = true;
    f->shaderResourceMinLod = true;
    f->variableMultisampleRate = true;
+   f->inheritedQueries = true;
    f->vertexPipelineStoresAndAtomics = true;
 
    /* Vulkan 1.1 */
@@ -269,6 +288,7 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->uniformAndStorageBuffer16BitAccess = pdev->info->props.storage_16bit;
    f->multiview = true;
    f->shaderDrawParameters = true;
+   f->samplerYcbcrConversion = true;
    f->variablePointersStorageBuffer = true;
    f->variablePointers = true;
 
@@ -412,7 +432,21 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->robustBufferAccess2 = true;
    f->robustImageAccess2 = true;
    f->nullDescriptor = true;
-   f->hostImageCopy = false;
+   f->hostImageCopy = true;
+   f->graphicsPipelineLibrary = true;
+   f->primitivesGeneratedQuery = true;
+   f->primitivesGeneratedQueryWithRasterizerDiscard = true;
+   f->primitivesGeneratedQueryWithNonZeroStreams = false;
+   f->shaderSubgroupClock = true;
+   f->shaderDeviceClock = true;
+   f->memoryMapPlaced = true;
+   f->memoryMapRangePlaced = false;
+   f->memoryUnmapReserve = true;
+   f->deviceFault = true;
+   f->deviceFaultVendorBinary = false;
+   f->pipelinePropertiesIdentifier = true;
+   f->pipelineExecutableInfo = true;
+   f->imageAlignmentControl = true;
    f->formatA4R4G4B4 = true;
    f->formatA4B4G4R4 = true;
    f->image2DViewOf3D = true;
@@ -594,6 +628,7 @@ advk_get_properties(const struct advk_physical_device *pdev,
       VK_SUBGROUP_FEATURE_BALLOT_BIT |
       VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
       VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
+      VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
       VK_SUBGROUP_FEATURE_QUAD_BIT |
       VK_SUBGROUP_FEATURE_ROTATE_BIT |
       VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT;
@@ -681,7 +716,7 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 16;
    p->maxInlineUniformTotalSize = 4096;
    p->blockTexelViewCompatibleMultipleLayers = true;
-   p->maxCombinedImageSamplerDescriptorCount = 1;
+   p->maxCombinedImageSamplerDescriptorCount = 3;
    p->robustFragmentShadingRateAttachmentAccess = false;
    p->separateDepthStencilAttachmentAccess = true;
    p->maxDescriptorSetTotalUniformBuffersDynamic = 16;
@@ -700,6 +735,52 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->resolveSrgbFormatAppliesTransferFunction = true;
    p->resolveSrgbFormatSupportsTransferFunctionControl = false;
    p->maxInputAttachmentIndex = 7;
+   p->dynamicRenderingLocalReadDepthStencilAttachments = true;
+   p->dynamicRenderingLocalReadMultisampledAttachments = true;
+   p->earlyFragmentMultisampleCoverageAfterSampleCounting = true;
+   p->earlyFragmentSampleMaskTestBeforeSampleCounting = true;
+   p->polygonModePointSize = true;
+
+   /* Wave 4: Host Image Copy, Map Memory Placed, GPL, Image Alignment, Device Fault */
+   static const VkImageLayout host_copy_layouts[] = {
+      VK_IMAGE_LAYOUT_GENERAL,
+      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      VK_IMAGE_LAYOUT_PREINITIALIZED,
+      VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+      VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+      VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+      VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ,
+   };
+   p->copySrcLayoutCount = ARRAY_SIZE(host_copy_layouts);
+   p->pCopySrcLayouts = const_cast<VkImageLayout *>(host_copy_layouts);
+   p->copyDstLayoutCount = ARRAY_SIZE(host_copy_layouts);
+   p->pCopyDstLayouts = const_cast<VkImageLayout *>(host_copy_layouts);
+   {
+      struct mesa_blake3 ctx;
+      uint8_t digest[BLAKE3_OUT_LEN];
+      _mesa_blake3_init(&ctx);
+      _mesa_blake3_update(&ctx, "ADVK-HIC", 8);
+      _mesa_blake3_update(&ctx, &pdev->ubwc_config, sizeof(pdev->ubwc_config));
+      _mesa_blake3_final(&ctx, digest);
+      memcpy(p->optimalTilingLayoutUUID, digest, VK_UUID_SIZE);
+   }
+   p->identicalMemoryTypeRequirements = true;
+   p->minPlacedMemoryMapAlignment = 4096;
+   p->supportedImageAlignmentMask = 4096u | 65536u;
+   p->graphicsPipelineLibraryFastLinking = true;
+   p->graphicsPipelineLibraryIndependentInterpolationDecoration = true;
+   p->maxDeviceFaultCount = 1;
 
    /* DRM properties */
    p->drmHasRender = true;
@@ -930,6 +1011,28 @@ advk_format_features(const struct advk_physical_device *pdev,
                      VkFormat format,
                      enum a6xx_tile_mode tile_mode)
 {
+   const struct vk_format_ycbcr_info *ycbcr_info = vk_format_get_ycbcr_info(format);
+   if (ycbcr_info) {
+      for (uint32_t p = 0; p < ycbcr_info->n_planes; p++) {
+         enum pipe_format ppfmt = vk_format_to_pipe_format(ycbcr_info->planes[p].format);
+         if (ppfmt == PIPE_FORMAT_NONE ||
+             !fd6_texture_format_supported(pdev->info, ppfmt, tile_mode, false))
+            return 0;
+      }
+      VkFormatFeatureFlags2 yfeat =
+         VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+         VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+         VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+         VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+         VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT |
+         VK_FORMAT_FEATURE_2_MIDPOINT_CHROMA_SAMPLES_BIT |
+         VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT |
+         VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
+      if (ycbcr_info->n_planes >= 2)
+         yfeat |= VK_FORMAT_FEATURE_2_DISJOINT_BIT;
+      return yfeat;
+   }
+
    enum pipe_format pfmt = vk_format_to_pipe_format(format);
    if (pfmt == PIPE_FORMAT_NONE)
       return 0;
@@ -944,7 +1047,8 @@ advk_format_features(const struct advk_physical_device *pdev,
                  VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
                  VK_FORMAT_FEATURE_2_BLIT_DST_BIT |
                  VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
-                 VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
+                 VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+                 VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
          if (util_format_has_depth(util_format_description(pfmt))) {
             feat |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
                     VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
@@ -957,6 +1061,7 @@ advk_format_features(const struct advk_physical_device *pdev,
       feat |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
               VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
               VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+              VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT |
               VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
               VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
       if (!util_format_is_compressed(pfmt) && !util_format_is_srgb(pfmt)) {
@@ -973,7 +1078,8 @@ advk_format_features(const struct advk_physical_device *pdev,
    }
    if (fd6_color_format_supported(pdev->info, pfmt, tile_mode)) {
       feat |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
-              VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
+              VK_FORMAT_FEATURE_2_BLIT_DST_BIT |
+              VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT;
       if (!util_format_is_pure_integer(pfmt))
          feat |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
    }
@@ -1132,10 +1238,19 @@ advk_GetPhysicalDeviceImageFormatProperties2(
    if ((usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
        !(feat & VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if ((usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
+       !(feat & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   const struct vk_format_ycbcr_info *ycbcr_info =
+      vk_format_get_ycbcr_info(pImageFormatInfo->format);
+   if (ycbcr_info && pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    enum pipe_format pfmt = vk_format_to_pipe_format(pImageFormatInfo->format);
    VkSampleCountFlags sample_counts = VK_SAMPLE_COUNT_1_BIT;
-   if (pImageFormatInfo->type == VK_IMAGE_TYPE_2D &&
+   if (!ycbcr_info &&
+       pImageFormatInfo->type == VK_IMAGE_TYPE_2D &&
        pImageFormatInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
        !(pImageFormatInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
        !(usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
@@ -1152,7 +1267,7 @@ advk_GetPhysicalDeviceImageFormatProperties2(
          pImageFormatInfo->type == VK_IMAGE_TYPE_1D ? 1u : max_dim,
          pImageFormatInfo->type == VK_IMAGE_TYPE_3D ? 2048u : 1u,
       },
-      .maxMipLevels = 15,
+      .maxMipLevels = ycbcr_info ? 1u : 15u,
       .maxArrayLayers = pImageFormatInfo->type == VK_IMAGE_TYPE_3D ? 1u : 2048u,
       .sampleCounts = sample_counts,
       .maxResourceSize = UINT32_MAX,
@@ -1165,7 +1280,7 @@ advk_GetPhysicalDeviceImageFormatProperties2(
          bool ubwc_ok = (tm == TILE6_3) &&
                         !(pdev->instance->debug_flags & ADVK_DEBUG_NOUBWC) &&
                         advk_format_supports_ubwc(pdev, pImageFormatInfo->format) &&
-                        !(usage & VK_IMAGE_USAGE_STORAGE_BIT);
+                        !(usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT));
          cp->imageCompressionFlags = ubwc_ok
             ? VK_IMAGE_COMPRESSION_DEFAULT_EXT
             : VK_IMAGE_COMPRESSION_DISABLED_EXT;
@@ -1177,6 +1292,17 @@ advk_GetPhysicalDeviceImageFormatProperties2(
                           iv_info->imageViewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
          fc->filterCubic = cubic_ok;
          fc->filterCubicMinmax = cubic_ok;
+      } else if (stype == VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES) {
+         auto *yp = static_cast<VkSamplerYcbcrConversionImageFormatProperties *>(ext);
+         yp->combinedImageSamplerDescriptorCount = ycbcr_info ? ycbcr_info->n_planes : 1u;
+      } else if (stype == VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY) {
+         auto *hq = static_cast<VkHostImageCopyDevicePerformanceQuery *>(ext);
+         bool would_ubwc = (tm == TILE6_3) &&
+                           !(pdev->instance->debug_flags & ADVK_DEBUG_NOUBWC) &&
+                           advk_format_supports_ubwc(pdev, pImageFormatInfo->format) &&
+                           !(usage & VK_IMAGE_USAGE_STORAGE_BIT);
+         hq->optimalDeviceAccess = (tm == TILE6_3) ? VK_TRUE : VK_FALSE;
+         hq->identicalMemoryLayout = (!would_ubwc) ? VK_TRUE : VK_FALSE;
       }
    }
 

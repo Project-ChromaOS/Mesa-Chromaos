@@ -45,12 +45,16 @@
 #include "vk_object.h"
 #include "vk_physical_device.h"
 #include "vk_pipeline_layout.h"
+#include "vk_query_pool.h"
 #include "vk_queue.h"
 #include "vk_sampler.h"
 #include "vk_shader_module.h"
 #include "vk_sync.h"
 #include "vk_sync_timeline.h"
 #include "vk_util.h"
+#include "vk_ycbcr_conversion.h"
+
+struct nir_shader;
 
 #include "wsi_common.h"
 
@@ -247,6 +251,7 @@ struct advk_device {
    simple_mtx_t bcolor_mtx;
    uint64_t bcolor_used[ADVK_CUSTOM_BCOLOR_COUNT / 64];
    struct advk_bo *pvtmem_bo;
+   uint64_t pvtmem_bo_size;
    uint32_t pvtmem_per_fiber_size;
    uint32_t pvtmem_per_sp_size;
 
@@ -271,6 +276,8 @@ VK_DEFINE_HANDLE_CASTS(advk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE);
 struct advk_device_memory {
    struct vk_device_memory vk;
    struct advk_bo *bo;
+   void *placed_map;
+   uint64_t placed_size;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(advk_device_memory, vk.base, VkDeviceMemory,
@@ -297,15 +304,22 @@ struct advk_image {
    struct vk_image vk;
    struct fdl_layout layout[3];
    uint64_t plane_offset[3];
+   uint64_t plane_size[3];
+   uint32_t plane_count;
    struct fdl_lrz_layout lrz_layout;
    uint64_t total_size;
    uint32_t alignment;
    struct advk_bo *bo;
+   uint64_t bo_offset;
    uint64_t iova;
+   struct advk_bo *plane_bo[3];
+   uint64_t plane_bo_offset[3];
+   uint64_t plane_iova[3];
    uint64_t drm_modifier;
    bool ubwc_enabled;
    bool ubwc_needs_init;
    bool lrz_enabled;
+   bool forced_linear_host;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(advk_image, vk.base, VkImage,
@@ -315,6 +329,8 @@ struct advk_image_view {
    struct vk_image_view vk;
    struct advk_image *image;
    struct fdl6_view view;
+   struct fdl6_view extra_views[2];
+   uint32_t plane_count;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(advk_image_view, vk.base, VkImageView,
@@ -339,6 +355,19 @@ struct advk_event {
 VK_DEFINE_NONDISP_HANDLE_CASTS(advk_event, base, VkEvent,
                                VK_OBJECT_TYPE_EVENT);
 
+struct advk_query_pool {
+   struct vk_query_pool vk;
+   struct advk_bo *bo;
+   uint8_t *map;
+   uint64_t iova;
+   uint32_t stride;
+   uint32_t stat_count;
+   uint32_t stat_bits[11];
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(advk_query_pool, vk.base, VkQueryPool,
+                               VK_OBJECT_TYPE_QUERY_POOL);
+
 struct advk_desc_binding {
    VkDescriptorType type;
    uint32_t array_size;
@@ -348,6 +377,7 @@ struct advk_desc_binding {
    int32_t dynamic_offset_idx;   /* >= 0: index into Vulkan pDynamicOffsets */
    int32_t dynamic_slot_offset;  /* >= 0: 64B slot offset within this set's dynamic slice */
    bool has_immutable_samplers;
+   bool has_ycbcr_samplers;
    bool is_variable;
    struct advk_sampler **immutable_samplers;
 };
@@ -431,6 +461,15 @@ struct advk_pipeline {
    float min_sample_shading;
    bool has_feedback_loop;
    bool is_multiview;
+   bool is_library;
+   VkGraphicsPipelineLibraryFlagsEXT lib_flags;
+   struct vk_graphics_pipeline_state saved_state;
+   void *saved_state_alloc;
+   void *nir_mem_ctx;
+   struct nir_shader *vs_nir;
+   struct nir_shader *fs_nir;
+   struct vk_pipeline_layout *saved_layout;
+   uint8_t pipeline_uuid[VK_UUID_SIZE];
    struct vk_dynamic_graphics_state dynamic_state;
    struct vk_vertex_input_state vi_storage;
 };
@@ -574,6 +613,7 @@ struct advk_cmd_buffer {
    bool cond_render_active;
    bool cond_render_inverted;
    uint64_t cond_render_iova;
+   uint32_t active_external_queries;
 
    struct advk_render_state render;
    struct vk_vertex_input_state vi_state;
@@ -615,10 +655,13 @@ VkResult advk_bo_import_dmabuf(struct advk_device *dev,
                                struct advk_bo **out_bo);
 int advk_bo_export_dmabuf(struct advk_device *dev, struct advk_bo *bo);
 void *advk_bo_map(struct advk_device *dev, struct advk_bo *bo);
+void *advk_bo_map_placed(struct advk_device *dev, struct advk_bo *bo, void *addr);
 void advk_bo_unref(struct advk_device *dev, struct advk_bo *bo);
 VkResult advk_queue_submit(struct vk_queue *vk_queue,
                            struct vk_queue_submit *submit);
 VkResult advk_msm_device_check_status(struct advk_device *dev);
+VkResult advk_msm_get_timestamp(struct advk_device *dev, uint64_t *ts);
+VkResult advk_msm_get_fault_count(struct advk_device *dev, uint64_t *faults);
 
 /* Physical device & WSI hooks. */
 extern uint64_t advk_total_mem_usage;
@@ -631,6 +674,22 @@ void advk_finish_wsi(struct advk_physical_device *pdev);
 
 /* Shader & descriptor helpers (advk_shader.cc / advk_descriptor.cc / advk_a2d.cc). */
 void advk_shader_destroy(struct advk_device *dev, struct advk_shader *shader);
+void advk_compute_pipeline_uuid(struct advk_pipeline *pipe);
+VkResult advk_parse_stage_to_nir(struct advk_device *dev,
+                                 VkPipelineCreateFlags2KHR pipeline_flags,
+                                 const VkPipelineShaderStageCreateInfo *stage_info,
+                                 void *mem_ctx,
+                                 struct nir_shader **out_nir);
+VkResult advk_compile_graphics_nirs(struct advk_device *dev,
+                                    struct nir_shader *vs_nir_in,
+                                    struct nir_shader *fs_nir_in,
+                                    const struct vk_pipeline_layout *layout,
+                                    const uint32_t dynamic_slot_base[ADVK_MAX_SETS],
+                                    uint32_t push_constant_size,
+                                    struct advk_shader **out_vs,
+                                    struct advk_shader **out_bs,
+                                    struct advk_shader **out_fs,
+                                    bool is_multiview = false);
 VkResult advk_compile_stage(struct advk_device *dev,
                             VkPipelineCreateFlags2KHR pipeline_flags,
                             const VkPipelineShaderStageCreateInfo *stage_info,
@@ -709,6 +768,13 @@ VkResult advk_device_get_vsc_bos(struct advk_device *dev,
                                  uint64_t *out_draw_iova,
                                  uint64_t *out_prim_iova,
                                  uint32_t *out_slot = NULL);
+void advk_device_get_pvtmem(struct advk_device *dev,
+                            struct advk_cmd_buffer *cmd,
+                            uint32_t needed_per_fiber,
+                            bool per_wave,
+                            uint64_t *out_iova,
+                            uint32_t *out_per_fiber,
+                            uint32_t *out_per_sp);
 void advk_init_ubwc_flag_buffer(struct advk_cmd_buffer *cmd,
                                 struct advk_image *img,
                                 uint32_t base_layer,

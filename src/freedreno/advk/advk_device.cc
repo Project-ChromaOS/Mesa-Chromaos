@@ -7,7 +7,10 @@
 
 #include "advk_private.h"
 
-#include "vk_query_pool.h"
+#include "util/os_time.h"
+#include <sched.h>
+#include <stdio.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 static VkResult
@@ -40,9 +43,9 @@ advk_init_device_bos(struct advk_device *dev)
    uint32_t per_sp = align(dev->pvtmem_per_fiber_size * dev->pdev->info->fibers_per_sp,
                            1u << 12);
    dev->pvtmem_per_sp_size = per_sp;
-   uint64_t total_pvt = (uint64_t)per_sp * dev->pdev->info->num_sp_cores;
-   res = advk_bo_alloc(dev, MAX2(total_pvt, UINT64_C(65536)), MSM_BO_WC,
-                       "advk_pvtmem", &dev->pvtmem_bo);
+   uint64_t total_pvt = MAX2((uint64_t)per_sp * dev->pdev->info->num_sp_cores, UINT64_C(65536));
+   dev->pvtmem_bo_size = total_pvt;
+   res = advk_bo_alloc(dev, total_pvt, MSM_BO_WC, "advk_pvtmem", &dev->pvtmem_bo);
    return res;
 }
 
@@ -83,6 +86,11 @@ advk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->vk.check_status = [](struct vk_device *vk_dev) {
       return advk_msm_device_check_status(container_of(vk_dev, struct advk_device, vk));
    };
+   dev->vk.get_timestamp = [](struct vk_device *vk_dev, uint64_t *ts) {
+      return advk_msm_get_timestamp(container_of(vk_dev, struct advk_device, vk), ts);
+   };
+   dev->vk.calibrate_time_domain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+   dev->vk.device_time_domain_period = 53; /* ceil(1e9 / 19.2e6 ns) */
 
    res = advk_msm_device_init(dev);
    if (res != VK_SUCCESS)
@@ -187,6 +195,42 @@ advk_device_get_vsc_bos(struct advk_device *dev,
    return VK_SUCCESS;
 }
 
+void
+advk_device_get_pvtmem(struct advk_device *dev,
+                       struct advk_cmd_buffer *cmd,
+                       uint32_t needed_per_fiber,
+                       bool per_wave,
+                       uint64_t *out_iova,
+                       uint32_t *out_per_fiber,
+                       uint32_t *out_per_sp)
+{
+   uint32_t per_fiber = needed_per_fiber ? MAX2(align(needed_per_fiber, 512u), 512u) : 512u;
+   uint32_t per_sp = align(per_fiber * dev->pdev->info->fibers_per_sp, 1u << 12);
+   if (per_wave && FD_QUIRK(dev->pdev->info, QCTDD10982019_double_pvtmem_size))
+      per_sp *= 2u;
+   uint64_t total_bytes = MAX2((uint64_t)per_sp * dev->pdev->info->num_sp_cores, UINT64_C(65536));
+
+   simple_mtx_lock(&dev->vsc_mtx);
+   if (!dev->pvtmem_bo || dev->pvtmem_bo_size < total_bytes) {
+      struct advk_bo *new_bo = NULL;
+      if (advk_bo_alloc(dev, total_bytes, MSM_BO_WC, "advk_pvtmem", &new_bo) == VK_SUCCESS) {
+         if (dev->pvtmem_bo)
+            advk_bo_unref(dev, dev->pvtmem_bo);
+         dev->pvtmem_bo = new_bo;
+         dev->pvtmem_bo_size = total_bytes;
+         dev->pvtmem_per_fiber_size = MAX2(dev->pvtmem_per_fiber_size, per_fiber);
+         dev->pvtmem_per_sp_size = MAX2(dev->pvtmem_per_sp_size, per_sp);
+      }
+   }
+   struct advk_bo *bo = dev->pvtmem_bo;
+   if (bo && cmd)
+      advk_cmd_ref_bo(cmd, bo);
+   *out_iova = bo ? bo->iova : 0;
+   *out_per_fiber = per_fiber;
+   *out_per_sp = per_sp;
+   simple_mtx_unlock(&dev->vsc_mtx);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 advk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 {
@@ -270,6 +314,11 @@ advk_FreeMemory(VkDevice _device,
    if (!mem)
       return;
 
+   if (mem->placed_map) {
+      munmap(mem->placed_map, mem->placed_size);
+      mem->placed_map = NULL;
+      mem->placed_size = 0;
+   }
    if (mem->bo)
       __atomic_sub_fetch(&advk_total_mem_usage, mem->bo->size, __ATOMIC_RELAXED);
    advk_bo_unref(dev, mem->bo);
@@ -284,6 +333,20 @@ advk_MapMemory2(VkDevice _device,
    VK_FROM_HANDLE(advk_device, dev, _device);
    VK_FROM_HANDLE(advk_device_memory, mem, pMemoryMapInfo->memory);
 
+   if (pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT) {
+      const VkMemoryMapPlacedInfoEXT *placed =
+         vk_find_struct_const(pMemoryMapInfo->pNext, MEMORY_MAP_PLACED_INFO_EXT);
+      if (!placed || !placed->pPlacedAddress)
+         return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
+      void *ptr = advk_bo_map_placed(dev, mem->bo, placed->pPlacedAddress);
+      if (!ptr)
+         return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
+      mem->placed_map = ptr;
+      mem->placed_size = mem->bo->size;
+      *ppData = static_cast<uint8_t *>(ptr) + pMemoryMapInfo->offset;
+      return VK_SUCCESS;
+   }
+
    void *base = advk_bo_map(dev, mem->bo);
    if (!base)
       return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
@@ -296,6 +359,22 @@ VKAPI_ATTR VkResult VKAPI_CALL
 advk_UnmapMemory2(VkDevice _device,
                   const VkMemoryUnmapInfo *pMemoryUnmapInfo)
 {
+   VK_FROM_HANDLE(advk_device_memory, mem, pMemoryUnmapInfo->memory);
+   if (!mem)
+      return VK_SUCCESS;
+
+   if (mem->placed_map) {
+      if (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) {
+         void *res = mmap(mem->placed_map, mem->placed_size, PROT_NONE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+         if (res == MAP_FAILED)
+            return VK_ERROR_MEMORY_MAP_FAILED;
+      } else {
+         munmap(mem->placed_map, mem->placed_size);
+      }
+      mem->placed_map = NULL;
+      mem->placed_size = 0;
+   }
    return VK_SUCCESS;
 }
 
@@ -429,6 +508,7 @@ advk_BindBufferMemory2(VkDevice _device,
       VK_FROM_HANDLE(advk_device_memory, mem, pBindInfos[i].memory);
       buf->bo = mem->bo;
       buf->iova = mem->bo->iova + pBindInfos[i].memoryOffset;
+      buf->vk.device_address = buf->iova;
    }
    return VK_SUCCESS;
 }
@@ -506,13 +586,6 @@ advk_DestroyBufferView(VkDevice _device,
    vk_buffer_view_destroy(&dev->vk, pAllocator, &view->vk);
 }
 
-struct advk_query_pool {
-   struct vk_query_pool vk;
-};
-
-VK_DEFINE_NONDISP_HANDLE_CASTS(advk_query_pool, vk.base, VkQueryPool,
-                               VK_OBJECT_TYPE_QUERY_POOL);
-
 VKAPI_ATTR VkResult VKAPI_CALL
 advk_CreateQueryPool(VkDevice _device,
                      const VkQueryPoolCreateInfo *pCreateInfo,
@@ -524,6 +597,37 @@ advk_CreateQueryPool(VkDevice _device,
       vk_query_pool_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*pool)));
    if (!pool)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   uint32_t stride = 64;
+   if (pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+      uint32_t mask = pCreateInfo->pipelineStatistics & 0x7ffu;
+      uint32_t cnt = 0;
+      u_foreach_bit(bit, mask) {
+         if (cnt < ARRAY_SIZE(pool->stat_bits))
+            pool->stat_bits[cnt++] = (uint32_t)bit;
+      }
+      pool->stat_count = cnt;
+      stride = align(16u + cnt * 32u, 64u);
+   } else {
+      pool->stat_count = 1;
+   }
+   pool->stride = stride;
+
+   uint64_t bo_size = align64(MAX2((uint64_t)pCreateInfo->queryCount * stride, UINT64_C(4096)), 4096);
+   VkResult res = advk_bo_alloc(dev, bo_size, MSM_BO_WC, "advk_query_pool", &pool->bo);
+   if (res != VK_SUCCESS) {
+      vk_query_pool_destroy(&dev->vk, pAllocator, &pool->vk);
+      return vk_error(dev, res);
+   }
+   pool->map = static_cast<uint8_t *>(advk_bo_map(dev, pool->bo));
+   if (!pool->map) {
+      advk_bo_unref(dev, pool->bo);
+      vk_query_pool_destroy(&dev->vk, pAllocator, &pool->vk);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   memset(pool->map, 0, bo_size);
+   pool->iova = pool->bo->iova;
+
    *pQueryPool = advk_query_pool_to_handle(pool);
    return VK_SUCCESS;
 }
@@ -537,24 +641,43 @@ advk_DestroyQueryPool(VkDevice _device,
    VK_FROM_HANDLE(advk_query_pool, pool, _queryPool);
    if (!pool)
       return;
+   if (pool->bo)
+      advk_bo_unref(dev, pool->bo);
    vk_query_pool_destroy(&dev->vk, pAllocator, &pool->vk);
 }
 
 VKAPI_ATTR void VKAPI_CALL
 advk_ResetQueryPool(VkDevice _device,
-                    VkQueryPool queryPool,
+                    VkQueryPool _queryPool,
                     uint32_t firstQuery,
                     uint32_t queryCount)
 {
    (void)_device;
-   (void)queryPool;
-   (void)firstQuery;
-   (void)queryCount;
+   VK_FROM_HANDLE(advk_query_pool, pool, _queryPool);
+   if (!pool || !pool->map || queryCount == 0)
+      return;
+   if (firstQuery >= pool->vk.query_count)
+      return;
+   uint32_t cnt = MIN2(queryCount, pool->vk.query_count - firstQuery);
+   memset(pool->map + (size_t)firstQuery * pool->stride, 0, (size_t)cnt * pool->stride);
+   __sync_synchronize();
+}
+
+static inline void
+advk_write_query_val(uint8_t *dst, uint32_t elem_idx, uint64_t val, bool is_64)
+{
+   if (is_64) {
+      uint64_t *p = reinterpret_cast<uint64_t *>(dst);
+      p[elem_idx] = val;
+   } else {
+      uint32_t *p = reinterpret_cast<uint32_t *>(dst);
+      p[elem_idx] = (uint32_t)val;
+   }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
 advk_GetQueryPoolResults(VkDevice _device,
-                         VkQueryPool queryPool,
+                         VkQueryPool _queryPool,
                          uint32_t firstQuery,
                          uint32_t queryCount,
                          size_t dataSize,
@@ -562,14 +685,146 @@ advk_GetQueryPoolResults(VkDevice _device,
                          VkDeviceSize stride,
                          VkQueryResultFlags flags)
 {
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   VK_FROM_HANDLE(advk_query_pool, pool, _queryPool);
+   if (!pool || !pool->map || queryCount == 0)
+      return VK_SUCCESS;
+
+   const bool wait = (flags & VK_QUERY_RESULT_WAIT_BIT) != 0;
+   const bool partial = (flags & VK_QUERY_RESULT_PARTIAL_BIT) != 0;
+   const bool with_avail = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
+   const bool is_64 = (flags & VK_QUERY_RESULT_64_BIT) != 0;
+   const uint32_t num_vals = (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS)
+                                ? pool->stat_count : 1u;
+   VkResult res = VK_SUCCESS;
+
+   for (uint32_t i = 0; i < queryCount; i++) {
+      uint32_t q = firstQuery + i;
+      if (q >= pool->vk.query_count)
+         break;
+      uint8_t *slot = pool->map + (size_t)q * pool->stride;
+      volatile uint64_t *avail_ptr = reinterpret_cast<volatile uint64_t *>(slot);
+
+      uint64_t avail = __atomic_load_n(avail_ptr, __ATOMIC_ACQUIRE);
+      if (wait && !avail) {
+         int64_t start_ns = os_time_get_nano();
+         while (!(avail = __atomic_load_n(avail_ptr, __ATOMIC_ACQUIRE))) {
+            if (vk_device_is_lost(&dev->vk))
+               return VK_ERROR_DEVICE_LOST;
+            int64_t elapsed = os_time_get_nano() - start_ns;
+            if (elapsed > 5000000000LL) {
+               if (advk_msm_device_check_status(dev) != VK_SUCCESS)
+                  return VK_ERROR_DEVICE_LOST;
+               break;
+            }
+            if (elapsed < 1000000LL)
+               sched_yield();
+            else
+               usleep(100);
+         }
+      }
+
+      if (!avail)
+         res = VK_NOT_READY;
+
+      if (!pData)
+         continue;
+      uint8_t *dst = static_cast<uint8_t *>(pData) + i * stride;
+      if ((size_t)(dst - static_cast<uint8_t *>(pData)) >= dataSize)
+         continue;
+
+      if (avail || partial) {
+         if (pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP) {
+            uint64_t val = *reinterpret_cast<volatile uint64_t *>(slot + 16);
+            advk_write_query_val(dst, 0, avail ? val : 0, is_64);
+         } else if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+            for (uint32_t s = 0; s < num_vals; s++) {
+               uint64_t val = *reinterpret_cast<volatile uint64_t *>(slot + 16 + s * 32 + 8);
+               advk_write_query_val(dst, s, avail ? val : 0, is_64);
+            }
+         } else {
+            /* OCCLUSION or PRIMITIVES_GENERATED_EXT: result is at +24. */
+            uint64_t val = *reinterpret_cast<volatile uint64_t *>(slot + 24);
+            advk_write_query_val(dst, 0, avail ? val : 0, is_64);
+         }
+      }
+
+      if (with_avail)
+         advk_write_query_val(dst, num_vals, avail ? 1u : 0u, is_64);
+   }
+
+   return res;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_GetDeviceFaultInfoEXT(VkDevice _device,
+                           VkDeviceFaultCountsEXT *pFaultCounts,
+                           VkDeviceFaultInfoEXT *pFaultInfo)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   uint64_t faults = 0;
+   advk_msm_get_fault_count(dev, &faults);
+
+   pFaultCounts->addressInfoCount = 0;
+   pFaultCounts->vendorInfoCount = 0;
+   pFaultCounts->vendorBinarySize = 0;
+
+   if (pFaultInfo) {
+      snprintf(pFaultInfo->description, sizeof(pFaultInfo->description),
+               "ADVK MSM GPU device fault (kernel faults=%" PRIu64 ")", faults);
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_GetDeviceFaultReportsKHR(VkDevice _device,
+                              uint64_t timeout,
+                              uint32_t *pFaultCounts,
+                              VkDeviceFaultInfoKHR *pFaultInfo)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   uint64_t faults = 0;
+   advk_msm_get_fault_count(dev, &faults);
+
+   bool has_fault = vk_device_is_lost(&dev->vk) || (faults != dev->fault_count);
+   if (!has_fault && timeout > 0 && timeout != UINT64_MAX) {
+      int64_t start_ns = os_time_get_nano();
+      uint64_t wait_ns = MIN2(timeout, UINT64_C(1000000));
+      while ((uint64_t)MAX2(os_time_get_nano() - start_ns, INT64_C(0)) < wait_ns) {
+         advk_msm_get_fault_count(dev, &faults);
+         has_fault = vk_device_is_lost(&dev->vk) || (faults != dev->fault_count);
+         if (has_fault)
+            break;
+         sched_yield();
+      }
+   }
+   if (!has_fault) {
+      if (pFaultCounts)
+         *pFaultCounts = 0;
+      return VK_TIMEOUT;
+   }
+
+   VK_OUTARRAY_MAKE_TYPED(VkDeviceFaultInfoKHR, out, pFaultInfo, pFaultCounts);
+   vk_outarray_append_typed(VkDeviceFaultInfoKHR, &out, info) {
+      memset(info, 0, sizeof(*info));
+      info->sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_KHR;
+      info->groupId = 0;
+      snprintf(info->description, sizeof(info->description),
+               "ADVK MSM GPU fault (kernel faults=%" PRIu64 ")", faults);
+      info->vendorInfo.vendorFaultCode = faults;
+      snprintf(info->vendorInfo.description, sizeof(info->vendorInfo.description),
+               "MSM DRM GPU fault counter");
+   }
+   return vk_outarray_status(&out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_GetDeviceFaultDebugInfoKHR(VkDevice _device,
+                                VkDeviceFaultDebugInfoKHR *pDebugInfo)
+{
    (void)_device;
-   (void)queryPool;
-   (void)firstQuery;
-   (void)queryCount;
-   (void)stride;
-   (void)flags;
-   if (pData && dataSize > 0)
-      memset(pData, 0, dataSize);
+   if (pDebugInfo)
+      pDebugInfo->vendorBinarySize = 0;
    return VK_SUCCESS;
 }
 

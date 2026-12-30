@@ -550,6 +550,10 @@ impl<'a> LowerCtx<'a> {
                     lod_ssa = Some(self.get_def(ts.src.as_def())?.comp(0)?);
                 }
             }
+            let is_buf = tex.sampler_dim == GLSL_SAMPLER_DIM_BUF;
+            if !is_buf && lod_ssa.is_none() {
+                lod_ssa = Some(self.emit_imm_u32(0));
+            }
             let mut coords = match tex.sampler_dim {
                 GLSL_SAMPLER_DIM_1D | GLSL_SAMPLER_DIM_BUF => 1usize,
                 GLSL_SAMPLER_DIM_2D | GLSL_SAMPLER_DIM_RECT | GLSL_SAMPLER_DIM_MS
@@ -557,7 +561,6 @@ impl<'a> LowerCtx<'a> {
                 GLSL_SAMPLER_DIM_3D => 3usize,
                 other => return Err(format!("unsupported txs dim {other}")),
             };
-            let is_buf = tex.sampler_dim == GLSL_SAMPLER_DIM_BUF;
             let is_3d = tex.sampler_dim == GLSL_SAMPLER_DIM_3D
                 || tex.sampler_dim == GLSL_SAMPLER_DIM_CUBE;
             let dst_vec = self.shader.new_ssa(dst_file, 4);
