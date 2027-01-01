@@ -9,6 +9,9 @@
 
 #include "vk_debug_utils.h"
 #include "util/os_time.h"
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+#include <vndk/hardware_buffer.h>
+#endif
 #include <sched.h>
 #include <stdio.h>
 #include <sys/mman.h>
@@ -374,6 +377,32 @@ advk_AllocateMemory(VkDevice _device,
 
    bool is_import = mem->vk.import_handle_type != 0;
    VkResult res;
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+   if (mem->vk.ahardware_buffer) {
+      const native_handle_t *hnd =
+         AHardwareBuffer_getNativeHandle(mem->vk.ahardware_buffer);
+      if (!hnd || hnd->numFds <= 0 || hnd->data[0] < 0) {
+         res = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      } else {
+         res = VK_SUCCESS;
+         const VkMemoryDedicatedAllocateInfo *ded_info =
+            vk_find_struct_const(pAllocateInfo->pNext,
+                                 MEMORY_DEDICATED_ALLOCATE_INFO);
+         if (ded_info && ded_info->image != VK_NULL_HANDLE) {
+            VK_FROM_HANDLE(advk_image, dimg, ded_info->image);
+            if (dimg && dimg->vk.android_deferred_create_info &&
+                dimg->total_size == 0) {
+               res = advk_image_init_ahb_layout(dev, dimg,
+                                                mem->vk.ahardware_buffer);
+            }
+         }
+         if (res == VK_SUCCESS) {
+            res = advk_bo_import_dmabuf(dev, hnd->data[0],
+                                        pAllocateInfo->allocationSize, &mem->bo);
+         }
+      }
+   } else
+#endif
    if (is_import) {
       const VkImportMemoryFdInfoKHR *fd_info =
          vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);

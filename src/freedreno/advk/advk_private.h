@@ -902,6 +902,12 @@ void advk_init_fdl_view(struct advk_device *dev,
                         struct fdl6_view *out_view,
                         const struct fdl_layout *plane_layout,
                         const struct fdl_view_args *args);
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+struct AHardwareBuffer;
+VkResult advk_image_init_ahb_layout(struct advk_device *dev,
+                                    struct advk_image *img,
+                                    struct AHardwareBuffer *ahb);
+#endif
 void advk_a2d_copy_buffer(struct advk_cmd_buffer *cmd,
                           uint64_t src_va,
                           uint64_t dst_va,

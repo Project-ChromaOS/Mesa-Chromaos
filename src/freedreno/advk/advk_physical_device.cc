@@ -52,6 +52,9 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
 #endif
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
    ext->ANDROID_native_buffer = true;
+#if ANDROID_API_LEVEL >= 26
+   ext->ANDROID_external_memory_android_hardware_buffer = true;
+#endif
 #endif
    ext->KHR_16bit_storage = pdev->info->props.storage_16bit;
    ext->KHR_8bit_storage = pdev->info->props.storage_8bit;
@@ -1627,8 +1630,20 @@ advk_GetPhysicalDeviceImageFormatProperties2(
       vk_find_struct_const(pImageFormatInfo->pNext, PHYSICAL_DEVICE_IMAGE_VIEW_IMAGE_FORMAT_INFO_EXT);
    const VkPhysicalDeviceExternalImageFormatInfo *ext_img_info =
       vk_find_struct_const(pImageFormatInfo->pNext, PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
+   bool is_ahb_ext = false;
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+   if (ext_img_info &&
+       ext_img_info->handleType ==
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
+      VkResult ahb_res = vk_android_get_ahb_image_properties(
+         physicalDevice, pImageFormatInfo, pImageFormatProperties);
+      if (ahb_res != VK_SUCCESS)
+         return ahb_res;
+      is_ahb_ext = true;
+   }
+#endif
    vk_foreach_struct(stype, ext, pImageFormatProperties->pNext) {
-      if (stype == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES) {
+      if (stype == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES && !is_ahb_ext) {
          auto *efp = static_cast<VkExternalImageFormatProperties *>(ext);
          VkExternalMemoryFeatureFlags efeat = 0;
          VkExternalMemoryHandleTypeFlags ecompat = 0;
@@ -1828,6 +1843,15 @@ advk_GetPhysicalDeviceExternalBufferProperties(
    const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo,
    VkExternalBufferProperties *pExternalBufferProperties)
 {
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+   if (pExternalBufferInfo->handleType ==
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
+      vk_android_get_ahb_buffer_properties(physicalDevice,
+                                           pExternalBufferInfo,
+                                           pExternalBufferProperties);
+      return;
+   }
+#endif
    VkExternalMemoryFeatureFlags features = 0;
    VkExternalMemoryHandleTypeFlags compat = 0;
    if (pExternalBufferInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
