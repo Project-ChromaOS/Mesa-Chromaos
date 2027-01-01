@@ -34,8 +34,9 @@ const PREAMBLE_LIVE_CS_COUNT: usize = 24; // 6 vec4s = r50.x..r55.w
 const PREAMBLE_LIVE_MAX_COUNT: usize = 28; // + r48.x..r48.w for non-CS stages
 
 /// Maximum scalar constant-file index reachable by direct `#const-dst-imm` `stc`
-/// without needing `a1.x` (`0..255` = 64 vec4s).
-const MAX_DIRECT_STC_COMP: u16 = 252;
+/// without `a1.x` (`0..255` = 64 vec4s). Indices >= 256 use `#const-dst-a1`
+/// (`mova1.u` + bit 8 set) materialized by `materialize_stc_a1_addrs`.
+const MAX_DIRECT_STC_COMP: u16 = 256;
 
 /// Convert a 32-bit IEEE float bit pattern into `(flut_idx, is_neg)` if it is
 /// representable by Adreno's inline `#flut` table (with optional `(neg)` modifier).
@@ -104,9 +105,11 @@ fn is_safe_scalar_cat2(op: Cat2Op) -> bool {
     )
 }
 
-/// Verified A7xx/A8xx hardware Scalar ALU Cat3 opcodes (excludes `madsh.*`).
+/// Verified A7xx/A8xx hardware Scalar ALU Cat3 opcodes (`INSTR3S` in `ir3.h`).
+/// Hardware Scalar ALU does NOT support `mad.*` (including `mad.f32`), so full-uniform
+/// `MadF32` is expanded to Scalar ALU `MulF` + `AddF` instead.
 fn is_safe_scalar_cat3(op: Cat3Op) -> bool {
-    matches!(op, Cat3Op::MadF32 | Cat3Op::SelB32 | Cat3Op::SelS32)
+    matches!(op, Cat3Op::SelB32 | Cat3Op::SelS32)
 }
 
 /// Verified A7xx/A8xx preamble Cat4 SFU opcodes (32-bit float).
@@ -380,7 +383,24 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
     let start_vec4 = alloc_vec4.max(shader.max_const_vec4);
     let start_const_comp: u16 = (start_vec4 * 4) as u16;
     let mut next_const_comp: u16 = start_const_comp;
-    if next_const_comp >= MAX_DIRECT_STC_COMP {
+    // Stage-aware constant file budget (keeps VS + FS <= 384 <= 512 vec4s,
+    // respects `safe_constlen` = 96 vec4s = 384 dwords < 100 vec4s, and keeps
+    // Compute with local/shared memory within CONSTLEN_128 = 512 dwords).
+    let max_const_comp: u16 =
+        if unsafe { variant.key.__bindgen_anon_1.__bindgen_anon_1.safe_constlen() } != 0 {
+            384
+        } else if shader.stage == compiler::bindings::MESA_SHADER_FRAGMENT {
+            1024
+        } else if shader.stage == compiler::bindings::MESA_SHADER_COMPUTE {
+            if variant.shared_size > 0 {
+                512
+            } else {
+                1024
+            }
+        } else {
+            512
+        };
+    if next_const_comp >= max_const_comp {
         return;
     }
 
@@ -393,7 +413,11 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
     for b in &shader.blocks {
         blk_base_pos.push(total_pos);
         for (ii, ins) in b.instrs.iter().enumerate() {
-            let gp = total_pos + ii as u32;
+            let gp = if matches!(ins.op, Op::Phi(_)) {
+                u32::MAX
+            } else {
+                total_pos + ii as u32
+            };
             ins.for_each_src(|s| {
                 if let Src::Ssa(SsaId(id)) = s {
                     if gp > ssa_last_use[id as usize] {
@@ -447,8 +471,9 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                     ubo: Src::ImmU(_),
                     offset: Src::ImmU(_),
                     comps,
+                    can_speculate,
                     ..
-                } if ldc_ok && (1..=4).contains(comps) => true,
+                } if (ldc_ok || *can_speculate) && (1..=4).contains(comps) => true,
                 Op::Split {
                     src: Src::Ssa(SsaId(vid)),
                     ..
@@ -481,7 +506,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                     src2,
                     src3,
                     ..
-                } if is_safe_scalar_cat3(*op) => {
+                } if is_safe_scalar_cat3(*op) || *op == Cat3Op::MadF32 => {
                     is_src_uni(*src1, &pre_uniform)
                         && is_src_uni(*src2, &pre_uniform)
                         && is_src_uni(*src3, &pre_uniform)
@@ -565,62 +590,77 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
 
     // -------------------------------------------------------------------------
     // Phase 1: Bulk-coalesce contiguous aligned entry-block UBO loads (`ldc.N.k`).
-    // Expose every loaded UBO component in `pre_vals` as `PreVal::Const(c)` so
-    // Phase 2 hoists all downstream uniform ALU & SFU chains!
+    // Phase 1: Bulk contiguous UBO loads (`mova1.u` + `ldc.N.k`).
+    // On A7xx/A8xx (`load_shader_consts_via_preamble`), `ldc.k` supports 1-vec4
+    // alignment for both source UBO offset and destination const offset, up to
+    // 256 vec4s per instruction. Coalesce 1..2 vec4 gaps so whole UBO structs
+    // and matrices transfer in a single bulk `ldc.N.k`!
     // -------------------------------------------------------------------------
-    let mut ubo_vec4s: HashMap<(bool, u8, u32), BTreeMap<u32, Vec<(usize, u32, u8, u8)>>> =
+    let last_blk_idx_p1 = shader.blocks.len() - 1;
+    let mut ubo_vec4s: HashMap<(bool, u8, u32), BTreeMap<u32, Vec<(usize, usize, u32, u8, u8)>>> =
         HashMap::new();
-    for (idx, ins) in shader.blocks[0].instrs.iter().enumerate() {
-        let Dst::Ssa(SsaId(dst_id)) = ins.dst else { continue };
-        let ssa_info = shader.ssa[dst_id as usize];
-        if ssa_info.file != RegFile::Full || ssa_info.fixed_reg.is_some() {
-            continue;
-        }
-        if let Op::Ldc {
-            bindless,
-            base,
-            comp_offset,
-            comps,
-            ubo: Src::ImmU(ubo_idx),
-            offset: Src::ImmU(vec4_off),
-            ..
-        } = ins.op
-        {
-            if (1..=4).contains(&comps)
-                && (comp_offset + comps) <= 4
-                && used_by_body[dst_id as usize]
+    for (bi, blk) in shader.blocks.iter().enumerate() {
+        let blk_ldc_ok = bi == 0 || (bi == last_blk_idx_p1 && !shader_has_kill_pre);
+        for (idx, ins) in blk.instrs.iter().enumerate() {
+            let Dst::Ssa(SsaId(dst_id)) = ins.dst else { continue };
+            let ssa_info = shader.ssa[dst_id as usize];
+            if ssa_info.file != RegFile::Full || ssa_info.fixed_reg.is_some() {
+                continue;
+            }
+            if let Op::Ldc {
+                bindless,
+                base,
+                comp_offset,
+                comps,
+                ubo: Src::ImmU(ubo_idx),
+                offset: Src::ImmU(vec4_off),
+                can_speculate,
+                ..
+            } = ins.op
             {
-                ubo_vec4s
-                    .entry((bindless, base, ubo_idx))
-                    .or_default()
-                    .entry(vec4_off)
-                    .or_default()
-                    .push((idx, dst_id, comp_offset, comps));
+                if (blk_ldc_ok || can_speculate)
+                    && (1..=4).contains(&comps)
+                    && (comp_offset + comps) <= 4
+                    && used_by_body[dst_id as usize]
+                {
+                    ubo_vec4s
+                        .entry((bindless, base, ubo_idx))
+                        .or_default()
+                        .entry(vec4_off)
+                        .or_default()
+                        .push((bi, idx, dst_id, comp_offset, comps));
+                }
             }
         }
     }
 
-    let mut bulk_covered: HashSet<usize> = HashSet::new();
-    let mut ubo_groups: Vec<((bool, u8, u32), BTreeMap<u32, Vec<(usize, u32, u8, u8)>>)> =
+    let mut bulk_covered: HashSet<(usize, usize)> = HashSet::new();
+    let mut ubo_groups: Vec<((bool, u8, u32), BTreeMap<u32, Vec<(usize, usize, u32, u8, u8)>>)> =
         ubo_vec4s.into_iter().collect();
     ubo_groups.sort_by_key(|(k, _)| *k);
 
+    // Reserve headroom for Phase 2 uniform ALU/SFU & immediate pool when large UBOs exist.
+    let ldc_k_cap: u16 = max_const_comp.saturating_sub(64).max(start_const_comp);
     for ((bindless, base, ubo_idx), vmap) in ubo_groups {
         let offsets: Vec<u32> = vmap.keys().copied().collect();
         let mut i = 0;
         while i < offsets.len() {
             let start_v4 = offsets[i];
             let mut end_i = i;
-            while end_i + 1 < offsets.len() && offsets[end_i + 1] == offsets[end_i] + 1 {
+            // Coalesce contiguous runs and small 1..2 vec4 gaps within 255 vec4s
+            // (load_size is u8: 1..=255 -> load_size_minus_one = 0..=254).
+            while end_i + 1 < offsets.len()
+                && offsets[end_i + 1] <= offsets[end_i] + 3
+                && (offsets[end_i + 1] - start_v4 + 1) <= 255
+            {
                 end_i += 1;
             }
-            let run_len = (end_i - i + 1) as u32;
-            let aligned_dst_comp = next_const_comp.div_ceil(16) * 16;
-            let needed_comps = (run_len * 4) as u16;
-            if run_len >= 2
-                && (start_v4 & 3) == 0
-                && run_len <= 64
-                && aligned_dst_comp + needed_comps <= 2048
+            let span_v4 = offsets[end_i] - start_v4 + 1;
+            let aligned_dst_comp = next_const_comp.div_ceil(4) * 4;
+            let needed_comps = (span_v4 * 4) as u16;
+            if span_v4 >= 1
+                && span_v4 <= 255
+                && aligned_dst_comp.saturating_add(needed_comps) <= ldc_k_cap
             {
                 next_const_comp = aligned_dst_comp + needed_comps;
                 if !new_preamble.is_empty() {
@@ -636,7 +676,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                     Op::LdcK {
                         bindless,
                         base,
-                        load_size: run_len as u8,
+                        load_size: span_v4 as u8,
                         ubo: Src::ImmU(ubo_idx),
                         ubo_uniform: true,
                         offset: Src::ImmU(start_v4),
@@ -647,14 +687,14 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                 for k in i..=end_i {
                     let v4 = offsets[k];
                     let base_c = aligned_dst_comp + ((v4 - start_v4) * 4) as u16;
-                    for &(ins_idx, dst_id, comp_off, comps) in &vmap[&v4] {
+                    for &(blk_i, ins_idx, dst_id, comp_off, comps) in &vmap[&v4] {
                         let c0 = base_c + comp_off as u16;
                         hoisted_ldc_ssa.insert(dst_id, (c0, comps));
                         if comps == 1 {
                             pre_vals.insert(dst_id, PreVal::Const(c0));
                         }
-                        hoisted_indices.insert((0, ins_idx));
-                        bulk_covered.insert(ins_idx);
+                        hoisted_indices.insert((blk_i, ins_idx));
+                        bulk_covered.insert((blk_i, ins_idx));
                     }
                 }
             }
@@ -919,15 +959,10 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
     // flight under ONE single `(sy)` sync (eliminating 4–6x serialized `(sy)` stalls)!
     // -------------------------------------------------------------------------
     let mut prebatched_ldc: HashSet<(usize, usize)> = HashSet::new();
-    let batch_blocks: Vec<usize> = if last_blk_idx > 0 && !shader_has_kill {
-        vec![0, last_blk_idx]
-    } else {
-        vec![0]
-    };
-    for bi in batch_blocks {
-        let blk = &shader.blocks[bi];
+    for (bi, blk) in shader.blocks.iter().enumerate() {
+        let blk_ldc_ok = bi == 0 || (bi == last_blk_idx && !shader_has_kill);
         for (ii, ins) in blk.instrs.iter().enumerate() {
-            if bi == 0 && bulk_covered.contains(&ii) {
+            if bulk_covered.contains(&(bi, ii)) {
                 continue;
             }
             let Dst::Ssa(SsaId(dst_id)) = ins.dst else { continue };
@@ -942,10 +977,11 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                 comps,
                 ubo: Src::ImmU(ubo_idx),
                 offset: Src::ImmU(vec4_off),
+                can_speculate,
                 ..
             } = ins.op
             {
-                if !(1..=4).contains(&comps) {
+                if !(blk_ldc_ok || can_speculate) || !(1..=4).contains(&comps) {
                     continue;
                 }
                 let key = UboLoadKey {
@@ -969,7 +1005,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                     prebatched_ldc.insert((bi, ii));
                     continue;
                 }
-                if next_const_comp + (comps as u16) > MAX_DIRECT_STC_COMP {
+                if next_const_comp + (comps as u16) > max_const_comp {
                     continue;
                 }
                 // Keep >= 8 free shared slots for downstream ALU temps so batched
@@ -995,6 +1031,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                         ubo_uniform: true,
                         offset: Src::ImmU(vec4_off),
                         u: true,
+                        can_speculate: true,
                     },
                 ));
                 need_sy = true;
@@ -1026,7 +1063,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
             if ssa_info.file != RegFile::Full || ssa_info.fixed_reg.is_some() {
                 continue;
             }
-            if (bi == 0 && bulk_covered.contains(&ii)) || prebatched_ldc.contains(&(bi, ii)) {
+            if bulk_covered.contains(&(bi, ii)) || prebatched_ldc.contains(&(bi, ii)) {
                 continue;
             }
 
@@ -1039,8 +1076,9 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                     comps,
                     ubo: Src::ImmU(ubo_idx),
                     offset: Src::ImmU(vec4_off),
+                    can_speculate,
                     ..
-                } if ldc_hoist_blk && (1..=4).contains(comps) => {
+                } if (ldc_hoist_blk || *can_speculate) && (1..=4).contains(comps) => {
                     let key = UboLoadKey {
                         bindless: *bindless,
                         base: *base,
@@ -1052,7 +1090,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                     let (dst_const, live_sh) = if let Some(&existing) = hoisted_keys.get(&key) {
                         existing
                     } else {
-                        if next_const_comp + (*comps as u16) > MAX_DIRECT_STC_COMP {
+                        if next_const_comp + (*comps as u16) > max_const_comp {
                             continue;
                         }
                         let base_c = next_const_comp;
@@ -1104,6 +1142,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                                 ubo_uniform: true,
                                 offset: Src::ImmU(*vec4_off),
                                 u: true,
+                                can_speculate: true,
                             },
                         ));
                         let mut stc = Instr::new(
@@ -1214,7 +1253,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                     && !dst_ty.is_half()
                     && ssa_info.comps == 1
                     && hoisted_alu_count < 128
-                    && next_const_comp < MAX_DIRECT_STC_COMP =>
+                    && next_const_comp < max_const_comp =>
                 {
                     let Some((v1, d1)) = resolve_pre(*src, &pre_vals) else { continue };
                     if !d1 {
@@ -1297,7 +1336,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                 } if is_safe_scalar_cat2(*op)
                     && ssa_info.comps == 1
                     && hoisted_alu_count < 128
-                    && next_const_comp < MAX_DIRECT_STC_COMP =>
+                    && next_const_comp < max_const_comp =>
                 {
                     let Some((v1, d1)) = resolve_pre(*src1, &pre_vals) else { continue };
                     let (v2_opt, d2) = if op.is_unary() {
@@ -1450,7 +1489,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                 } if is_safe_preamble_cat4(*op)
                     && ssa_info.comps == 1
                     && hoisted_alu_count < 128
-                    && next_const_comp < MAX_DIRECT_STC_COMP =>
+                    && next_const_comp < max_const_comp =>
                 {
                     let Some((v1, d1)) = resolve_pre(*src, &pre_vals) else { continue };
                     if !d1 {
@@ -1460,36 +1499,27 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                     if let PreVal::Shared(r) = v1 {
                         pinned.push(r);
                     }
-                    let mut sm = *src_mod;
-                    let s_src = match v1 {
-                        PreVal::ImmU(u) if f32_bits_to_flut(u).is_some() => {
-                            let (k, neg) = f32_bits_to_flut(u).unwrap();
-                            if neg {
-                                sm = sm.combine_neg();
-                            }
-                            Src::Flut(k)
-                        }
-                        PreVal::Const(c) => Src::Const(c),
-                        _ => {
-                            let r = load_val_to_reg(
-                                v1,
-                                PREAMBLE_SCRATCH_BASE,
-                                gpos,
-                                &pinned,
-                                &mut pool,
-                                &mut new_preamble,
-                                &mut pending_stcs,
-                                &mut pre_vals,
-                                &mut imm_shared_cache,
-                                &mut need_sy,
-                                &mut need_ss_alu,
-                                &mut need_ss_sfu,
-                                &mut need_ss_scratch,
-                            );
-                            pinned.push(r);
-                            Src::Reg(r)
-                        }
-                    };
+                    let sm = *src_mod;
+                    // Adreno Cat4 SFU forbids Const/Imm/Flut operands (`ir3.c:1908`) and
+                    // requires `(dst is Shared) == (src is Shared)`, so ALWAYS materialize
+                    // the source into a SharedFull GPR first!
+                    let r_src = load_val_to_reg(
+                        v1,
+                        PREAMBLE_SCRATCH_BASE,
+                        gpos,
+                        &pinned,
+                        &mut pool,
+                        &mut new_preamble,
+                        &mut pending_stcs,
+                        &mut pre_vals,
+                        &mut imm_shared_cache,
+                        &mut need_sy,
+                        &mut need_ss_alu,
+                        &mut need_ss_sfu,
+                        &mut need_ss_scratch,
+                    );
+                    pinned.push(r_src);
+                    let s_src = Src::Reg(r_src);
                     let Some(r_dst) = alloc_shared(
                         1,
                         gpos,
@@ -1541,7 +1571,9 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                     hoisted_indices.insert((bi, ii));
                 }
 
-                // Hoist uniform 32-bit Scalar ALU Cat3 ops OR partial `mad.f32(u1, u2, div_s3)`.
+                // Hoist uniform 32-bit Scalar ALU Cat3 ops (`SelB32`/`SelS32`),
+                // full-uniform `MadF32` expanded to Scalar ALU `MulF` + `AddF`
+                // (Adreno Scalar ALU does NOT support `mad.*`!), or partial `mad.f32(u1, u2, div_s3)`.
                 Op::Cat3 {
                     op,
                     src1,
@@ -1550,7 +1582,9 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                     mod2,
                     src3,
                     mod3,
-                } if is_safe_scalar_cat3(*op) && ssa_info.comps == 1 => {
+                } if (is_safe_scalar_cat3(*op) || *op == Cat3Op::MadF32)
+                    && ssa_info.comps == 1 =>
+                {
                     if let (Some((v1, d1)), Some((v2, d2)), Some((v3, d3))) = (
                         resolve_pre(*src1, &pre_vals),
                         resolve_pre(*src2, &pre_vals),
@@ -1558,7 +1592,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                     ) {
                         if !(d1 || d2 || d3)
                             || hoisted_alu_count >= 128
-                            || next_const_comp >= MAX_DIRECT_STC_COMP
+                            || next_const_comp >= max_const_comp
                         {
                             continue;
                         }
@@ -1568,6 +1602,185 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                                 pinned.push(r);
                             }
                         }
+
+                        if *op == Cat3Op::MadF32 {
+                            // Expand `mad.f32(a, b, c)` -> Scalar ALU `mul.f r_dst, a, b`
+                            // followed by `add.f r_dst, r_dst, c` (matching `ir3_compiler_nir.c:738`).
+                            let mut m1 = if *mod1 { SrcMod::Neg } else { SrcMod::None };
+                            let s1_src = match v1 {
+                                PreVal::ImmU(u) if f32_bits_to_flut(u).is_some() => {
+                                    let (k, neg) = f32_bits_to_flut(u).unwrap();
+                                    if neg {
+                                        m1 = m1.combine_neg();
+                                    }
+                                    Src::Flut(k)
+                                }
+                                PreVal::Const(c) => Src::Const(c),
+                                _ => {
+                                    let r = load_val_to_reg(
+                                        v1,
+                                        PREAMBLE_SCRATCH_BASE,
+                                        gpos,
+                                        &pinned,
+                                        &mut pool,
+                                        &mut new_preamble,
+                                        &mut pending_stcs,
+                                        &mut pre_vals,
+                                        &mut imm_shared_cache,
+                                        &mut need_sy,
+                                        &mut need_ss_alu,
+                                        &mut need_ss_sfu,
+                                        &mut need_ss_scratch,
+                                    );
+                                    pinned.push(r);
+                                    Src::Reg(r)
+                                }
+                            };
+                            let mut m2 = if *mod2 { SrcMod::Neg } else { SrcMod::None };
+                            let s2_src = match v2 {
+                                PreVal::ImmU(u) if f32_bits_to_flut(u).is_some() => {
+                                    let (k, neg) = f32_bits_to_flut(u).unwrap();
+                                    if neg {
+                                        m2 = m2.combine_neg();
+                                    }
+                                    Src::Flut(k)
+                                }
+                                PreVal::Const(c) if !matches!(s1_src, Src::Const(_)) => {
+                                    Src::Const(c)
+                                }
+                                _ => {
+                                    let r = load_val_to_reg(
+                                        v2,
+                                        PREAMBLE_SCRATCH_BASE + 1,
+                                        gpos,
+                                        &pinned,
+                                        &mut pool,
+                                        &mut new_preamble,
+                                        &mut pending_stcs,
+                                        &mut pre_vals,
+                                        &mut imm_shared_cache,
+                                        &mut need_sy,
+                                        &mut need_ss_alu,
+                                        &mut need_ss_sfu,
+                                        &mut need_ss_scratch,
+                                    );
+                                    pinned.push(r);
+                                    Src::Reg(r)
+                                }
+                            };
+                            let mut m3 = if *mod3 { SrcMod::Neg } else { SrcMod::None };
+                            let s3_src = match v3 {
+                                PreVal::ImmU(u) if f32_bits_to_flut(u).is_some() => {
+                                    let (k, neg) = f32_bits_to_flut(u).unwrap();
+                                    if neg {
+                                        m3 = m3.combine_neg();
+                                    }
+                                    Src::Flut(k)
+                                }
+                                PreVal::Const(c) => Src::Const(c),
+                                _ => {
+                                    let r = load_val_to_reg(
+                                        v3,
+                                        PREAMBLE_SCRATCH_BASE + 2,
+                                        gpos,
+                                        &pinned,
+                                        &mut pool,
+                                        &mut new_preamble,
+                                        &mut pending_stcs,
+                                        &mut pre_vals,
+                                        &mut imm_shared_cache,
+                                        &mut need_sy,
+                                        &mut need_ss_alu,
+                                        &mut need_ss_sfu,
+                                        &mut need_ss_scratch,
+                                    );
+                                    pinned.push(r);
+                                    Src::Reg(r)
+                                }
+                            };
+
+                            let Some(r_dst) = alloc_shared(
+                                1,
+                                gpos,
+                                &pinned,
+                                &mut pool,
+                                &mut new_preamble,
+                                &mut pending_stcs,
+                                &mut pre_vals,
+                                &mut imm_shared_cache,
+                                &mut need_sy,
+                                &mut need_ss_alu,
+                                &mut need_ss_sfu,
+                                &mut need_ss_scratch,
+                            ) else {
+                                continue;
+                            };
+
+                            let dst_c = next_const_comp;
+                            next_const_comp += 1;
+                            hoisted_alu_count += 2;
+
+                            let mut mul = Instr::new(
+                                Dst::Reg(r_dst),
+                                Op::Cat2 {
+                                    op: Cat2Op::MulF,
+                                    full: true,
+                                    dst_conv: false,
+                                    cond: HwCond::Lt,
+                                    src1: s1_src,
+                                    mod1: m1,
+                                    src2: s2_src,
+                                    mod2: m2,
+                                },
+                            );
+                            if need_sy
+                                && (matches!(s1_src, Src::Const(_))
+                                    || matches!(s2_src, Src::Const(_)))
+                            {
+                                mul.flags.sy = true;
+                                need_sy = false;
+                            }
+                            if need_ss_sfu {
+                                mul.flags.ss = true;
+                                need_ss_sfu = false;
+                            }
+                            new_preamble.push(mul);
+
+                            let mut add = Instr::new(
+                                Dst::Reg(r_dst),
+                                Op::Cat2 {
+                                    op: Cat2Op::AddF,
+                                    full: true,
+                                    dst_conv: false,
+                                    cond: HwCond::Lt,
+                                    src1: Src::Reg(r_dst),
+                                    mod1: SrcMod::None,
+                                    src2: s3_src,
+                                    mod2: m3,
+                                },
+                            );
+                            add.flags.sat = ins.flags.sat;
+                            if need_sy && matches!(s3_src, Src::Const(_)) {
+                                add.flags.sy = true;
+                                need_sy = false;
+                            }
+                            new_preamble.push(add);
+                            need_ss_alu = true;
+                            pending_stcs.push((dst_c, r_dst));
+
+                            pool.bind_owner(
+                                r_dst,
+                                dst_id,
+                                Some(dst_c),
+                                ssa_last_use[dst_id as usize],
+                                used_by_body[dst_id as usize],
+                            );
+                            hoisted_scalar_const.insert(dst_id, dst_c);
+                            pre_vals.insert(dst_id, PreVal::Shared(r_dst));
+                            hoisted_indices.insert((bi, ii));
+                            continue;
+                        }
+
                         // Cat3 src1 and src3 can directly read `Const` (one const per instr),
                         // while `src2` MUST be a GPR (`SharedFull`).
                         let s1_src = match v1 {
@@ -1697,7 +1910,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                         let dst_c = if let Some(&existing_c) = hoisted_mad_prods.get(&key) {
                             existing_c
                         } else {
-                            if hoisted_alu_count >= 128 || next_const_comp >= MAX_DIRECT_STC_COMP {
+                            if hoisted_alu_count >= 128 || next_const_comp >= max_const_comp {
                                 continue;
                             }
                             let mut pinned: Vec<Reg> = Vec::with_capacity(3);
@@ -1837,9 +2050,12 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
     // -------------------------------------------------------------------------
     // Phase 3: Preamble 32-bit Immediate Constant Pool!
     // Collect non-FLUT, non-imm11 32-bit immediates read by remaining Cat2/Cat3/Cat4
-    // in the main shader and upload them via batched `mov r49.*` + `stc.u32`.
+    // AND small immediates (`u <= 1023`) read by 32-bit Cat3 `src1`/`src3` (which
+    // cannot encode inline `#imm11` in hardware, e.g. `sel.b32`/`madsh.m16`), and
+    // upload them via batched `mov r49.*` + `stc.u32`.
     // -------------------------------------------------------------------------
     let mut alu_read_ssa: HashSet<u32> = HashSet::new();
+    let mut cat3_imm_ssa: HashSet<u32> = HashSet::new();
     for (bi, b) in shader.blocks.iter().enumerate() {
         for (ii, ins) in b.instrs.iter().enumerate() {
             if hoisted_indices.contains(&(bi, ii)) {
@@ -1854,15 +2070,31 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                         alu_read_ssa.insert(id);
                     }
                 }
-                Op::Cat3 { src1, src2, src3, .. } => {
+                Op::Cat3 { op, src1, src2, src3, .. } => {
+                    let is_32bit_non_fmad = matches!(
+                        op,
+                        Cat3Op::SelB32
+                            | Cat3Op::SelS32
+                            | Cat3Op::MadU24
+                            | Cat3Op::MadS24
+                            | Cat3Op::MadshM16
+                            | Cat3Op::MadshU16
+                            | Cat3Op::SadS32
+                    );
                     if let Src::Ssa(SsaId(id)) = *src1 {
                         alu_read_ssa.insert(id);
+                        if is_32bit_non_fmad {
+                            cat3_imm_ssa.insert(id);
+                        }
                     }
                     if let Src::Ssa(SsaId(id)) = *src2 {
                         alu_read_ssa.insert(id);
                     }
                     if let Src::Ssa(SsaId(id)) = *src3 {
                         alu_read_ssa.insert(id);
+                        if is_32bit_non_fmad {
+                            cat3_imm_ssa.insert(id);
+                        }
                     }
                 }
                 Op::Cat4 { src, .. } => {
@@ -1878,6 +2110,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
     let mut imm_pool_order: Vec<u32> = Vec::new();
     let mut imm_to_const: HashMap<u32, u16> = HashMap::new();
     let mut imm_ssa_to_val: HashMap<u32, u32> = HashMap::new();
+    let mut cat3_small_imm_ssa: HashMap<u32, u32> = HashMap::new();
     for (bi, b) in shader.blocks.iter().enumerate() {
         for (ii, ins) in b.instrs.iter().enumerate() {
             if hoisted_indices.contains(&(bi, ii)) {
@@ -1895,11 +2128,22 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                 round: 0,
             } = ins.op
             {
-                if src_ty == dst_ty && !dst_ty.is_half() && u > 1023 && !is_f32_flut(u) {
-                    imm_ssa_to_val.insert(dst_id, u);
-                    if !imm_to_const.contains_key(&u) && imm_pool_order.len() < 48 {
-                        imm_to_const.insert(u, 0);
-                        imm_pool_order.push(u);
+                if src_ty == dst_ty && !dst_ty.is_half() {
+                    if u > 1023 && !is_f32_flut(u) {
+                        imm_ssa_to_val.insert(dst_id, u);
+                        if !imm_to_const.contains_key(&u) && imm_pool_order.len() < 48 {
+                            imm_to_const.insert(u, 0);
+                            imm_pool_order.push(u);
+                        }
+                    } else if u <= 1023
+                        && cat3_imm_ssa.contains(&dst_id)
+                        && !new_preamble.is_empty()
+                    {
+                        cat3_small_imm_ssa.insert(dst_id, u);
+                        if !imm_to_const.contains_key(&u) && imm_pool_order.len() < 48 {
+                            imm_to_const.insert(u, 0);
+                            imm_pool_order.push(u);
+                        }
                     }
                 }
             }
@@ -1908,7 +2152,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
 
     let emit_imm_pool = !imm_pool_order.is_empty()
         && (!new_preamble.is_empty() || imm_pool_order.len() >= 3)
-        && (next_const_comp + imm_pool_order.len() as u16) <= MAX_DIRECT_STC_COMP;
+        && (next_const_comp + imm_pool_order.len() as u16) <= max_const_comp;
 
     if emit_imm_pool {
         let mut uncached: Vec<u32> = Vec::with_capacity(imm_pool_order.len());
@@ -2094,6 +2338,34 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                         }
                     }
                 }
+                if let Op::Cat3 { op, src1, src3, .. } = &mut ins.op {
+                    let is_32bit_non_fmad = matches!(
+                        op,
+                        Cat3Op::SelB32
+                            | Cat3Op::SelS32
+                            | Cat3Op::MadU24
+                            | Cat3Op::MadS24
+                            | Cat3Op::MadshM16
+                            | Cat3Op::MadshU16
+                            | Cat3Op::SadS32
+                    );
+                    if is_32bit_non_fmad {
+                        if let Src::Ssa(SsaId(id)) = *src1 {
+                            if let Some(&u) = cat3_small_imm_ssa.get(&id) {
+                                if let Some(&c) = imm_to_const.get(&u) {
+                                    *src1 = Src::Const(c);
+                                }
+                            }
+                        }
+                        if let Src::Ssa(SsaId(id)) = *src3 {
+                            if let Some(&u) = cat3_small_imm_ssa.get(&id) {
+                                if let Some(&c) = imm_to_const.get(&u) {
+                                    *src3 = Src::Const(c);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2114,9 +2386,71 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
     if final_next_const > 0 {
         shader.record_const_comp(final_next_const - 1);
     }
-    let legalized_preamble = legalize_preamble_sync(new_preamble);
+    let a1_preamble = materialize_stc_a1_addrs(new_preamble);
+    let legalized_preamble = legalize_preamble_sync(a1_preamble);
     shader.preamble_instrs.extend(legalized_preamble);
     shader.has_early_preamble = true;
+}
+
+/// Insert `mova1.u` before any `Op::Stc` targeting `c[256..]` and split any
+/// `Op::Stc` straddling a 256-dword page boundary so `#const-dst-a1` always
+/// encodes `c[a1.x + (dst & 0xff)]` without wrapping.
+fn materialize_stc_a1_addrs(instrs: Vec<Instr>) -> Vec<Instr> {
+    let mut out = Vec::with_capacity(instrs.len() + 8);
+    let mut cur_a1: Option<u16> = None;
+
+    for ins in instrs {
+        match ins.op {
+            Op::Mov {
+                src: Src::ImmU(v), ..
+            } if matches!(ins.dst, Dst::Reg(Reg { file: RegFile::Addr, idx: 1 })) => {
+                cur_a1 = Some(v as u16);
+                out.push(ins);
+            }
+            Op::Stc {
+                ty,
+                size,
+                dst_const,
+                src: Src::Reg(sr),
+            } => {
+                let mut done: u16 = 0;
+                let total = size as u16;
+                while done < total {
+                    let c = dst_const + done;
+                    let page_rem = 256u16 - (c & 0xff);
+                    let chunk = (total - done).min(page_rem);
+                    if c >= MAX_DIRECT_STC_COMP {
+                        let page = c & !0xff;
+                        if cur_a1 != Some(page) {
+                            emit_mova1_u(&mut out, page);
+                            cur_a1 = Some(page);
+                        }
+                    }
+                    let mut stc = Instr::new(
+                        Dst::None,
+                        Op::Stc {
+                            ty,
+                            size: chunk as u8,
+                            dst_const: c,
+                            src: Src::Reg(sr.offset(done)),
+                        },
+                    );
+                    if done == 0 {
+                        stc.flags = ins.flags;
+                    }
+                    out.push(stc);
+                    done += chunk;
+                }
+            }
+            _ => {
+                if matches!(ins.dst, Dst::Reg(Reg { file: RegFile::Addr, .. })) {
+                    cur_a1 = None;
+                }
+                out.push(ins);
+            }
+        }
+    }
+    out
 }
 
 /// Eliminate dead preamble `stc.u32` lanes in `[compact_start .. orig_end)` that are
@@ -2260,6 +2594,7 @@ fn legalize_preamble_sync(raw_instrs: Vec<Instr>) -> Vec<Instr> {
     let mut needs_ss_war = [false; SH_SLOTS];
     let mut needs_ss_scalar_war = [false; SH_SLOTS];
     let mut needs_ss_a1 = false;
+    let mut needs_ss_a1_war = false;
     let mut needs_sy_a1_war = false;
     let mut needs_sy_const = vec![false; MAX_CONSTS];
     let mut needs_ss_const = vec![false; MAX_CONSTS];
@@ -2269,12 +2604,14 @@ fn legalize_preamble_sync(raw_instrs: Vec<Instr>) -> Vec<Instr> {
                     needs_ss_war: &mut [bool; SH_SLOTS],
                     needs_ss_scalar_war: &mut [bool; SH_SLOTS],
                     needs_ss_a1: &mut bool,
+                    needs_ss_a1_war: &mut bool,
                     needs_ss_const: &mut [bool]| {
         needs_ss_reg.fill(false);
         needs_ss_scalar_reg.fill(false);
         needs_ss_war.fill(false);
         needs_ss_scalar_war.fill(false);
         *needs_ss_a1 = false;
+        *needs_ss_a1_war = false;
         needs_ss_const.fill(false);
     };
 
@@ -2366,6 +2703,9 @@ fn legalize_preamble_sync(raw_instrs: Vec<Instr>) -> Vec<Instr> {
             Op::Stc {
                 dst_const, size, ..
             } => {
+                if dst_const >= MAX_DIRECT_STC_COMP && needs_ss_a1 {
+                    req_ss = true;
+                }
                 let c0 = dst_const as usize;
                 let c1 = (c0 + size as usize).min(MAX_CONSTS);
                 for ci in c0..c1 {
@@ -2378,7 +2718,7 @@ fn legalize_preamble_sync(raw_instrs: Vec<Instr>) -> Vec<Instr> {
                 }
             }
             Op::Mov { .. } if matches!(ins.dst, Dst::Reg(Reg { file: RegFile::Addr, .. })) => {
-                if needs_ss_a1 {
+                if needs_ss_a1 || needs_ss_a1_war {
                     req_ss = true;
                 }
                 if needs_sy_a1_war {
@@ -2421,6 +2761,7 @@ fn legalize_preamble_sync(raw_instrs: Vec<Instr>) -> Vec<Instr> {
                 &mut needs_ss_war,
                 &mut needs_ss_scalar_war,
                 &mut needs_ss_a1,
+                &mut needs_ss_a1_war,
                 &mut needs_ss_const,
             );
         }
@@ -2462,6 +2803,9 @@ fn legalize_preamble_sync(raw_instrs: Vec<Instr>) -> Vec<Instr> {
                 let c1 = (c0 + size as usize).min(MAX_CONSTS);
                 for ci in c0..c1 {
                     needs_ss_const[ci] = true;
+                }
+                if dst_const >= MAX_DIRECT_STC_COMP {
+                    needs_ss_a1_war = true;
                 }
                 for c in 0..(size as u16) {
                     if let Some(slot) = sh_slot(sr.offset(c)) {

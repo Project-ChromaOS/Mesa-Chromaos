@@ -431,6 +431,21 @@ irn_has_function_temp_vars(nir_shader *nir)
    return !exec_list_is_empty(&entry->locals);
 }
 
+static bool
+irn_has_shared_derefs(nir_shader *nir)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_deref &&
+                nir_deref_mode_may_be(nir_instr_as_deref(instr), nir_var_mem_shared))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 static nir_mem_access_size_align
 irn_mem_access_size_align(nir_intrinsic_op intrin,
                           uint8_t bytes,
@@ -655,6 +670,102 @@ irn_lower_dynamic_push_const_cb(nir_builder *b, nir_instr *instr, void *data)
    return irn_build_push_const_tree(b, dw_idx, base, 0, max_idx, ncomp);
 }
 
+static nir_def *
+irn_scale_offset_down(nir_builder *b, nir_def *off, unsigned shift, int depth)
+{
+   if (shift == 0)
+      return off;
+   if (nir_src_is_const(nir_src_for_ssa(off))) {
+      uint32_t c = nir_src_as_uint(nir_src_for_ssa(off));
+      return nir_imm_int(b, c >> shift);
+   }
+   if (depth >= 4)
+      return nir_ushr_imm(b, off, shift);
+
+   nir_instr *parent = nir_def_instr(off);
+   if (parent->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(parent);
+      uint32_t mask = (1u << shift) - 1u;
+      switch (alu->op) {
+      case nir_op_ishl: {
+         if (nir_src_is_const(alu->src[1].src)) {
+            uint32_t k = nir_src_as_uint(alu->src[1].src);
+            if (k == shift)
+               return nir_mov_alu(b, alu->src[0], 1);
+            if (k > shift && k < 32)
+               return nir_ishl_imm(b, nir_mov_alu(b, alu->src[0], 1), k - shift);
+         }
+         break;
+      }
+      case nir_op_iadd: {
+         for (unsigned i = 0; i < 2; i++) {
+            if (nir_src_is_const(alu->src[i].src)) {
+               uint32_t c = nir_src_as_uint(alu->src[i].src);
+               if (c < 0x80000000u && (c & mask) == 0) {
+                  nir_def *other = nir_mov_alu(b, alu->src[1 - i], 1);
+                  nir_def *scaled = irn_scale_offset_down(b, other, shift, depth + 1);
+                  return nir_iadd_imm(b, scaled, c >> shift);
+               }
+            }
+         }
+         break;
+      }
+      case nir_op_imul:
+      case nir_op_umul24:
+      case nir_op_imul24: {
+         for (unsigned i = 0; i < 2; i++) {
+            if (nir_src_is_const(alu->src[i].src)) {
+               uint32_t c = nir_src_as_uint(alu->src[i].src);
+               if (c < 0x80000000u && (c & mask) == 0) {
+                  nir_def *other = nir_mov_alu(b, alu->src[1 - i], 1);
+                  return nir_imul_imm(b, other, c >> shift);
+               }
+            }
+         }
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return nir_ushr_imm(b, off, shift);
+}
+
+static bool
+irn_lower_ssbo_offsets_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   unsigned off_idx;
+   unsigned bits;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+      off_idx = 1;
+      bits = intr->def.bit_size;
+      break;
+   case nir_intrinsic_store_ssbo:
+      off_idx = 2;
+      bits = intr->src[0].ssa->bit_size;
+      break;
+   default:
+      return false;
+   }
+   if (nir_intrinsic_offset_shift(intr) != 0)
+      return false;
+   unsigned target_shift;
+   if (bits == 32 || bits == 64)
+      target_shift = 2;
+   else if (bits == 16)
+      target_shift = 1;
+   else
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *scaled = irn_scale_offset_down(b, intr->src[off_idx].ssa, target_shift, 0);
+   nir_src_rewrite(&intr->src[off_idx], scaled);
+   nir_intrinsic_set_offset_shift(intr, target_shift);
+   return true;
+}
+
 int
 irn_nir_prepare_shader(const struct ir3_compiler *compiler,
                        struct nir_shader *nir,
@@ -698,30 +809,41 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
       v->post_depth_coverage = nir->info.fs.post_depth_coverage;
    }
 
-   /* Clean core NIR lowering sequence (keeps pure SSA + 1-bit bools!). */
+   /* Clean core NIR lowering sequence (keeps pure SSA + 1-bit bools!).
+    * Split struct/array temp vars and copy-prop BEFORE deferring any residual
+    * indirect/scratch lowering until AFTER `nir_opt_loop_unroll` — otherwise
+    * structs or loop-indexed temp arrays (e.g. `eevee_shadow_tilemap_finalize`)
+    * prematurely spill to private memory `stp`/`ldp`! */
+   NIR_PASS(_, nir, nir_lower_returns);
    NIR_PASS(_, nir, nir_lower_continue_constructs);
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
+   NIR_PASS(_, nir, nir_split_array_vars, nir_var_function_temp);
    NIR_PASS(_, nir, nir_lower_var_copies);
+   NIR_PASS(_, nir, nir_opt_find_array_copies);
+   NIR_PASS(_, nir, nir_opt_copy_prop_vars);
+   NIR_PASS(_, nir, nir_opt_dead_write_vars);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
 
-   /* Eliminate local temporary arrays: small dynamic arrays become SSA if/else
-    * trees; larger dynamic arrays spill cleanly to private scratch (`ldp`/`stp`). */
-   if (irn_has_function_temp_vars(nir)) {
-      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
-               nir_var_function_temp, 16);
-      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
-      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
-   }
-   if (irn_has_function_temp_vars(nir)) {
-      NIR_PASS(_, nir, nir_lower_vars_to_scratch, 0,
-               glsl_get_natural_size_align_bytes,
-               glsl_get_natural_size_align_bytes);
-      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
-      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
-   }
-
    NIR_PASS(_, nir, nir_lower_system_values);
+
+   /* Fragment barycentric folding & mediump IO lowering (matches ir3_nir.c):
+    * lowers smooth/perspective FS inputs (excluding flat) and FS outputs to
+    * 16-bit half-float for 2x ALU rate and 2x register file density on A7xx/A8xx.
+    * Keep nir_opt_barycentric(false) so it only folds to pixel barycentrics
+    * without synthesizing unsupported load_barycentric_at_offset intrinsics. */
+   if (stage == MESA_SHADER_FRAGMENT) {
+      NIR_PASS(_, nir, nir_opt_barycentric, false);
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      uint64_t mediump_varyings =
+         nir->info.linear_varyings | nir->info.perspective_varyings;
+      if (mediump_varyings) {
+         NIR_PASS(_, nir, nir_lower_mediump_io, nir_var_shader_in,
+                  mediump_varyings, false);
+      }
+      NIR_PASS(_, nir, nir_lower_mediump_io, nir_var_shader_out, 0, false);
+   }
 
    /* Convert between Adreno HW shading rate ((h_log2 << 2) | w_log2 on A7xx/A830)
     * and SPIR-V ShadingRateKHR / PrimitiveShadingRateKHR ((w_log2 << 2) | h_log2).
@@ -747,13 +869,15 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
       };
       NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_opts);
 
-      bool has_shared = false;
-      nir_foreach_variable_with_modes (var, nir, nir_var_mem_shared) {
-         has_shared = true;
-         break;
-      }
-      if (has_shared) {
-         if (!nir->info.shared_memory_explicit_layout) {
+      /* Turnip's tu_lower_nir() already runs nir_lower_vars_to_explicit_types +
+       * nir_lower_explicit_io on nir_var_mem_shared while leaving the variables
+       * in nir->variables (and shared_memory_explicit_layout == false). Re-running
+       * nir_lower_vars_to_explicit_types appends onto nir->info.shared_size and
+       * DOUBLES v->shared_size (overflowing 5-bit SP_CS_CNTL_1.SHARED_SIZE!).
+       * Only lower shared memory when unlowered nir_var_mem_shared derefs remain. */
+      if (irn_has_shared_derefs(nir)) {
+         if (!nir->info.shared_memory_explicit_layout &&
+             nir->info.shared_size == 0) {
             NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
                      nir_var_mem_shared, glsl_get_natural_size_align_bytes);
          }
@@ -776,11 +900,21 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
    NIR_PASS(_, nir, nir_lower_flrp, 16 | 32, false);
    NIR_PASS(_, nir, nir_lower_ubo_vec4);
 
+   /* resinfo returns a cube (array)'s layer count, not its cube count; run before
+    * nir_lower_idiv so the generated / 6 division is lowered immediately. */
+   const nir_lower_image_options lower_image_opts = {
+      .lower_cube_size = true,
+      .lower_image_samples_to_one = true,
+   };
+   NIR_PASS(_, nir, nir_lower_image, &lower_image_opts);
+
+   NIR_PASS(_, nir, nir_opt_idiv_const, 8);
    const nir_lower_idiv_options idiv_opts = {
       .allow_fp16 = false,
       .fp32_udiv_correction = true,
    };
    NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
+   NIR_PASS(_, nir, nir_opt_shrink_vectors, false);
 
    /* Match Turnip's exact subgroup width so `nir_extract_bits` never reads
     * past the end of a Wave64 ballot (e.g. after `tu_nir_lower_softfloat64`)! */
@@ -904,28 +1038,153 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
 
+   const nir_opt_uub_options uub_opts = {
+      .opt_imul = true,
+   };
+   const nir_opt_offsets_options offset_opts = {
+      .shared_max = (1 << 12) - 1,
+   };
+   static const nir_opt_peephole_select_options peep_opts = {
+      .limit = 16,
+      .indirect_load_ok = true,
+      .expensive_alu_ok = true,
+      .discard_ok = false,
+   };
+
    bool progress;
    unsigned iter = 0;
    do {
       progress = false;
+      NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(progress, nir, nir_lower_alu_to_scalar, NULL, NULL);
+      NIR_PASS(progress, nir, nir_lower_all_phis_to_scalar);
       NIR_PASS(progress, nir, nir_opt_copy_prop);
-      NIR_PASS(progress, nir, nir_opt_constant_folding);
-      NIR_PASS(progress, nir, nir_opt_algebraic);
-      NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
-      static const nir_opt_peephole_select_options peep_opts = {
-         .limit = 8,
-         .indirect_load_ok = false,
-         .expensive_alu_ok = true,
-         .discard_ok = false,
-      };
-      NIR_PASS(progress, nir, nir_opt_peephole_select, &peep_opts);
+      NIR_PASS(progress, nir, nir_opt_deref);
       NIR_PASS(progress, nir, nir_opt_dce);
       NIR_PASS(progress, nir, nir_opt_cse);
+      NIR_PASS(progress, nir, nir_opt_find_array_copies);
+      NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
+      NIR_PASS(progress, nir, nir_opt_dead_write_vars);
+      NIR_PASS(progress, nir, nir_opt_peephole_select, &peep_opts);
+      NIR_PASS(progress, nir, nir_opt_intrinsics);
+      if (stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_COMPUTE)
+         NIR_PASS(progress, nir, nir_opt_phi_precision);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_lower_bit_size, irn_lower_bit_size_cb, NULL);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_uub, &uub_opts);
+      NIR_PASS(progress, nir, nir_opt_offsets, &offset_opts);
+      NIR_PASS(progress, nir, nir_opt_dead_cf);
+      bool loop_progress = false;
+      NIR_PASS(loop_progress, nir, nir_opt_loop);
+      if (loop_progress) {
+         progress = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+      NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      NIR_PASS(progress, nir, nir_opt_loop_unroll);
+      NIR_PASS(progress, nir, nir_opt_phi_to_bool);
+      NIR_PASS(progress, nir, nir_opt_remove_phis);
       NIR_PASS(progress, nir, nir_opt_undef);
       iter++;
-   } while (progress && iter < 8);
+   } while (progress && iter < 12);
+   nir_sweep(nir);
 
-   NIR_PASS(_, nir, nir_opt_algebraic_late);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+
+   /* Lower any remaining genuinely dynamic local temp arrays AFTER loop
+    * unrolling & struct/array promotion have already eliminated static ones. */
+   bool post_lowered = false;
+   if (irn_has_function_temp_vars(nir)) {
+      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+               nir_var_function_temp, 16);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+      post_lowered = true;
+   }
+   if (irn_has_function_temp_vars(nir)) {
+      NIR_PASS(_, nir, nir_lower_vars_to_scratch, 0,
+               glsl_get_natural_size_align_bytes,
+               glsl_get_natural_size_align_bytes);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+      const nir_lower_mem_access_bit_sizes_options scratch_bs_opts = {
+         .modes = nir_var_function_temp,
+         .callback = irn_mem_access_size_align,
+      };
+      NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &scratch_bs_opts);
+      post_lowered = true;
+   }
+
+   /* Scale SSBO byte offsets to element offsets in NIR so `(x << 2) >> 2` and
+    * `(x * 272 + 212) >> 2` fold into `x` and `x * 68 + 53` before CSE/UUB! */
+   bool ssbo_lowered = false;
+   NIR_PASS(ssbo_lowered, nir, nir_shader_intrinsics_pass,
+            irn_lower_ssbo_offsets_cb, nir_metadata_control_flow, NULL);
+   if (post_lowered || ssbo_lowered) {
+      bool p2;
+      unsigned i2 = 0;
+      do {
+         p2 = false;
+         NIR_PASS(p2, nir, nir_lower_alu_to_scalar, NULL, NULL);
+         NIR_PASS(p2, nir, nir_lower_all_phis_to_scalar);
+         NIR_PASS(p2, nir, nir_opt_copy_prop);
+         NIR_PASS(p2, nir, nir_opt_dce);
+         NIR_PASS(p2, nir, nir_opt_cse);
+         NIR_PASS(p2, nir, nir_opt_peephole_select, &peep_opts);
+         NIR_PASS(p2, nir, nir_opt_algebraic);
+         NIR_PASS(p2, nir, nir_lower_bit_size, irn_lower_bit_size_cb, NULL);
+         NIR_PASS(p2, nir, nir_opt_constant_folding);
+         NIR_PASS(p2, nir, nir_opt_uub, &uub_opts);
+         NIR_PASS(p2, nir, nir_opt_dead_cf);
+         NIR_PASS(p2, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+         NIR_PASS(p2, nir, nir_opt_remove_phis);
+         i2++;
+      } while (p2 && i2 < 6);
+   }
+
+   NIR_PASS(_, nir, nir_opt_reassociate_matrix_mul);
+
+   /* Late algebraic + 16-bit texture/image dest & source narrowing + free
+    * source modifier distribution (matches ir3_nir.c). */
+   bool more_late = true;
+   unsigned late_iter = 0;
+   while (more_late && late_iter < 6) {
+      more_late = false;
+      NIR_PASS(more_late, nir, nir_opt_algebraic_late);
+      if (!more_late) {
+         struct nir_opt_tex_srcs_options opt_srcs_options = {
+            .sampler_dims = ~0u,
+            .src_types = (1u << nir_tex_src_coord) |
+                         (1u << nir_tex_src_lod) |
+                         (1u << nir_tex_src_bias) |
+                         (1u << nir_tex_src_offset) |
+                         (1u << nir_tex_src_comparator) |
+                         (1u << nir_tex_src_min_lod) |
+                         (1u << nir_tex_src_ms_index) |
+                         (1u << nir_tex_src_ddx) |
+                         (1u << nir_tex_src_ddy),
+         };
+         struct nir_opt_16bit_tex_image_options opt_16bit_options = {
+            .rounding_mode = nir_rounding_mode_rtz,
+            .opt_tex_dest_types = nir_type_float,
+            .opt_image_dest_types = nir_type_float | nir_type_uint | nir_type_int,
+            .opt_image_store_data = true,
+            .opt_srcs_options_count = 1,
+            .opt_srcs_options = &opt_srcs_options,
+         };
+         NIR_PASS(_, nir, nir_opt_16bit_tex_image, &opt_16bit_options);
+      }
+      NIR_PASS(_, nir, nir_opt_algebraic_distribute_src_mods);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_opt_cse);
+      late_iter++;
+   }
+   nir_sweep(nir);
+
    NIR_PASS(_, nir, nir_lower_bit_size, irn_lower_bit_size_cb, NULL);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
@@ -1260,6 +1519,9 @@ static const nir_shader_compiler_options irn_base_nir_options = {
    .instance_id_includes_base_index = true,
    .has_bit_test = true,
    .support_16bit_alu = true,
+   .divergence_analysis_options = nir_divergence_uniform_load_tears,
+   .scalarize_ddx = true,
+   .has_global_offset = true,
    .lower_convert_alu_types = irn_lower_convert_alu_types,
 };
 

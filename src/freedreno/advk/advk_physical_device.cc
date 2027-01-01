@@ -13,7 +13,9 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
+#ifndef ADVK_USE_KGSL
 #include <xf86drm.h>
+#endif
 
 #include "git_sha1.h"
 #include "util/os_misc.h"
@@ -169,7 +171,9 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_extended_dynamic_state3 = true;
    ext->EXT_external_memory_acquire_unmodified = true;
    ext->EXT_external_memory_dma_buf = true;
+#ifndef ADVK_USE_KGSL
    ext->EXT_external_semaphore_drm_syncobj = true;
+#endif
    ext->EXT_filter_cubic = true;
    ext->EXT_global_priority = true;
    ext->EXT_global_priority_query = true;
@@ -197,7 +201,9 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_nested_command_buffer = true;
    ext->EXT_non_seamless_cube_map = true;
    ext->EXT_pageable_device_local_memory = true;
+#ifndef ADVK_USE_KGSL
    ext->EXT_physical_device_drm = true;
+#endif
    ext->EXT_pipeline_creation_cache_control = true;
    ext->EXT_pipeline_creation_feedback = true;
    ext->EXT_pipeline_properties = true;
@@ -285,6 +291,7 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->robustBufferAccess = true;
    f->fullDrawIndexUint32 = true;
    f->imageCubeArray = true;
+   f->geometryShader = (pdev->instance->debug_flags & ADVK_DEBUG_FAKE_GS) != 0;
    f->independentBlend = true;
    f->sampleRateShading = true;
    f->dualSrcBlend = true;
@@ -493,7 +500,9 @@ advk_get_features(const struct advk_physical_device *pdev,
    f->deviceFault = true;
    f->deviceFaultEXT = true;
    f->deviceFaultVendorBinary = false;
+#ifndef ADVK_USE_KGSL
    f->externalSemaphoreDrmSyncobj = true;
+#endif
    f->pipelinePropertiesIdentifier = true;
    f->pipelineExecutableInfo = true;
    f->imageAlignmentControl = true;
@@ -669,7 +678,7 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->maxComputeWorkGroupInvocations = max_wg_inv;
    p->maxComputeWorkGroupSize[0] = max_wg_inv;
    p->maxComputeWorkGroupSize[1] = max_wg_inv;
-   p->maxComputeWorkGroupSize[2] = 64;
+   p->maxComputeWorkGroupSize[2] = max_wg_inv;
 
    p->subPixelPrecisionBits = 8;
    p->subTexelPrecisionBits = 8;
@@ -692,7 +701,7 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->minMemoryMapAlignment = 4096;
    p->minTexelBufferOffsetAlignment = 64;
    p->minUniformBufferOffsetAlignment = 64;
-   p->minStorageBufferOffsetAlignment = 64;
+   p->minStorageBufferOffsetAlignment = 4;
    p->minTexelOffset = -16;
    p->maxTexelOffset = 15;
    p->minTexelGatherOffset = -32;
@@ -754,8 +763,10 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->maxPerSetDescriptors = 1u << 20;
    p->maxMultiviewViewCount = 16;
    p->maxMultiviewInstanceIndex = INT32_MAX;
-   p->supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-   p->supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+   p->supportedDepthResolveModes =
+      VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_CUSTOM_BIT_EXT;
+   p->supportedStencilResolveModes =
+      VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_CUSTOM_BIT_EXT;
    p->independentResolveNone = true;
    p->independentResolve = true;
 
@@ -986,6 +997,7 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->maxShaderAbortMessageSize = 65536;
 
    /* DRM properties */
+#ifndef ADVK_USE_KGSL
    p->drmHasRender = true;
    p->drmRenderMajor = major(pdev->render_dev);
    p->drmRenderMinor = minor(pdev->render_dev);
@@ -994,8 +1006,108 @@ advk_get_properties(const struct advk_physical_device *pdev,
       p->drmPrimaryMajor = major(pdev->primary_dev);
       p->drmPrimaryMinor = minor(pdev->primary_dev);
    }
+#endif
 }
 
+VkResult
+advk_physical_device_finish_init(struct advk_instance *instance,
+                                 struct advk_physical_device *pdev)
+{
+   /* Name & heap size */
+   const char *gpu_name = fd_dev_name(&pdev->dev_id);
+   snprintf(pdev->name, sizeof(pdev->name), "ADVK %s",
+            gpu_name ? gpu_name : "Adreno Gen7+");
+
+   uint64_t sys_ram = 0;
+   if (os_get_total_physical_memory(&sys_ram))
+      pdev->heap_size = (sys_ram * 3) / 4;
+   else
+      pdev->heap_size = UINT64_C(4) << 30;
+
+   /* Deterministic UUIDs */
+   struct mesa_blake3 ctx;
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, "ADVK-DEV", 8);
+   _mesa_blake3_update(&ctx, &pdev->dev_id, sizeof(pdev->dev_id));
+   _mesa_blake3_final(&ctx, pdev->device_uuid);
+
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, "ADVK-DRV", 8);
+   _mesa_blake3_update(&ctx, instance->driver_build_sha, sizeof(instance->driver_build_sha));
+   _mesa_blake3_final(&ctx, pdev->driver_uuid);
+   memcpy(pdev->cache_uuid, pdev->driver_uuid, VK_UUID_SIZE);
+
+   /* Standalone IR-Next compiler init (ZERO libfreedreno_ir3!). */
+   irn_compiler_init(&pdev->compiler, &pdev->dev_id, pdev->info,
+                     pdev->info->props.storage_16bit,
+                     pdev->info->props.storage_8bit);
+   /* Guard remaining NIR ALU ops not implemented in IR-Next from_nir.rs
+    * (umul_32x16/imul_32x16/umad24/imad16 are now natively lowered in from_nir.rs). */
+   pdev->compiler.nir_options.has_imad8 = false;
+   pdev->compiler.nir_options.has_fmulz = false;
+
+   /* A8xx Hybrid-Z GMEM layout: keep full SYSMEM-sized Color CCU and VPC
+    * buffers while shrinking Depth CCU carveout to QUARTER (64 KiB/CCU)
+    * since depth/stencil resides directly in GMEM (~9.56 MiB usable on A830,
+    * fitting 1920x1080 / 1920x1200 D32F or D24S8 in a single 1x1 tile). */
+   pdev->usable_gmem_size_hybrid_z = 0;
+   if (pdev->chip >= A8XX && pdev->info->num_ccu >= 2) {
+      uint32_t depth_cache_per_ccu = 64u * 1024u;
+      uint32_t depth_cache_total = pdev->info->num_ccu * depth_cache_per_ccu;
+      if (pdev->config_sysmem.color_ccu_offset > depth_cache_total &&
+          pdev->gmem_size >
+             2u * (pdev->gmem_size - pdev->config_sysmem.color_ccu_offset + depth_cache_total)) {
+         pdev->config_hybrid_z = pdev->config_sysmem;
+         pdev->config_hybrid_z.depth_cache_fraction = CCU_CACHE_SIZE_QUARTER;
+         pdev->config_hybrid_z.depth_cache_size = depth_cache_per_ccu;
+         pdev->config_hybrid_z.depth_ccu_offset =
+            pdev->config_hybrid_z.color_ccu_offset - depth_cache_total;
+         pdev->usable_gmem_size_hybrid_z = pdev->config_hybrid_z.depth_ccu_offset;
+      }
+   }
+
+   struct vk_device_extension_table exts;
+   struct vk_features feats;
+   struct vk_properties props;
+   advk_get_device_extensions(pdev, &exts);
+   advk_get_features(pdev, &feats);
+   advk_get_properties(pdev, &props);
+
+   struct vk_physical_device_dispatch_table dispatch_table;
+   vk_physical_device_dispatch_table_from_entrypoints(
+      &dispatch_table, &advk_physical_device_entrypoints, true);
+   vk_physical_device_dispatch_table_from_entrypoints(
+      &dispatch_table, &wsi_physical_device_entrypoints, false);
+
+   VkResult res = vk_physical_device_init(&pdev->vk, &instance->vk,
+                                          &exts, &feats, &props, &dispatch_table);
+   if (res != VK_SUCCESS)
+      return res;
+
+   pdev->vk.supported_sync_types = pdev->sync_types;
+
+#ifdef ADVK_USE_WSI_PLATFORM
+   res = advk_init_wsi(pdev);
+   if (res != VK_SUCCESS) {
+      vk_physical_device_finish(&pdev->vk);
+      return res;
+   }
+#endif
+
+   if (instance->debug_flags & ADVK_DEBUG_STARTUP) {
+      mesa_logi("[ADVK] probed %s (chip=Gen%u, chip_id=0x%" PRIx64
+                ", gmem=%u KiB, hybrid_z=%u KiB, vm_bind=%d, cached_coherent=%d%s)",
+                pdev->name, pdev->info->chip, pdev->dev_id.chip_id,
+                (unsigned)(pdev->gmem_size / 1024),
+                (unsigned)(pdev->usable_gmem_size_hybrid_z / 1024),
+                pdev->has_vm_bind, pdev->has_cached_coherent,
+                (instance->debug_flags & ADVK_DEBUG_FAKE_GS) ? ", fake_gs=1" : "");
+   }
+
+   return VK_SUCCESS;
+}
+
+#ifndef ADVK_USE_KGSL
 VkResult
 advk_create_drm_physical_device(struct vk_instance *vk_instance,
                                 struct _drmDevice *drm_device,
@@ -1036,79 +1148,17 @@ advk_create_drm_physical_device(struct vk_instance *vk_instance,
    if (res != VK_SUCCESS)
       return res;
 
-   /* Name & heap size */
-   const char *gpu_name = fd_dev_name(&pdev->dev_id);
-   snprintf(pdev->name, sizeof(pdev->name), "ADVK %s",
-            gpu_name ? gpu_name : "Adreno Gen7+");
-
-   uint64_t sys_ram = 0;
-   if (os_get_total_physical_memory(&sys_ram))
-      pdev->heap_size = (sys_ram * 3) / 4;
-   else
-      pdev->heap_size = UINT64_C(4) << 30;
-
-   /* Deterministic UUIDs */
-   struct mesa_blake3 ctx;
-   _mesa_blake3_init(&ctx);
-   _mesa_blake3_update(&ctx, "ADVK-DEV", 8);
-   _mesa_blake3_update(&ctx, &pdev->dev_id, sizeof(pdev->dev_id));
-   _mesa_blake3_final(&ctx, pdev->device_uuid);
-
-   _mesa_blake3_init(&ctx);
-   _mesa_blake3_update(&ctx, "ADVK-DRV", 8);
-   _mesa_blake3_update(&ctx, instance->driver_build_sha, sizeof(instance->driver_build_sha));
-   _mesa_blake3_final(&ctx, pdev->driver_uuid);
-   memcpy(pdev->cache_uuid, pdev->driver_uuid, VK_UUID_SIZE);
-
-   /* Standalone IR-Next compiler init (ZERO libfreedreno_ir3!). */
-   irn_compiler_init(&pdev->compiler, &pdev->dev_id, pdev->info,
-                     pdev->info->props.storage_16bit,
-                     pdev->info->props.storage_8bit);
-
-   struct vk_device_extension_table exts;
-   struct vk_features feats;
-   struct vk_properties props;
-   advk_get_device_extensions(pdev, &exts);
-   advk_get_features(pdev, &feats);
-   advk_get_properties(pdev, &props);
-
-   struct vk_physical_device_dispatch_table dispatch_table;
-   vk_physical_device_dispatch_table_from_entrypoints(
-      &dispatch_table, &advk_physical_device_entrypoints, true);
-   vk_physical_device_dispatch_table_from_entrypoints(
-      &dispatch_table, &wsi_physical_device_entrypoints, false);
-
-   res = vk_physical_device_init(&pdev->vk, &instance->vk,
-                                 &exts, &feats, &props, &dispatch_table);
+   res = advk_physical_device_finish_init(instance, pdev);
    if (res != VK_SUCCESS) {
       vk_free(&instance->vk.alloc, pdev->render_path);
       vk_free(&instance->vk.alloc, pdev);
       return res;
-   }
-
-   pdev->vk.supported_sync_types = pdev->sync_types;
-
-#ifdef ADVK_USE_WSI_PLATFORM
-   res = advk_init_wsi(pdev);
-   if (res != VK_SUCCESS) {
-      vk_physical_device_finish(&pdev->vk);
-      vk_free(&instance->vk.alloc, pdev->render_path);
-      vk_free(&instance->vk.alloc, pdev);
-      return res;
-   }
-#endif
-
-   if (instance->debug_flags & ADVK_DEBUG_STARTUP) {
-      mesa_logi("[ADVK] probed %s (chip=Gen%u, chip_id=0x%" PRIx64
-                ", gmem=%u KiB, vm_bind=%d, cached_coherent=%d)",
-                pdev->name, pdev->info->chip, pdev->dev_id.chip_id,
-                (unsigned)(pdev->gmem_size / 1024),
-                pdev->has_vm_bind, pdev->has_cached_coherent);
    }
 
    *out = &pdev->vk;
    return VK_SUCCESS;
 }
+#endif
 
 void
 advk_physical_device_destroy(struct vk_physical_device *vk_pdev)
@@ -1119,6 +1169,12 @@ advk_physical_device_destroy(struct vk_physical_device *vk_pdev)
    advk_finish_wsi(pdev);
 #endif
    vk_physical_device_finish(&pdev->vk);
+#ifdef ADVK_USE_KGSL
+   if (pdev->kgsl_dma_fd >= 0)
+      close(pdev->kgsl_dma_fd);
+   if (pdev->local_fd >= 0)
+      close(pdev->local_fd);
+#endif
    vk_free(&pdev->instance->vk.alloc, pdev->render_path);
    vk_free(&pdev->instance->vk.alloc, pdev);
 }

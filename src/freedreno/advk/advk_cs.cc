@@ -74,6 +74,27 @@ advk_cs_add_bo(struct advk_cs *cs, uint32_t min_bytes)
    if (cs->status != VK_SUCCESS)
       return cs->status;
 
+   /* Fast path: reuse retained pre-mapped chunks from previous frame reset. */
+   if (cs->cur_bo && cs->cur_bo_idx + 1 < cs->bo_count) {
+      for (uint32_t idx = cs->cur_bo_idx + 1; idx < cs->bo_count; idx++) {
+         struct advk_bo *reuse = cs->bos[idx];
+         if (reuse && reuse->map && reuse->size >= min_bytes) {
+            if (idx != cs->cur_bo_idx + 1) {
+               struct advk_bo *tmp = cs->bos[cs->cur_bo_idx + 1];
+               cs->bos[cs->cur_bo_idx + 1] = reuse;
+               cs->bos[idx] = tmp;
+            }
+            cs->cur_bo_idx++;
+            cs->cur_bo = reuse;
+            cs->cur_bo_offset = 0;
+            cs->start = static_cast<uint32_t *>(reuse->map);
+            cs->cur = cs->start;
+            cs->end = cs->start + (reuse->size / sizeof(uint32_t));
+            return VK_SUCCESS;
+         }
+      }
+   }
+
    uint32_t alloc_size = align(MAX2(cs->chunk_size, min_bytes), 4096u);
    struct advk_bo *bo = NULL;
    VkResult res = advk_bo_alloc(cs->device, alloc_size, MSM_BO_WC, "advk_cs", &bo);
@@ -104,6 +125,7 @@ advk_cs_add_bo(struct advk_cs *cs, uint32_t min_bytes)
       cs->bo_capacity = new_cap;
    }
 
+   cs->cur_bo_idx = cs->bo_count;
    cs->bos[cs->bo_count++] = bo;
    cs->cur_bo = bo;
    cs->cur_bo_offset = 0;
@@ -162,23 +184,31 @@ advk_cs_alloc_data(struct advk_cs *cs,
 void
 advk_cs_reset(struct advk_cs *cs)
 {
-   /* Reuse the primary CS BO across frame resets to avoid per-frame GEM
-    * alloc/mmap/munmap churn and legacy VMA wait_fence pipeline stalls. */
-   for (uint32_t i = 1; i < cs->bo_count; i++)
-      advk_bo_unref(cs->device, cs->bos[i]);
+   /* Retain up to 8 normal-sized chunks (<= 512 KiB) across command buffer
+    * resets to eliminate per-frame KGSL GPUOBJ alloc/mmap/free churn while
+    * promptly releasing oversized transient chunks. */
+   const uint32_t max_retain_bos = 8u;
+   uint32_t kept = 0;
+   for (uint32_t i = 0; i < cs->bo_count; i++) {
+      struct advk_bo *bo = cs->bos[i];
+      if (kept < max_retain_bos && bo && bo->map && bo->size <= cs->chunk_size) {
+         cs->bos[kept++] = bo;
+      } else if (bo) {
+         advk_bo_unref(cs->device, bo);
+      }
+   }
+   cs->bo_count = kept;
    cs->entry_count = 0;
    cs->status = VK_SUCCESS;
-   if (cs->bo_count > 0 && cs->bos[0] && cs->bos[0]->map) {
-      cs->bo_count = 1;
+   if (kept > 0) {
+      cs->cur_bo_idx = 0;
       cs->cur_bo = cs->bos[0];
       cs->cur_bo_offset = 0;
       cs->start = static_cast<uint32_t *>(cs->cur_bo->map);
       cs->cur = cs->start;
       cs->end = cs->start + (cs->cur_bo->size / sizeof(uint32_t));
    } else {
-      for (uint32_t i = 0; i < cs->bo_count; i++)
-         advk_bo_unref(cs->device, cs->bos[i]);
-      cs->bo_count = 0;
+      cs->cur_bo_idx = 0;
       cs->cur_bo = NULL;
       cs->cur_bo_offset = 0;
       cs->start = cs->cur = cs->end = NULL;

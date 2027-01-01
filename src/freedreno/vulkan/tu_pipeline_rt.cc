@@ -2203,7 +2203,11 @@ tu_compile_monolithic_rt_shader(struct tu_device *dev,
    VkResult res = tu_shader_create(
       dev, &shader, cs, &comp_key, &comp_info, &ir3_key,
       pipe_key, BLAKE3_KEY_LEN + 1, layout, executable_info);
+#if defined(__GLIBC__)
    malloc_trim(0);
+#elif defined(__BIONIC__) && defined(M_PURGE)
+   mallopt(M_PURGE, 0);
+#endif
    simple_mtx_unlock(&tu_rt_compile_mtx);
    if (res != VK_SUCCESS)
       return res;

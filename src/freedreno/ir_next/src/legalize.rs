@@ -32,10 +32,60 @@ const RF_SLOTS: usize = 256; // covers r0.x..r63.w (0..255) + p0/a0 mapped via h
 fn reg_slot(r: Reg) -> usize {
     match r.file {
         RegFile::Full | RegFile::SharedFull => (r.idx as usize) & 0xff,
-        // Half reg `hrN.c` shares physical RF slot `idx / 2` with full reg!
-        RegFile::Half | RegFile::SharedHalf => ((r.idx as usize) >> 1) & 0xff,
+        // Half reg `hr0.x..hr47.w` shares physical RF slot `idx / 2` with `r0.x..r23.w`.
+        RegFile::Half => ((r.idx as usize) >> 1) & 0xff,
+        // Shared half reg `hr48.x..hr63.w` (idx 192..255) aliases `r48.x..r55.w` (slots 192..223).
+        RegFile::SharedHalf => 192 + (((r.idx as usize).saturating_sub(192)) >> 1),
         RegFile::Pred => 248 + ((r.idx as usize) & 3),
         RegFile::Addr => 244 + ((r.idx as usize) & 1),
+    }
+}
+
+/// True iff `ins` executes as a Gen7+ scalar predicate compare (`up0.c`).
+#[inline]
+fn is_scalar_pred_instr(ins: &Instr, gpu_gen: u32) -> bool {
+    gpu_gen >= 7
+        && matches!(ins.dst, Dst::Reg(r) if r.file == RegFile::Pred)
+        && matches!(
+            ins.op,
+            Op::Cat2 { op, src1, src2, .. } if {
+                let is_sh = |s: Src| matches!(s, Src::Reg(r) if r.file.is_shared());
+                let is_uni = |s: Src| {
+                    matches!(s, Src::Const(_) | Src::ImmI(_) | Src::ImmU(_) | Src::Flut(_))
+                        || is_sh(s)
+                };
+                if op.is_unary() {
+                    is_sh(src1)
+                } else {
+                    (is_sh(src1) || is_sh(src2)) && is_uni(src1) && is_uni(src2)
+                }
+            }
+        )
+}
+
+/// True iff `ins` executes on the Scalar ALU pipeline (writes shared GPR or scalar pred).
+#[inline]
+fn is_scalar_alu_instr(ins: &Instr, gpu_gen: u32) -> bool {
+    is_scalar_pred_instr(ins, gpu_gen)
+        || (matches!(ins.op, Op::Mov { .. } | Op::Cat2 { .. } | Op::Cat3 { .. })
+            && matches!(ins.dst, Dst::Reg(r) if r.file.is_shared()))
+}
+
+/// True iff `ins` advances Adreno's vector ALU delay-slot counter
+/// (matching `ir3_legalize.c:count_instruction()`).
+/// Only non-scalar vector ALU (Cat1/Cat2/Cat3/BaryF/FlatB) and `Op::Nop` advance `cycle`;
+/// Cat4 (SFU), Cat5 (tex/deriv), Cat6 (mem/ldc/ldib/atomic/shfl), Cat7 (bar/fence/alias),
+/// Scalar ALU, and branches/jumps advance `cycle` by 0.
+#[inline]
+fn counts_alu_cycle(ins: &Instr, gpu_gen: u32) -> bool {
+    match ins.op {
+        Op::Nop => true,
+        Op::Mov { .. }
+        | Op::Cat2 { .. }
+        | Op::Cat3 { .. }
+        | Op::BaryF { .. }
+        | Op::FlatB { .. } => !is_scalar_alu_instr(ins, gpu_gen),
+        _ => false,
     }
 }
 
@@ -81,6 +131,7 @@ fn required_alu_gap(
         | Op::Stc { .. }
         | Op::ResinfoB { .. }
         | Op::Shfl { .. }
+        | Op::ReadFirst { .. }
         | Op::Movs { .. } => non_alu,
         Op::Cat3 { op, .. }
             if is_cat3_src3_only
@@ -96,24 +147,78 @@ fn required_alu_gap(
                         | Cat3Op::MadshU16
                 ) =>
         {
-            let mismatch = if prod_half != cons_half { 3 } else { 0 };
-            (alu_to_alu + mismatch).saturating_sub(compiler.delay_slots.cat3_src2_read)
+            let base = if prod_half != cons_half { non_alu } else { alu_to_alu };
+            base.saturating_sub(compiler.delay_slots.cat3_src2_read)
         }
         Op::Cat2 { .. } | Op::Cat3 { .. } | Op::Mov { .. } | Op::BaryF { .. } | Op::FlatB { .. } => {
-            let mismatch = if prod_half != cons_half { 3 } else { 0 };
-            alu_to_alu + mismatch
+            if prod_half != cons_half {
+                non_alu
+            } else {
+                alu_to_alu
+            }
         }
         _ => alu_to_alu,
     };
     delay + 1
 }
 
+/// 256-slot compact physical register-file bitset (`[u64; 4]`).
+/// Word `[3]` (slots `192..255`) holds ALL per-wave shared state:
+/// `SharedFull` (`192..255`), `SharedHalf` (`192..223`), `Addr a0/a1` (`244..245`), `Pred p0` (`248..251`).
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+struct SlotMask([u64; 4]);
+
+impl SlotMask {
+    #[inline(always)]
+    fn set(&mut self, slot: usize) {
+        self.0[slot >> 6] |= 1u64 << (slot & 63);
+    }
+
+    #[inline(always)]
+    fn get(&self, slot: usize) -> bool {
+        (self.0[slot >> 6] & (1u64 << (slot & 63))) != 0
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.0 = [0; 4];
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
+    }
+
+    #[inline(always)]
+    fn or_assign(&mut self, other: &Self) {
+        for w in 0..4 {
+            self.0[w] |= other.0[w];
+        }
+    }
+
+    #[inline(always)]
+    fn or_shared_assign(&mut self, other: &Self) {
+        self.0[3] |= other.0[3];
+    }
+}
+
 /// Check whether `ins` writes any register slot in `mask`.
-fn writes_any_slot(ins: &Instr, mask: &[bool; RF_SLOTS]) -> bool {
+fn writes_any_mask(ins: &Instr, mask: &SlotMask) -> bool {
+    if mask.is_empty() {
+        return false;
+    }
     if let Dst::Reg(dr) = ins.dst {
+        if let Op::Cat5 { wrmask, .. } = ins.op {
+            for c in 0..4u16 {
+                if (wrmask & (1u8 << c)) != 0 && mask.get(reg_slot(dr.offset(c))) {
+                    return true;
+                }
+            }
+            return false;
+        }
         let comps = ins.dst_comps.max(1) as u16;
         for c in 0..comps {
-            if mask[reg_slot(dr.offset(c))] {
+            if mask.get(reg_slot(dr.offset(c))) {
                 return true;
             }
         }
@@ -122,19 +227,432 @@ fn writes_any_slot(ins: &Instr, mask: &[bool; RF_SLOTS]) -> bool {
 }
 
 /// Check whether `ins` reads any register slot in `mask`.
-fn reads_any_slot(ins: &Instr, mask: &[bool; RF_SLOTS]) -> bool {
+fn reads_any_mask(ins: &Instr, mask: &SlotMask) -> bool {
+    if mask.is_empty() {
+        return false;
+    }
     let mut hit = false;
     ins.for_each_src(|s| {
         if let Src::Reg(r) = s {
             let comps = src_comps_for_op(&ins.op, s);
             for c in 0..comps {
-                if mask[reg_slot(r.offset(c))] {
+                if mask.get(reg_slot(r.offset(c))) {
                     hit = true;
                 }
             }
         }
     });
     hit
+}
+
+/// Check whether `ins` reads or writes a shared register with mismatched width
+/// (`SharedHalf` against `pending_ss_scalar_full`, or `SharedFull` against `pending_ss_scalar_half`).
+fn has_scalar_width_mismatch(
+    ins: &Instr,
+    pending_full: &SlotMask,
+    pending_half: &SlotMask,
+) -> bool {
+    if pending_full.is_empty() && pending_half.is_empty() {
+        return false;
+    }
+    let check_reg = |r: Reg, comps: u16| -> bool {
+        match r.file {
+            RegFile::SharedHalf if !pending_full.is_empty() => {
+                (0..comps).any(|c| pending_full.get(reg_slot(r.offset(c))))
+            }
+            RegFile::SharedFull if !pending_half.is_empty() => {
+                (0..comps).any(|c| pending_half.get(reg_slot(r.offset(c))))
+            }
+            _ => false,
+        }
+    };
+    if let Dst::Reg(dr) = ins.dst {
+        if check_reg(dr, ins.dst_comps.max(1) as u16) {
+            return true;
+        }
+    }
+    let mut hit = false;
+    ins.for_each_src(|s| {
+        if let Src::Reg(r) = s {
+            if check_reg(r, src_comps_for_op(&ins.op, s)) {
+                hit = true;
+            }
+        }
+    });
+    hit
+}
+
+/// True iff `ins` reads any constant register `cN.c`.
+fn reads_any_const(ins: &Instr) -> bool {
+    let mut hit = false;
+    ins.for_each_src(|s| {
+        if matches!(s, Src::Const(_)) {
+            hit = true;
+        }
+    });
+    hit
+}
+
+/// Return the immediate `a1.x` offset required before `ins`, if any.
+#[inline]
+fn a1_imm_for_op(op: &Op) -> Option<u32> {
+    match op {
+        Op::Cat5 {
+            desc: Cat5Desc::BindlessA1Imm { a1_val, .. },
+            ..
+        } => Some(*a1_val),
+        Op::Cat5 {
+            desc: Cat5Desc::BindlessIndirect { a1_val: Some(v), .. },
+            ..
+        } => Some(*v),
+        Op::LdcK { dst_const_comp, .. } => Some(*dst_const_comp as u32),
+        _ => None,
+    }
+}
+
+/// Per-block exact `(sy)` / `(ss)` scoreboard state propagated across CFG edges
+/// via monotonic forward fixed-point (matching `ir3_legalize.c:83-436`).
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+struct SyncState {
+    pending_sy: SlotMask,
+    pending_ss: SlotMask,
+    pending_ss_scalar_full: SlotMask,
+    pending_ss_scalar_half: SlotMask,
+    pending_ss_war: SlotMask,
+    pending_ss_scalar_war: SlotMask,
+    pending_ss_or_sy_war: SlotMask,
+    pending_const_sy: bool,
+    pending_const_ss: bool,
+    pending_a1_war: bool,
+    force_ss: bool,
+    force_sy: bool,
+    /// Pending memory writes only drained at workgroup `Op::Bar` / `Op::Shpe` / subgroup CF
+    /// (Adreno L1/UCHE/LDS guarantees intra-fiber memory order without per-op `(sy)`/`(ss)`).
+    pending_mem_sy: bool,
+    pending_mem_ss: bool,
+}
+
+impl SyncState {
+    fn apply_sy(&mut self) {
+        self.pending_sy.clear();
+        self.pending_ss_or_sy_war.clear();
+        self.pending_const_sy = false;
+        self.pending_a1_war = false;
+        self.force_sy = false;
+        self.pending_mem_sy = false;
+    }
+
+    fn apply_ss(&mut self) {
+        self.pending_ss.clear();
+        self.pending_ss_scalar_full.clear();
+        self.pending_ss_scalar_half.clear();
+        self.pending_ss_war.clear();
+        self.pending_ss_scalar_war.clear();
+        self.pending_ss_or_sy_war.clear();
+        self.pending_const_ss = false;
+        self.pending_a1_war = false;
+        self.force_ss = false;
+        self.pending_mem_ss = false;
+    }
+
+    fn any_sy(&self) -> bool {
+        !self.pending_sy.is_empty()
+            || !self.pending_ss_or_sy_war.is_empty()
+            || self.pending_const_sy
+            || self.pending_mem_sy
+            || self.force_sy
+    }
+
+    fn any_ss(&self) -> bool {
+        !self.pending_ss.is_empty()
+            || !self.pending_ss_scalar_full.is_empty()
+            || !self.pending_ss_scalar_half.is_empty()
+            || !self.pending_ss_war.is_empty()
+            || !self.pending_ss_scalar_war.is_empty()
+            || self.pending_const_ss
+            || self.pending_a1_war
+            || self.pending_mem_ss
+            || self.force_ss
+    }
+
+    fn or_from(&mut self, other: &Self) {
+        self.pending_sy.or_assign(&other.pending_sy);
+        self.pending_ss.or_assign(&other.pending_ss);
+        self.pending_ss_scalar_full
+            .or_assign(&other.pending_ss_scalar_full);
+        self.pending_ss_scalar_half
+            .or_assign(&other.pending_ss_scalar_half);
+        self.pending_ss_war.or_assign(&other.pending_ss_war);
+        self.pending_ss_scalar_war
+            .or_assign(&other.pending_ss_scalar_war);
+        self.pending_ss_or_sy_war
+            .or_assign(&other.pending_ss_or_sy_war);
+        self.pending_const_sy |= other.pending_const_sy;
+        self.pending_const_ss |= other.pending_const_ss;
+        self.pending_a1_war |= other.pending_a1_war;
+        self.force_ss |= other.force_ss;
+        self.force_sy |= other.force_sy;
+        self.pending_mem_sy |= other.pending_mem_sy;
+        self.pending_mem_ss |= other.pending_mem_ss;
+    }
+
+    /// Merge wave-wide shared-register and `a1.x`/const state across a physical
+    /// fallthrough edge (`bi - 1 -> bi`), matching `ir3_legalize.c:423-436`.
+    fn or_physical_from(&mut self, other: &Self) {
+        self.pending_sy.or_shared_assign(&other.pending_sy);
+        self.pending_ss.or_shared_assign(&other.pending_ss);
+        self.pending_ss_scalar_full
+            .or_shared_assign(&other.pending_ss_scalar_full);
+        self.pending_ss_scalar_half
+            .or_shared_assign(&other.pending_ss_scalar_half);
+        self.pending_ss_war.or_shared_assign(&other.pending_ss_war);
+        self.pending_ss_scalar_war
+            .or_shared_assign(&other.pending_ss_scalar_war);
+        self.pending_ss_or_sy_war
+            .or_shared_assign(&other.pending_ss_or_sy_war);
+        self.pending_const_sy |= other.pending_const_sy;
+        self.pending_const_ss |= other.pending_const_ss;
+        self.pending_a1_war |= other.pending_a1_war;
+    }
+
+    /// Exact `(need_sy, need_ss)` flags required before executing `ins`
+    /// (matching `ir3_legalize.c:83-195`).
+    fn required_flags(&self, ins: &Instr, gpu_gen: u32) -> (bool, bool) {
+        if matches!(ins.op, Op::Shpe) {
+            return (true, true);
+        }
+        let is_bar = matches!(ins.op, Op::Bar { .. });
+        let is_scalar_alu = is_scalar_alu_instr(ins, gpu_gen);
+
+        let need_sy = self.force_sy
+            || (is_bar && self.any_sy())
+            || reads_any_mask(ins, &self.pending_sy)
+            || writes_any_mask(ins, &self.pending_sy)
+            || (self.pending_const_sy && reads_any_const(ins));
+
+        let scalar_ss_hit = if is_scalar_alu {
+            has_scalar_width_mismatch(
+                ins,
+                &self.pending_ss_scalar_full,
+                &self.pending_ss_scalar_half,
+            )
+        } else {
+            reads_any_mask(ins, &self.pending_ss_scalar_full)
+                || writes_any_mask(ins, &self.pending_ss_scalar_full)
+                || reads_any_mask(ins, &self.pending_ss_scalar_half)
+                || writes_any_mask(ins, &self.pending_ss_scalar_half)
+                || writes_any_mask(ins, &self.pending_ss_scalar_war)
+        };
+
+        let need_ss = self.force_ss
+            || (is_bar && self.any_ss())
+            || reads_any_mask(ins, &self.pending_ss)
+            || writes_any_mask(ins, &self.pending_ss)
+            || scalar_ss_hit
+            || (self.pending_const_ss && reads_any_const(ins))
+            || writes_any_mask(ins, &self.pending_ss_war)
+            || (!need_sy && writes_any_mask(ins, &self.pending_ss_or_sy_war));
+
+        (need_sy, need_ss)
+    }
+
+    /// Record WAR hazards, destination scoreboards, memory/const flags, and barrier
+    /// state after issuing `ins` (matching `ir3_legalize.c:224-331`).
+    fn record_instr(&mut self, ins: &Instr, gpu_gen: u32) {
+        let is_scalar_pred = is_scalar_pred_instr(ins, gpu_gen);
+        let is_scalar_alu = is_scalar_alu_instr(ins, gpu_gen);
+
+        // Track WAR hazards for asynchronous Cat4 (SFU), Cat5 (tex/deriv), Cat6, and
+        // Scalar ALU source operands.
+        let is_store_op = matches!(
+            ins.op,
+            Op::Stg { .. }
+                | Op::Stl { .. }
+                | Op::Stp { .. }
+                | Op::StibB { .. }
+                | Op::Stc { .. }
+        );
+        let is_war_ss = is_store_op || (ins.is_ss_producer() && !is_scalar_alu);
+        let is_war_sy = ins.is_sy_producer() || matches!(ins.op, Op::LdcK { .. });
+        if is_war_ss || is_war_sy || is_scalar_alu {
+            ins.for_each_src(|s| {
+                if let Src::Reg(r) = s {
+                    let comps = src_comps_for_op(&ins.op, s);
+                    for c in 0..comps {
+                        let slot = reg_slot(r.offset(c));
+                        if is_scalar_alu {
+                            if r.file.is_shared() || r.file == RegFile::Addr {
+                                self.pending_ss_scalar_war.set(slot);
+                            }
+                        } else if is_war_ss {
+                            self.pending_ss_war.set(slot);
+                        } else {
+                            self.pending_ss_or_sy_war.set(slot);
+                        }
+                    }
+                }
+            });
+        }
+
+        // Record destination scoreboards.
+        if let Dst::Reg(dr) = ins.dst {
+            if let Op::Cat5 { wrmask, .. } = ins.op {
+                for c in 0..4u16 {
+                    if (wrmask & (1u8 << c)) != 0 {
+                        self.pending_sy.set(reg_slot(dr.offset(c)));
+                    }
+                }
+            } else {
+                let comps = ins.dst_comps.max(1) as u16;
+                let is_sy = ins.is_sy_producer();
+                let is_ss = ins.is_ss_producer();
+                for c in 0..comps {
+                    let slot = reg_slot(dr.offset(c));
+                    if is_sy {
+                        self.pending_sy.set(slot);
+                    } else if is_scalar_pred {
+                        self.pending_ss.set(slot);
+                    } else if is_scalar_alu {
+                        if dr.file == RegFile::SharedHalf {
+                            self.pending_ss_scalar_half.set(slot);
+                        } else {
+                            self.pending_ss_scalar_full.set(slot);
+                        }
+                    } else if is_ss {
+                        self.pending_ss.set(slot);
+                    }
+                }
+            }
+        }
+
+        // Track const/memory write flags and Cat7 barriers.
+        match ins.op {
+            Op::Stg { .. }
+            | Op::StibB { .. }
+            | Op::Stp { .. }
+            | Op::AtomicB { .. }
+            | Op::AtomicG { .. } => {
+                self.pending_mem_sy = true;
+            }
+            Op::LdcK { .. } => {
+                self.pending_const_sy = true;
+                self.pending_mem_sy = true;
+            }
+            Op::Stl { .. } | Op::AtomicL { .. } => {
+                self.pending_mem_ss = true;
+            }
+            Op::Stc { .. } | Op::Stsc { .. } => {
+                self.pending_const_ss = true;
+                self.pending_mem_ss = true;
+            }
+            Op::Bar { .. } | Op::Fence { .. } | Op::Ccinv => {
+                self.force_ss = true;
+                self.force_sy = true;
+            }
+            _ => {}
+        }
+
+        if a1_imm_for_op(&ins.op).is_some() {
+            self.pending_a1_war = true;
+        }
+
+        // Non-dummy `resinfo` immediately emits `(ss)nop` right after it.
+        if matches!(ins.op, Op::ResinfoB { .. }) && !matches!(ins.dst, Dst::None) {
+            self.apply_ss();
+        }
+    }
+
+    /// Simulate one block's exact scoreboard transitions for the CFG fixed-point pass
+    /// (1:1 identical with the emission pass below).
+    fn simulate_block(
+        &mut self,
+        bi: usize,
+        instrs: &[Instr],
+        gpu_gen: u32,
+        double_threadsize: bool,
+    ) {
+        let blk_len = instrs.len();
+        for (ii, ins) in instrs.iter().enumerate() {
+            if ii + 1 == blk_len {
+                if let Op::Jump { target } = ins.op {
+                    if target.0 as usize == bi + 1 {
+                        continue;
+                    }
+                }
+            }
+
+            if matches!(
+                ins.op,
+                Op::Ballot { .. } | Op::VoteAny { .. } | Op::VoteAll { .. } | Op::Elect
+            ) {
+                if self.any_sy() {
+                    self.apply_sy();
+                }
+                if self.any_ss() {
+                    self.apply_ss();
+                }
+                if let Some(dr) = ins.dst.as_reg() {
+                    if dr.file.is_shared() && !matches!(ins.op, Op::Ballot { .. }) {
+                        if dr.file == RegFile::SharedHalf {
+                            self.pending_ss_scalar_half.set(reg_slot(dr));
+                        } else {
+                            self.pending_ss_scalar_full.set(reg_slot(dr));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Mirror `MovMsk` clamping extra zero-init scalar writes.
+            let mut clamped_movmsk_comps: Option<u8> = None;
+            if let Op::MovMsk { comps } = ins.op {
+                let hw_comps = comps.min(if double_threadsize { 4 } else { 2 });
+                if comps > hw_comps {
+                    if let Some(dr) = ins.dst.as_reg() {
+                        if dr.file.is_shared() {
+                            for c in (hw_comps as u16)..(comps as u16) {
+                                if dr.file == RegFile::SharedHalf {
+                                    self.pending_ss_scalar_half.set(reg_slot(dr.offset(c)));
+                                } else {
+                                    self.pending_ss_scalar_full.set(reg_slot(dr.offset(c)));
+                                }
+                            }
+                        }
+                    }
+                    clamped_movmsk_comps = Some(hw_comps);
+                }
+            }
+
+            if a1_imm_for_op(&ins.op).is_some() {
+                let mova1_ss =
+                    self.pending_a1_war || self.force_ss || self.required_flags(ins, gpu_gen).1;
+                let mova1_sy = self.force_sy;
+                if mova1_ss {
+                    self.apply_ss();
+                }
+                if mova1_sy {
+                    self.apply_sy();
+                }
+            }
+
+            let (need_sy, need_ss) = self.required_flags(ins, gpu_gen);
+            if need_ss {
+                self.apply_ss();
+            }
+            if need_sy {
+                self.apply_sy();
+            }
+
+            if let Some(hw_comps) = clamped_movmsk_comps {
+                let mut tmp = ins.clone();
+                tmp.op = Op::MovMsk { comps: hw_comps };
+                tmp.dst_comps = hw_comps;
+                self.record_instr(&tmp, gpu_gen);
+            } else {
+                self.record_instr(ins, gpu_gen);
+            }
+        }
+    }
 }
 
 fn src_comps_for_op(op: &Op, s: Src) -> u16 {
@@ -314,7 +832,9 @@ pub fn legalize_and_schedule(
         }
     }
 
-    // Exact conservative branchstack depth from max overlapping CF spans.
+    // Exact conservative branchstack depth from max overlapping CF spans
+    // (including forward if/else merge jumps, subgroup ops, and early preamble),
+    // aligned to 2 and capped at `compiler.max_branchstack` (64 on A830, NOT 8!).
     shader.branchstack = if !has_any_branch {
         0
     } else {
@@ -333,6 +853,10 @@ pub fn legalize_and_schedule(
                         let ti = target.0 as usize;
                         if ti <= bi {
                             spans.push((ti, bi));
+                        } else if ti > bi + 1 {
+                            // Non-fallthrough forward jump (e.g., if/else merge) adds an
+                            // outstanding reconvergence point (+2 total for if/else).
+                            spans.push((bi, ti));
                         }
                     }
                     Op::Ballot { .. } | Op::VoteAny { .. } | Op::VoteAll { .. } | Op::Elect => {
@@ -347,22 +871,72 @@ pub fn legalize_and_schedule(
             let d = spans.iter().filter(|&&(lo, hi)| lo <= bi && bi <= hi).count() as u32;
             max_depth = max_depth.max(d);
         }
-        (max_depth + extra_subg).clamp(2, 8)
+        let max_bs = compiler.max_branchstack.max(8);
+        let extra_pre = if shader.has_early_preamble { 1 } else { 0 };
+        let raw_depth = (max_depth + extra_subg + extra_pre).max(2);
+        let aligned = (raw_depth + 1) & !1;
+        aligned.min(max_bs)
     };
 
-    // 2. Linearize blocks while inserting exact `(ss)` / `(sy)` / `(nopN)` synchronization.
-    let mut out: Vec<Instr> = Vec::with_capacity(256);
-    let mut blk_instr_start: Vec<usize> = vec![0; n_blk];
+    // Snapshot exit-block and loop-membership info before consuming block instrs
+    // (used later to ensure `(ei)` only fires in dominating non-loop uniform CF).
+    let mut is_exit_blk = vec![false; n_blk];
+    let mut blk_in_loop = vec![false; n_blk];
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        if b.succs.is_empty()
+            || matches!(b.instrs.last().map(|i| &i.op), Some(Op::End))
+        {
+            is_exit_blk[bi] = true;
+        }
+        for &s in &b.succs {
+            let si = s.0 as usize;
+            if si <= bi {
+                for k in si..=bi {
+                    blk_in_loop[k] = true;
+                }
+            }
+        }
+    }
 
-    // Scoreboard state across the linearized stream (RAW + Cat4/Cat6 WAR hazards).
-    let mut pending_sy = [false; RF_SLOTS];
-    let mut pending_ss = [false; RF_SLOTS];
-    let mut pending_ss_scalar = [false; RF_SLOTS];
-    let mut pending_ss_war = [false; RF_SLOTS];
-    let mut pending_ss_scalar_war = [false; RF_SLOTS];
-    let mut pending_ss_or_sy_war = [false; RF_SLOTS];
-    let mut any_sy_inflight = false;
-    let mut any_ss_inflight = false;
+    // 1.5. Build exact post-Pass-0 CFG predecessors and run monotonic forward
+    //      fixed-point `(sy)`/`(ss)` propagation across ALL branches, merges,
+    //      loop back-edges, and physical fallthrough shared-reg edges
+    //      (matching `ir3_legalize.c:355-436`).
+    let mut cfg_preds: Vec<Vec<usize>> = vec![Vec::new(); n_blk];
+    for bi in 0..n_blk {
+        let mut falls_through = true;
+        for ins in &shader.blocks[bi].instrs {
+            match ins.op {
+                Op::Jump { target } => {
+                    let ti = target.0 as usize;
+                    if ti < n_blk && !cfg_preds[ti].contains(&bi) {
+                        cfg_preds[ti].push(bi);
+                    }
+                    falls_through = false;
+                }
+                Op::Br { target, .. }
+                | Op::Ball { target, .. }
+                | Op::Bany { target, .. }
+                | Op::Shps { target }
+                | Op::Getone { target } => {
+                    let ti = target.0 as usize;
+                    if ti < n_blk && !cfg_preds[ti].contains(&bi) {
+                        cfg_preds[ti].push(bi);
+                    }
+                }
+                Op::End => {
+                    falls_through = false;
+                }
+                _ => {}
+            }
+        }
+        if falls_through && bi + 1 < n_blk && !cfg_preds[bi + 1].contains(&bi) {
+            cfg_preds[bi + 1].push(bi);
+        }
+    }
+
+    let mut blk_in: Vec<SyncState> = vec![SyncState::default(); n_blk];
+    let mut blk_out: Vec<SyncState> = vec![SyncState::default(); n_blk];
 
     // Hardware FS initial texture prefetches (`SP_PS_INITIAL_TEX_LOAD_CMD`) run
     // asynchronously on the texture pipe (`sy`) at wave launch — the first shader
@@ -375,11 +949,50 @@ pub fn legalize_and_schedule(
         };
         for c in 0..4u16 {
             if (pf.wrmask & (1u8 << c)) != 0 {
-                pending_sy[reg_slot(base_reg.offset(c))] = true;
-                any_sy_inflight = true;
+                blk_in[0].pending_sy.set(reg_slot(base_reg.offset(c)));
             }
         }
     }
+
+    // Monotonic fixed-point iteration: `blk_in[bi]` only ever grows via bitwise OR,
+    // guaranteeing rapid convergence (typically 2-3 passes) with zero oscillation.
+    let mut first_iter = true;
+    loop {
+        let mut changed = false;
+        for bi in 0..n_blk {
+            let mut next_in = blk_in[bi];
+            for &pi in &cfg_preds[bi] {
+                if !first_iter || pi < bi {
+                    next_in.or_from(&blk_out[pi]);
+                }
+            }
+            if bi > 0 {
+                next_in.or_physical_from(&blk_out[bi - 1]);
+            }
+            if first_iter || next_in != blk_in[bi] {
+                blk_in[bi] = next_in;
+                let mut state = next_in;
+                state.simulate_block(
+                    bi,
+                    &shader.blocks[bi].instrs,
+                    shader.gpu_gen,
+                    shader.double_threadsize,
+                );
+                if first_iter || state != blk_out[bi] {
+                    blk_out[bi] = state;
+                    changed = true;
+                }
+            }
+        }
+        first_iter = false;
+        if !changed {
+            break;
+        }
+    }
+
+    // 2. Linearize blocks while inserting exact `(ss)` / `(sy)` / `(nopN)` synchronization.
+    let mut out: Vec<Instr> = Vec::with_capacity(256);
+    let mut blk_instr_start: Vec<usize> = vec![0; n_blk];
 
     // Last ALU write cycle per physical slot, split by full-width vs half-width producer,
     // plus per-block exit age snapshots so inter-block & join-point ALU delays are exact!
@@ -388,48 +1001,23 @@ pub fn legalize_and_schedule(
     let mut exit_age_full: Vec<[u8; RF_SLOTS]> = vec![[8u8; RF_SLOTS]; n_blk];
     let mut exit_age_half: Vec<[u8; RF_SLOTS]> = vec![[8u8; RF_SLOTS]; n_blk];
     let mut cycle: u32;
-
-    let sync_all_pending = |ins: &mut Instr,
-                            pending_sy: &mut [bool; RF_SLOTS],
-                            pending_ss: &mut [bool; RF_SLOTS],
-                            pending_ss_scalar: &mut [bool; RF_SLOTS],
-                            pending_ss_war: &mut [bool; RF_SLOTS],
-                            pending_ss_scalar_war: &mut [bool; RF_SLOTS],
-                            pending_ss_or_sy_war: &mut [bool; RF_SLOTS],
-                            any_sy: &mut bool,
-                            any_ss: &mut bool| {
-        if *any_sy {
-            ins.flags.sy = true;
-            pending_sy.fill(false);
-            pending_ss_or_sy_war.fill(false);
-            *any_sy = false;
-        }
-        if *any_ss {
-            ins.flags.ss = true;
-            pending_ss.fill(false);
-            pending_ss_scalar.fill(false);
-            pending_ss_war.fill(false);
-            pending_ss_scalar_war.fill(false);
-            pending_ss_or_sy_war.fill(false);
-            *any_ss = false;
-        }
-    };
+    let mut last_exit_sync = SyncState::default();
 
     for bi in 0..n_blk {
         blk_instr_start[bi] = out.len();
         let is_jp = is_jp_block[bi];
         let mut need_jp = is_jp;
+        let mut sync = blk_in[bi];
 
         // Propagate exact minimum ALU-write age across all already-emitted predecessors
         // (meet semilattice: min age = worst-case remaining latency across incoming paths).
         cycle = 16;
         last_write_full.fill(0);
         last_write_half.fill(0);
-        if !shader.blocks[bi].preds.is_empty() {
+        if !cfg_preds[bi].is_empty() {
             let mut min_age_full = [8u8; RF_SLOTS];
             let mut min_age_half = [8u8; RF_SLOTS];
-            for &p in &shader.blocks[bi].preds {
-                let pi = p.0 as usize;
+            for &pi in &cfg_preds[bi] {
                 if pi < bi {
                     for s in 0..RF_SLOTS {
                         min_age_full[s] = min_age_full[s].min(exit_age_full[pi][s]);
@@ -451,31 +1039,11 @@ pub fn legalize_and_schedule(
         let blk_len = block_instrs.len();
 
         for (ii, mut ins) in block_instrs.into_iter().enumerate() {
-            // Drop redundant fallthrough jump to immediately next block.
+            // Drop redundant fallthrough jump to immediately next block; CFG sync
+            // propagation flows pending `(sy)`/`(ss)` seamlessly into `bi + 1`.
             if ii + 1 == blk_len {
                 if let Op::Jump { target } = ins.op {
                     if target.0 as usize == bi + 1 {
-                        // Still drain pending scoreboards if next block is a join point!
-                        if is_jp_block[bi + 1] && (any_sy_inflight || any_ss_inflight) {
-                            let mut nop = Instr::new(Dst::None, Op::Nop);
-                            if need_jp {
-                                nop.flags.jp = true;
-                                need_jp = false;
-                            }
-                            sync_all_pending(
-                                &mut nop,
-                                &mut pending_sy,
-                                &mut pending_ss,
-                                &mut pending_ss_scalar,
-                                &mut pending_ss_war,
-                                &mut pending_ss_scalar_war,
-                                &mut pending_ss_or_sy_war,
-                                &mut any_sy_inflight,
-                                &mut any_ss_inflight,
-                            );
-                            out.push(nop);
-                            cycle += 1;
-                        }
                         continue;
                     }
                 }
@@ -503,11 +1071,19 @@ pub fn legalize_and_schedule(
                             }
                             out.push(z);
                             let slot = reg_slot(dr.offset(c));
-                            pending_ss[slot] = true;
-                            any_ss_inflight = true;
-                            last_write_full[slot] = 0;
-                            last_write_half[slot] = 0;
-                            cycle += 1;
+                            if dr.file.is_shared() {
+                                if dr.file == RegFile::SharedHalf {
+                                    sync.pending_ss_scalar_half.set(slot);
+                                } else {
+                                    sync.pending_ss_scalar_full.set(slot);
+                                }
+                                last_write_full[slot] = 0;
+                                last_write_half[slot] = 0;
+                            } else {
+                                last_write_full[slot] = cycle;
+                                last_write_half[slot] = 0;
+                                cycle += 1;
+                            }
                         }
                     }
                     ins.op = Op::MovMsk { comps: hw_comps };
@@ -560,23 +1136,20 @@ pub fn legalize_and_schedule(
                     }
                 }
                 // Drain in-flight scoreboards conservatively before subgroup CF.
-                if any_sy_inflight || any_ss_inflight {
+                if sync.any_sy() || sync.any_ss() {
                     let mut nop = Instr::new(Dst::None, Op::Nop);
                     if need_jp {
                         nop.flags.jp = true;
                         need_jp = false;
                     }
-                    sync_all_pending(
-                        &mut nop,
-                        &mut pending_sy,
-                        &mut pending_ss,
-                        &mut pending_ss_scalar,
-                        &mut pending_ss_war,
-                        &mut pending_ss_scalar_war,
-                        &mut pending_ss_or_sy_war,
-                        &mut any_sy_inflight,
-                        &mut any_ss_inflight,
-                    );
+                    if sync.any_sy() {
+                        nop.flags.sy = true;
+                        sync.apply_sy();
+                    }
+                    if sync.any_ss() {
+                        nop.flags.ss = true;
+                        sync.apply_ss();
+                    }
                     out.push(nop);
                     cycle += 1;
                 }
@@ -587,6 +1160,7 @@ pub fn legalize_and_schedule(
                     .ok_or("subgroup macro requires allocated dst reg")?;
                 match ins.op {
                     Op::Ballot { pred, comps } => {
+                        let dst_shared = dr.file.is_shared();
                         for c in 0..(comps as u16) {
                             let mut init = Instr::new(
                                 Dst::Reg(dr.offset(c)),
@@ -602,7 +1176,15 @@ pub fn legalize_and_schedule(
                                 need_jp = false;
                             }
                             out.push(init);
-                            cycle += 1;
+                            let slot = reg_slot(dr.offset(c));
+                            if dst_shared {
+                                last_write_full[slot] = 0;
+                                last_write_half[slot] = 0;
+                            } else {
+                                last_write_full[slot] = cycle;
+                                last_write_half[slot] = 0;
+                                cycle += 1;
+                            }
                         }
                         let mut br = Instr::new(
                             Dst::None,
@@ -625,14 +1207,18 @@ pub fn legalize_and_schedule(
                         join.flags.jp = true;
                         join.flags.ss = true;
                         out.push(join);
-                        cycle += 3;
-                        for c in 0..(comps as u16) {
-                            let slot = reg_slot(dr.offset(c));
-                            last_write_full[slot] = 0;
-                            last_write_half[slot] = 0;
+                        // Only `join` (Nop) advances the vector ALU delay counter (`BrRel` & `MovMsk` = 0).
+                        cycle += 1;
+                        if dst_shared {
+                            for c in 0..(comps as u16) {
+                                let slot = reg_slot(dr.offset(c));
+                                last_write_full[slot] = 0;
+                                last_write_half[slot] = 0;
+                            }
                         }
                     }
                     Op::VoteAny { pred } => {
+                        let dst_shared = dr.file.is_shared();
                         let mut init = Instr::new(
                             Dst::Reg(dr),
                             Op::Mov {
@@ -668,12 +1254,25 @@ pub fn legalize_and_schedule(
                         let mut join = Instr::new(Dst::None, Op::Nop);
                         join.flags.jp = true;
                         out.push(join);
-                        cycle += 4;
                         let slot = reg_slot(dr);
-                        last_write_full[slot] = cycle - 1;
-                        last_write_half[slot] = 0;
+                        if dst_shared {
+                            cycle += 1;
+                            if dr.file == RegFile::SharedHalf {
+                                sync.pending_ss_scalar_half.set(slot);
+                            } else {
+                                sync.pending_ss_scalar_full.set(slot);
+                            }
+                            last_write_full[slot] = 0;
+                            last_write_half[slot] = 0;
+                        } else {
+                            // `init` (+1), `BallRel` (+0), `mov 1` (+1), `join` (+1).
+                            cycle += 3;
+                            last_write_full[slot] = cycle - 2;
+                            last_write_half[slot] = 0;
+                        }
                     }
                     Op::VoteAll { pred } => {
+                        let dst_shared = dr.file.is_shared();
                         let mut init = Instr::new(
                             Dst::Reg(dr),
                             Op::Mov {
@@ -709,12 +1308,24 @@ pub fn legalize_and_schedule(
                         let mut join = Instr::new(Dst::None, Op::Nop);
                         join.flags.jp = true;
                         out.push(join);
-                        cycle += 4;
                         let slot = reg_slot(dr);
-                        last_write_full[slot] = cycle - 1;
-                        last_write_half[slot] = 0;
+                        if dst_shared {
+                            cycle += 1;
+                            if dr.file == RegFile::SharedHalf {
+                                sync.pending_ss_scalar_half.set(slot);
+                            } else {
+                                sync.pending_ss_scalar_full.set(slot);
+                            }
+                            last_write_full[slot] = 0;
+                            last_write_half[slot] = 0;
+                        } else {
+                            cycle += 3;
+                            last_write_full[slot] = cycle - 2;
+                            last_write_half[slot] = 0;
+                        }
                     }
                     Op::Elect => {
+                        let dst_shared = dr.file.is_shared();
                         let mut init = Instr::new(
                             Dst::Reg(dr),
                             Op::Mov {
@@ -742,47 +1353,32 @@ pub fn legalize_and_schedule(
                         let mut join = Instr::new(Dst::None, Op::Nop);
                         join.flags.jp = true;
                         out.push(join);
-                        cycle += 4;
                         let slot = reg_slot(dr);
-                        last_write_full[slot] = cycle - 1;
-                        last_write_half[slot] = 0;
+                        if dst_shared {
+                            cycle += 1;
+                            if dr.file == RegFile::SharedHalf {
+                                sync.pending_ss_scalar_half.set(slot);
+                            } else {
+                                sync.pending_ss_scalar_full.set(slot);
+                            }
+                            last_write_full[slot] = 0;
+                            last_write_half[slot] = 0;
+                        } else {
+                            cycle += 3;
+                            last_write_full[slot] = cycle - 2;
+                            last_write_half[slot] = 0;
+                        }
                     }
                     _ => unreachable!(),
                 }
                 continue;
             }
 
-            // Before control-flow / barrier / end instructions, drain all pending
-            // scoreboards conservatively so loop back-edges and barriers are 100% safe!
-            let is_cf_or_bar = matches!(
-                ins.op,
-                Op::Jump { .. }
-                    | Op::Br { .. }
-                    | Op::Ball { .. }
-                    | Op::Bany { .. }
-                    | Op::Kill { .. }
-                    | Op::Shps { .. }
-                    | Op::Getone { .. }
-                    | Op::Shpe
-                    | Op::Bar { .. }
-                    | Op::Fence { .. }
-                    | Op::End
-            );
-
             // If this instruction requires `a1.x` (`Cat5` BindlessA1* or `LdcK`),
+            // sync any in-flight `a1.x` WAR hazard (and fold any `ss` needed by `ins`
+            // onto `mova1` itself to avoid an extra `(ss)nop` before Cat5/Cat6!), then
             // emit `mova1 a1.x, imm` + required `non_alu` delay ahead of it!
-            let a1_imm_needed: Option<u32> = match &ins.op {
-                Op::Cat5 {
-                    desc: Cat5Desc::BindlessA1Imm { a1_val, .. },
-                    ..
-                } => Some(*a1_val),
-                Op::Cat5 {
-                    desc: Cat5Desc::BindlessIndirect { a1_val: Some(v), .. },
-                    ..
-                } => Some(*v),
-                Op::LdcK { dst_const_comp, .. } => Some(*dst_const_comp as u32),
-                _ => None,
-            };
+            let a1_imm_needed = a1_imm_for_op(&ins.op);
             if let Some(a1_val) = a1_imm_needed {
                 let mut mova1 = Instr::new(
                     Dst::Reg(Reg { file: RegFile::Addr, idx: 1 }),
@@ -797,6 +1393,18 @@ pub fn legalize_and_schedule(
                     mova1.flags.jp = true;
                     need_jp = false;
                 }
+                let mova1_ss = sync.pending_a1_war
+                    || sync.force_ss
+                    || sync.required_flags(&ins, shader.gpu_gen).1;
+                let mova1_sy = sync.force_sy;
+                if mova1_ss {
+                    mova1.flags.ss = true;
+                    sync.apply_ss();
+                }
+                if mova1_sy {
+                    mova1.flags.sy = true;
+                    sync.apply_sy();
+                }
                 out.push(mova1);
                 let a1_slot = reg_slot(Reg { file: RegFile::Addr, idx: 1 });
                 last_write_half[a1_slot] = cycle;
@@ -809,134 +1417,9 @@ pub fn legalize_and_schedule(
                 cycle += wait.min(6);
             }
 
-            // Check if any source needs `(sy)` or `(ss)`.
-            let is_bar = matches!(ins.op, Op::Bar { .. });
-            let is_mem_or_atomic = matches!(
-                ins.op,
-                Op::Stg { .. }
-                    | Op::StibB { .. }
-                    | Op::Stp { .. }
-                    | Op::Ldg { .. }
-                    | Op::LdibB { .. }
-                    | Op::Ldp { .. }
-                    | Op::Ldl { .. }
-                    | Op::Stl { .. }
-                    | Op::AtomicB { .. }
-                    | Op::AtomicL { .. }
-                    | Op::AtomicG { .. }
-            );
-            let is_scalar_pred = shader.gpu_gen >= 7
-                && matches!(ins.dst, Dst::Reg(r) if r.file == RegFile::Pred)
-                && matches!(
-                    ins.op,
-                    Op::Cat2 { op, src1, src2, .. } if {
-                        let is_sh = |s: Src| matches!(s, Src::Reg(r) if r.file == RegFile::SharedFull);
-                        let is_uni = |s: Src| matches!(s, Src::Const(_) | Src::ImmI(_) | Src::ImmU(_) | Src::Flut(_)) || is_sh(s);
-                        if op.is_unary() {
-                            is_sh(src1)
-                        } else {
-                            (is_sh(src1) || is_sh(src2)) && is_uni(src1) && is_uni(src2)
-                        }
-                    }
-                );
-            let is_scalar_alu = is_scalar_pred
-                || (matches!(
-                    ins.op,
-                    Op::Mov { .. } | Op::Cat2 { .. } | Op::Cat3 { .. }
-                ) && matches!(ins.dst, Dst::Reg(r) if r.file == RegFile::SharedFull));
-
-            let mut defer_backedge_scalar_ss: Option<usize> = None;
-            if let Op::Jump { target } = ins.op {
-                let tbi = target.0 as usize;
-                if tbi <= bi
-                    && any_ss_inflight
-                    && !pending_ss.iter().any(|&b| b)
-                    && !pending_ss_war.iter().any(|&b| b)
-                    && !pending_ss_or_sy_war.iter().any(|&b| b)
-                {
-                    // Only Scalar ALU (`pending_ss_scalar` / `pending_ss_scalar_war`) is pending
-                    // at a loop back-edge `Jump` (e.g. `mov r48.z, r48.w; jump #l85`).
-                    // Defer `(ss)` onto the first non-scalar-ALU instruction in `target` that
-                    // reads/writes those shared regs (hiding scalar ALU + branch latency!).
-                    let t_start = blk_instr_start[tbi];
-                    for idx in t_start..out.len() {
-                        let tins = &out[idx];
-                        let t_is_sp = shader.gpu_gen >= 7
-                            && matches!(tins.dst, Dst::Reg(r) if r.file == RegFile::Pred)
-                            && matches!(
-                                tins.op,
-                                Op::Cat2 { op, src1, src2, .. } if {
-                                    let is_sh = |s: Src| matches!(s, Src::Reg(r) if r.file == RegFile::SharedFull);
-                                    let is_uni = |s: Src| matches!(s, Src::Const(_) | Src::ImmI(_) | Src::ImmU(_) | Src::Flut(_)) || is_sh(s);
-                                    if op.is_unary() { is_sh(src1) } else { (is_sh(src1) || is_sh(src2)) && is_uni(src1) && is_uni(src2) }
-                                }
-                            );
-                        let t_is_salu = t_is_sp
-                            || (matches!(tins.op, Op::Mov { .. } | Op::Cat2 { .. } | Op::Cat3 { .. })
-                                && matches!(tins.dst, Dst::Reg(r) if r.file == RegFile::SharedFull));
-                        let t_is_cf = matches!(
-                            tins.op,
-                            Op::Jump { .. } | Op::Br { .. } | Op::Ball { .. } | Op::Bany { .. } | Op::End
-                        );
-                        if !t_is_salu
-                            && (reads_any_slot(tins, &pending_ss_scalar)
-                                || writes_any_slot(tins, &pending_ss_scalar)
-                                || writes_any_slot(tins, &pending_ss_scalar_war)
-                                || t_is_cf)
-                        {
-                            // Can attach `(ss)` directly iff `tins` supports `(ss)` (Cat0–Cat4).
-                            let t_supports_ss = matches!(
-                                tins.op,
-                                Op::Nop
-                                    | Op::Mov { .. }
-                                    | Op::Cat2 { .. }
-                                    | Op::Cat3 { .. }
-                                    | Op::Cat4 { .. }
-                                    | Op::BaryF { .. }
-                                    | Op::FlatB { .. }
-                                    | Op::Br { .. }
-                                    | Op::Jump { .. }
-                                    | Op::End
-                            );
-                            if t_supports_ss {
-                                defer_backedge_scalar_ss = Some(idx);
-                            }
-                            break;
-                        }
-                        if tins.flags.ss {
-                            // Already synced before any conflict!
-                            defer_backedge_scalar_ss = Some(idx);
-                            break;
-                        }
-                    }
-                }
-            }
-            if let Some(tidx) = defer_backedge_scalar_ss {
-                out[tidx].flags.ss = true;
-                pending_ss_scalar.fill(false);
-                pending_ss_scalar_war.fill(false);
-                any_ss_inflight = false;
-            }
-
-            let need_sy = is_bar
-                || (any_sy_inflight
-                    && (is_cf_or_bar
-                        || reads_any_slot(&ins, &pending_sy)
-                        || writes_any_slot(&ins, &pending_sy)))
-                || (is_mem_or_atomic && any_sy_inflight);
-            let need_ss = is_bar
-                || (any_ss_inflight
-                    && (is_cf_or_bar
-                        || reads_any_slot(&ins, &pending_ss)
-                        || writes_any_slot(&ins, &pending_ss)
-                        || (!is_scalar_alu
-                            && (reads_any_slot(&ins, &pending_ss_scalar)
-                                || writes_any_slot(&ins, &pending_ss_scalar)
-                                || writes_any_slot(&ins, &pending_ss_scalar_war)))))
-                || (matches!(ins.op, Op::Ldl { .. } | Op::Stl { .. } | Op::AtomicL { .. })
-                    && any_ss_inflight)
-                || writes_any_slot(&ins, &pending_ss_war)
-                || (!need_sy && writes_any_slot(&ins, &pending_ss_or_sy_war));
+            let is_scalar_pred = is_scalar_pred_instr(&ins, shader.gpu_gen);
+            let is_scalar_alu = is_scalar_alu_instr(&ins, shader.gpu_gen);
+            let (need_sy, need_ss) = sync.required_flags(&ins, shader.gpu_gen);
 
             // Compute maximum required ALU RAW delay across all read sources.
             let mut max_wait: u32 = 0;
@@ -995,13 +1478,7 @@ pub fn legalize_and_schedule(
                 _ => None,
             };
             if let Some(tbi) = backedge_target {
-                let mut t_off: u32 = 1; // branch/jump itself occupies 1 cycle
-                let mut tidx = blk_instr_start[tbi];
-                while tidx < out.len() && t_off < 7 {
-                    let tins = &out[tidx];
-                    if matches!(tins.op, Op::Jump { .. } | Op::End) {
-                        break;
-                    }
+                let check_instr_at = |tins: &Instr, t_off: u32, max_wait: &mut u32| {
                     tins.for_each_src(|s| {
                         if let Src::Reg(r) = s {
                             let comps = src_comps_for_op(&tins.op, s);
@@ -1024,7 +1501,7 @@ pub fn legalize_and_schedule(
                                     let elapsed =
                                         (cycle + t_off).saturating_sub(last_write_full[slot]);
                                     if req > elapsed {
-                                        max_wait = max_wait.max(req - elapsed);
+                                        *max_wait = (*max_wait).max(req - elapsed);
                                     }
                                 }
                                 if last_write_half[slot] > 0 {
@@ -1038,38 +1515,77 @@ pub fn legalize_and_schedule(
                                     let elapsed =
                                         (cycle + t_off).saturating_sub(last_write_half[slot]);
                                     if req > elapsed {
-                                        max_wait = max_wait.max(req - elapsed);
+                                        *max_wait = (*max_wait).max(req - elapsed);
                                     }
                                 }
                             }
                         }
                     });
-                    if matches!(
-                        tins.op,
-                        Op::Br { .. } | Op::Ball { .. } | Op::Bany { .. }
-                    ) {
+                };
+
+                // Branch/jump itself advances vector ALU delay counter by 0 cycles!
+                let mut t_off: u32 = 0;
+                let mut tidx = blk_instr_start[tbi];
+                while tidx < out.len() && t_off < 7 {
+                    let tins = &out[tidx];
+                    if matches!(tins.op, Op::Jump { .. } | Op::End) {
                         break;
                     }
-                    t_off += 1 + tins.flags.repeat as u32 + tins.flags.nop as u32;
+                    check_instr_at(tins, t_off, &mut max_wait);
+                    // Also check forward taken branch target if it hasn't been linearized yet.
+                    if let Op::Br { target: ft, .. }
+                    | Op::Ball { target: ft, .. }
+                    | Op::Bany { target: ft, .. } = tins.op
+                    {
+                        let fti = ft.0 as usize;
+                        if fti > bi && fti < n_blk {
+                            let mut f_off = t_off;
+                            for fins in &shader.blocks[fti].instrs {
+                                if f_off >= 7 || matches!(fins.op, Op::Jump { .. } | Op::End) {
+                                    break;
+                                }
+                                check_instr_at(fins, f_off, &mut max_wait);
+                                if counts_alu_cycle(fins, shader.gpu_gen) {
+                                    f_off += 1;
+                                }
+                            }
+                        }
+                    }
+                    if counts_alu_cycle(tins, shader.gpu_gen) {
+                        t_off += 1 + tins.flags.repeat as u32 + tins.flags.nop as u32;
+                    }
                     tidx += 1;
                 }
             }
 
-            // Wait ALU delay slots via inline `(nopN)` on previous Cat2/Cat3 or explicit `nop`.
+            // Wait ALU delay slots via inline `(nopN)` on previous non-scalar Cat2/Cat3,
+            // extending a previous `nop`, or emitting explicit `(rptN)nop`.
             if max_wait > 0 {
                 let mut rem = max_wait;
-                // Can attach inline `(nop1..=3)` to previous Cat2/Cat3 if we are NOT at a jp
-                // boundary and previous instr has repeat==0 and nop==0.
                 if !need_jp {
                     if let Some(prev) = out.last_mut() {
-                        let can_inline = matches!(prev.op, Op::Cat2 { .. } | Op::Cat3 { .. })
+                        let prev_is_salu = is_scalar_alu_instr(prev, shader.gpu_gen);
+                        let can_inline = !is_scalar_alu
+                            && !prev_is_salu
+                            && matches!(prev.op, Op::Cat2 { .. } | Op::Cat3 { .. })
                             && prev.flags.repeat == 0
-                            && prev.flags.nop == 0;
+                            && prev.flags.nop < 3;
                         if can_inline {
-                            let inline = rem.min(3);
-                            prev.flags.nop = inline as u8;
+                            let avail = (3 - prev.flags.nop) as u32;
+                            let inline = rem.min(avail);
+                            prev.flags.nop += inline as u8;
                             cycle += inline;
                             rem -= inline;
+                        } else if matches!(prev.op, Op::Nop)
+                            && prev.flags.repeat < 5
+                            && !prev.flags.eogm
+                            && !prev.flags.eq
+                        {
+                            let avail = (5 - prev.flags.repeat) as u32;
+                            let ext = rem.min(avail);
+                            prev.flags.repeat += ext as u8;
+                            cycle += ext;
+                            rem -= ext;
                         }
                     }
                 }
@@ -1147,129 +1663,57 @@ pub fn legalize_and_schedule(
                     ins.flags.jp = false;
                 }
                 out.push(ssnop);
-                pending_ss.fill(false);
-                pending_ss_scalar.fill(false);
-                pending_ss_war.fill(false);
-                pending_ss_scalar_war.fill(false);
-                pending_ss_or_sy_war.fill(false);
-                any_ss_inflight = false;
+                sync.apply_ss();
                 cycle += 1;
             } else if need_ss {
                 ins.flags.ss = true;
-                pending_ss.fill(false);
-                pending_ss_scalar.fill(false);
-                pending_ss_war.fill(false);
-                pending_ss_scalar_war.fill(false);
-                pending_ss_or_sy_war.fill(false);
-                any_ss_inflight = false;
+                sync.apply_ss();
             }
 
             if need_sy {
                 ins.flags.sy = true;
-                pending_sy.fill(false);
-                pending_ss_or_sy_war.fill(false);
-                any_sy_inflight = false;
+                sync.apply_sy();
             }
 
-            // Track WAR hazards for asynchronous Cat4 (SFU), Cat5 (tex), Cat6, and
-            // Scalar ALU source operands (they may read source regs after issue!).
-            let is_store_op = matches!(
-                ins.op,
-                Op::Stg { .. }
-                    | Op::Stl { .. }
-                    | Op::Stp { .. }
-                    | Op::StibB { .. }
-                    | Op::Stc { .. }
-            );
-            let is_war_ss = is_store_op || (ins.is_ss_producer() && !is_scalar_alu);
-            let is_war_sy = ins.is_sy_producer();
-            if is_war_ss || is_war_sy || is_scalar_alu {
-                ins.for_each_src(|s| {
-                    if let Src::Reg(r) = s {
-                        let comps = src_comps_for_op(&ins.op, s);
-                        for c in 0..comps {
-                            let slot = reg_slot(r.offset(c));
-                            if is_scalar_alu {
-                                if r.file == RegFile::SharedFull {
-                                    pending_ss_scalar_war[slot] = true;
-                                    any_ss_inflight = true;
-                                }
-                            } else if is_war_ss {
-                                pending_ss_war[slot] = true;
-                                any_ss_inflight = true;
-                            } else {
-                                pending_ss_or_sy_war[slot] = true;
-                            }
-                        }
-                    }
-                });
-            }
-
-            // Record destination scoreboard / ALU write cycle.
+            // Update exact scoreboard state + vector ALU write cycles.
+            sync.record_instr(&ins, shader.gpu_gen);
             if let Dst::Reg(dr) = ins.dst {
-                let comps = ins.dst_comps.max(1) as u16;
-                let is_sy = ins.is_sy_producer();
-                let is_ss = ins.is_ss_producer();
-                let is_alu = matches!(
-                    ins.op,
-                    Op::Mov { .. }
-                        | Op::Cat2 { .. }
-                        | Op::Cat3 { .. }
-                        | Op::BaryF { .. }
-                        | Op::FlatB { .. }
-                );
-                let prod_half = dr.file.is_half();
-                for c in 0..comps {
-                    let slot = reg_slot(dr.offset(c));
-                    if is_sy {
-                        pending_sy[slot] = true;
-                        any_sy_inflight = true;
-                        last_write_full[slot] = 0;
-                        last_write_half[slot] = 0;
-                    } else if is_scalar_pred {
-                        // `up0.c` writes `p0.c` asynchronously via `(ss)` (per ir3_legalize.c).
-                        pending_ss[slot] = true;
-                        any_ss_inflight = true;
-                        last_write_full[slot] = 0;
-                        last_write_half[slot] = 0;
-                    } else if is_scalar_alu {
-                        pending_ss_scalar[slot] = true;
-                        any_ss_inflight = true;
-                        last_write_full[slot] = 0;
-                        last_write_half[slot] = 0;
-                    } else if is_ss {
-                        pending_ss[slot] = true;
-                        any_ss_inflight = true;
-                        last_write_full[slot] = 0;
-                        last_write_half[slot] = 0;
-                    } else if is_alu {
-                        if prod_half {
-                            last_write_half[slot] = cycle;
-                        } else {
-                            last_write_full[slot] = cycle;
+                if let Op::Cat5 { wrmask, .. } = ins.op {
+                    for c in 0..4u16 {
+                        if (wrmask & (1u8 << c)) != 0 {
+                            let slot = reg_slot(dr.offset(c));
+                            last_write_full[slot] = 0;
                             last_write_half[slot] = 0;
                         }
                     }
+                } else {
+                    let comps = ins.dst_comps.max(1) as u16;
+                    let is_sy = ins.is_sy_producer();
+                    let is_ss = ins.is_ss_producer();
+                    let is_alu = matches!(
+                        ins.op,
+                        Op::Mov { .. }
+                            | Op::Cat2 { .. }
+                            | Op::Cat3 { .. }
+                            | Op::BaryF { .. }
+                            | Op::FlatB { .. }
+                    );
+                    let prod_half = dr.file.is_half();
+                    for c in 0..comps {
+                        let slot = reg_slot(dr.offset(c));
+                        if is_sy || is_scalar_pred || is_scalar_alu || is_ss {
+                            last_write_full[slot] = 0;
+                            last_write_half[slot] = 0;
+                        } else if is_alu {
+                            if prod_half {
+                                last_write_half[slot] = cycle;
+                            } else {
+                                last_write_full[slot] = cycle;
+                                last_write_half[slot] = 0;
+                            }
+                        }
+                    }
                 }
-            }
-            // Stores, atomics, preamble const loads, and barriers engage memory pipelines.
-            match ins.op {
-                Op::Stg { .. }
-                | Op::StibB { .. }
-                | Op::Stp { .. }
-                | Op::AtomicB { .. }
-                | Op::AtomicG { .. }
-                | Op::LdcK { .. } => {
-                    any_sy_inflight = true;
-                }
-                Op::Stl { .. } | Op::AtomicL { .. } | Op::Stc { .. } | Op::Stsc { .. } => {
-                    any_ss_inflight = true;
-                }
-                Op::Bar { .. } | Op::Fence { .. } => {
-                    any_sy_inflight = true;
-                    any_ss_inflight = true;
-                }
-                _ => {}
             }
 
             // Dynamic `Op::Movs` with a register lane requires loading `a0.x` via
@@ -1325,10 +1769,29 @@ pub fn legalize_and_schedule(
                 }
                 out.push(ins);
                 out.push(pass2);
-                cycle += 2;
-            } else {
+                // Cat5 (`dsxpp.1` / `dsypp.1`) does NOT advance vector ALU delay counter!
+            } else if let Op::Fence { g, l, r, w, ccinv: true } = ins.op {
+                ins.op = Op::Fence { g, l, r, w, ccinv: false };
                 out.push(ins);
+                let mut ccinv = Instr::new(Dst::None, Op::Ccinv);
+                ccinv.flags.sy = true;
+                ccinv.flags.ss = true;
+                out.push(ccinv);
+                // Cat7 (`fence` / `ccinv`) does NOT advance vector ALU delay counter!
+            } else if matches!(ins.op, Op::ResinfoB { .. }) && !matches!(ins.dst, Dst::None) {
+                // Match `ir3_legalize.c:851`: non-dummy `resinfo` requires an immediate `(ss)nop`
+                // (already cleared in `sync.record_instr`).
+                out.push(ins);
+                let mut ssnop = Instr::new(Dst::None, Op::Nop);
+                ssnop.flags.ss = true;
+                out.push(ssnop);
                 cycle += 1;
+            } else {
+                let inc_cycle = counts_alu_cycle(&ins, shader.gpu_gen);
+                out.push(ins);
+                if inc_cycle {
+                    cycle += 1;
+                }
             }
         }
 
@@ -1340,6 +1803,8 @@ pub fn legalize_and_schedule(
             out.push(nop);
             cycle += 1;
         }
+
+        last_exit_sync = sync;
 
         // Snapshot exact exit ALU write ages for downstream successors.
         for s in 0..RF_SLOTS {
@@ -1356,22 +1821,98 @@ pub fn legalize_and_schedule(
         }
     }
 
-    // Ensure Fragment Shader releases varying local memory via `(ei)` on its
-    // last varying fetch (`bary.f`, or trailing dummy `bary.f (ei)r63.x, 0, r0.x`
-    // if last varying fetch is `flat.b`/`ldlv` to avoid A7xx/A8xx QCTDD10204462,
-    // or leading dummy `bary.f (ei)r63.x, 0, r0.x` when all varyings were moved
-    // into hardware `tex_prefetches`!).
+    // Ensure Fragment Shader releases varying local memory via `(ei)` ONLY when
+    // the last varying fetch lies in uniform control flow that dominates all exit
+    // blocks and is outside every loop (matching `ir3_legalize.c:2564-2596`).
+    // Otherwise omit `(ei)` — A5xx–A8xx automatically release varying LM at `end`.
+    let dominates_all_exits = |target_blk: usize| -> bool {
+        if n_blk == 0 || target_blk >= n_blk {
+            return false;
+        }
+        if target_blk == 0 {
+            return true;
+        }
+        let mut reachable = vec![false; n_blk];
+        let mut stack = vec![0usize];
+        reachable[0] = true;
+        while let Some(u) = stack.pop() {
+            for &s in &shader.blocks[u].succs {
+                let si = s.0 as usize;
+                if si < n_blk && !reachable[si] {
+                    reachable[si] = true;
+                    stack.push(si);
+                }
+            }
+        }
+        if !reachable[target_blk] {
+            return false;
+        }
+        let words = n_blk.div_ceil(64);
+        let mut dom = vec![vec![u64::MAX; words]; n_blk];
+        dom[0].fill(0);
+        dom[0][0] = 1;
+        let mut dom_changed = true;
+        while dom_changed {
+            dom_changed = false;
+            for b in 1..n_blk {
+                if !reachable[b] {
+                    continue;
+                }
+                let mut nd = vec![u64::MAX; words];
+                let mut any_pred = false;
+                for &p in &shader.blocks[b].preds {
+                    let pi = p.0 as usize;
+                    if pi < n_blk && reachable[pi] {
+                        any_pred = true;
+                        for w in 0..words {
+                            nd[w] &= dom[pi][w];
+                        }
+                    }
+                }
+                if !any_pred {
+                    nd.fill(0);
+                }
+                nd[b >> 6] |= 1u64 << (b & 63);
+                if nd != dom[b] {
+                    dom[b] = nd;
+                    dom_changed = true;
+                }
+            }
+        }
+        let mut any_exit = false;
+        for b in 0..n_blk {
+            if reachable[b] && is_exit_blk[b] {
+                any_exit = true;
+                if (dom[b][target_blk >> 6] & (1u64 << (target_blk & 63))) == 0 {
+                    return false;
+                }
+            }
+        }
+        any_exit
+    };
+
     let last_varying_idx = out
         .iter()
         .rposition(|i| matches!(i.op, Op::BaryF { .. } | Op::FlatB { .. } | Op::Ldlv { .. }));
     if let Some(vidx) = last_varying_idx {
-        match &mut out[vidx].op {
-            Op::BaryF { ei, .. } => {
-                *ei = true;
-            }
-            Op::FlatB { .. } | Op::Ldlv { .. } => {
-                // Insert dummy `(ss)bary.f (ei)r63.x, 0, r0.x` right after it!
-                // Note: shift blk_instr_start for any block starting after vidx.
+        let vblk = blk_instr_start
+            .partition_point(|&s| s <= vidx)
+            .saturating_sub(1);
+        if vblk < n_blk && !blk_in_loop[vblk] && dominates_all_exits(vblk) {
+            let has_ldlv = out[..=vidx]
+                .iter()
+                .any(|i| matches!(i.op, Op::Ldlv { .. }));
+            let need_fake_bary = match out[vidx].op {
+                Op::Ldlv { .. } => true,
+                Op::FlatB { .. } => unsafe { (*compiler.info).quirks.QCTDD10204462_flat_ei() },
+                _ => false,
+            };
+            if need_fake_bary {
+                // Insert dummy `bary.f (ei)r63.x, 0, r0.x` right after it!
+                // Guard `r0.x/r0.y` ALU RAW delay with `(rpt2)nop` so clobbered `r0`
+                // never hazards with the dummy `bary.f` on A7xx/Ldlv paths.
+                let mut guard_nop = Instr::new(Dst::None, Op::Nop);
+                guard_nop.flags.repeat = 2;
                 let mut dummy_bary = Instr::new(
                     Dst::Reg(Reg::shared_full(63 * 4)),
                     Op::BaryF {
@@ -1380,18 +1921,31 @@ pub fn legalize_and_schedule(
                         ei: true,
                     },
                 );
-                dummy_bary.flags.ss = true;
+                if has_ldlv {
+                    dummy_bary.flags.ss = true;
+                }
                 let insert_pos = vidx + 1;
-                out.insert(insert_pos, dummy_bary);
+                out.insert(insert_pos, guard_nop);
+                out.insert(insert_pos + 1, dummy_bary);
                 for bs in &mut blk_instr_start {
                     if *bs > vidx {
-                        *bs += 1;
+                        *bs += 2;
                     }
                 }
+            } else {
+                let vins = &mut out[vidx];
+                match &mut vins.op {
+                    Op::BaryF { ei, .. } | Op::FlatB { ei, .. } => {
+                        *ei = true;
+                        if has_ldlv {
+                            vins.flags.ss = true;
+                        }
+                    }
+                    _ => {}
+                }
             }
-            _ => {}
         }
-    } else if !shader.tex_prefetches.is_empty() {
+    } else if !shader.tex_prefetches.is_empty() && !blk_in_loop[0] {
         // Hardware initial tex prefetch without any remaining body bary.f requires
         // a leading dummy `bary.f (ei)r63.x, 0, r0.x` to unblock varying storage!
         let mut dummy_bary = Instr::new(
@@ -1412,10 +1966,10 @@ pub fn legalize_and_schedule(
     // Ensure shader ends with `end` + 4 trailing `nop`s (required by Adreno HW prefetch).
     if !matches!(out.last().map(|i| &i.op), Some(Op::End)) {
         let mut end = Instr::new(Dst::None, Op::End);
-        if any_sy_inflight {
+        if last_exit_sync.force_sy {
             end.flags.sy = true;
         }
-        if any_ss_inflight {
+        if last_exit_sync.force_ss {
             end.flags.ss = true;
         }
         out.push(end);
@@ -1655,6 +2209,58 @@ pub fn legalize_and_schedule(
     // 2.9. Lower Gen7/Gen8 `Cat5` scalar coordinate lists (`src1_alias`) into
     //      zero-cycle `alias.tex` instructions with 16-instr icache line alignment.
     insert_alias_tex(&mut out, &mut blk_instr_start, preamble_len)?;
+
+    // 2.95. Adreno A7xx/A8xx `QCTDD13523866`: if main body has only a single
+    //       non-mov ALU instruction and it reads a Const reg, insert a dummy
+    //       `mov.f32f32 r0.x, r0.x` right before `end` (per `ir3_compiler_nir.c:5879`).
+    if unsafe { (*compiler.info).quirks.QCTDD13523866_dummy_alu() } {
+        let mut single_alu_idx: Option<usize> = None;
+        let mut alu_count = 0usize;
+        for (idx, ins) in out.iter().enumerate() {
+            if matches!(
+                ins.op,
+                Op::Cat2 { .. }
+                    | Op::Cat3 { .. }
+                    | Op::Cat4 { .. }
+                    | Op::BaryF { .. }
+                    | Op::FlatB { .. }
+            ) {
+                alu_count += 1;
+                single_alu_idx = Some(idx);
+            }
+        }
+        if alu_count == 1 {
+            let mut has_const = false;
+            out[single_alu_idx.unwrap()].for_each_src(|s| {
+                if matches!(s, Src::Const(_)) {
+                    has_const = true;
+                }
+            });
+            if has_const {
+                if let Some(end_idx) = out.iter().position(|i| matches!(i.op, Op::End)) {
+                    let mut dummy = Instr::new(
+                        Dst::Reg(Reg::full(0)),
+                        Op::Mov {
+                            src_ty: HwType::F32,
+                            dst_ty: HwType::F32,
+                            src: Src::Reg(Reg::full(0)),
+                            round: 0,
+                        },
+                    );
+                    if out[end_idx].flags.jp {
+                        dummy.flags.jp = true;
+                        out[end_idx].flags.jp = false;
+                    }
+                    out.insert(end_idx, dummy);
+                    for bs in &mut blk_instr_start {
+                        if *bs > end_idx {
+                            *bs += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // 3. Patch exact relative signed branch offsets (in 64-bit instruction units).
     let mut branch_offsets = vec![0i32; out.len()];
@@ -1933,11 +2539,14 @@ fn pack_repeats(out: &mut Vec<Instr>, blk_instr_start: &mut [usize]) {
                     },
                     Op::FlatB {
                         inloc: inm,
-                        ei: false,
+                        ei: ei_m,
                     },
                 ) if *inm == *in0 + m => {
                     s1_r = Some(true);
                     s2_r = Some(true);
+                    if *ei_m {
+                        end_with_ei = true;
+                    }
                     true
                 }
                 (
@@ -2043,8 +2652,11 @@ fn pack_repeats(out: &mut Vec<Instr>, blk_instr_start: &mut [usize]) {
             head.flags.src2_r = s2_r.unwrap_or(false);
             head.flags.src3_r = s3_r.unwrap_or(false);
             if end_with_ei {
-                if let Op::BaryF { ref mut ei, .. } = head.op {
-                    *ei = true;
+                match &mut head.op {
+                    Op::BaryF { ei, .. } | Op::FlatB { ei, .. } => {
+                        *ei = true;
+                    }
+                    _ => {}
                 }
             }
         }

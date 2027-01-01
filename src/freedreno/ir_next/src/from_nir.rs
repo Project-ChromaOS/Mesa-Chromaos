@@ -26,6 +26,7 @@ struct BindlessDesc {
     base: u8,
     idx: Src, // ImmU(u32) or Ssa(SsaId)
     uniform: bool,
+    can_speculate: bool,
 }
 
 /// Scalar SSA values representing a NIR `nir_def` (up to 4 components, or 2x32 for u64).
@@ -97,13 +98,222 @@ struct LowerCtx<'a> {
     scalar_sysvals: HashMap<u8, SsaId>,  // gl_system_value -> scalar SsaId
     fs_bary_sysvals: HashMap<u8, SsaId>, // gl_system_value -> 2-comp vec SsaId
     bary_def_vec: HashMap<usize, SsaId>, // nir_def ptr of load_barycentric_* -> 2-comp vec SsaId
-    fs_varyings: HashMap<u8, (u8, u8, bool)>, // slot -> (inloc, max_comps, flat)
+    fs_varyings: HashMap<(u8, bool), (u8, u8)>, // (slot, is_flat) -> (inloc, compmask)
     fs_frag_coord: Option<[SsaId; 4]>,
     fs_front_face: Option<SsaId>,
-    outputs: HashMap<(u8, u8), ([Option<SsaId>; 4], RegFile)>, // (slot, view) -> (comps, file)
+    output_files: HashMap<(u8, u8), RegFile>,          // (slot, view) -> file
+    output_written_mask: HashMap<(u8, u8), u8>,        // (slot, view) -> component bitmask
+    output_defs: HashMap<(u8, u8, usize, BlockId), SsaId>, // (slot, view, comp, block) -> SsaId
 }
 
 impl<'a> LowerCtx<'a> {
+    fn mark_memory_write(&mut self) {
+        self.shader.writes_memory = true;
+        if self.stage == MESA_SHADER_FRAGMENT && !self.shader.early_fragment_tests {
+            self.shader.no_earlyz = true;
+        }
+    }
+
+    #[inline(always)]
+    fn fs_varying_comp_inloc(base_inloc: u8, mask: u8, comp: u8) -> u16 {
+        let lower_bits = mask & ((1u8 << comp) - 1);
+        (base_inloc + lower_bits.count_ones() as u8) as u16
+    }
+
+    /// Add an unsigned 32-bit offset (`add_lo`, zero-extended) to 64-bit `(alo, ahi)`.
+    fn emit_add_u64_u32(&mut self, alo: SsaId, ahi: SsaId, add_lo: SsaId) -> (SsaId, SsaId) {
+        let sum_lo = self.emit_cat2(
+            Cat2Op::AddU,
+            true,
+            RegFile::Full,
+            HwCond::Lt,
+            Src::Ssa(alo),
+            SrcMod::None,
+            Src::Ssa(add_lo),
+            SrcMod::None,
+        );
+        let carry = self.emit_cat2(
+            Cat2Op::CmpSU,
+            true,
+            RegFile::Full,
+            HwCond::Lt,
+            Src::Ssa(sum_lo),
+            SrcMod::None,
+            Src::Ssa(alo),
+            SrcMod::None,
+        );
+        let sum_hi = self.emit_cat2(
+            Cat2Op::AddU,
+            true,
+            RegFile::Full,
+            HwCond::Lt,
+            Src::Ssa(ahi),
+            SrcMod::None,
+            Src::Ssa(carry),
+            SrcMod::None,
+        );
+        (sum_lo, sum_hi)
+    }
+
+    /// Add a constant unsigned 64-bit byte offset to 64-bit `(alo, ahi)`.
+    fn emit_add_u64_u64(&mut self, alo: SsaId, ahi: SsaId, add: u64) -> (SsaId, SsaId) {
+        if add == 0 {
+            return (alo, ahi);
+        }
+        let off_lo = self.emit_imm_u32(add as u32);
+        let (sum_lo, hi1) = self.emit_add_u64_u32(alo, ahi, off_lo);
+        let hi_part = (add >> 32) as u32;
+        if hi_part == 0 {
+            (sum_lo, hi1)
+        } else {
+            let off_hi = self.emit_imm_u32(hi_part);
+            let sum_hi = self.emit_cat2(
+                Cat2Op::AddU,
+                true,
+                RegFile::Full,
+                HwCond::Lt,
+                Src::Ssa(hi1),
+                SrcMod::None,
+                Src::Ssa(off_hi),
+                SrcMod::None,
+            );
+            (sum_lo, sum_hi)
+        }
+    }
+
+    /// Lower `load_global*_offset` / `store_global_offset` addressing (matching `ir3_ldg_stg.h`):
+    /// includes `intr.base()` with `offset_shift`, zero-extends dynamic 32-bit offsets,
+    /// and folds offsets exceeding 13-bit signed `Ldg`/`Stg` range (incl. `max_delta`).
+    fn resolve_global_offset(
+        &mut self,
+        intr: &nir_intrinsic_instr,
+        off_src_idx: usize,
+        alo: SsaId,
+        ahi: SsaId,
+        max_delta: i32,
+    ) -> Result<(SsaId, SsaId, i32), String> {
+        let base_u = intr.base() as u32;
+        let shift = intr.offset_shift();
+        let off_src = intr.get_src(off_src_idx);
+        if let Some(off_u) = off_src.as_uint() {
+            let full_bytes: u64 = (base_u.wrapping_add(off_u as u32) as u64) << shift;
+            if full_bytes + (max_delta as u64) <= 4095 {
+                Ok((alo, ahi, full_bytes as i32))
+            } else {
+                let (nlo, nhi) = self.emit_add_u64_u64(alo, ahi, full_bytes);
+                Ok((nlo, nhi, 0))
+            }
+        } else {
+            let mut dyn_off = self.get_def(off_src.as_def())?.comp(0)?;
+            if shift > 0 {
+                dyn_off = self.emit_cat2(
+                    Cat2Op::ShlB,
+                    true,
+                    RegFile::Full,
+                    HwCond::Lt,
+                    Src::Ssa(dyn_off),
+                    SrcMod::None,
+                    Src::ImmI(shift as i32),
+                    SrcMod::None,
+                );
+            }
+            let (mut nlo, mut nhi) = self.emit_add_u64_u32(alo, ahi, dyn_off);
+            let base_bytes: u64 = (base_u as u64) << shift;
+            if base_bytes + (max_delta as u64) <= 4095 {
+                Ok((nlo, nhi, base_bytes as i32))
+            } else {
+                (nlo, nhi) = self.emit_add_u64_u64(nlo, nhi, base_bytes);
+                Ok((nlo, nhi, 0))
+            }
+        }
+    }
+
+    fn emit_zero_in_block(&mut self, blk: BlockId, file: RegFile) -> SsaId {
+        let dst = self.shader.new_ssa(file, 1);
+        let ins = if file.is_half() {
+            Instr::new(
+                Dst::Ssa(dst),
+                Op::Mov {
+                    src_ty: HwType::U16,
+                    dst_ty: HwType::U16,
+                    src: Src::ImmU(0),
+                    round: 0,
+                },
+            )
+        } else {
+            Instr::new(
+                Dst::Ssa(dst),
+                Op::Mov {
+                    src_ty: HwType::U32,
+                    dst_ty: HwType::U32,
+                    src: Src::ImmU(0),
+                    round: 0,
+                },
+            )
+        };
+        let instrs = &mut self.shader.blocks[blk.0 as usize].instrs;
+        let insert_pos = instrs
+            .iter()
+            .position(|i| !matches!(i.op, Op::Phi(_) | Op::Input { .. }))
+            .unwrap_or(instrs.len());
+        instrs.insert(insert_pos, ins);
+        dst
+    }
+
+    fn read_output_at(
+        &mut self,
+        slot: u8,
+        view: u8,
+        comp: usize,
+        blk: BlockId,
+        file: RegFile,
+    ) -> SsaId {
+        if let Some(&ssa) = self.output_defs.get(&(slot, view, comp, blk)) {
+            return ssa;
+        }
+        let preds = self.shader.blocks[blk.0 as usize].preds.clone();
+        if preds.is_empty() {
+            let z = self.emit_zero_in_block(blk, file);
+            self.output_defs.insert((slot, view, comp, blk), z);
+            return z;
+        }
+        if preds.len() == 1 {
+            let v = self.read_output_at(slot, view, comp, preds[0], file);
+            self.output_defs.insert((slot, view, comp, blk), v);
+            return v;
+        }
+        // Multiple predecessors: insert cycle-safe Phi (Braun et al. SSA construction).
+        let phi_ssa = self.shader.new_ssa(file, 1);
+        self.output_defs.insert((slot, view, comp, blk), phi_ssa);
+        let mut incoming: Vec<(BlockId, Src)> = Vec::with_capacity(preds.len());
+        let mut unique: Option<SsaId> = None;
+        let mut is_trivial = true;
+        let mut self_ref = false;
+        for p in preds {
+            let v = self.read_output_at(slot, view, comp, p, file);
+            incoming.push((p, Src::Ssa(v)));
+            if v == phi_ssa {
+                self_ref = true;
+            } else {
+                match unique {
+                    None => unique = Some(v),
+                    Some(u) if u == v => {}
+                    Some(_) => is_trivial = false,
+                }
+            }
+        }
+        if is_trivial && !self_ref {
+            if let Some(u) = unique {
+                self.output_defs.insert((slot, view, comp, blk), u);
+                return u;
+            }
+        }
+        self.shader.blocks[blk.0 as usize]
+            .instrs
+            .insert(0, Instr::new(Dst::Ssa(phi_ssa), Op::Phi(incoming)));
+        phi_ssa
+    }
+
     fn emit(&mut self, ins: Instr) {
         self.shader.blocks[self.cur_block.0 as usize].instrs.push(ins);
     }
@@ -235,9 +445,8 @@ impl<'a> LowerCtx<'a> {
             return arr;
         }
         // Pre-colored r48.x, r48.y, r48.z (shared GPR) for SYSTEM_VALUE_WORKGROUP_ID.
-        // IMPORTANT: On Adreno A7xx/A8xx, writing shared GPRs (r48..r63) outside a
-        // preamble (`shps`..`shpe`) is illegal — copy DIRECTLY from hardware
-        // r48.x/y/z into normal Full GPRs without any intermediate SharedFull copy!
+        // Split via proper SSA `Op::Split` + `Op::Mov` to per-fiber Full GPRs so `vec_ssa`
+        // stays live across the copies and cannot be clobbered by `SharedFull` RA!
         let regid = 48u16 * 4;
         let vec_ssa = self.shader.new_fixed_ssa(Reg::shared_full(regid), 3);
         self.shader.sysval_inputs.push((
@@ -245,6 +454,9 @@ impl<'a> LowerCtx<'a> {
             regid as u8,
             0x7,
         ));
+        let sh_x = self.shader.new_ssa(RegFile::SharedFull, 1);
+        let sh_y = self.shader.new_ssa(RegFile::SharedFull, 1);
+        let sh_z = self.shader.new_ssa(RegFile::SharedFull, 1);
         let x = self.shader.new_ssa(RegFile::Full, 1);
         let y = self.shader.new_ssa(RegFile::Full, 1);
         let z = self.shader.new_ssa(RegFile::Full, 1);
@@ -255,7 +467,7 @@ impl<'a> LowerCtx<'a> {
             Op::Mov {
                 src_ty: HwType::U32,
                 dst_ty: HwType::U32,
-                src: Src::Reg(Reg::shared_full(regid + 2)),
+                src: Src::Ssa(sh_z),
                 round: 0,
             },
         ));
@@ -264,7 +476,7 @@ impl<'a> LowerCtx<'a> {
             Op::Mov {
                 src_ty: HwType::U32,
                 dst_ty: HwType::U32,
-                src: Src::Reg(Reg::shared_full(regid + 1)),
+                src: Src::Ssa(sh_y),
                 round: 0,
             },
         ));
@@ -273,8 +485,29 @@ impl<'a> LowerCtx<'a> {
             Op::Mov {
                 src_ty: HwType::U32,
                 dst_ty: HwType::U32,
-                src: Src::Reg(Reg::shared_full(regid)),
+                src: Src::Ssa(sh_x),
                 round: 0,
+            },
+        ));
+        self.emit_entry_front(Instr::new(
+            Dst::Ssa(sh_z),
+            Op::Split {
+                src: Src::Ssa(vec_ssa),
+                comp: 2,
+            },
+        ));
+        self.emit_entry_front(Instr::new(
+            Dst::Ssa(sh_y),
+            Op::Split {
+                src: Src::Ssa(vec_ssa),
+                comp: 1,
+            },
+        ));
+        self.emit_entry_front(Instr::new(
+            Dst::Ssa(sh_x),
+            Op::Split {
+                src: Src::Ssa(vec_ssa),
+                comp: 0,
             },
         ));
         self.emit_entry_front(Instr::with_comps(
@@ -500,10 +733,12 @@ impl<'a> LowerCtx<'a> {
 
         // Query ops (`query_levels`, `txs`).
         if tex.op == nir_texop_query_levels {
-            // `getinfo.u32 (z)dst` -> comp 2; add 1 if levels_add_one.
-            let raw = self.shader.new_ssa(dst_file, 1);
-            self.emit(Instr::new(
-                Dst::Ssa(raw),
+            // `getinfo.u32 (z)dst` writes sparse component 2 (`dst + 2`), NOT `dst + 0`
+            // (per `ir3_compiler_nir.c:4241-4246`), so allocate 3 comps and Split comp 2!
+            let raw_vec = self.shader.new_ssa(dst_file, 3);
+            self.emit(Instr::with_comps(
+                Dst::Ssa(raw_vec),
+                3,
                 Op::Cat5 {
                     op: Cat5Op::Getinfo,
                     ty: dst_ty,
@@ -523,6 +758,14 @@ impl<'a> LowerCtx<'a> {
                     src2: None,
                     src2_comps: 0,
                     src2_alias: None,
+                },
+            ));
+            let raw = self.shader.new_ssa(dst_file, 1);
+            self.emit(Instr::new(
+                Dst::Ssa(raw),
+                Op::Split {
+                    src: Src::Ssa(raw_vec),
+                    comp: 2,
                 },
             ));
             let res = if self.compiler.levels_add_one {
@@ -1165,6 +1408,7 @@ impl<'a> LowerCtx<'a> {
                     ubo_uniform: true,
                     offset: Src::ImmU(vec4_idx),
                     u: false,
+                    can_speculate: true,
                 },
             ));
             Ok(self.emit_splits(dst_vec, RegFile::Full, n))
@@ -1307,28 +1551,29 @@ impl<'a> LowerCtx<'a> {
             }
         } else if self.stage == MESA_SHADER_FRAGMENT {
             // FS: gather all varyings (`load_interpolated_input`, `load_input`,
-            // `load_primitive_id`, `load_layer_id`).
-            let mut var_info: HashMap<u8, (u8, bool)> = HashMap::new(); // slot -> (mask, flat)
+            // `load_primitive_id`, `load_layer_id`, `load_view_index`), tracking
+            // smooth vs flat masks separately so mixed slots get distinct VPC entries!
+            let mut var_info: HashMap<u8, (u8, u8)> = HashMap::new(); // slot -> (smooth_mask, flat_mask)
             for nb in entry.iter_blocks() {
                 for ins in nb.iter_instr_list() {
                     let Some(intr) = ins.as_intrinsic() else { continue };
                     if intr.intrinsic == nir_intrinsic_load_primitive_id {
                         let slot = VARYING_SLOT_PRIMITIVE_ID as u8;
-                        let entry = var_info.entry(slot).or_insert((0, true));
-                        entry.0 |= 0x1;
+                        let entry = var_info.entry(slot).or_insert((0, 0));
+                        entry.1 |= 0x1;
                         self.shader.reads_primid = true;
                         continue;
                     }
                     if intr.intrinsic == nir_intrinsic_load_layer_id {
                         let slot = VARYING_SLOT_LAYER as u8;
-                        let entry = var_info.entry(slot).or_insert((0, true));
-                        entry.0 |= 0x1;
+                        let entry = var_info.entry(slot).or_insert((0, 0));
+                        entry.1 |= 0x1;
                         continue;
                     }
                     if intr.intrinsic == nir_intrinsic_load_view_index {
                         let slot = VARYING_SLOT_VIEW_INDEX as u8;
-                        let entry = var_info.entry(slot).or_insert((0, true));
-                        entry.0 |= 0x1;
+                        let entry = var_info.entry(slot).or_insert((0, 0));
+                        entry.1 |= 0x1;
                         continue;
                     }
                     let (off_idx, is_flat) = match intr.intrinsic {
@@ -1351,34 +1596,75 @@ impl<'a> LowerCtx<'a> {
                     let frac = intr.component();
                     let ncomp = intr.def.num_components as u32;
                     let mask = (((1u32 << ncomp) - 1) << frac) as u8;
-                    let entry = var_info.entry(slot).or_insert((0, is_flat));
-                    entry.0 |= mask;
-                    entry.1 &= is_flat;
+                    let entry = var_info.entry(slot).or_insert((0, 0));
+                    if is_flat {
+                        entry.1 |= mask;
+                    } else {
+                        entry.0 |= mask;
+                    }
                 }
             }
-            let mut vars: Vec<(u8, u8, bool)> = var_info
+            let mut vars: Vec<(u8, u8, u8)> = var_info
                 .into_iter()
-                .map(|(s, (m, f))| (s, m, f))
+                .map(|(s, (sm, fm))| (s, sm, fm))
                 .collect();
             // Sort normal varyings first, VARYING_SLOT_PRIMITIVE_ID last.
             vars.sort_by_key(|&(s, _, _)| (s == VARYING_SLOT_PRIMITIVE_ID as u8, s));
 
             let mut inloc: u8 = 0;
-            for (slot, mask, flat) in vars {
-                let maxcomp = (8 - mask.leading_zeros()) as u8;
-                let packed_mask = (1u8 << maxcomp) - 1;
-                self.shader.stage_inputs.push(ShaderInputDesc {
-                    slot,
-                    regid: 0,
-                    compmask: packed_mask,
-                    inloc,
-                    sysval: false,
-                    bary: true,
-                    flat,
-                    half: false,
-                });
-                self.fs_varyings.insert(slot, (inloc, maxcomp, flat));
-                inloc += maxcomp;
+            for (slot, smooth_mask, flat_mask) in vars {
+                if smooth_mask != 0 && flat_mask != 0 {
+                    // Mixed smooth + flat components packed in the same slot:
+                    // emit separate `stage_inputs` entries so `tu6_vpc_varying_mode`
+                    // sets `INTERP_SMOOTH` vs `INTERP_FLAT` accurately per component!
+                    let sm_span = (8 - smooth_mask.leading_zeros()) as u8;
+                    self.shader.stage_inputs.push(ShaderInputDesc {
+                        slot,
+                        regid: 0,
+                        compmask: smooth_mask,
+                        inloc,
+                        sysval: false,
+                        bary: true,
+                        flat: false,
+                        half: false,
+                    });
+                    self.fs_varyings.insert((slot, false), (inloc, smooth_mask));
+                    inloc += sm_span;
+
+                    let fm_span = (8 - flat_mask.leading_zeros()) as u8;
+                    self.shader.stage_inputs.push(ShaderInputDesc {
+                        slot,
+                        regid: 0,
+                        compmask: flat_mask,
+                        inloc,
+                        sysval: false,
+                        bary: true,
+                        flat: true,
+                        half: false,
+                    });
+                    self.fs_varyings.insert((slot, true), (inloc, flat_mask));
+                    inloc += fm_span;
+                } else {
+                    let (mask, flat) = if flat_mask != 0 {
+                        (flat_mask, true)
+                    } else {
+                        (smooth_mask, false)
+                    };
+                    let maxcomp = (8 - mask.leading_zeros()) as u8;
+                    let packed_mask = (1u8 << maxcomp) - 1;
+                    self.shader.stage_inputs.push(ShaderInputDesc {
+                        slot,
+                        regid: 0,
+                        compmask: packed_mask,
+                        inloc,
+                        sysval: false,
+                        bary: true,
+                        flat,
+                        half: false,
+                    });
+                    self.fs_varyings.insert((slot, flat), (inloc, packed_mask));
+                    inloc += maxcomp;
+                }
             }
             self.shader.total_in = inloc as u32;
             self.shader.varying_in = if inloc > 0 {
@@ -1391,7 +1677,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn emit_stage_outputs(&mut self, exit_block: BlockId) -> Result<(), String> {
-        if self.outputs.is_empty() {
+        if self.output_written_mask.is_empty() {
             return Ok(());
         }
         self.cur_block = exit_block;
@@ -1406,17 +1692,15 @@ impl<'a> LowerCtx<'a> {
             None
         };
 
-        let mut items: Vec<((u8, u8), ([Option<SsaId>; 4], RegFile))> =
-            self.outputs.drain().collect();
-        items.sort_by_key(|&(k, _)| k);
+        let mut items: Vec<((u8, u8), u8, RegFile)> = self
+            .output_written_mask
+            .iter()
+            .map(|(&k, &mask)| (k, mask, self.output_files[&k]))
+            .collect();
+        items.sort_by_key(|&(k, _, _)| k);
 
-        for ((slot, view), (comps, file)) in items {
-            let mut max_c = 0usize;
-            for c in 0..4 {
-                if comps[c].is_some() {
-                    max_c = c + 1;
-                }
-            }
+        for ((slot, view), written_mask, file) in items {
+            let max_c = (8 - written_mask.leading_zeros()) as usize;
             if max_c == 0 {
                 continue;
             }
@@ -1427,18 +1711,16 @@ impl<'a> LowerCtx<'a> {
             };
             let mut vec_ssas = Vec::with_capacity(max_c);
             for c in 0..max_c {
-                let s = match comps[c] {
-                    Some(id) => id,
-                    None => {
-                        if file.is_half() {
-                            self.emit_imm_u16(0)
-                        } else {
-                            self.emit_imm_u32(0)
-                        }
-                    }
+                let s = if (written_mask & (1u8 << c)) != 0 {
+                    self.read_output_at(slot, view, c, exit_block, file)
+                } else if file.is_half() {
+                    self.emit_imm_u16(0)
+                } else {
+                    self.emit_imm_u32(0)
                 };
                 vec_ssas.push(s);
             }
+            self.cur_block = exit_block;
             let out_vec = self.emit_collect(vec_ssas, file, ty);
             self.shader.stage_outputs.push(ShaderOutputDesc {
                 slot,
@@ -2329,15 +2611,64 @@ impl<'a> LowerCtx<'a> {
                     b32
                 }
             }
-            nir_op_umul24 => {
+            nir_op_umul24 | nir_op_umul24_relaxed => {
                 let a = self.alu_src_ssa(alu, 0)?;
                 let b = self.alu_src_ssa(alu, 1)?;
                 self.emit_cat2(Cat2Op::MulU24, full, dst_file, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::Ssa(b), SrcMod::None)
             }
-            nir_op_imul24 => {
+            nir_op_imul24 | nir_op_imul24_relaxed => {
                 let a = self.alu_src_ssa(alu, 0)?;
                 let b = self.alu_src_ssa(alu, 1)?;
                 self.emit_cat2(Cat2Op::MulS24, full, dst_file, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::Ssa(b), SrcMod::None)
+            }
+            nir_op_umul_16x16 => {
+                let a = self.alu_src_ssa(alu, 0)?;
+                let b = self.alu_src_ssa(alu, 1)?;
+                self.emit_cat2(Cat2Op::MullU, true, RegFile::Full, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::Ssa(b), SrcMod::None)
+            }
+            nir_op_umul_32x16 => {
+                // `src0 * (uint16_t)src1` = `madsh.m16(b, a, mull.u(a, b))` (per `ir3_nir_imul.py:11`).
+                let a = self.alu_src_ssa(alu, 0)?;
+                let b = self.alu_src_ssa(alu, 1)?;
+                let lo = self.emit_cat2(Cat2Op::MullU, true, RegFile::Full, HwCond::Lt, Src::Ssa(a), SrcMod::None, Src::Ssa(b), SrcMod::None);
+                self.emit_cat3(Cat3Op::MadshM16, RegFile::Full, Src::Ssa(b), false, Src::Ssa(a), false, Src::Ssa(lo), false)
+            }
+            nir_op_imul_32x16 => {
+                // `src0 * (int16_t)src1`: sign-extend low 16 bits of `b`, then 32-bit imul.
+                let a = self.alu_src_ssa(alu, 0)?;
+                let b = self.alu_src_ssa(alu, 1)?;
+                let b_shl = self.emit_cat2(Cat2Op::ShlB, true, RegFile::Full, HwCond::Lt, Src::Ssa(b), SrcMod::None, Src::ImmI(16), SrcMod::None);
+                let b_sext = self.emit_cat2(Cat2Op::AshrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(b_shl), SrcMod::None, Src::ImmI(16), SrcMod::None);
+                self.emit_imul32(a, b_sext)
+            }
+            nir_op_umad24 | nir_op_umad24_relaxed => {
+                let a = self.alu_src_ssa(alu, 0)?;
+                let b = self.alu_src_ssa(alu, 1)?;
+                let c = self.alu_src_ssa(alu, 2)?;
+                self.emit_cat3(Cat3Op::MadU24, RegFile::Full, Src::Ssa(a), false, Src::Ssa(b), false, Src::Ssa(c), false)
+            }
+            nir_op_imad24_ir3 => {
+                let a = self.alu_src_ssa(alu, 0)?;
+                let b = self.alu_src_ssa(alu, 1)?;
+                let c = self.alu_src_ssa(alu, 2)?;
+                self.emit_cat3(Cat3Op::MadS24, RegFile::Full, Src::Ssa(a), false, Src::Ssa(b), false, Src::Ssa(c), false)
+            }
+            nir_op_imadsh_mix16_ir3 => {
+                let a = self.alu_src_ssa(alu, 0)?;
+                let b = self.alu_src_ssa(alu, 1)?;
+                let c = self.alu_src_ssa(alu, 2)?;
+                self.emit_cat3(Cat3Op::MadshM16, RegFile::Full, Src::Ssa(a), false, Src::Ssa(b), false, Src::Ssa(c), false)
+            }
+            nir_op_imad => {
+                let a = self.alu_src_ssa(alu, 0)?;
+                let b = self.alu_src_ssa(alu, 1)?;
+                let c = self.alu_src_ssa(alu, 2)?;
+                if !full {
+                    self.emit_cat3(Cat3Op::MadU16, RegFile::Half, Src::Ssa(a), false, Src::Ssa(b), false, Src::Ssa(c), false)
+                } else {
+                    let prod = self.emit_imul32(a, b);
+                    self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(prod), SrcMod::None, Src::Ssa(c), SrcMod::None)
+                }
             }
 
             // ---- Bitwise & Shift ----
@@ -2935,15 +3266,15 @@ impl<'a> LowerCtx<'a> {
             }
             nir_intrinsic_load_view_index => {
                 if self.stage == MESA_SHADER_FRAGMENT {
-                    let &(inloc, _, _) = self
+                    let &(inloc, mask) = self
                         .fs_varyings
-                        .get(&(VARYING_SLOT_VIEW_INDEX as u8))
+                        .get(&(VARYING_SLOT_VIEW_INDEX as u8, true))
                         .ok_or("missing prescanned FS view_index slot")?;
                     let s = self.shader.new_ssa(RegFile::Full, 1);
                     self.emit(Instr::new(
                         Dst::Ssa(s),
                         Op::FlatB {
-                            inloc: inloc as u16,
+                            inloc: Self::fs_varying_comp_inloc(inloc, mask, 0),
                             ei: false,
                         },
                     ));
@@ -2983,6 +3314,7 @@ impl<'a> LowerCtx<'a> {
                 self.set_def(&intr.def, NirVal::Scalars(vec![ssa]));
             }
             nir_intrinsic_load_sample_mask_in => {
+                self.shader.reads_smask = true;
                 let ssa = self.ensure_scalar_sysval(SYSTEM_VALUE_SAMPLE_MASK_IN as u8);
                 self.set_def(&intr.def, NirVal::Scalars(vec![ssa]));
             }
@@ -3082,9 +3414,9 @@ impl<'a> LowerCtx<'a> {
                     }
                     self.set_def(&intr.def, NirVal::Scalars(out));
                 } else if self.stage == MESA_SHADER_FRAGMENT {
-                    let &(base_inloc, _, _) = self
+                    let &(base_inloc, mask) = self
                         .fs_varyings
-                        .get(&slot)
+                        .get(&(slot, true))
                         .ok_or_else(|| format!("missing prescanned FS flat input slot {slot}"))?;
                     let is_half = intr.def.bit_size == 16;
                     let mut out = Vec::with_capacity(ncomp as usize);
@@ -3093,7 +3425,7 @@ impl<'a> LowerCtx<'a> {
                         self.emit(Instr::new(
                             Dst::Ssa(s),
                             Op::FlatB {
-                                inloc: (base_inloc + frac + c) as u16,
+                                inloc: Self::fs_varying_comp_inloc(base_inloc, mask, frac + c),
                                 ei: false,
                             },
                         ));
@@ -3127,15 +3459,15 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     VARYING_SLOT_LAYER as u8
                 };
-                let &(inloc, _, _) = self
+                let &(inloc, mask) = self
                     .fs_varyings
-                    .get(&slot)
+                    .get(&(slot, true))
                     .ok_or("missing prescanned primid/layer slot")?;
                 let s = self.shader.new_ssa(RegFile::Full, 1);
                 self.emit(Instr::new(
                     Dst::Ssa(s),
                     Op::FlatB {
-                        inloc: inloc as u16,
+                        inloc: Self::fs_varying_comp_inloc(inloc, mask, 0),
                         ei: false,
                     },
                 ));
@@ -3159,22 +3491,28 @@ impl<'a> LowerCtx<'a> {
                 let frac = intr.component() as u8;
                 let ncomp = intr.def.num_components;
                 let is_half = intr.def.bit_size == 16;
-                let &(base_inloc, _, _) = self
+                let &(base_inloc, mask) = self
                     .fs_varyings
-                    .get(&slot)
+                    .get(&(slot, false))
                     .ok_or_else(|| format!("missing prescanned FS varying slot {slot}"))?;
-                let mut out = Vec::with_capacity(ncomp as usize);
+                // Emit all `bary.f` instructions consecutively FIRST so `(rpt1..rpt3)bary.f`
+                // packing still triggers even when mediump converts outputs to F16!
+                let mut full_vals = Vec::with_capacity(ncomp as usize);
                 for c in 0..ncomp {
                     let s = self.shader.new_ssa(RegFile::Full, 1);
                     self.emit(Instr::new(
                         Dst::Ssa(s),
                         Op::BaryF {
-                            inloc: (base_inloc + frac + c) as u16,
+                            inloc: Self::fs_varying_comp_inloc(base_inloc, mask, frac + c),
                             ij: Src::Ssa(bary_vec),
                             ei: false,
                         },
                     ));
-                    if is_half {
+                    full_vals.push(s);
+                }
+                let out = if is_half {
+                    let mut half_vals = Vec::with_capacity(ncomp as usize);
+                    for s in full_vals {
                         let h = self.shader.new_ssa(RegFile::Half, 1);
                         self.emit(Instr::new(
                             Dst::Ssa(h),
@@ -3185,11 +3523,12 @@ impl<'a> LowerCtx<'a> {
                                 round: 1,
                             },
                         ));
-                        out.push(h);
-                    } else {
-                        out.push(s);
+                        half_vals.push(h);
                     }
-                }
+                    half_vals
+                } else {
+                    full_vals
+                };
                 self.set_def(&intr.def, NirVal::Scalars(out));
             }
             nir_intrinsic_store_output => {
@@ -3257,16 +3596,20 @@ impl<'a> LowerCtx<'a> {
                     }
                     v
                 };
-                let entry = self
-                    .outputs
-                    .entry((slot, 0))
-                    .or_insert(([None; 4], file));
-                if entry.1 != file {
-                    return Err("mixed half/full store_output on same slot".to_string());
+                let key = (slot, 0u8);
+                if let Some(&prev_file) = self.output_files.get(&key) {
+                    if prev_file != file {
+                        return Err("mixed half/full store_output on same slot".to_string());
+                    }
+                } else {
+                    self.output_files.insert(key, file);
                 }
+                let mask_entry = self.output_written_mask.entry(key).or_insert(0);
                 for c in 0..ncomp {
                     if (wrmask & (1u32 << c)) != 0 {
-                        entry.0[frac + c] = Some(vals[c]);
+                        *mask_entry |= 1u8 << (frac + c);
+                        self.output_defs
+                            .insert((slot, 0, frac + c, self.cur_block), vals[c]);
                     }
                 }
             }
@@ -3907,31 +4250,35 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     Src::Ssa(self.get_def(idx_src.as_def())?.comp(0)?)
                 };
+                let can_spec = (intr.access() & ACCESS_CAN_SPECULATE) != 0;
                 self.set_def(
                     &intr.def,
                     NirVal::Bindless(BindlessDesc {
                         base: desc_set,
                         idx,
                         uniform: true,
+                        can_speculate: can_spec,
                     }),
                 );
             }
 
             nir_intrinsic_load_ubo_vec4 => {
-                let (bindless, base, ubo_src, ubo_uniform) =
+                let (bindless, base, ubo_src, ubo_uniform, desc_spec) =
                     match self.resolve_bindless(intr.get_src(0), intr.access()) {
                         Ok(desc) => {
                             self.shader.bindless_ubo = true;
-                            (true, desc.base, desc.idx, desc.uniform)
+                            (true, desc.base, desc.idx, desc.uniform, desc.can_speculate)
                         }
                         Err(_) => {
                             let s0 = intr.get_src(0);
                             let Some(idx) = (s0.num_components() == 1).then(|| s0.as_uint()).flatten() else {
                                 return Err("dynamic bindful load_ubo_vec4".to_string());
                             };
-                            (false, 0u8, Src::ImmU(idx as u32), true)
+                            (false, 0u8, Src::ImmU(idx as u32), true, true)
                         }
                     };
+                let can_speculate =
+                    desc_spec || ((intr.access() & ACCESS_CAN_SPECULATE) != 0);
                 let bits = intr.def.bit_size;
                 let n = intr.def.num_components;
                 let comp_off = intr.component() as u8;
@@ -3965,6 +4312,7 @@ impl<'a> LowerCtx<'a> {
                         ubo_uniform,
                         offset,
                         u: false,
+                        can_speculate,
                     },
                 ));
                 let splits = self.emit_splits(dst_vec, RegFile::Full, hw_comps);
@@ -3976,20 +4324,22 @@ impl<'a> LowerCtx<'a> {
             }
 
             nir_intrinsic_load_ubo => {
-                let (bindless, base, ubo_src, ubo_uniform) =
+                let (bindless, base, ubo_src, ubo_uniform, desc_spec) =
                     match self.resolve_bindless(intr.get_src(0), intr.access()) {
                         Ok(desc) => {
                             self.shader.bindless_ubo = true;
-                            (true, desc.base, desc.idx, desc.uniform)
+                            (true, desc.base, desc.idx, desc.uniform, desc.can_speculate)
                         }
                         Err(_) => {
                             let s0 = intr.get_src(0);
                             let Some(idx) = (s0.num_components() == 1).then(|| s0.as_uint()).flatten() else {
                                 return Err("dynamic bindful load_ubo".to_string());
                             };
-                            (false, 0u8, Src::ImmU(idx as u32), true)
+                            (false, 0u8, Src::ImmU(idx as u32), true, true)
                         }
                     };
+                let can_speculate =
+                    desc_spec || ((intr.access() & ACCESS_CAN_SPECULATE) != 0);
                 let bits = intr.def.bit_size;
                 let n = intr.def.num_components;
                 let (hw_comps, is_u64) = if bits == 64 && n == 1 {
@@ -4027,6 +4377,7 @@ impl<'a> LowerCtx<'a> {
                         ubo_uniform,
                         offset: vec4_off,
                         u: false,
+                        can_speculate,
                     },
                 ));
                 let splits = self.emit_splits(dst_vec, RegFile::Full, hw_comps);
@@ -4097,6 +4448,7 @@ impl<'a> LowerCtx<'a> {
                 let cur_shift = intr.get_const_index(NIR_INTRINSIC_OFFSET_SHIFT) as i32;
                 self.shader.has_ssbo = true;
                 self.shader.bindless_ibo = true;
+                self.mark_memory_write();
 
                 if bits == 64 && n == 1 && wrmask == 1 {
                     let base_elem = self.lower_scaled_elem_offset(intr.get_src(2), 2, cur_shift)?;
@@ -4224,28 +4576,7 @@ impl<'a> LowerCtx<'a> {
                     intr.intrinsic,
                     nir_intrinsic_load_global_offset | nir_intrinsic_load_global_constant_offset
                 ) {
-                    let off_src = intr.get_src(1);
-                    if let Some(oi) = off_src.as_int() {
-                        if (-4096..=4095).contains(&oi) {
-                            imm_off = oi as i32;
-                        } else {
-                            let off_lo = self.emit_imm_u32(oi as u32);
-                            let off_hi = self.emit_imm_u32((oi >> 32) as u32);
-                            let sum_lo = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(alo), SrcMod::None, Src::Ssa(off_lo), SrcMod::None);
-                            let carry = self.emit_cat2(Cat2Op::CmpSU, true, RegFile::Full, HwCond::Lt, Src::Ssa(sum_lo), SrcMod::None, Src::Ssa(alo), SrcMod::None);
-                            let hi1 = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(ahi), SrcMod::None, Src::Ssa(off_hi), SrcMod::None);
-                            ahi = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(hi1), SrcMod::None, Src::Ssa(carry), SrcMod::None);
-                            alo = sum_lo;
-                        }
-                    } else {
-                        let off_s = self.get_def(off_src.as_def())?.comp(0)?;
-                        let off_hi = self.emit_cat2(Cat2Op::AshrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(off_s), SrcMod::None, Src::ImmI(31), SrcMod::None);
-                        let sum_lo = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(alo), SrcMod::None, Src::Ssa(off_s), SrcMod::None);
-                        let carry = self.emit_cat2(Cat2Op::CmpSU, true, RegFile::Full, HwCond::Lt, Src::Ssa(sum_lo), SrcMod::None, Src::Ssa(alo), SrcMod::None);
-                        let hi1 = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(ahi), SrcMod::None, Src::Ssa(off_hi), SrcMod::None);
-                        ahi = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(hi1), SrcMod::None, Src::Ssa(carry), SrcMod::None);
-                        alo = sum_lo;
-                    }
+                    (alo, ahi, imm_off) = self.resolve_global_offset(intr, 1, alo, ahi, 0)?;
                 }
                 let bits = intr.def.bit_size;
                 let n = intr.def.num_components;
@@ -4286,35 +4617,26 @@ impl<'a> LowerCtx<'a> {
             }
 
             nir_intrinsic_store_global | nir_intrinsic_store_global_offset => {
+                self.mark_memory_write();
                 let val_def = intr.get_src(0).as_def();
                 let bits = val_def.bit_size;
                 let n = val_def.num_components;
                 let wrmask = intr.write_mask();
                 let (mut alo, mut ahi) = self.get_def(intr.get_src(1).as_def())?.as_u64()?;
+                let elem_bytes = (bits / 8) as i32;
+                let full_mask = (1u32 << n) - 1;
+                let max_delta = if (bits == 32 || bits == 16 || bits == 8)
+                    && n <= 4
+                    && wrmask != full_mask
+                {
+                    ((n as i32) - 1).max(0) * elem_bytes
+                } else {
+                    0
+                };
                 let mut imm_off: i32 = 0;
                 if intr.intrinsic == nir_intrinsic_store_global_offset {
-                    let off_src = intr.get_src(2);
-                    if let Some(oi) = off_src.as_int() {
-                        if (-4096..=4095).contains(&oi) {
-                            imm_off = oi as i32;
-                        } else {
-                            let off_lo = self.emit_imm_u32(oi as u32);
-                            let off_hi = self.emit_imm_u32((oi >> 32) as u32);
-                            let sum_lo = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(alo), SrcMod::None, Src::Ssa(off_lo), SrcMod::None);
-                            let carry = self.emit_cat2(Cat2Op::CmpSU, true, RegFile::Full, HwCond::Lt, Src::Ssa(sum_lo), SrcMod::None, Src::Ssa(alo), SrcMod::None);
-                            let hi1 = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(ahi), SrcMod::None, Src::Ssa(off_hi), SrcMod::None);
-                            ahi = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(hi1), SrcMod::None, Src::Ssa(carry), SrcMod::None);
-                            alo = sum_lo;
-                        }
-                    } else {
-                        let off_s = self.get_def(off_src.as_def())?.comp(0)?;
-                        let off_hi = self.emit_cat2(Cat2Op::AshrB, true, RegFile::Full, HwCond::Lt, Src::Ssa(off_s), SrcMod::None, Src::ImmI(31), SrcMod::None);
-                        let sum_lo = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(alo), SrcMod::None, Src::Ssa(off_s), SrcMod::None);
-                        let carry = self.emit_cat2(Cat2Op::CmpSU, true, RegFile::Full, HwCond::Lt, Src::Ssa(sum_lo), SrcMod::None, Src::Ssa(alo), SrcMod::None);
-                        let hi1 = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(ahi), SrcMod::None, Src::Ssa(off_hi), SrcMod::None);
-                        ahi = self.emit_cat2(Cat2Op::AddU, true, RegFile::Full, HwCond::Lt, Src::Ssa(hi1), SrcMod::None, Src::Ssa(carry), SrcMod::None);
-                        alo = sum_lo;
-                    }
+                    (alo, ahi, imm_off) =
+                        self.resolve_global_offset(intr, 2, alo, ahi, max_delta)?;
                 }
                 let addr_vec = self.emit_collect(vec![alo, ahi], RegFile::Full, HwType::U32);
                 if bits == 64 && n == 1 && wrmask == 1 {
@@ -4342,8 +4664,6 @@ impl<'a> LowerCtx<'a> {
                         16 => HwType::U16,
                         _ => HwType::U8,
                     };
-                    let elem_bytes = (bits / 8) as i32;
-                    let full_mask = (1u32 << n) - 1;
                     if wrmask == full_mask {
                         let data_vec = self.emit_collect(vals, file, ty);
                         self.emit(Instr::new(
@@ -4397,8 +4717,22 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     return Err(format!("load_shared bits={bits} n={n}"));
                 };
-                let addr = self.get_def(intr.get_src(0).as_def())?.comp(0)?;
-                let base_off = intr.base();
+                let mut addr = self.get_def(intr.get_src(0).as_def())?.comp(0)?;
+                let mut base_off = intr.base();
+                if !(-4096..=4095).contains(&base_off) {
+                    let off_imm = self.emit_imm_u32(base_off as u32);
+                    addr = self.emit_cat2(
+                        Cat2Op::AddU,
+                        true,
+                        RegFile::Full,
+                        HwCond::Lt,
+                        Src::Ssa(addr),
+                        SrcMod::None,
+                        Src::Ssa(off_imm),
+                        SrcMod::None,
+                    );
+                    base_off = 0;
+                }
                 let dst_vec = self.shader.new_ssa(file, sz);
                 self.emit(Instr::with_comps(
                     Dst::Ssa(dst_vec),
@@ -4423,8 +4757,32 @@ impl<'a> LowerCtx<'a> {
                 let bits = val_def.bit_size;
                 let n = val_def.num_components;
                 let wrmask = intr.write_mask();
-                let addr = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
-                let base_off = intr.base();
+                let mut addr = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
+                let mut base_off = intr.base();
+                let elem_bytes = (bits / 8) as i32;
+                let full_mask = (1u32 << n) - 1;
+                let max_delta = if (bits == 32 || bits == 16 || bits == 8)
+                    && n <= 4
+                    && wrmask != full_mask
+                {
+                    ((n as i32) - 1).max(0) * elem_bytes
+                } else {
+                    0
+                };
+                if base_off < -4096 || (base_off as i64) + (max_delta as i64) > 4095 {
+                    let off_imm = self.emit_imm_u32(base_off as u32);
+                    addr = self.emit_cat2(
+                        Cat2Op::AddU,
+                        true,
+                        RegFile::Full,
+                        HwCond::Lt,
+                        Src::Ssa(addr),
+                        SrcMod::None,
+                        Src::Ssa(off_imm),
+                        SrcMod::None,
+                    );
+                    base_off = 0;
+                }
                 if bits == 64 && n == 1 && wrmask == 1 {
                     let (lo, hi) = self.get_def(val_def)?.as_u64()?;
                     let data_vec = self.emit_collect(vec![lo, hi], RegFile::Full, HwType::U32);
@@ -4450,8 +4808,6 @@ impl<'a> LowerCtx<'a> {
                         16 => HwType::U16,
                         _ => HwType::U8,
                     };
-                    let elem_bytes = (bits / 8) as i32;
-                    let full_mask = (1u32 << n) - 1;
                     if wrmask == full_mask {
                         let data_vec = self.emit_collect(vals, file, ty);
                         self.emit(Instr::new(
@@ -4546,25 +4902,35 @@ impl<'a> LowerCtx<'a> {
 
             nir_intrinsic_barrier => {
                 let exec_scope = intr.execution_scope();
+                let mem_scope = intr.memory_scope();
                 let mem_modes = intr.memory_modes();
-                let semantics = intr.memory_semantics() & (NIR_MEMORY_ACQUIRE | NIR_MEMORY_RELEASE);
+                let mem_sem = intr.memory_semantics();
+                let semantics = mem_sem & (NIR_MEMORY_ACQUIRE | NIR_MEMORY_RELEASE);
                 let mem_any = (mem_modes
                     & (nir_var_mem_shared | nir_var_mem_ssbo | nir_var_mem_global | nir_var_image))
                     != 0;
                 if mem_any && semantics != 0 {
                     let g = (mem_modes & (nir_var_mem_ssbo | nir_var_mem_global | nir_var_image)) != 0;
-                    let l = (mem_modes & (nir_var_mem_ssbo | nir_var_image)) != 0;
+                    let mut l = (mem_modes & (nir_var_mem_ssbo | nir_var_image)) != 0;
+                    let mut r = true;
+                    let w = true;
+                    let ccinv = self.shader.gpu_gen >= 7
+                        && mem_scope > SCOPE_WORKGROUP
+                        && (mem_modes & (nir_var_mem_ssbo | nir_var_image)) != 0
+                        && (semantics & NIR_MEMORY_ACQUIRE) != 0;
+                    if ccinv {
+                        // Cross-WG acquire uses `ccinv` after `fence`; `r + l` are redundant.
+                        r = false;
+                        l = false;
+                    }
                     self.emit(Instr::new(
                         Dst::None,
-                        Op::Fence {
-                            g,
-                            l,
-                            r: true,
-                            w: true,
-                        },
+                        Op::Fence { g, l, r, w, ccinv },
                     ));
                 }
-                if exec_scope >= SCOPE_WORKGROUP {
+                if exec_scope >= SCOPE_WORKGROUP
+                    && (mem_sem & NIR_MEMORY_CONTROL_ARRIVE_WAIT) != NIR_MEMORY_CONTROL_ARRIVE
+                {
                     self.shader.has_barrier = true;
                     self.emit(Instr::new(
                         Dst::None,
@@ -4590,7 +4956,7 @@ impl<'a> LowerCtx<'a> {
                 let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
                 self.shader.has_ssbo = true;
                 self.shader.bindless_ibo = true;
-                self.shader.no_earlyz = true;
+                self.mark_memory_write();
 
                 let raw_off = self.get_def(intr.get_src(1).as_def())?.comp(0)?;
                 let elem_off = self.scale_ssbo_offset(raw_off, intr.offset_shift(), 2);
@@ -4737,7 +5103,7 @@ impl<'a> LowerCtx<'a> {
                 {
                     return Err(format!("global_atomic unsupported bit_size {bits} op {aop:?}"));
                 }
-                self.shader.no_earlyz = true;
+                self.mark_memory_write();
                 let (alo, ahi) = self.get_def(intr.get_src(0).as_def())?.as_u64()?;
                 let addr_vec = self.emit_collect(vec![alo, ahi], RegFile::Full, HwType::U32);
                 if bits == 64 {
@@ -4855,7 +5221,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
                 self.shader.bindless_ibo = true;
-                self.shader.no_earlyz = true;
+                self.mark_memory_write();
                 let ncoords = Self::image_coord_comps(intr.image_dim(), intr.image_array())?;
                 let coord_nv = self.get_def(intr.get_src(1).as_def())?;
                 let mut coords = Vec::with_capacity(ncoords as usize);
@@ -4923,7 +5289,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 let desc = self.resolve_bindless(intr.get_src(0), intr.access())?;
                 self.shader.bindless_ibo = true;
-                self.shader.no_earlyz = true;
+                self.mark_memory_write();
                 let ncoords = Self::image_coord_comps(intr.image_dim(), intr.image_array())?;
                 let coord_nv = self.get_def(intr.get_src(1).as_def())?;
                 let mut coords = Vec::with_capacity(ncoords as usize);
@@ -5448,6 +5814,23 @@ pub fn lower_shader(
     shader.stage = stage;
     shader.pvtmem_size = nir.scratch_size;
     shader.num_samp = 0;
+    shader.writes_memory = nir.info.writes_memory();
+    if stage == MESA_SHADER_FRAGMENT {
+        let fs_info = unsafe { &nir.info.__bindgen_anon_1.fs };
+        let early_z =
+            fs_info.early_fragment_tests() || fs_info.early_and_late_fragment_tests();
+        shader.early_fragment_tests = early_z;
+        if !early_z && shader.writes_memory {
+            shader.no_earlyz = true;
+        }
+        if fs_info.needs_coarse_quad_helper_invocations() {
+            shader.need_pixlod = true;
+        }
+        if fs_info.needs_full_quad_helper_invocations() {
+            shader.need_full_quad = true;
+            shader.need_pixlod = true;
+        }
+    }
 
     let mut blocks_map = HashMap::new();
     let mut first_bid = None;
@@ -5487,7 +5870,9 @@ pub fn lower_shader(
         fs_varyings: HashMap::new(),
         fs_frag_coord: None,
         fs_front_face: None,
-        outputs: HashMap::new(),
+        output_files: HashMap::new(),
+        output_written_mask: HashMap::new(),
+        output_defs: HashMap::new(),
     };
 
     // Pre-scan & assign fixed hardware input registers for VS / FS before lowering body.
@@ -5503,7 +5888,7 @@ pub fn lower_shader(
         None => fallback_exit,
     };
 
-    ctx.emit_stage_outputs(exit_bid)?;
     ctx.resolve_pending_phis()?;
+    ctx.emit_stage_outputs(exit_bid)?;
     Ok(ctx.shader)
 }

@@ -183,6 +183,7 @@ advk_CreateDescriptorSetLayout(VkDevice _device,
            b->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
           b->pImmutableSamplers && b->descriptorCount > 0) {
          dst->has_immutable_samplers = true;
+         layout->has_immutable_samplers = true;
          dst->immutable_samplers = static_cast<struct advk_sampler **>(
             vk_zalloc(&dev->vk.alloc,
                       b->descriptorCount * sizeof(struct advk_sampler *), 8,
@@ -225,6 +226,7 @@ advk_CreateDescriptorSetLayout(VkDevice _device,
          dyn_slot += b->descriptorCount * (dst->stride_dwords / ADVK_DESC_STRIDE_DWORDS);
       } else if (b->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
          /* Reserve 1 bindless UBO descriptor slot; inline bytes are appended after slots. */
+         layout->has_inline_uniforms = true;
          dst->stride_dwords = ADVK_DESC_STRIDE_DWORDS;
          dst->offset_dwords = offset_dwords;
          offset_dwords += ADVK_DESC_STRIDE_DWORDS;
@@ -457,8 +459,11 @@ advk_AllocateDescriptorSets(VkDevice _device,
       if (pool->current_offset + alloc_size > pool->size_bytes)
          goto fail;
 
+      uint32_t dyn_cnt = MIN2(layout->dynamic_count, (uint32_t)ADVK_MAX_DYNAMIC_BUFFERS);
+      size_t set_struct_sz = sizeof(struct advk_descriptor_set) +
+                             dyn_cnt * sizeof(struct advk_dynamic_buf);
       struct advk_descriptor_set *set = static_cast<struct advk_descriptor_set *>(
-         vk_object_zalloc(&dev->vk, NULL, sizeof(*set),
+         vk_object_zalloc(&dev->vk, NULL, set_struct_sz,
                           VK_OBJECT_TYPE_DESCRIPTOR_SET));
       if (!set)
          goto fail;
@@ -470,36 +475,41 @@ advk_AllocateDescriptorSets(VkDevice _device,
          static_cast<uint8_t *>(pool->bo->map) + pool->current_offset);
       set->iova = pool->bo->iova + pool->current_offset;
       set->var_descriptor_count = var_count;
+      set->dynamic_bufs = dyn_cnt
+                             ? reinterpret_cast<struct advk_dynamic_buf *>(set + 1)
+                             : NULL;
       pool->current_offset += alloc_size;
 
-      memset(set->mapped_ptr, 0, alloc_size);
-
-      /* Pre-populate immutable samplers & inline uniform block UBO descriptors. */
-      for (uint32_t b = 0; b < layout->binding_count; b++) {
-         const struct advk_desc_binding *bind = &layout->bindings[b];
-         if (bind->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
-            uint32_t iub_bytes = bind->is_variable ? var_count : bind->array_size;
-            if (iub_bytes > 0) {
-               advk_write_ubo_descriptor(
-                  set->mapped_ptr + bind->offset_dwords,
-                  set->iova + (uint64_t)bind->inline_data_offset_dwords * 4u,
-                  iub_bytes);
+      /* Pre-populate immutable samplers & inline uniform block UBO descriptors
+       * only when the layout actually declares them (skipping uncached WC BO
+       * zeroing and empty binding scans on regular sets, matching Turnip). */
+      if (layout->has_immutable_samplers || layout->has_inline_uniforms) {
+         for (uint32_t b = 0; b < layout->binding_count; b++) {
+            const struct advk_desc_binding *bind = &layout->bindings[b];
+            if (bind->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+               uint32_t iub_bytes = bind->is_variable ? var_count : bind->array_size;
+               if (iub_bytes > 0) {
+                  advk_write_ubo_descriptor(
+                     set->mapped_ptr + bind->offset_dwords,
+                     set->iova + (uint64_t)bind->inline_data_offset_dwords * 4u,
+                     iub_bytes);
+               }
+               continue;
             }
-            continue;
-         }
-         if (!bind->has_immutable_samplers || !bind->immutable_samplers)
-            continue;
-         uint32_t eff_cnt = bind->is_variable ? MIN2(var_count, bind->array_size) : bind->array_size;
-         uint32_t samp_suboff =
-            (bind->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-               ? (bind->has_ycbcr_samplers ? (3u * ADVK_DESC_STRIDE_DWORDS)
-                                           : ADVK_DESC_STRIDE_DWORDS)
-               : 0u;
-         for (uint32_t e = 0; e < eff_cnt; e++) {
-            uint32_t *dst = set->mapped_ptr + bind->offset_dwords +
-                            e * bind->stride_dwords + samp_suboff;
-            if (bind->immutable_samplers[e])
-               memcpy(dst, bind->immutable_samplers[e]->descriptor, 16);
+            if (!bind->has_immutable_samplers || !bind->immutable_samplers)
+               continue;
+            uint32_t eff_cnt = bind->is_variable ? MIN2(var_count, bind->array_size) : bind->array_size;
+            uint32_t samp_suboff =
+               (bind->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                  ? (bind->has_ycbcr_samplers ? (3u * ADVK_DESC_STRIDE_DWORDS)
+                                              : ADVK_DESC_STRIDE_DWORDS)
+                  : 0u;
+            for (uint32_t e = 0; e < eff_cnt; e++) {
+               uint32_t *dst = set->mapped_ptr + bind->offset_dwords +
+                               e * bind->stride_dwords + samp_suboff;
+               if (bind->immutable_samplers[e])
+                  memcpy(dst, bind->immutable_samplers[e]->descriptor, 16);
+            }
          }
       }
 
@@ -542,7 +552,8 @@ advk_write_single_descriptor(struct advk_device *dev,
 {
    if (advk_desc_is_dynamic(type)) {
       uint32_t didx = (uint32_t)bind->dynamic_offset_idx + arr_idx;
-      if (didx >= ADVK_MAX_DYNAMIC_BUFFERS)
+      if (!set->dynamic_bufs || didx >= ADVK_MAX_DYNAMIC_BUFFERS ||
+          (set->layout && didx >= set->layout->dynamic_count))
          return;
       const auto *bi = static_cast<const VkDescriptorBufferInfo *>(src);
       VK_FROM_HANDLE(advk_buffer, buf, bi->buffer);
@@ -760,7 +771,9 @@ advk_UpdateDescriptorSets(VkDevice _device,
          if (advk_desc_is_dynamic(sb->type)) {
             uint32_t si = (uint32_t)sb->dynamic_offset_idx + sa;
             uint32_t di = (uint32_t)db->dynamic_offset_idx + da;
-            if (si < ADVK_MAX_DYNAMIC_BUFFERS && di < ADVK_MAX_DYNAMIC_BUFFERS)
+            if (src_set->dynamic_bufs && dst_set->dynamic_bufs &&
+                si < src_set->layout->dynamic_count && di < dst_set->layout->dynamic_count &&
+                si < ADVK_MAX_DYNAMIC_BUFFERS && di < ADVK_MAX_DYNAMIC_BUFFERS)
                dst_set->dynamic_bufs[di] = src_set->dynamic_bufs[si];
          } else {
             uint32_t *sp = src_set->mapped_ptr + sb->offset_dwords + sa * sb->stride_dwords;

@@ -169,25 +169,64 @@ template <chip CHIP>
 static void
 advk_a2d_flush_before(struct advk_cmd_buffer *cmd)
 {
+   /* Fast path: consecutive independent A2D transfers/clears outside a render
+    * pass share Sysmem Color CCU and require no inter-op WFI or L2 flush
+    * (dependent ops are ordered by explicit Vulkan pipeline barriers). */
+   if (!cmd->render.active &&
+       cmd->ccu_mode == ADVK_CCU_SYSMEM &&
+       cmd->last_op_was_a2d &&
+       (cmd->pending_flushes & (ADVK_FLUSH_UCHE | ADVK_FLUSH_CCU_DEPTH |
+                                ADVK_INV_CCU_COLOR)) == 0) {
+      return;
+   }
+
    uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
    enum advk_ccu_mode prev = cmd->ccu_mode;
-   bool was_gmem = (prev == ADVK_CCU_GMEM);
-   if (cmd->need_cache_flush) {
-      advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_CLEAN);
-      advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_CLEAN_COLOR);
-      advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_CLEAN_DEPTH);
+   bool was_non_sysmem = (prev == ADVK_CCU_GMEM || prev == ADVK_CCU_HYBRID_Z);
+   if (cmd->need_cache_flush && (cmd->pending_flushes & ADVK_FLUSH_WRITE_MASK) == 0) {
+      cmd->pending_flushes |= ADVK_FLUSH_UCHE |
+                              ADVK_INV_CCU_COLOR | ADVK_INV_CCU_DEPTH;
+   }
+   uint32_t pf = cmd->pending_flushes;
+   uint32_t wr = pf & ADVK_FLUSH_WRITE_MASK;
+   bool emitted = false;
+   if (wr != 0) {
+      if (wr & ADVK_FLUSH_BLIT_CACHE)
+         advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_CLEAN_BLIT_CACHE);
+      if (wr & ADVK_FLUSH_CCU_COLOR)
+         advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_CLEAN_COLOR);
+      if (wr & ADVK_FLUSH_CCU_DEPTH)
+         advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_CLEAN_DEPTH);
+      if ((wr & ADVK_FLUSH_UCHE) ||
+          ((wr & (ADVK_FLUSH_CCU_COLOR | ADVK_FLUSH_CCU_DEPTH)) &&
+           cmd->device->pdev->info->props.ubwc_coherency_quirk))
+         advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_CLEAN);
+      emitted = true;
    }
    if (prev != ADVK_CCU_SYSMEM) {
-      advk_emit_ccu_config(cmd, false);
-      if (was_gmem) {
+      advk_emit_ccu_config_mode(cmd, ADVK_CCU_SYSMEM);
+      if (was_non_sysmem) {
          advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
          advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_INVALIDATE_DEPTH);
+         emitted = true;
+      }
+   } else {
+      if (pf & ADVK_INV_CCU_COLOR) {
+         advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
+         emitted = true;
+      }
+      if (pf & ADVK_INV_CCU_DEPTH) {
+         advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_INVALIDATE_DEPTH);
+         emitted = true;
       }
    }
-   if (cmd->need_cache_flush || was_gmem) {
+   if (emitted || (pf & ADVK_INV_UCHE)) {
       advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_INVALIDATE);
       advk_cs_emit_wfi(&cmd->cs);
    }
+   cmd->pending_flushes = 0;
+   cmd->need_cache_flush = false;
+   cmd->last_op_was_a2d = false;
 }
 
 struct advk_a2d_ubwc {
@@ -419,13 +458,45 @@ static void
 advk_a2d_flush_after(struct advk_cmd_buffer *cmd)
 {
    uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
-   advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_CLEAN_BLIT_CACHE);
    advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_CLEAN_COLOR);
    advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
    advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_INVALIDATE_DEPTH);
-   advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_CLEAN);
    advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CACHE_INVALIDATE);
    advk_cs_emit_wfi(&cmd->cs);
+   cmd->pending_flushes = 0;
+   cmd->need_cache_flush = false;
+   cmd->last_op_was_a2d = false;
+}
+
+/* Deferred flush tracking for top-level Vulkan transfer/clear/blit ops:
+ * A2D writes through Color CCU, so record pending Color CCU clean + Depth/UCHE
+ * invalidation and let the subsequent Vulkan barrier / RP / EndCB flush once. */
+static inline void
+advk_a2d_mark_written(struct advk_cmd_buffer *cmd)
+{
+   cmd->need_cache_flush = true;
+   cmd->pending_flushes |= ADVK_FLUSH_CCU_COLOR | ADVK_FLUSH_BLIT_CACHE |
+                           ADVK_INV_CCU_DEPTH | ADVK_INV_UCHE;
+   cmd->last_op_was_a2d = true;
+}
+
+/* Minimal flush after A2D load-op clears immediately preceding a Sysmem render
+ * pass: A2D writes through Color CCU (never UCHE), so only clean Color CCU and
+ * invalidate the cleared target CCU(s); defer UCHE invalidate to next barrier. */
+template <chip CHIP>
+static void
+advk_a2d_flush_after_clear(struct advk_cmd_buffer *cmd,
+                           bool cleared_color,
+                           bool cleared_depth)
+{
+   uint64_t seqno_va = advk_global_iova(cmd->device, seqno_dummy);
+   advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_CLEAN_COLOR);
+   if (cleared_color)
+      advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_INVALIDATE_COLOR);
+   if (cleared_depth)
+      advk_cs_emit_event<CHIP>(&cmd->cs, seqno_va, FD_CCU_INVALIDATE_DEPTH);
+   advk_cs_emit_wfi(&cmd->cs);
+   cmd->pending_flushes |= ADVK_INV_UCHE;
 }
 
 void
@@ -438,6 +509,14 @@ void
 advk_a2d_flush_after_cmd(struct advk_cmd_buffer *cmd)
 {
    ADVK_CALLX(cmd->device, advk_a2d_flush_after)(cmd);
+}
+
+void
+advk_a2d_flush_after_clear_cmd(struct advk_cmd_buffer *cmd,
+                               bool cleared_color,
+                               bool cleared_depth)
+{
+   ADVK_CALLX(cmd->device, advk_a2d_flush_after_clear)(cmd, cleared_color, cleared_depth);
 }
 
 static inline enum a3xx_msaa_samples
@@ -687,65 +766,117 @@ advk_a2d_emit_clear_2d(struct advk_cmd_buffer *cmd,
    advk_cs_emit(cs, CP_BLIT_0_OP(BLIT_OP_SCALE));
 }
 
-/* Linear byte-exact 1D copy using CP_MEMCPY (when 4B-aligned) or A2D R8_UINT
- * (for arbitrary byte alignments and sizes!). */
+/* Linear byte-exact 1D/2D buffer copy:
+ *   - Tiny 4B-aligned copies (<= 4 KiB): zero-overhead CP_MEMCPY.
+ *   - Larger or unaligned copies: Hardware A2D 2D/1D blits (100+ GB/s vs
+ *     ~10 MB/s SQE CP_MEMCPY, preventing KGSL 2s hangcheck timeouts on
+ *     multi-megabyte Blender uploads!). */
 template <chip CHIP>
 static void
 advk_a2d_copy_linear_bytes(struct advk_cmd_buffer *cmd,
                            uint64_t src_va,
                            uint64_t dst_va,
                            uint64_t bytes,
-                           bool flush_before = false)
+                           bool flush_before = false,
+                           bool flush_after = true,
+                           bool allow_memcpy = true,
+                           uint32_t forced_block_size = 0)
 {
    if (bytes == 0)
       return;
 
-   /* Fast path: 4-byte aligned -> CP_MEMCPY directly! */
-   if ((src_va & 3) == 0 && (dst_va & 3) == 0 && (bytes & 3) == 0) {
+   /* Tiny 4-byte aligned copies (<= 4 KiB): CP_MEMCPY avoids A2D flush cost. */
+   if (allow_memcpy && bytes <= 4096u &&
+       (src_va & 3) == 0 && (dst_va & 3) == 0 && (bytes & 3) == 0) {
       if (flush_before) {
          advk_a2d_flush_before<CHIP>(cmd);
          advk_cs_emit_pkt7(&cmd->cs, CP_WAIT_MEM_WRITES, 0);
          advk_cs_emit_wfm(&cmd->cs);
       }
-      while (bytes > 0) {
-         uint32_t chunk_dw = (uint32_t)MIN2(bytes >> 2, UINT64_C(0x10000000));
-         advk_cs_emit_pkt7(&cmd->cs, CP_MEMCPY, 5);
-         advk_cs_emit(&cmd->cs, chunk_dw);
-         advk_cs_emit_qw(&cmd->cs, src_va);
-         advk_cs_emit_qw(&cmd->cs, dst_va);
-         src_va += (uint64_t)chunk_dw * 4u;
-         dst_va += (uint64_t)chunk_dw * 4u;
-         bytes -= (uint64_t)chunk_dw * 4u;
-      }
+      advk_cs_emit_pkt7(&cmd->cs, CP_MEMCPY, 5);
+      advk_cs_emit(&cmd->cs, (uint32_t)(bytes >> 2));
+      advk_cs_emit_qw(&cmd->cs, src_va);
+      advk_cs_emit_qw(&cmd->cs, dst_va);
       advk_cs_emit_wfm(&cmd->cs);
+      /* CP_MEMCPY writes RAM directly, bypassing UCHE/CCU; mark dirty so any
+       * subsequent A2D/GPU access invalidates stale cache lines. */
+      cmd->need_cache_flush = true;
+      cmd->pending_flushes |= ADVK_INV_UCHE | ADVK_INV_CCU_COLOR | ADVK_INV_CCU_DEPTH;
+      cmd->last_op_was_a2d = false;
       return;
    }
 
-   /* General byte-accurate path via A2D R8_UINT (64B-aligned base + x shift). */
+   /* Hardware A2D copy using the largest common element width (16B / 4B / 1B). */
    if (flush_before)
       advk_a2d_flush_before<CHIP>(cmd);
-   struct advk_a2d_fmt r8 = advk_a2d_raw_copy_fmt(1);
-   while (bytes > 0) {
-      uint32_t src_off = (uint32_t)(src_va & 63u);
-      uint32_t dst_off = (uint32_t)(dst_va & 63u);
-      uint32_t max_w = 16320u - MAX2(src_off, dst_off);
-      uint32_t chunk = (uint32_t)MIN2(bytes, (uint64_t)max_w);
-      uint32_t src_pitch = align(src_off + chunk, 64u);
-      uint32_t dst_pitch = align(dst_off + chunk, 64u);
+
+   uint64_t align_mask = src_va | dst_va | bytes;
+   uint32_t block_size = forced_block_size
+                            ? forced_block_size
+                            : (!(align_mask & 15u) ? 16u : (!(align_mask & 3u) ? 4u : 1u));
+   struct advk_a2d_fmt fmt = advk_a2d_raw_copy_fmt(block_size);
+
+   /* 2D bulk path when src & dst share the same mod-64 offset (>= 16 KiB):
+    * copies up to 128 MiB in a single CP_BLIT! */
+   if ((src_va & 63u) == (dst_va & 63u) && bytes >= 16384u) {
+      if (src_va & 63u) {
+         uint32_t off_b = (uint32_t)(src_va & 63u);
+         uint32_t head_b = 64u - off_b;
+         uint32_t off_x = off_b / block_size;
+         uint32_t w = head_b / block_size;
+         advk_a2d_emit_copy_2d<CHIP>(
+            cmd,
+            src_va & ~63ULL, 0, off_x + w, 1, TILE6_LINEAR, &fmt,
+            (int32_t)off_x, 0, (int32_t)(off_x + w - 1u), 0,
+            dst_va & ~63ULL, 0, TILE6_LINEAR, &fmt,
+            off_x, 0, off_x + w - 1u, 0,
+            false, true);
+         src_va += head_b;
+         dst_va += head_b;
+         bytes -= head_b;
+      }
+
+      const uint32_t row_bytes = 16384u;
+      const uint32_t row_w = row_bytes / block_size;
+      while (bytes >= row_bytes) {
+         uint32_t rows = (uint32_t)MIN2(bytes / row_bytes, UINT64_C(8192));
+         advk_a2d_emit_copy_2d<CHIP>(
+            cmd,
+            src_va, row_bytes, row_w, rows, TILE6_LINEAR, &fmt,
+            0, 0, (int32_t)(row_w - 1u), (int32_t)(rows - 1u),
+            dst_va, row_bytes, TILE6_LINEAR, &fmt,
+            0, 0, row_w - 1u, rows - 1u,
+            false, true);
+         uint64_t chunk = (uint64_t)rows * row_bytes;
+         src_va += chunk;
+         dst_va += chunk;
+         bytes -= chunk;
+      }
+   }
+
+   /* General 1D strip path (mismatched mod-64 alignments or < 16 KiB tail). */
+   uint64_t blocks = bytes / block_size;
+   while (blocks > 0) {
+      uint32_t src_x = (uint32_t)(src_va & 63u) / block_size;
+      uint32_t dst_x = (uint32_t)(dst_va & 63u) / block_size;
+      uint32_t w = (uint32_t)MIN2(blocks, (uint64_t)MIN2(16384u - src_x, 16384u - dst_x));
 
       advk_a2d_emit_copy_2d<CHIP>(
          cmd,
-         src_va & ~63ULL, src_pitch, src_off + chunk, 1, TILE6_LINEAR, &r8,
-         (int32_t)src_off, 0, (int32_t)(src_off + chunk - 1), 0,
-         dst_va & ~63ULL, dst_pitch, TILE6_LINEAR, &r8,
-         dst_off, 0, dst_off + chunk - 1, 0,
+         src_va & ~63ULL, 0, src_x + w, 1, TILE6_LINEAR, &fmt,
+         (int32_t)src_x, 0, (int32_t)(src_x + w - 1u), 0,
+         dst_va & ~63ULL, 0, TILE6_LINEAR, &fmt,
+         dst_x, 0, dst_x + w - 1u, 0,
          false, true);
 
+      uint64_t chunk = (uint64_t)w * block_size;
       src_va += chunk;
       dst_va += chunk;
-      bytes -= chunk;
+      blocks -= w;
    }
-   advk_a2d_flush_after<CHIP>(cmd);
+
+   if (flush_after)
+      advk_a2d_mark_written(cmd);
 }
 
 template <chip CHIP>
@@ -755,7 +886,7 @@ advk_a2d_copy_buffer_hw(struct advk_cmd_buffer *cmd,
                         uint64_t dst_va,
                         uint64_t bytes)
 {
-   advk_a2d_copy_linear_bytes<CHIP>(cmd, src_va, dst_va, bytes, true);
+   advk_a2d_copy_linear_bytes<CHIP>(cmd, src_va, dst_va, bytes, true, true);
 }
 
 void
@@ -765,6 +896,67 @@ advk_a2d_copy_buffer(struct advk_cmd_buffer *cmd,
                      uint64_t bytes)
 {
    ADVK_CALLX(cmd->device, advk_a2d_copy_buffer_hw)(cmd, src_va, dst_va, bytes);
+}
+
+template <chip CHIP>
+static void
+advk_a2d_fill_buffer_hw(struct advk_cmd_buffer *cmd,
+                        uint64_t dst_va,
+                        uint64_t total_dw,
+                        uint32_t data)
+{
+   if (total_dw == 0)
+      return;
+
+   advk_a2d_flush_before<CHIP>(cmd);
+
+   struct advk_a2d_fmt r32 = advk_a2d_raw_copy_fmt(4);
+   struct advk_a2d_fmt r32x4 = advk_a2d_raw_copy_fmt(16);
+   uint32_t cdw1[4] = { data, 0, 0, 0 };
+   uint32_t cdw4[4] = { data, data, data, data };
+
+   /* Peel unaligned < 64B head via 1D R32_UINT clear so bulk clears start on a
+    * fresh 64B cacheline boundary (zero CCU format-mismatch hazard). */
+   if (dst_va & 63u) {
+      uint32_t dst_x = (uint32_t)(dst_va & 63u) / 4u;
+      uint32_t head_dw = (uint32_t)MIN2(total_dw, (uint64_t)(16u - dst_x));
+      advk_a2d_emit_clear_2d<CHIP>(
+         cmd, dst_va & ~63ULL, 0, TILE6_LINEAR, &r32,
+         dst_x, 0, dst_x + head_dw - 1u, 0, cdw1);
+      dst_va += (uint64_t)head_dw * 4u;
+      total_dw -= head_dw;
+   }
+
+   /* Bulk 2D R32G32B32A32_UINT clear: 1024 px * 16B = 16 KiB/row, up to
+    * 8192 rows = 128 MiB in a single hardware CP_BLIT! */
+   const uint32_t row_dw = 4096u;
+   const uint32_t row_bytes = 16384u;
+   while (total_dw >= row_dw) {
+      uint32_t rows = (uint32_t)MIN2(total_dw / row_dw, UINT64_C(8192));
+      advk_a2d_emit_clear_2d<CHIP>(
+         cmd, dst_va, row_bytes, TILE6_LINEAR, &r32x4,
+         0, 0, 1023u, rows - 1u, cdw4);
+      dst_va += (uint64_t)rows * row_bytes;
+      total_dw -= (uint64_t)rows * row_dw;
+   }
+
+   /* Remaining < 16 KiB tail on a fresh 64B-aligned address via 1D R32_UINT. */
+   if (total_dw > 0) {
+      advk_a2d_emit_clear_2d<CHIP>(
+         cmd, dst_va, 0, TILE6_LINEAR, &r32,
+         0, 0, (uint32_t)total_dw - 1u, 0, cdw1);
+   }
+
+   advk_a2d_mark_written(cmd);
+}
+
+void
+advk_a2d_fill_buffer(struct advk_cmd_buffer *cmd,
+                     uint64_t dst_va,
+                     uint64_t total_dw,
+                     uint32_t data)
+{
+   ADVK_CALLX(cmd->device, advk_a2d_fill_buffer_hw)(cmd, dst_va, total_dw, data);
 }
 
 static enum a6xx_rotation
@@ -973,14 +1165,11 @@ advk_copy_mem_to_image_regions_hw(struct advk_cmd_buffer *cmd,
                   cmd,
                   src_va + (uint64_t)y * buf_row_bytes,
                   stage.iova + (uint64_t)y * aligned_pitch,
-                  copy_row_bytes);
+                  copy_row_bytes, false, false, false);
             }
+            advk_a2d_flush_after<CHIP>(cmd);
             advk_cs_emit_pkt7(&cmd->cs, CP_WAIT_MEM_WRITES, 0);
             advk_cs_emit_wfm(&cmd->cs);
-            advk_cs_emit_event<CHIP>(&cmd->cs,
-                                     advk_global_iova(cmd->device, seqno_dummy),
-                                     FD_CACHE_INVALIDATE);
-            advk_cs_emit_wfi(&cmd->cs);
 
             advk_a2d_emit_copy_2d<CHIP>(
                cmd,
@@ -994,8 +1183,7 @@ advk_copy_mem_to_image_regions_hw(struct advk_cmd_buffer *cmd,
       }
    }
 
-   advk_a2d_flush_after<CHIP>(cmd);
-   cmd->need_cache_flush = false;
+   advk_a2d_mark_written(cmd);
 }
 
 template <chip CHIP>
@@ -1140,19 +1328,20 @@ advk_copy_image_to_mem_regions_hw(struct advk_cmd_buffer *cmd,
             advk_cs_emit_pkt7(&cmd->cs, CP_WAIT_MEM_WRITES, 0);
             advk_cs_emit_wfm(&cmd->cs);
 
+            uint64_t row_align = dst_va | buf_row_bytes | copy_row_bytes;
+            uint32_t row_bs = !(row_align & 15u) ? 16u : (!(row_align & 3u) ? 4u : 1u);
             for (uint32_t y = 0; y < dst_h_blk; y++) {
                advk_a2d_copy_linear_bytes<CHIP>(
                   cmd,
                   stage.iova + (uint64_t)y * aligned_pitch,
                   dst_va + (uint64_t)y * buf_row_bytes,
-                  copy_row_bytes);
+                  copy_row_bytes, false, false, false, row_bs);
             }
          }
       }
    }
 
-   advk_a2d_flush_after<CHIP>(cmd);
-   cmd->need_cache_flush = false;
+   advk_a2d_mark_written(cmd);
 }
 
 template <chip CHIP>
@@ -1402,8 +1591,7 @@ advk_copy_image_hw(struct advk_cmd_buffer *cmd, const VkCopyImageInfo2 *info)
       }
    }
 
-   advk_a2d_flush_after<CHIP>(cmd);
-   cmd->need_cache_flush = false;
+   advk_a2d_mark_written(cmd);
 }
 
 template <chip CHIP>
@@ -1525,8 +1713,7 @@ advk_blit_image_hw(struct advk_cmd_buffer *cmd, const VkBlitImageInfo2 *info)
       }
    }
 
-   advk_a2d_flush_after<CHIP>(cmd);
-   cmd->need_cache_flush = false;
+   advk_a2d_mark_written(cmd);
 }
 
 template <chip CHIP>
@@ -1579,8 +1766,7 @@ advk_clear_color_image_hw(struct advk_cmd_buffer *cmd,
       }
    }
 
-   advk_a2d_flush_after<CHIP>(cmd);
-   cmd->need_cache_flush = false;
+   advk_a2d_mark_written(cmd);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2194,7 +2380,7 @@ advk_clear_depth_stencil_image_hw(struct advk_cmd_buffer *cmd,
                }
             }
          }
-         advk_a2d_flush_after<CHIP>(cmd);
+         advk_a2d_mark_written(cmd);
          continue;
       } else if (pfmt == PIPE_FORMAT_S8_UINT) {
          if (!cs_bit) continue;
@@ -2242,10 +2428,9 @@ advk_clear_depth_stencil_image_hw(struct advk_cmd_buffer *cmd,
                m_clear_dw, pixel_op, c_src, c_dst, a_src, a_dst, dst_ubwc);
          }
       }
-      advk_a2d_flush_after<CHIP>(cmd);
+      advk_a2d_mark_written(cmd);
    }
    img->ubwc_needs_init = false;
-   cmd->need_cache_flush = false;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2507,8 +2692,7 @@ advk_resolve_image_hw(struct advk_cmd_buffer *cmd,
       }
    }
 
-   advk_a2d_flush_after<CHIP>(cmd);
-   cmd->need_cache_flush = false;
+   advk_a2d_mark_written(cmd);
 }
 
 VKAPI_ATTR void VKAPI_CALL

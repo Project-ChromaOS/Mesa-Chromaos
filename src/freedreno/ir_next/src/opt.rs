@@ -33,10 +33,110 @@ pub fn optimize(shader: &mut Shader) {
         fuse_mad(shader);
         fold_sat(shader);
         fold_bool_branch(shader);
+        fold_ssbo_imm_offsets(shader);
         dce(shader);
     }
     hoist_loop_invariants(shader);
     trim_fragcoord_compmask(shader);
+}
+
+/// Fold `AddU(base, small_imm)` (`1..=127` elements) directly into Adreno A7xx/A8xx
+/// hardware 7-bit `imm_offset` on 1D SSBO `LdibB`/`StibB` instructions, saving both
+/// the address add ALU and its 6-cycle non-ALU delay window before Cat6!
+fn fold_ssbo_imm_offsets(shader: &mut Shader) {
+    let n = shader.ssa.len();
+    // Map each SSA id to either a constant u32 or `(base_ssa, const_add_u32)`.
+    let mut const_u32: Vec<Option<u32>> = vec![None; n];
+    let mut add_imm: Vec<Option<(SsaId, u32)>> = vec![None; n];
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            let Dst::Ssa(SsaId(did)) = ins.dst else { continue };
+            match ins.op {
+                Op::Mov {
+                    src_ty: HwType::U32 | HwType::S32,
+                    dst_ty: HwType::U32 | HwType::S32,
+                    src: Src::ImmU(v),
+                    round: 0,
+                } if !ins.flags.sat => {
+                    const_u32[did as usize] = Some(v);
+                }
+                Op::Mov {
+                    src_ty: HwType::U32 | HwType::S32,
+                    dst_ty: HwType::U32 | HwType::S32,
+                    src: Src::ImmI(v),
+                    round: 0,
+                } if !ins.flags.sat && v >= 0 => {
+                    const_u32[did as usize] = Some(v as u32);
+                }
+                _ => {}
+            }
+        }
+    }
+    let resolve_imm = |s: Src| -> Option<u32> {
+        match s {
+            Src::ImmU(v) => Some(v),
+            Src::ImmI(v) if v >= 0 => Some(v as u32),
+            Src::Ssa(SsaId(id)) => const_u32[id as usize],
+            _ => None,
+        }
+    };
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            let Dst::Ssa(SsaId(did)) = ins.dst else { continue };
+            if let Op::Cat2 {
+                op: Cat2Op::AddU,
+                full: true,
+                dst_conv: false,
+                src1,
+                mod1: SrcMod::None,
+                src2,
+                mod2: SrcMod::None,
+                ..
+            } = ins.op
+            {
+                if let (Src::Ssa(base), Some(c)) = (src1, resolve_imm(src2)) {
+                    if c > 0 && c <= 127 && const_u32[base.0 as usize].is_none() {
+                        add_imm[did as usize] = Some((base, c));
+                    }
+                } else if let (Some(c), Src::Ssa(base)) = (resolve_imm(src1), src2) {
+                    if c > 0 && c <= 127 && const_u32[base.0 as usize].is_none() {
+                        add_imm[did as usize] = Some((base, c));
+                    }
+                }
+            }
+        }
+    }
+    for b in &mut shader.blocks {
+        for ins in &mut b.instrs {
+            match &mut ins.op {
+                Op::LdibB {
+                    dim: 1,
+                    typed: false,
+                    coord,
+                    imm_offset,
+                    ..
+                }
+                | Op::StibB {
+                    dim: 1,
+                    typed: false,
+                    coord,
+                    imm_offset,
+                    ..
+                } => {
+                    if let Src::Ssa(SsaId(cid)) = *coord {
+                        if let Some((base, c)) = add_imm[cid as usize] {
+                            let total = (*imm_offset as u32) + c;
+                            if total <= 127 {
+                                *coord = Src::Ssa(base);
+                                *imm_offset = total as u8;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Shrink `fragcoord_compmask` (and `SYSTEM_VALUE_FRAG_COORD` sysval width) to only
@@ -781,18 +881,13 @@ fn fold_modifiers_and_imms(shader: &mut Shader) {
                     src_mod,
                     ..
                 } => {
+                    // Adreno Cat4 SFU forbids Const/Imm/Flut operands (`ir3.c:1908`);
+                    // only fold source modifiers from another SSA register, never `const_def`!
                     if let Src::Ssa(id) = *src {
                         if let Some((orig, m, m_full)) = fmod_def[id.0 as usize] {
-                            if m_full == *full {
+                            if m_full == *full && matches!(orig, Src::Ssa(_)) {
                                 *src = orig;
                                 *src_mod = combine_src_mod(*src_mod, m);
-                            }
-                        }
-                    }
-                    if let Src::Ssa(id) = *src {
-                        if let Some((c, c_full)) = const_def[id.0 as usize] {
-                            if c_full == *full {
-                                *src = Src::Const(c);
                             }
                         }
                     }
@@ -1456,7 +1551,8 @@ pub fn lower_fs_tex_prefetch(shader: &mut Shader) {
         return;
     };
 
-    // Map SSA defs in block 0 for `BaryF` and 2-component `Collect`.
+    // Map SSA defs in block 0 for `BaryF`, `cov.f32f16(BaryF)` (mediump UVs),
+    // and 2-component `Collect`.
     let n_ssa = shader.ssa.len();
     let mut bary_inloc: Vec<Option<u16>> = vec![None; n_ssa];
     let mut collect2: Vec<Option<(SsaId, SsaId)>> = vec![None; n_ssa];
@@ -1465,6 +1561,16 @@ pub fn lower_fs_tex_prefetch(shader: &mut Shader) {
         match &ins.op {
             Op::BaryF { inloc, ij, .. } if *ij == Src::Ssa(ij_id) => {
                 bary_inloc[did as usize] = Some(*inloc);
+            }
+            Op::Mov {
+                src_ty: HwType::F32,
+                dst_ty: HwType::F16,
+                src: Src::Ssa(SsaId(sid)),
+                ..
+            } if !ins.flags.sat => {
+                if let Some(inloc) = bary_inloc[*sid as usize] {
+                    bary_inloc[did as usize] = Some(inloc);
+                }
             }
             Op::Collect { srcs, .. } if srcs.len() == 2 => {
                 if let (Src::Ssa(s0), Src::Ssa(s1)) = (srcs[0], srcs[1]) {
@@ -1494,7 +1600,6 @@ pub fn lower_fs_tex_prefetch(shader: &mut Shader) {
                 op: Cat5Op::Sam,
                 ty,
                 wrmask,
-                full_src: true,
                 is_3d: false,
                 is_array: false,
                 is_shadow: false,
@@ -1590,9 +1695,14 @@ pub fn lower_fs_tex_prefetch(shader: &mut Shader) {
     dce(shader);
 }
 
-/// Shrink `wrmask` and allocated vector width on `Cat5` texture ops and `TexPrefetch`
-/// to only the channels actually consumed by `Op::Split` (e.g. `xyzw` -> `xyz`),
-/// saving 25–75% of texture writeback bandwidth and register pressure.
+/// Shrink `wrmask` (and trailing allocated vector width) on `Cat5` texture ops
+/// and `TexPrefetch` to only the channels actually consumed by `Op::Split`.
+///
+/// NOTE: Adreno A6xx–A8xx `Cat5` and `SP_PS_INITIAL_TEX_LOAD_CMD` `wrmask` is
+/// SPARSE (non-compacting): enabled bit `c` (`0..=3`) ALWAYS writes `dst + c`
+/// (cf. `ir3.h: reg_elems() = util_last_bit(wrmask)`). We therefore NEVER
+/// compact `Op::Split.comp`, and only shrink `dst_comps` / `ssa.comps` down to
+/// `util_last_bit(new_wm)` while clearing dead `wrmask` bits to save TP writeback.
 pub fn trim_dead_tex_channels(shader: &mut Shader) {
     let n = shader.ssa.len();
     let mut non_split_use = vec![false; n];
@@ -1624,9 +1734,6 @@ pub fn trim_dead_tex_channels(shader: &mut Shader) {
             non_split_use[out.ssa.0 as usize] = true;
         }
     }
-
-    // Track which SSA IDs were trimmed so we can compact their `Split.comp` indices.
-    let mut remap: Vec<Option<[u8; 4]>> = vec![None; n];
 
     for b in &mut shader.blocks {
         for ins in &mut b.instrs {
@@ -1663,50 +1770,20 @@ pub fn trim_dead_tex_channels(shader: &mut Shader) {
 
             let Some(wm) = wrmask_ref else { continue };
             let orig_wm = *wm;
-            let orig_comps = orig_wm.count_ones() as u8;
-            if orig_comps <= 1 || ins.dst_comps != orig_comps {
+            let orig_span = (8 - orig_wm.leading_zeros()) as u8;
+            if orig_span <= 1 || ins.dst_comps != orig_span {
                 continue;
             }
 
-            // Map each enabled bit of `orig_wm` (logical slot 0..orig_comps) to new mask.
-            let mut new_wm = 0u8;
-            let mut slot_to_new = [0u8; 4];
-            let mut logical = 0u8;
-            let mut compacted = 0u8;
-            for hw_bit in 0..4u8 {
-                if (orig_wm & (1u8 << hw_bit)) != 0 {
-                    if (used_slots & (1u8 << logical)) != 0 {
-                        new_wm |= 1u8 << hw_bit;
-                        slot_to_new[logical as usize] = compacted;
-                        compacted += 1;
-                    }
-                    logical += 1;
-                }
+            let new_wm = orig_wm & used_slots;
+            if new_wm == 0 || new_wm == orig_wm {
+                continue;
             }
-
-            if new_wm != 0 && new_wm != orig_wm && compacted < orig_comps {
-                *wm = new_wm;
-                ins.dst_comps = compacted;
-                shader.ssa[di].comps = compacted;
-                remap[di] = Some(slot_to_new);
-            }
-        }
-    }
-
-    if remap.iter().any(|r| r.is_some()) {
-        for b in &mut shader.blocks {
-            for ins in &mut b.instrs {
-                if let Op::Split {
-                    src: Src::Ssa(SsaId(sid)),
-                    comp,
-                } = &mut ins.op
-                {
-                    if let Some(map) = remap[*sid as usize] {
-                        if (*comp as usize) < 4 {
-                            *comp = map[*comp as usize];
-                        }
-                    }
-                }
+            let new_span = (8 - new_wm.leading_zeros()) as u8;
+            *wm = new_wm;
+            if new_span < orig_span {
+                ins.dst_comps = new_span;
+                shader.ssa[di].comps = new_span;
             }
         }
     }
@@ -2286,16 +2363,20 @@ pub fn scalarize_uniform_loops(shader: &mut Shader) {
                     dst_conv: false,
                     ..
                 } => (is_safe_scalar_cat2(*op) || op.is_cmp()) && !ins.flags.sat,
-                Op::Cat3 { op, .. } => {
-                    matches!(op, Cat3Op::MadF32 | Cat3Op::SelB32 | Cat3Op::SelS32)
+                // Hardware Scalar ALU does NOT support `mad.*` (`ir3.h:3050`), so only
+                // promote `SelB32`/`SelS32` (never `MadF32`) to `SharedFull`!
+                Op::Cat3 { op, src2, .. } => {
+                    matches!(op, Cat3Op::SelB32 | Cat3Op::SelS32)
+                        && matches!(src2, Src::Ssa(_))
                         && !ins.flags.sat
                 }
                 Op::Cat4 {
                     op,
                     full: true,
                     dst_conv: false,
+                    src,
                     ..
-                } => is_safe_scalar_cat4(*op) && !ins.flags.sat,
+                } => is_safe_scalar_cat4(*op) && matches!(src, Src::Ssa(_)) && !ins.flags.sat,
                 _ => false,
             };
             if !op_can_be_uniform {
@@ -2304,9 +2385,47 @@ pub fn scalarize_uniform_loops(shader: &mut Shader) {
         }
     }
 
+    // Compute exact post-dominators so structured divergent if/else diamonds
+    // (e.g. `if (local_index == 0) { ... }` before a uniform loop) reconverge
+    // at their immediate post-dominator instead of tainting the entire shader!
+    let mut postdom: Vec<Vec<bool>> = vec![vec![true; n_blk]; n_blk];
+    for (bi, b) in shader.blocks.iter().enumerate() {
+        let is_exit = b.succs.is_empty()
+            || matches!(b.instrs.last().map(|i| &i.op), Some(Op::End));
+        if is_exit {
+            for k in 0..n_blk {
+                postdom[bi][k] = k == bi;
+            }
+        }
+    }
+    let mut pd_changed = true;
+    while pd_changed {
+        pd_changed = false;
+        for bi in (0..n_blk).rev() {
+            let b = &shader.blocks[bi];
+            let is_exit = b.succs.is_empty()
+                || matches!(b.instrs.last().map(|i| &i.op), Some(Op::End));
+            if is_exit {
+                continue;
+            }
+            for k in 0..n_blk {
+                let want_pd = if k == bi {
+                    true
+                } else {
+                    b.succs.iter().all(|s| postdom[s.0 as usize][k])
+                };
+                if postdom[bi][k] != want_pd {
+                    postdom[bi][k] = want_pd;
+                    pd_changed = true;
+                }
+            }
+        }
+    }
+
     let src_is_uniform = |s: Src, uni: &[bool]| -> bool {
         match s {
             Src::Const(_) | Src::ImmU(_) | Src::ImmI(_) | Src::Flut(_) => true,
+            Src::Reg(r) if r.file.is_shared() => true,
             Src::Ssa(SsaId(id)) => uni[id as usize],
             Src::Undef => true,
             _ => false,
@@ -2321,20 +2440,25 @@ pub fn scalarize_uniform_loops(shader: &mut Shader) {
                 match &ins.op {
                     Op::Br { pred, .. } | Op::Ball { pred, .. } | Op::Bany { pred, .. } => {
                         if div_blk[bi] || !src_is_uniform(*pred, &is_uniform) {
-                            for k in bi..n_blk {
-                                if !div_blk[k] {
-                                    div_blk[k] = true;
+                            // Mark every block reachable from `bi`'s successors BEFORE
+                            // hitting any post-dominator (reconvergence `(jp)` point) of `bi`.
+                            // Structured `if/else` diamonds reconverge cleanly; divergent
+                            // `break`/`continue` out of a loop naturally wraps through the
+                            // back-edge and marks the entire loop divergent!
+                            let mut stack: Vec<usize> =
+                                b.succs.iter().map(|s| s.0 as usize).collect();
+                            let mut visited = vec![false; n_blk];
+                            while let Some(u) = stack.pop() {
+                                if u >= n_blk || visited[u] || postdom[bi][u] {
+                                    continue;
+                                }
+                                visited[u] = true;
+                                if !div_blk[u] {
+                                    div_blk[u] = true;
                                     changed = true;
                                 }
-                            }
-                            for &(h, l) in &loops {
-                                if bi >= h && bi <= l {
-                                    for k in h..=l {
-                                        if !div_blk[k] {
-                                            div_blk[k] = true;
-                                            changed = true;
-                                        }
-                                    }
+                                for &s in &shader.blocks[u].succs {
+                                    stack.push(s.0 as usize);
                                 }
                             }
                         }
@@ -2451,30 +2575,35 @@ pub fn scalarize_uniform_loops(shader: &mut Shader) {
                 }
             }
             // (b) Vector user constraints across all instructions.
+            let is_prom = |set: &[bool], s: Src| matches!(s, Src::Ssa(SsaId(id)) if set[id as usize]);
+            let is_phys_sh = |s: Src| matches!(s, Src::Reg(r) if r.file.is_shared());
+            let is_uni_src = |set: &[bool], s: Src| {
+                matches!(s, Src::Const(_) | Src::ImmI(_) | Src::ImmU(_) | Src::Flut(_))
+                    || is_phys_sh(s)
+                    || is_prom(set, s)
+            };
+            let is_sh_or_c = |set: &[bool], s: Src| {
+                matches!(s, Src::Const(_)) || is_phys_sh(s) || is_prom(set, s)
+            };
             for b in &shader.blocks {
                 for ins in &b.instrs {
                     let dst_prom = matches!(ins.dst, Dst::Ssa(SsaId(d)) if set[d as usize]);
                     let dst_pred = matches!(ins.dst, Dst::Ssa(SsaId(d)) if shader.ssa[d as usize].file == RegFile::Pred);
-                    let is_prom = |s: Src| matches!(s, Src::Ssa(SsaId(id)) if set[id as usize]);
-                    let is_uni_src = |s: Src| {
-                        matches!(s, Src::Const(_) | Src::ImmI(_) | Src::ImmU(_) | Src::Flut(_))
-                            || is_prom(s)
-                    };
                     match ins.op {
                         Op::Cat2 { op, src1, src2, .. } if !dst_prom => {
                             let is_up0 = dst_pred
                                 && if op.is_unary() {
-                                    is_prom(src1)
+                                    is_prom(set, src1)
                                 } else {
-                                    (is_prom(src1) || is_prom(src2))
-                                        && is_uni_src(src1)
-                                        && is_uni_src(src2)
+                                    (is_prom(set, src1) || is_prom(set, src2))
+                                        && is_uni_src(set, src1)
+                                        && is_uni_src(set, src2)
                                 };
                             if !is_up0 && !op.is_unary() {
-                                let p1 = is_prom(src1);
-                                let p2 = is_prom(src2);
-                                let c1 = matches!(src1, Src::Const(_));
-                                let c2 = matches!(src2, Src::Const(_));
+                                let p1 = is_prom(set, src1);
+                                let p2 = is_prom(set, src2);
+                                let c1 = matches!(src1, Src::Const(_)) || is_phys_sh(src1);
+                                let c2 = matches!(src2, Src::Const(_)) || is_phys_sh(src2);
                                 if (p1 && (p2 || c2)) || (p2 && c1) {
                                     if let Src::Ssa(SsaId(id)) = src1 {
                                         if set[id as usize] {
@@ -2491,13 +2620,32 @@ pub fn scalarize_uniform_loops(shader: &mut Shader) {
                                 }
                             }
                         }
-                        Op::Cat3 { op, src1, src2, .. } if !dst_prom => {
+                        Op::Cat3 { op, src1, src2, src3, .. } if !dst_prom => {
+                            let mut eff_s1 = src1;
                             if let Src::Ssa(SsaId(s2)) = src2 {
                                 if set[s2 as usize] {
                                     let can_swap = is_comm_cat3(op)
-                                        && matches!(src1, Src::Ssa(SsaId(s1)) if !set[s1 as usize]);
-                                    if !can_swap {
+                                        && matches!(src1, Src::Ssa(SsaId(s1)) if !set[s1 as usize])
+                                        && !is_sh_or_c(set, src3);
+                                    if can_swap {
+                                        eff_s1 = src2;
+                                    } else {
                                         set[s2 as usize] = false;
+                                        c = true;
+                                    }
+                                }
+                            }
+                            // Guard Vector Cat3 against dual Shared/Const on (src1, src3).
+                            if is_sh_or_c(set, eff_s1) && is_sh_or_c(set, src3) {
+                                if let Src::Ssa(SsaId(id)) = eff_s1 {
+                                    if set[id as usize] {
+                                        set[id as usize] = false;
+                                        c = true;
+                                    }
+                                }
+                                if let Src::Ssa(SsaId(id)) = src3 {
+                                    if set[id as usize] {
+                                        set[id as usize] = false;
                                         c = true;
                                     }
                                 }
@@ -2588,8 +2736,49 @@ pub fn scalarize_uniform_loops(shader: &mut Shader) {
 
     enforce_hw_constraints(&mut want);
 
+    // Respect remaining shared-GPR budget (`r48.x..r55.z` = 31 slots minus CS
+    // `r48.x..r48.z` and any preamble/body physical shared regs + existing SharedFull SSAs).
+    let mut pinned_shared = [false; 32];
+    if shader.stage == compiler::bindings::MESA_SHADER_COMPUTE {
+        pinned_shared[0] = true;
+        pinned_shared[1] = true;
+        pinned_shared[2] = true;
+    }
+    for b in &shader.blocks {
+        for ins in &b.instrs {
+            if let Dst::Reg(r) = ins.dst {
+                if r.file.is_shared() && r.idx >= 48 * 4 {
+                    let base = (r.idx - 48 * 4) as usize;
+                    for u in base..(base + ins.dst_comps.max(1) as usize) {
+                        if u < 31 {
+                            pinned_shared[u] = true;
+                        }
+                    }
+                }
+            }
+            ins.for_each_src(|s| {
+                if let Src::Reg(r) = s {
+                    if r.file.is_shared() && r.idx >= 48 * 4 {
+                        let u = (r.idx - 48 * 4) as usize;
+                        if u < 31 {
+                            pinned_shared[u] = true;
+                        }
+                    }
+                }
+            });
+        }
+    }
+    let existing_shared_ssa = shader
+        .ssa
+        .iter()
+        .filter(|info| info.file.is_shared())
+        .map(|info| info.comps.max(1) as usize)
+        .sum::<usize>();
+    let used_shared = pinned_shared[..31].iter().filter(|&&b| b).count() + existing_shared_ssa;
+    let avail_shared = 31usize.saturating_sub(used_shared).min(16);
+
     let promoted_cnt = want.iter().filter(|&&w| w).count();
-    if promoted_cnt == 0 || promoted_cnt > 16 {
+    if promoted_cnt == 0 || promoted_cnt > avail_shared {
         return;
     }
 

@@ -27,15 +27,28 @@ advk_files = files(
   'advk_graphics.cc',
   'advk_image.cc',
   'advk_instance.cc',
-  'advk_knl_msm.cc',
   'advk_physical_device.cc',
   'advk_private.h',
   'advk_shader.cc',
 )
 
-advk_deps = [dep_libdrm]
+advk_deps = []
 advk_flags = []
+advk_includes = [
+  inc_include,
+  inc_src,
+  inc_freedreno,
+]
 advk_wsi = false
+
+if freedreno_kmds.contains('kgsl')
+  advk_files += files('advk_knl_kgsl.cc')
+  advk_flags += '-DADVK_USE_KGSL'
+  advk_includes += include_directories('../vulkan')
+else
+  advk_files += files('advk_knl_msm.cc')
+  advk_deps += dep_libdrm
+endif
 
 if with_platform_x11
   advk_deps += dep_xcb_dri3
@@ -73,11 +86,7 @@ advk_cpp_args = cpp.get_supported_arguments([
 libvulkan_advk = shared_library(
   'vulkan_advk',
   [advk_files, advk_entrypoints, freedreno_xml_header_files, sha1_h, u_format_pack_h],
-  include_directories : [
-    inc_include,
-    inc_src,
-    inc_freedreno,
-  ],
+  include_directories : advk_includes,
   link_with : [
     libfreedreno_layout,
   ],

@@ -32,6 +32,7 @@ mod ra;
 mod sched;
 
 use std::ffi::{CStr, CString};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -64,6 +65,84 @@ pub struct IrnConfig {
 }
 
 static CONFIG: OnceLock<IrnConfig> = OnceLock::new();
+
+#[derive(Debug, Default)]
+struct StageFilter {
+    range: Option<(u32, u32)>,
+    only: Vec<String>,
+    skip: Vec<String>,
+}
+
+impl StageFilter {
+    fn from_env(prefix: &str) -> Self {
+        let range = std::env::var(format!("{prefix}_RANGE")).ok().and_then(|s| {
+            let s = s.trim();
+            if s.is_empty() {
+                return None;
+            }
+            if let Some((a, b)) = s.split_once(':').or_else(|| s.split_once('-')) {
+                let lo = a.trim().parse::<u32>().ok()?;
+                let hi = b.trim().parse::<u32>().ok()?;
+                Some((lo, hi))
+            } else {
+                let v = s.parse::<u32>().ok()?;
+                Some((v, v))
+            }
+        });
+        let parse_list = |suffix: &str| -> Vec<String> {
+            std::env::var(format!("{prefix}_{suffix}"))
+                .ok()
+                .map(|s| {
+                    s.split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Self {
+            range,
+            only: parse_list("ONLY"),
+            skip: parse_list("SKIP"),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.range.is_some() || !self.only.is_empty() || !self.skip.is_empty()
+    }
+
+    fn allows(&self, idx: u32, name: &str) -> bool {
+        if let Some((lo, hi)) = self.range {
+            if idx < lo || idx > hi {
+                return false;
+            }
+        }
+        if !self.only.is_empty() && !self.only.iter().any(|sub| name.contains(sub.as_str())) {
+            return false;
+        }
+        if self.skip.iter().any(|sub| name.contains(sub.as_str())) {
+            return false;
+        }
+        true
+    }
+}
+
+#[derive(Debug, Default)]
+struct StageFilters {
+    fs: StageFilter,
+    cs: StageFilter,
+}
+
+static STAGE_FILTERS: OnceLock<StageFilters> = OnceLock::new();
+static FS_IDX: AtomicU32 = AtomicU32::new(0);
+static CS_IDX: AtomicU32 = AtomicU32::new(0);
+
+fn stage_filters() -> &'static StageFilters {
+    STAGE_FILTERS.get_or_init(|| StageFilters {
+        fs: StageFilter::from_env("IRN_FS"),
+        cs: StageFilter::from_env("IRN_CS"),
+    })
+}
 
 pub fn config() -> IrnConfig {
     *CONFIG.get_or_init(|| {
@@ -160,6 +239,53 @@ pub extern "C" fn irn_compile_shader(
         return -ENOTSUP;
     }
 
+    let shader_name = unsafe {
+        if (*nir).info.name.is_null() {
+            "unnamed".to_string()
+        } else {
+            CStr::from_ptr((*nir).info.name).to_string_lossy().into_owned()
+        }
+    };
+
+    // Lightweight per-stage bisect filters (`IRN_{FS,CS}_{RANGE,ONLY,SKIP}`),
+    // checked BEFORE `irn_nir_prepare_shader` so skipped shaders fall back cleanly!
+    let filters = stage_filters();
+    let stage_idx: Option<u32> = match stage {
+        MESA_SHADER_FRAGMENT => {
+            let idx = FS_IDX.fetch_add(1, Ordering::Relaxed);
+            if !filters.fs.allows(idx, &shader_name) {
+                if cfg.dump_stats || cfg.log_fallback {
+                    log_info(&format!(
+                        "[IR-Next] FS #{} '{}' -> fallback(filter)",
+                        idx, shader_name
+                    ));
+                }
+                return -ENOTSUP;
+            }
+            if filters.fs.is_active() && (cfg.dump_stats || cfg.log_fallback) {
+                log_info(&format!("[IR-Next] FS #{} '{}' -> ir_next", idx, shader_name));
+            }
+            Some(idx)
+        }
+        MESA_SHADER_COMPUTE => {
+            let idx = CS_IDX.fetch_add(1, Ordering::Relaxed);
+            if !filters.cs.allows(idx, &shader_name) {
+                if cfg.dump_stats || cfg.log_fallback {
+                    log_info(&format!(
+                        "[IR-Next] CS #{} '{}' -> fallback(filter)",
+                        idx, shader_name
+                    ));
+                }
+                return -ENOTSUP;
+            }
+            if filters.cs.is_active() && (cfg.dump_stats || cfg.log_fallback) {
+                log_info(&format!("[IR-Next] CS #{} '{}' -> ir_next", idx, shader_name));
+            }
+            Some(idx)
+        }
+        _ => None,
+    };
+
     // Ensure `v->shader_options` mirrors `*options` for both NIR preparation
     // (`irn_nir_prepare_shader`) and final machine-code emission (`encode.rs`).
     unsafe {
@@ -171,14 +297,6 @@ pub extern "C" fn irn_compile_shader(
     if prep_ret != 0 {
         return prep_ret;
     }
-
-    let shader_name = unsafe {
-        if (*nir).info.name.is_null() {
-            "unnamed".to_string()
-        } else {
-            CStr::from_ptr((*nir).info.name).to_string_lossy().into_owned()
-        }
-    };
 
     // 2. Direct NIR -> IR-Next Pure SSA Machine IR (CS / VS / Binning VS / FS).
     let mut shader = match from_nir::lower_shader(
@@ -237,8 +355,12 @@ pub extern "C" fn irn_compile_shader(
     }
 
     // 5. SSA Register Allocation + Spill/Reload (`ldp`/`stp`) + CSSA/ParCopy Lowering.
-    if let Err(reason) = ra::allocate_regs(&mut shader, unsafe { &*compiler }, unsafe { &*options })
-    {
+    if let Err(reason) = ra::allocate_regs(
+        &mut shader,
+        unsafe { &*compiler },
+        unsafe { &*options },
+        unsafe { &*v },
+    ) {
         if cfg.log_fallback {
             log_info(&format!(
                 "[IR-Next] RA fallback to ir3 for '{}': {}",
@@ -313,9 +435,14 @@ pub extern "C" fn irn_compile_shader(
             MESA_SHADER_FRAGMENT => "FS",
             _ => "CS",
         };
+        let idx_tag = match stage_idx {
+            Some(i) => format!(" #{i}"),
+            None => String::new(),
+        };
         log_info(&format!(
-            "[IR-Next] compiled {} '{}' (gen{}): {} instrs ({} nops, {} pre), {} full / {} half regs, constlen={}, pvt={}, wave{}, {} us",
+            "[IR-Next] compiled {}{} '{}' (gen{}): {} instrs ({} nops, {} pre), {} full / {} half regs, constlen={}, pvt={}, wave{}, {} us",
             stage_tag,
+            idx_tag,
             shader_name,
             gpu_gen,
             stats.instr_count,

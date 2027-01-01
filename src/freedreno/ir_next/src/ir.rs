@@ -726,6 +726,7 @@ pub enum Op {
         ubo_uniform: bool,
         offset: Src, // vec4 offset (ImmU or GPR)
         u: bool,     // uniform GPR destination (used inside Early Preamble)
+        can_speculate: bool,
     },
     /// Preamble bulk UBO -> const file copy (`ldc.k c[a1.x], offset, ubo`).
     LdcK {
@@ -776,7 +777,9 @@ pub enum Op {
 
     // ---- Cat7 (Synchronization & Gen7/Gen8 Register Aliasing) ----
     Bar { g: bool, l: bool, r: bool, w: bool },
-    Fence { g: bool, l: bool, r: bool, w: bool },
+    Fence { g: bool, l: bool, r: bool, w: bool, ccinv: bool },
+    /// Gen7/Gen8 cross-workgroup cache invalidate (`ccinv`), emitted after acquire `fence`.
+    Ccinv,
     /// Gen7/Gen8 zero-cycle texture source alias (`alias.tex.b{16,32}.{N-1} dst, src`).
     AliasTex {
         dst: Reg,
@@ -851,7 +854,8 @@ impl Instr {
             | Op::GetSpId
             | Op::GetWId
             | Op::Bar { .. }
-            | Op::Fence { .. } => {}
+            | Op::Fence { .. }
+            | Op::Ccinv => {}
             Op::Phi(srcs) => {
                 for &(_, s) in srcs {
                     f(s);
@@ -981,7 +985,8 @@ impl Instr {
             | Op::GetSpId
             | Op::GetWId
             | Op::Bar { .. }
-            | Op::Fence { .. } => {}
+            | Op::Fence { .. }
+            | Op::Ccinv => {}
             Op::Phi(srcs) => {
                 for (_, s) in srcs {
                     f(s);
@@ -1117,6 +1122,7 @@ impl Instr {
                 | Op::Stsc { .. }
                 | Op::Bar { .. }
                 | Op::Fence { .. }
+                | Op::Ccinv
                 | Op::AliasTex { .. }
                 | Op::AliasRt { .. }
         )
@@ -1258,6 +1264,9 @@ pub struct Shader {
     pub frag_face: bool,
     pub reads_primid: bool,
     pub reads_shading_rate: bool,
+    pub reads_smask: bool,
+    pub writes_memory: bool,
+    pub early_fragment_tests: bool,
     pub fragcoord_compmask: u8,
     pub total_in: u32,
     pub varying_in: u32,
@@ -1316,6 +1325,9 @@ impl Shader {
             frag_face: false,
             reads_primid: false,
             reads_shading_rate: false,
+            reads_smask: false,
+            writes_memory: false,
+            early_fragment_tests: false,
             fragcoord_compmask: 0,
             total_in: 0,
             varying_in: 0,

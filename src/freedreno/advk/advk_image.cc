@@ -87,10 +87,15 @@ advk_image_ubwc_possible(const struct advk_physical_device *pdev,
       return false;
    if (ci->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT)
       return false;
-   /* Avoid UAV UBWC coherency quirk on storage images, and disable UBWC for
-    * FSR quality buffers (GRAS_QUALITY_BUFFER has no flag buffer). */
-   if (ci->usage & (VK_IMAGE_USAGE_STORAGE_BIT |
-                    VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))
+   /* Enable UBWC for storage images on A7xx/A8xx GPUs with hardware UAV UBWC
+    * support (matching Turnip tu_image.cc); disable for FSR quality buffers
+    * (GRAS_QUALITY_BUFFER has no flag buffer) and 64-bit integer images. */
+   if ((ci->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+       !pdev->info->props.supports_uav_ubwc)
+      return false;
+   if (ci->usage & VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR)
+      return false;
+   if (ci->format == VK_FORMAT_R64_UINT || ci->format == VK_FORMAT_R64_SINT)
       return false;
    if (ci->flags & (VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
                     VK_IMAGE_CREATE_EXTENDED_USAGE_BIT))
@@ -1231,7 +1236,6 @@ advk_CreateSampler(VkDevice _device,
    if (dev->pdev->chip >= A8XX) {
       samp->descriptor[0] =
          COND(miplinear, A8XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR) |
-         COND(min_lod == 0.0f && max_lod == 0.0f, A8XX_TEX_SAMP_0_MIPMAPING_DIS) |
          A8XX_TEX_SAMP_0_XY_MAG(advk_tex_filter(st.mag_filter, aniso)) |
          A8XX_TEX_SAMP_0_XY_MIN(advk_tex_filter(st.min_filter, aniso)) |
          A8XX_TEX_SAMP_0_WRAP_S(advk_tex_clamp(st.address_mode_u)) |
