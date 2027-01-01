@@ -768,9 +768,27 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             }
             match op {
                 Cat4Op::Rcp => enc4!(EncRcp),
-                Cat4Op::Rsq => enc4!(EncRsq),
-                Cat4Op::Log2 => enc4!(EncLog2),
-                Cat4Op::Exp2 => enc4!(EncExp2),
+                Cat4Op::Rsq => {
+                    if *full {
+                        enc4!(EncRsq)
+                    } else {
+                        enc4!(EncHrsq)
+                    }
+                }
+                Cat4Op::Log2 => {
+                    if *full {
+                        enc4!(EncLog2)
+                    } else {
+                        enc4!(EncHlog2)
+                    }
+                }
+                Cat4Op::Exp2 => {
+                    if *full {
+                        enc4!(EncExp2)
+                    } else {
+                        enc4!(EncHexp2)
+                    }
+                }
                 Cat4Op::Sin => enc4!(EncSin),
                 Cat4Op::Cos => enc4!(EncCos),
                 Cat4Op::Sqrt => enc4!(EncSqrt),
@@ -1191,10 +1209,16 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             src,
         } => {
             let sr = src.as_reg().ok_or("stc src must be reg")?;
+            // `#const-dst`: bit 8 == 0 -> direct `c[0..255]`; bit 8 == 1 -> `c[a1.x + (dst & 0xff)]`.
+            let dst_enc = if *dst_const >= 256 {
+                0x100u32 | ((*dst_const as u32) & 0xff)
+            } else {
+                *dst_const as u32
+            };
             Ok(isa::EncStc {
                 src: enc_reg_gpr(sr),
                 size: *size as u32,
-                dst: *dst_const as u32,
+                dst: dst_enc,
                 ty: *ty as u32,
                 jp: f.jp,
                 sy: f.sy,
@@ -1406,6 +1430,7 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
             ubo_uniform,
             offset,
             u,
+            ..
         } => {
             let d = enc_reg_gpr(dst_reg(ins)?);
             let (mode, ubo_bits) = match *ubo {
@@ -1552,11 +1577,18 @@ fn encode_one(ins: &Instr, rel_branch: i32, gpu_gen: u32) -> Result<u64, String>
         }
         .encode()),
 
-        Op::Fence { g, l, r, w } => Ok(isa::EncFence {
+        Op::Fence { g, l, r, w, .. } => Ok(isa::EncFence {
             g: *g,
             l: *l,
             r: *r,
             w: *w,
+            ss: f.ss,
+            jp: f.jp,
+            sy: f.sy,
+        }
+        .encode()),
+
+        Op::Ccinv => Ok(isa::EncCcinv {
             ss: f.ss,
             jp: f.jp,
             sy: f.sy,
@@ -1797,11 +1829,21 @@ pub fn encode_variant(
     let constlen = shader.max_const_vec4.max(alloc_consts);
     // On A4xx–A8xx, constlen must be a multiple of 4 vec4s (16 dwords).
     let unit = (compiler.const_upload_unit as u32).max(4);
-    v.constlen = constlen.div_ceil(unit) * unit;
+    let mut v_constlen = constlen.div_ceil(unit) * unit;
+    if shader.stage == compiler::bindings::MESA_SHADER_FRAGMENT
+        && unsafe { (*compiler.info).quirks.QCTDD08517960_fs_constlen() }
+    {
+        v_constlen = v_constlen.max(4);
+    }
+    v.constlen = v_constlen;
     v.info.constlen = v.constlen;
 
     v.mergedregs = compiler.mergedregs;
-    v.branchstack = shader.branchstack.max(if has_preamble { 1 } else { 0 });
+    let max_bs = compiler.max_branchstack.max(2);
+    v.branchstack = shader
+        .branchstack
+        .max(if has_preamble { 1 } else { 0 })
+        .min(max_bs);
     v.has_ssbo = shader.has_ssbo;
     v.has_barrier = shader.has_barrier;
     v.bindless_ibo = shader.bindless_ibo;
@@ -1823,13 +1865,40 @@ pub fn encode_variant(
     v.frag_face = shader.frag_face;
     v.reads_primid = shader.reads_primid;
     v.reads_shading_rate = shader.reads_shading_rate;
+    v.reads_smask = shader.reads_smask;
+    v.has_no_side_effects = !shader.writes_memory;
+    if shader.stage == compiler::bindings::MESA_SHADER_FRAGMENT {
+        v.has_no_ds_effects = !shader.has_kill
+            && !shader.writes_pos
+            && !shader.writes_smask
+            && !shader.writes_stencilref;
+        v.empty = !has_preamble
+            && shader.stage_outputs.is_empty()
+            && shader.tex_prefetches.is_empty()
+            && program
+                .instrs
+                .iter()
+                .all(|i| matches!(i.op, Op::Nop | Op::End));
+    }
     v.fragcoord_compmask = shader.fragcoord_compmask;
     v.total_in = shader.total_in;
     v.varying_in = shader.varying_in;
     v.attr_in = shader.attr_in;
     v.early_preamble = has_preamble;
     v.info.early_preamble = has_preamble;
-    v.pvtmem_size = shader.pvtmem_size;
+    let pvt_align = compiler.pvtmem_per_fiber_align.max(1);
+    let aligned_pvt = if shader.pvtmem_size > 0 {
+        shader.pvtmem_size.div_ceil(pvt_align) * pvt_align
+    } else {
+        0
+    };
+    if compiler.max_pvtmem_size > 0 && aligned_pvt > compiler.max_pvtmem_size {
+        return Err(format!(
+            "pvtmem_size {} exceeds max {}",
+            aligned_pvt, compiler.max_pvtmem_size
+        ));
+    }
+    v.pvtmem_size = aligned_pvt;
     v.pvtmem_per_wave = shader.pvtmem_per_wave;
 
     // Register normal stage inputs FIRST (required by Turnip/ir3 ABI: sysvals come after!).

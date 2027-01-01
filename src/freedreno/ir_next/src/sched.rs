@@ -186,6 +186,18 @@ fn is_scalar_alu_sched(ins: &Instr) -> bool {
             && matches!(ins.dst, Dst::Reg(r) if r.file == RegFile::SharedFull))
 }
 
+fn counts_alu_cycle_sched(ins: &Instr) -> bool {
+    match ins.op {
+        Op::Nop => true,
+        Op::Mov { .. }
+        | Op::Cat2 { .. }
+        | Op::Cat3 { .. }
+        | Op::BaryF { .. }
+        | Op::FlatB { .. } => !is_scalar_alu_sched(ins),
+        _ => false,
+    }
+}
+
 fn raw_latency(
     compiler: &ir3_compiler,
     prod: &Instr,
@@ -328,7 +340,7 @@ fn schedule_region(instrs: &mut [Instr], compiler: &ir3_compiler, has_preds: boo
                     // Async Cat4/Cat5/Cat6 readers benefit from strong WAR separation
                     // so SFU batches and `sam` fetches never trigger spurious `(ss)` WAR stalls.
                     let war_lat = if rd_async {
-                        if instrs[rd_idx].is_ss_producer() { 14 } else { 14 }
+                        if instrs[rd_idx].is_sy_producer() { 32 } else { 14 }
                     } else {
                         1
                     };
@@ -544,7 +556,9 @@ fn schedule_region(instrs: &mut [Instr], compiler: &ir3_compiler, has_preds: boo
                 ready.push(v);
             }
         }
-        cur_cycle += 1;
+        if counts_alu_cycle_sched(&instrs[u]) {
+            cur_cycle += 1;
+        }
     }
 
     debug_assert_eq!(order.len(), n);
@@ -630,16 +644,31 @@ pub fn schedule_pre_ra(shader: &mut Shader) {
             }
             let slice = &mut b.instrs[start..end];
             let tex_cnt = slice.iter().filter(|ins| is_batchable_tex(&ins.op)).count();
+            let cat6_load_cnt = slice
+                .iter()
+                .filter(|ins| {
+                    matches!(
+                        ins.op,
+                        Op::Ldg { .. }
+                            | Op::LdibB { .. }
+                            | Op::Ldc { .. }
+                            | Op::Ldl { .. }
+                            | Op::Ldp { .. }
+                    )
+                })
+                .count();
             let sfu_cnt = slice
                 .iter()
                 .filter(|ins| matches!(ins.op, Op::Cat4 { .. }))
                 .count();
             if tex_cnt >= 3 && slice.len() > 4 {
                 schedule_pre_ra_region(slice, &shader.ssa, &global_uses);
-            } else if sfu_cnt >= 3 && slice.len() >= 8 {
+            } else if sfu_cnt >= 2 && slice.len() >= 5 {
                 schedule_pre_ra_sfu_region(slice, &shader.ssa, &global_uses);
             } else if tex_cnt >= 2 && slice.len() > 4 {
                 schedule_pre_ra_region(slice, &shader.ssa, &global_uses);
+            } else if (tex_cnt + cat6_load_cnt) >= 2 && slice.len() >= 6 {
+                schedule_pre_ra_sfu_region(slice, &shader.ssa, &global_uses);
             }
             start = end;
         }
@@ -858,7 +887,14 @@ fn schedule_pre_ra_region(
                 if is_late_const_mov {
                     return (4u8, idx);
                 }
-                let is_tex = is_batchable_tex(op);
+                let is_tex = is_batchable_tex(op)
+                    || matches!(
+                        op,
+                        Op::Ldg { .. }
+                            | Op::LdibB { .. }
+                            | Op::Ldc { .. }
+                            | Op::Ldl { .. }
+                    );
                 if under_budget {
                     // Compute UV / coordinate setup (`feeds_tex`) contiguously BEFORE
                     // issuing the `sam` batch so long-lived UV scalars pack together at
@@ -1176,7 +1212,14 @@ fn schedule_pre_ra_sfu_region(
                     return (4u8, 0u32, 2u8, std::cmp::Reverse(height[idx]), idx);
                 }
 
-                let is_tex = is_batchable_tex(op);
+                let is_tex = is_batchable_tex(op)
+                    || matches!(
+                        op,
+                        Op::Ldg { .. }
+                            | Op::LdibB { .. }
+                            | Op::Ldc { .. }
+                            | Op::Ldl { .. }
+                    );
                 let is_sfu = matches!(op, Op::Cat4 { .. });
                 let is_bary = matches!(op, Op::BaryF { .. });
 
