@@ -416,8 +416,8 @@ advk_AllocateMemory(VkDevice _device,
    } else {
       const struct wsi_memory_allocate_info *wsi_mem =
          vk_find_struct_const(pAllocateInfo->pNext, WSI_MEMORY_ALLOCATE_INFO_MESA);
-      bool implicit_sync = wsi_mem ? wsi_mem->implicit_sync
-                                   : (mem->vk.export_handle_types != 0);
+      bool implicit_sync = (wsi_mem && wsi_mem->implicit_sync) ||
+                           (mem->vk.export_handle_types != 0);
       uint32_t msm_flags =
          (pAllocateInfo->memoryTypeIndex == 1 && dev->pdev->has_cached_coherent)
             ? MSM_BO_CACHED_COHERENT

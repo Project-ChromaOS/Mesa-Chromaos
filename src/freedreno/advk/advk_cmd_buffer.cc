@@ -347,13 +347,15 @@ advk_emit_static_regs(struct advk_device *dev,
    }
 
    advk_cs_emit_write_reg(cs, REG_A6XX_SP_UNKNOWN_A9A8, 0);
+   if constexpr (CHIP < A8XX) {
+      advk_cs_emit_regs(cs, A6XX_TPL1_PS_ROTATION_CNTL(0));
+   }
    advk_cs_emit_regs(cs,
       A6XX_SP_PERFCTR_SHADER_MASK(
          .vs = true, .hs = true, .ds = true,
          .gs = true, .fs = true, .cs = true,
       ),
       SP_GFX_USIZE(CHIP, 0),
-      A6XX_TPL1_PS_ROTATION_CNTL(0),
       A6XX_TPL1_PS_SWIZZLE_CNTL(0),
       A6XX_SP_MODE_CNTL(
          .constant_demotion_enable = true,
