@@ -30,7 +30,7 @@ advk_get_instance_extensions(void)
 #ifdef VK_USE_PLATFORM_XLIB_KHR
    t.KHR_xlib_surface = true;
 #endif
-#ifdef VK_USE_PLATFORM_DISPLAY_KHR
+#if defined(VK_USE_PLATFORM_DISPLAY_KHR) && !defined(ADVK_USE_KGSL)
    t.KHR_display = true;
    t.KHR_get_display_properties2 = true;
    t.EXT_direct_mode_display = true;

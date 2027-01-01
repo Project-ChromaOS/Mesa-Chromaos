@@ -338,6 +338,7 @@ with_any_llvmpipe = with_gallium_llvmpipe or with_swrast_vk
 with_gallium_or_lvp = with_gallium or with_swrast_vk
 
 freedreno_kmds = get_option('freedreno-kmds')
+_freedreno_platforms = get_option('platforms')
 if freedreno_kmds.length() != 0 and freedreno_kmds != [ 'msm' ] and (with_freedreno_vk or with_advk_vk)
   if freedreno_kmds.contains('msm')
       warning('Turnip with the DRM KMD will require libdrm to always be present at runtime which may not always be the case on platforms such as Android.')
@@ -345,6 +346,11 @@ if freedreno_kmds.length() != 0 and freedreno_kmds != [ 'msm' ] and (with_freedr
       warning('Turnip is forced to link with libdrm when built alongside Gallium DRM drivers which platforms such as Android may not have available at runtime.')
   elif _vulkan_drivers != [ 'freedreno' ] and _vulkan_drivers != [ 'advk' ]
       warning('Turnip is forced to link with libdrm when built alongside other Vulkan drivers which platforms such as Android may not have available at runtime.')
+  elif _freedreno_platforms.contains('wayland') or _freedreno_platforms.contains('x11')
+      # Linux Wayland/X11 WSI requires wsi_common_drm.c (HAVE_LIBDRM) for hardware
+      # WSI_IMAGE_TYPE_DRM swapchains; disabling KMS/DRM here compiles out
+      # WSI_IMAGE_TYPE_DRM in wsi_common.c and crashes Wayland/X11 clients.
+      message('Keeping libdrm/WSI DRM support enabled for Wayland/X11 KGSL build.')
   else
     # If DRM support isn't needed, we can get rid of it since linking
     # to libdrm can be a potential compatibility hazard.

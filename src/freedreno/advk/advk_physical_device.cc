@@ -47,7 +47,7 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
    ext->EXT_hdr_metadata = true;
    ext->EXT_image_compression_control_swapchain = true;
 #endif
-#ifdef VK_USE_PLATFORM_DISPLAY_KHR
+#if defined(VK_USE_PLATFORM_DISPLAY_KHR) && !defined(ADVK_USE_KGSL)
    ext->EXT_display_control = true;
 #endif
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
