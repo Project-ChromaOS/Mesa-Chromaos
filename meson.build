@@ -338,12 +338,12 @@ with_any_llvmpipe = with_gallium_llvmpipe or with_swrast_vk
 with_gallium_or_lvp = with_gallium or with_swrast_vk
 
 freedreno_kmds = get_option('freedreno-kmds')
-if freedreno_kmds.length() != 0 and freedreno_kmds != [ 'msm' ] and with_freedreno_vk
+if freedreno_kmds.length() != 0 and freedreno_kmds != [ 'msm' ] and (with_freedreno_vk or with_advk_vk)
   if freedreno_kmds.contains('msm')
       warning('Turnip with the DRM KMD will require libdrm to always be present at runtime which may not always be the case on platforms such as Android.')
   elif with_gallium_drm
       warning('Turnip is forced to link with libdrm when built alongside Gallium DRM drivers which platforms such as Android may not have available at runtime.')
-  elif _vulkan_drivers != [ 'freedreno' ]
+  elif _vulkan_drivers != [ 'freedreno' ] and _vulkan_drivers != [ 'advk' ]
       warning('Turnip is forced to link with libdrm when built alongside other Vulkan drivers which platforms such as Android may not have available at runtime.')
   else
     # If DRM support isn't needed, we can get rid of it since linking

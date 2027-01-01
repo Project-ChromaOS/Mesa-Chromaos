@@ -88,6 +88,8 @@ advk_parse_debug_flags(void)
       { "nobin",   ADVK_DEBUG_NOBIN   },
       { "gmem",    ADVK_DEBUG_GMEM    },
       { "concb",   ADVK_DEBUG_CONCB   },
+      { "fake_gs", ADVK_DEBUG_FAKE_GS },
+      { "nohybridz", ADVK_DEBUG_NOHYBRIDZ },
       { NULL, 0 },
    };
    return (uint32_t)parse_debug_string(os_get_option("ADVK_DEBUG"), flags);
@@ -123,8 +125,12 @@ advk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    }
 
    instance->debug_flags = advk_parse_debug_flags();
+#ifdef ADVK_USE_KGSL
+   instance->vk.physical_devices.enumerate = advk_kgsl_enumerate_devices;
+#else
    instance->vk.physical_devices.try_create_for_drm =
       advk_create_drm_physical_device;
+#endif
    instance->vk.physical_devices.destroy = advk_physical_device_destroy;
 
    const struct build_id_note *note =

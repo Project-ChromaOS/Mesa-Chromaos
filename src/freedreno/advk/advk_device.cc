@@ -80,9 +80,13 @@ advk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->pdev = pdev;
    dev->instance = pdev->instance;
    dev->fd = -1;
+   /* Match Turnip initial per-pipe VSC pitches (512 KiB prim, doubled lazily on HW overflow). */
+   dev->vsc_draw_strm_pitch = 65536u;
+   dev->vsc_prim_strm_pitch = 524288u;
    simple_mtx_init(&dev->bcolor_mtx, mtx_plain);
    simple_mtx_init(&dev->vsc_mtx, mtx_plain);
    simple_mtx_init(&dev->meta_mtx, mtx_plain);
+   advk_shader_cache_init(dev);
 
    struct vk_device_dispatch_table dispatch_table;
    vk_device_dispatch_table_from_entrypoints(&dispatch_table,
@@ -114,7 +118,9 @@ advk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (res != VK_SUCCESS)
       goto fail_device;
 
+#ifndef ADVK_USE_KGSL
    vk_device_set_drm_fd(&dev->vk, dev->fd);
+#endif
 
    res = advk_init_device_bos(dev);
    if (res != VK_SUCCESS)
@@ -154,6 +160,7 @@ fail_bos:
 fail_msm:
    advk_msm_device_finish(dev);
 fail_device:
+   advk_shader_cache_finish(dev);
    simple_mtx_destroy(&dev->meta_mtx);
    simple_mtx_destroy(&dev->vsc_mtx);
    simple_mtx_destroy(&dev->bcolor_mtx);
@@ -162,11 +169,44 @@ fail_device:
    return res;
 }
 
+void
+advk_device_get_vsc_pitches(struct advk_device *dev,
+                            uint32_t *out_draw_pitch,
+                            uint32_t *out_prim_pitch)
+{
+   /* Cap per-pipe pitches so 16-32 pipes stay <= ~40-80 MiB total instead of
+    * exploding into 256-512 MiB x 4 slots (1-2 GB OOM on KGSL). */
+   const uint32_t max_draw_pitch = 1024u * 1024u;
+   const uint32_t max_prim_pitch = 4096u * 1024u;
+
+   simple_mtx_lock(&dev->vsc_mtx);
+   if (dev->global_map) {
+      uint32_t draw_ov = dev->global_map->vsc_draw_overflow;
+      uint32_t prim_ov = dev->global_map->vsc_prim_overflow;
+      if (draw_ov >= dev->vsc_draw_strm_pitch &&
+          dev->vsc_draw_strm_pitch < max_draw_pitch) {
+         dev->vsc_draw_strm_pitch = MIN2(dev->vsc_draw_strm_pitch * 2u, max_draw_pitch);
+         if (dev->instance->debug_flags & ADVK_DEBUG_STARTUP)
+            mesa_logi("[ADVK] VSC draw overflow (%u) -> pitch=%u", draw_ov, dev->vsc_draw_strm_pitch);
+      }
+      if (prim_ov >= dev->vsc_prim_strm_pitch &&
+          dev->vsc_prim_strm_pitch < max_prim_pitch) {
+         dev->vsc_prim_strm_pitch = MIN2(dev->vsc_prim_strm_pitch * 2u, max_prim_pitch);
+         if (dev->instance->debug_flags & ADVK_DEBUG_STARTUP)
+            mesa_logi("[ADVK] VSC prim overflow (%u) -> pitch=%u", prim_ov, dev->vsc_prim_strm_pitch);
+      }
+   }
+   *out_draw_pitch = dev->vsc_draw_strm_pitch;
+   *out_prim_pitch = dev->vsc_prim_strm_pitch;
+   simple_mtx_unlock(&dev->vsc_mtx);
+}
+
 VkResult
 advk_device_get_vsc_bos(struct advk_device *dev,
                         struct advk_cmd_buffer *cmd,
                         uint32_t draw_bytes,
                         uint32_t prim_bytes,
+                        bool use_conc_bin,
                         uint64_t *out_draw_iova,
                         uint64_t *out_prim_iova,
                         uint32_t *out_slot)
@@ -176,7 +216,12 @@ advk_device_get_vsc_bos(struct advk_device *dev,
 
    simple_mtx_lock(&dev->vsc_mtx);
 
-   uint32_t slot = dev->vsc_slot_next++ % ADVK_VSC_SLOTS;
+   /* In serial binning (default), all render passes execute strictly one at a
+    * time on our single queue with WFI between passes, so reusing slot 0
+    * eliminates both 4x VSC RAM waste and >4-pass wraparound races. When
+    * concurrent binning is active, alternate across 2 slots matching
+    * PIPE_SET_BR_OFFSET(2). */
+   uint32_t slot = use_conc_bin ? (dev->vsc_slot_next++ % 2u) : 0u;
 
    if (!dev->vsc_draw_bo[slot] || dev->vsc_draw_bo_size[slot] < draw_bytes) {
       struct advk_bo *new_bo = NULL;
@@ -280,6 +325,7 @@ advk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       vk_queue_finish(&dev->queue.vk);
    }
    advk_msm_device_finish(dev);
+   advk_shader_cache_finish(dev);
    simple_mtx_destroy(&dev->meta_mtx);
    simple_mtx_destroy(&dev->vsc_mtx);
    simple_mtx_destroy(&dev->bcolor_mtx);
@@ -800,10 +846,17 @@ advk_GetQueryPoolResults(VkDevice _device,
       uint64_t avail = __atomic_load_n(avail_ptr, __ATOMIC_ACQUIRE);
       if (wait && !avail) {
          int64_t start_ns = os_time_get_nano();
+         int64_t last_check_ns = start_ns;
          while (!(avail = __atomic_load_n(avail_ptr, __ATOMIC_ACQUIRE))) {
             if (vk_device_is_lost(&dev->vk))
                return VK_ERROR_DEVICE_LOST;
-            int64_t elapsed = os_time_get_nano() - start_ns;
+            int64_t now_ns = os_time_get_nano();
+            int64_t elapsed = now_ns - start_ns;
+            if (now_ns - last_check_ns >= 100000000LL) {
+               last_check_ns = now_ns;
+               if (advk_msm_device_check_status(dev) != VK_SUCCESS)
+                  return VK_ERROR_DEVICE_LOST;
+            }
             if (elapsed > 5000000000LL) {
                if (advk_msm_device_check_status(dev) != VK_SUCCESS)
                   return VK_ERROR_DEVICE_LOST;

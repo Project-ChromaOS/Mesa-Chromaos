@@ -54,6 +54,7 @@ struct advk_cs {
    uint32_t *cur;
    uint32_t *end;
    struct advk_bo *cur_bo;
+   uint32_t cur_bo_idx;
    uint32_t cur_bo_offset;
    uint32_t chunk_size;
    VkResult status;
