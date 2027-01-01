@@ -64,6 +64,10 @@ if system_has_kms_drm and not with_platform_android
   advk_wsi = true
 endif
 
+if with_platform_android
+  advk_deps += dep_android
+endif
+
 if advk_wsi
   advk_files += files('advk_wsi.cc')
   advk_flags += '-DADVK_USE_WSI_PLATFORM'

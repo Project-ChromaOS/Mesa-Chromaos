@@ -20,6 +20,9 @@
 #include "git_sha1.h"
 #include "util/os_misc.h"
 #include "vk_format.h"
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+#include "vk_android.h"
+#endif
 
 uint64_t advk_total_mem_usage = 0;
 
@@ -46,6 +49,9 @@ advk_get_device_extensions(const struct advk_physical_device *pdev,
 #endif
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
    ext->EXT_display_control = true;
+#endif
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   ext->ANDROID_native_buffer = true;
 #endif
    ext->KHR_16bit_storage = pdev->info->props.storage_16bit;
    ext->KHR_8bit_storage = pdev->info->props.storage_8bit;
@@ -996,6 +1002,10 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->cooperativeMatrixSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
    p->maxShaderAbortMessageSize = 65536;
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   p->sharedImage = !!vk_android_get_front_buffer_usage();
+#endif
+
    /* DRM properties */
 #ifndef ADVK_USE_KGSL
    p->drmHasRender = true;
@@ -1615,8 +1625,27 @@ advk_GetPhysicalDeviceImageFormatProperties2(
    };
    const VkPhysicalDeviceImageViewImageFormatInfoEXT *iv_info =
       vk_find_struct_const(pImageFormatInfo->pNext, PHYSICAL_DEVICE_IMAGE_VIEW_IMAGE_FORMAT_INFO_EXT);
+   const VkPhysicalDeviceExternalImageFormatInfo *ext_img_info =
+      vk_find_struct_const(pImageFormatInfo->pNext, PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
    vk_foreach_struct(stype, ext, pImageFormatProperties->pNext) {
-      if (stype == VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT) {
+      if (stype == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES) {
+         auto *efp = static_cast<VkExternalImageFormatProperties *>(ext);
+         VkExternalMemoryFeatureFlags efeat = 0;
+         VkExternalMemoryHandleTypeFlags ecompat = 0;
+         if (ext_img_info &&
+             (ext_img_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+              ext_img_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
+            efeat = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+                    VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+            ecompat = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+                      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+         }
+         efp->externalMemoryProperties = (VkExternalMemoryProperties){
+            .externalMemoryFeatures = efeat,
+            .exportFromImportedHandleTypes = ecompat,
+            .compatibleHandleTypes = ecompat,
+         };
+      } else if (stype == VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT) {
          auto *cp = static_cast<VkImageCompressionPropertiesEXT *>(ext);
          bool ubwc_ok = (tm == TILE6_3) &&
                         !(pdev->instance->debug_flags & ADVK_DEBUG_NOUBWC) &&

@@ -10,6 +10,9 @@
 #include "util/format/u_format_pack.h"
 #include "util/format/u_format_zs.h"
 #include "vk_format.h"
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+#include "vk_android.h"
+#endif
 #include <stdlib.h>
 
 static enum fdl_view_type
@@ -177,20 +180,12 @@ advk_aspect_to_plane(const struct advk_image *img, VkImageAspectFlags aspect)
    return 0u;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-advk_CreateImage(VkDevice _device,
-                 const VkImageCreateInfo *pCreateInfo,
-                 const VkAllocationCallbacks *pAllocator,
-                 VkImage *pImage)
+static VkResult
+advk_image_init_layout(struct advk_device *dev,
+                       struct advk_image *img,
+                       const VkImageCreateInfo *pCreateInfo)
 {
-   VK_FROM_HANDLE(advk_device, dev, _device);
    struct advk_physical_device *pdev = dev->pdev;
-
-   struct advk_image *img = static_cast<struct advk_image *>(
-      vk_image_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*img)));
-   if (!img)
-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-
    enum pipe_format pfmt = vk_format_to_pipe_format(pCreateInfo->format);
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(pCreateInfo->format);
@@ -304,10 +299,8 @@ advk_CreateImage(VkDevice _device,
             .is_mutable = !!(pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT),
             .plane = p,
          };
-         if (!fdl6_layout_image(&img->layout[p], pdev->info, &pparams, NULL)) {
-            vk_image_destroy(&dev->vk, pAllocator, &img->vk);
+         if (!fdl6_layout_image(&img->layout[p], pdev->info, &pparams, NULL))
             return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
-         }
          uint32_t p_align = MAX2(img->layout[p].base_align, 4096u);
          img->plane_size[p] = align64(MAX2(img->layout[p].size, UINT64_C(4096)), 4096);
          if (disjoint) {
@@ -340,10 +333,8 @@ advk_CreateImage(VkDevice _device,
          .is_mutable = !!(pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT),
       };
 
-      if (!fdl6_layout_image(&img->layout[0], pdev->info, &params, explicit_ptr)) {
-         vk_image_destroy(&dev->vk, pAllocator, &img->vk);
+      if (!fdl6_layout_image(&img->layout[0], pdev->info, &params, explicit_ptr))
          return vk_error(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
-      }
       img->plane_offset[0] = 0;
       img->plane_size[0] = align64(MAX2(img->layout[0].size, UINT64_C(4096)), 4096);
       total = img->layout[0].size;
@@ -397,6 +388,122 @@ advk_CreateImage(VkDevice _device,
    img->total_size = align64(MAX2(total, UINT64_C(4096)), 4096);
    img->alignment = align_req;
    img->ubwc_enabled = img->layout[0].ubwc;
+   return VK_SUCCESS;
+}
+
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+static VkResult
+advk_image_init_anb_layout(struct advk_device *dev,
+                           struct advk_image *img,
+                           const VkImageCreateInfo *pCreateInfo,
+                           const VkNativeBufferANDROID *anb)
+{
+   VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info = {};
+   VkSubresourceLayout layouts[3] = {};
+   bool have_layout = false;
+
+   if (vk_android_get_ugralloc() != NULL) {
+      VkNativeBufferANDROID local_anb = *anb;
+      local_anb.pNext = pCreateInfo->pNext;
+      VkImageCreateInfo query_ci = *pCreateInfo;
+      query_ci.pNext = &local_anb;
+
+      if (vk_android_get_anb_layout(&query_ci, &mod_info, layouts,
+                                    ARRAY_SIZE(layouts)) == VK_SUCCESS) {
+         have_layout = true;
+      }
+   }
+
+   if (!have_layout) {
+      mod_info.sType =
+         VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
+      mod_info.drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+      mod_info.drmFormatModifierPlaneCount = 1;
+      mod_info.pPlaneLayouts = layouts;
+      layouts[0].offset = 0;
+      layouts[0].rowPitch =
+         (uint64_t)anb->stride * vk_format_get_blocksize(pCreateInfo->format);
+   }
+
+   if (mod_info.drmFormatModifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) {
+      if (!advk_format_supports_ubwc(dev->pdev, pCreateInfo->format) ||
+          (dev->pdev->instance->debug_flags & ADVK_DEBUG_NOUBWC)) {
+         mod_info.drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+      }
+   } else if (mod_info.drmFormatModifier != DRM_FORMAT_MOD_LINEAR) {
+      mod_info.drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+   }
+
+   mod_info.pNext = pCreateInfo->pNext;
+   VkImageCreateInfo local_ci = *pCreateInfo;
+   local_ci.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+   local_ci.pNext = &mod_info;
+   img->vk.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+
+   VkResult res = advk_image_init_layout(dev, img, &local_ci);
+   if (res != VK_SUCCESS && mod_info.drmFormatModifierPlaneCount > 0) {
+      /* Fallback if gralloc reported an unaligned stride for explicit layout. */
+      mod_info.drmFormatModifierPlaneCount = 0;
+      mod_info.pPlaneLayouts = NULL;
+      res = advk_image_init_layout(dev, img, &local_ci);
+   }
+   return res;
+}
+#endif
+
+VKAPI_ATTR VkResult VKAPI_CALL
+advk_CreateImage(VkDevice _device,
+                 const VkImageCreateInfo *pCreateInfo,
+                 const VkAllocationCallbacks *pAllocator,
+                 VkImage *pImage)
+{
+   VK_FROM_HANDLE(advk_device, dev, _device);
+
+   struct advk_image *img = static_cast<struct advk_image *>(
+      vk_image_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*img)));
+   if (!img)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   const VkNativeBufferANDROID *anb =
+      vk_find_struct_const(pCreateInfo->pNext, NATIVE_BUFFER_ANDROID);
+   if (anb) {
+      VkResult res = advk_image_init_anb_layout(dev, img, pCreateInfo, anb);
+      if (res != VK_SUCCESS) {
+         vk_image_destroy(&dev->vk, pAllocator, &img->vk);
+         return res;
+      }
+
+      res = vk_android_import_anb(&dev->vk, pCreateInfo, pAllocator, &img->vk);
+      if (res != VK_SUCCESS) {
+         vk_image_destroy(&dev->vk, pAllocator, &img->vk);
+         return vk_error(dev, res);
+      }
+
+      *pImage = advk_image_to_handle(img);
+      return VK_SUCCESS;
+   }
+
+   const VkImageSwapchainCreateInfoKHR *swapchain_info =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
+   if (swapchain_info && swapchain_info->swapchain != VK_NULL_HANDLE) {
+      VkResult res = vk_android_init_deferred_image(&dev->vk, &img->vk,
+                                                    pCreateInfo, pAllocator);
+      if (res != VK_SUCCESS) {
+         vk_image_destroy(&dev->vk, pAllocator, &img->vk);
+         return vk_error(dev, res);
+      }
+
+      *pImage = advk_image_to_handle(img);
+      return VK_SUCCESS;
+   }
+#endif
+
+   VkResult res = advk_image_init_layout(dev, img, pCreateInfo);
+   if (res != VK_SUCCESS) {
+      vk_image_destroy(&dev->vk, pAllocator, &img->vk);
+      return res;
+   }
 
    *pImage = advk_image_to_handle(img);
    return VK_SUCCESS;
@@ -541,29 +648,52 @@ advk_BindImageMemory2(VkDevice _device,
                       uint32_t bindInfoCount,
                       const VkBindImageMemoryInfo *pBindInfos)
 {
+   VK_FROM_HANDLE(advk_device, dev, _device);
+   (void)dev;
    for (uint32_t i = 0; i < bindInfoCount; i++) {
       VK_FROM_HANDLE(advk_image, img, pBindInfos[i].image);
-      VK_FROM_HANDLE(advk_device_memory, mem, pBindInfos[i].memory);
+      VkDeviceMemory mem_handle = pBindInfos[i].memory;
+      VkDeviceSize mem_offset = pBindInfos[i].memoryOffset;
+
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      const VkNativeBufferANDROID *anb =
+         vk_find_struct_const(pBindInfos[i].pNext, NATIVE_BUFFER_ANDROID);
+      if (anb && img->vk.android_deferred_create_info) {
+         VkResult res = advk_image_init_anb_layout(
+            dev, img, img->vk.android_deferred_create_info, anb);
+         if (res != VK_SUCCESS)
+            return res;
+         res = vk_android_import_anb_memory(&dev->vk, &img->vk, anb, &dev->vk.alloc);
+         if (res != VK_SUCCESS)
+            return vk_error(dev, res);
+         mem_handle = img->vk.anb_memory;
+         mem_offset = 0;
+      }
+#endif
+
+      VK_FROM_HANDLE(advk_device_memory, mem, mem_handle);
+      if (!mem)
+         continue;
       const VkBindImagePlaneMemoryInfo *plane_info =
          vk_find_struct_const(pBindInfos[i].pNext, BIND_IMAGE_PLANE_MEMORY_INFO);
       if (plane_info) {
          uint32_t p = advk_aspect_to_plane(img, plane_info->planeAspect);
          img->plane_bo[p] = mem->bo;
-         img->plane_bo_offset[p] = pBindInfos[i].memoryOffset;
-         img->plane_iova[p] = mem->bo->iova + pBindInfos[i].memoryOffset;
+         img->plane_bo_offset[p] = mem_offset;
+         img->plane_iova[p] = mem->bo->iova + mem_offset;
          if (p == 0) {
             img->bo = mem->bo;
-            img->bo_offset = pBindInfos[i].memoryOffset;
+            img->bo_offset = mem_offset;
             img->iova = img->plane_iova[0];
          }
       } else {
          img->bo = mem->bo;
-         img->bo_offset = pBindInfos[i].memoryOffset;
-         img->iova = mem->bo->iova + pBindInfos[i].memoryOffset;
+         img->bo_offset = mem_offset;
+         img->iova = mem->bo->iova + mem_offset;
          uint32_t nplanes = MAX2(img->plane_count, 1u);
          for (uint32_t p = 0; p < nplanes; p++) {
             img->plane_bo[p] = mem->bo;
-            img->plane_bo_offset[p] = pBindInfos[i].memoryOffset + img->plane_offset[p];
+            img->plane_bo_offset[p] = mem_offset + img->plane_offset[p];
             img->plane_iova[p] = mem->bo->iova + img->plane_bo_offset[p];
          }
       }
