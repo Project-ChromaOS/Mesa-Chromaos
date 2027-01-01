@@ -724,8 +724,9 @@ advk_GetPipelineExecutableStatisticsKHR(
    const struct ir3_shader_variant *v = shaders[pExecutableInfo->executableIndex]->variant;
    VK_OUTARRAY_MAKE_TYPED(VkPipelineExecutableStatisticKHR, out,
                           pStatistics, pStatisticCount);
-   auto add_u64 = [&](const char *name, const char *desc, uint64_t val) {
-      vk_outarray_append_typed(VkPipelineExecutableStatisticKHR, &out, s) {
+   auto *out_p = &out;
+   auto add_u64 = [out_p](const char *name, const char *desc, uint64_t val) {
+      vk_outarray_append_typed(VkPipelineExecutableStatisticKHR, out_p, s) {
          snprintf(s->name, sizeof(s->name), "%s", name);
          snprintf(s->description, sizeof(s->description), "%s", desc);
          s->format = VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR;
