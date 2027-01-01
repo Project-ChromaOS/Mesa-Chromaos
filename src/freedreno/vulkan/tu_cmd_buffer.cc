@@ -11983,7 +11983,7 @@ tu_cs_wge_cntl(const struct tu_device *dev, const struct ir3_shader_variant *v, 
 }
 
 template <chip CHIP>
-static void
+void
 tu_dispatch(struct tu_cmd_buffer *cmd,
             const struct tu_dispatch_info *info)
 {

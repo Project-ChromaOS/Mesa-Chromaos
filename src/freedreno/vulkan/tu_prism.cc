@@ -1616,8 +1616,13 @@ tu_prism_device_init(struct tu_device *device)
    st->next_handle = 1;
 
    const char *env = getenv("CHROMAPRISM");
-   bool is_gamescope = (program_invocation_short_name != NULL &&
-                        strcmp(program_invocation_short_name, "gamescope") == 0);
+#if defined(__BIONIC__)
+   const char *prog_name = getprogname();
+#else
+   const char *prog_name = program_invocation_short_name;
+#endif
+   bool is_gamescope = (prog_name != NULL &&
+                        strcmp(prog_name, "gamescope") == 0);
    if (env && env[0] && env[0] != '0' && !is_gamescope) {
       st->auto_enabled = true;
       /* Default: Xiaomi Pad 8 Pro tablet-native 3:2 NS2 target (1920x1280) */
