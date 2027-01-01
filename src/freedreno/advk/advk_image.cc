@@ -143,19 +143,19 @@ static bool
 advk_host_copy_needs_linear(const struct advk_physical_device *pdev,
                             const VkImageCreateInfo *ci)
 {
+   enum pipe_format pfmt = vk_format_to_pipe_format(ci->format);
+   if (pfmt == PIPE_FORMAT_NONE)
+      return true;
+   /* Hardware RB/CCU depth/stencil attachments do not support TILE6_LINEAR;
+    * keep depth/stencil images tiled and handle partial D24S8 host copies
+    * through fdl6 tiled staging. */
+   if (util_format_is_depth_or_stencil(pfmt))
+      return false;
    if (pdev->ubwc_config.macrotile_mode == FDL_MACROTILE_INVALID)
       return true;
    if (ci->samples > VK_SAMPLE_COUNT_1_BIT)
       return true;
    if (vk_format_get_plane_count(ci->format) > 1)
-      return true;
-   if (ci->format == VK_FORMAT_D24_UNORM_S8_UINT ||
-       ci->format == VK_FORMAT_X8_D24_UNORM_PACK32)
-      return true;
-   if (ci->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
-      return false;
-   enum pipe_format pfmt = vk_format_to_pipe_format(ci->format);
-   if (pfmt == PIPE_FORMAT_NONE)
       return true;
    uint32_t cpp = util_format_get_blocksize(pfmt);
    if (cpp != 1 && cpp != 2 && cpp != 4 && cpp != 8 && cpp != 16)
@@ -272,6 +272,7 @@ advk_image_init_layout(struct advk_device *dev,
       if (img->vk.tiling_control == VK_IMAGE_TILING_CONTROL_MIN_SIZE_EXT)
          ubwc = false;
       if ((pCreateInfo->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) &&
+          !util_format_is_depth_or_stencil(pfmt) &&
           advk_host_copy_needs_linear(pdev, pCreateInfo)) {
          linear = true;
          ubwc = false;
@@ -995,37 +996,57 @@ advk_host_copy_mem_image_region(struct advk_device *dev,
    uint32_t img_pitch = fdl_pitch(l, mip);
    bool tiled = (fdl_tile_mode(l, mip) != TILE6_LINEAR);
 
+   uint8_t *z24_tmp = NULL;
+   uint32_t z24_tmp_pitch = w * 4u;
+   if (tiled && (z24_stencil_only || z24_depth_only)) {
+      z24_tmp = static_cast<uint8_t *>(malloc((size_t)z24_tmp_pitch * h));
+      if (!z24_tmp)
+         return;
+   }
+
    for (uint32_t s = 0; s < slice_count; s++) {
       uint8_t *img_slice = plane_base + fdl_surface_offset(l, mip, base_slice + s);
       uint8_t *mem_slice = host + s * mem_slice_stride;
 
-      if (z24_stencil_only) {
-         for (uint32_t row = 0; row < h; row++) {
-            uint8_t *ip = img_slice + (size_t)(y + row) * img_pitch + (size_t)x * 4u;
-            uint8_t *mp = mem_slice + (size_t)row * mem_pitch;
-            for (uint32_t col = 0; col < w; col++) {
-               if (mem_to_img)
-                  ip[col * 4u + 3u] = mp[col];
-               else
-                  mp[col] = ip[col * 4u + 3u];
-            }
+      if (z24_stencil_only || z24_depth_only) {
+         if (tiled) {
+            fdl6_memcpy_tiled_to_linear(
+               x, y, w, h,
+               reinterpret_cast<char *>(z24_tmp),
+               reinterpret_cast<const char *>(img_slice),
+               l, mip, z24_tmp_pitch, &dev->pdev->ubwc_config);
          }
-      } else if (z24_depth_only) {
          for (uint32_t row = 0; row < h; row++) {
-            uint8_t *ip = img_slice + (size_t)(y + row) * img_pitch + (size_t)x * 4u;
+            uint8_t *ip = tiled
+               ? (z24_tmp + (size_t)row * z24_tmp_pitch)
+               : (img_slice + (size_t)(y + row) * img_pitch + (size_t)x * 4u);
             uint8_t *mp = mem_slice + (size_t)row * mem_pitch;
             for (uint32_t col = 0; col < w; col++) {
-               if (mem_to_img) {
-                  ip[col * 4u + 0u] = mp[col * 4u + 0u];
-                  ip[col * 4u + 1u] = mp[col * 4u + 1u];
-                  ip[col * 4u + 2u] = mp[col * 4u + 2u];
+               if (z24_stencil_only) {
+                  if (mem_to_img)
+                     ip[col * 4u + 3u] = mp[col];
+                  else
+                     mp[col] = ip[col * 4u + 3u];
                } else {
-                  mp[col * 4u + 0u] = ip[col * 4u + 0u];
-                  mp[col * 4u + 1u] = ip[col * 4u + 1u];
-                  mp[col * 4u + 2u] = ip[col * 4u + 2u];
-                  mp[col * 4u + 3u] = 0;
+                  if (mem_to_img) {
+                     ip[col * 4u + 0u] = mp[col * 4u + 0u];
+                     ip[col * 4u + 1u] = mp[col * 4u + 1u];
+                     ip[col * 4u + 2u] = mp[col * 4u + 2u];
+                  } else {
+                     mp[col * 4u + 0u] = ip[col * 4u + 0u];
+                     mp[col * 4u + 1u] = ip[col * 4u + 1u];
+                     mp[col * 4u + 2u] = ip[col * 4u + 2u];
+                     mp[col * 4u + 3u] = 0;
+                  }
                }
             }
+         }
+         if (tiled && mem_to_img) {
+            fdl6_memcpy_linear_to_tiled(
+               x, y, w, h,
+               reinterpret_cast<char *>(img_slice),
+               reinterpret_cast<const char *>(z24_tmp),
+               l, mip, z24_tmp_pitch, &dev->pdev->ubwc_config);
          }
       } else if (tiled) {
          if (mem_to_img) {
@@ -1053,6 +1074,7 @@ advk_host_copy_mem_image_region(struct advk_device *dev,
          }
       }
    }
+   free(z24_tmp);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -1158,23 +1180,51 @@ advk_CopyImageToImage(VkDevice _device,
                          (r->srcSubresource.aspectMask != (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
 
       uint8_t *tmp = NULL;
+      uint8_t *tmp2 = NULL;
       uint32_t tmp_pitch = w * cpp;
-      if (s_tiled && d_tiled) {
+      if ((s_tiled && d_tiled) || (partial_z24 && (s_tiled || d_tiled))) {
          tmp = static_cast<uint8_t *>(malloc((size_t)tmp_pitch * h));
          if (!tmp)
             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         if (partial_z24 && s_tiled && d_tiled) {
+            tmp2 = static_cast<uint8_t *>(malloc((size_t)tmp_pitch * h));
+            if (!tmp2) {
+               free(tmp);
+               return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+            }
+         }
       }
 
       for (uint32_t s = 0; s < slices; s++) {
          uint8_t *s_slice = s_base + fdl_surface_offset(sl, smip, sbase + s);
          uint8_t *d_slice = d_base + fdl_surface_offset(dl, dmip, dbase + s);
 
-         if (partial_z24 && !s_tiled && !d_tiled) {
+         if (partial_z24) {
             bool do_d = (r->dstSubresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
             bool do_s = (r->dstSubresource.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+            uint8_t *s_lin = s_tiled ? tmp : NULL;
+            uint8_t *d_lin = d_tiled ? (s_tiled ? tmp2 : tmp) : NULL;
+            if (s_tiled) {
+               fdl6_memcpy_tiled_to_linear(
+                  sx, sy, w, h,
+                  reinterpret_cast<char *>(s_lin),
+                  reinterpret_cast<const char *>(s_slice),
+                  sl, smip, tmp_pitch, &dev->pdev->ubwc_config);
+            }
+            if (d_tiled) {
+               fdl6_memcpy_tiled_to_linear(
+                  dx, dy, w, h,
+                  reinterpret_cast<char *>(d_lin),
+                  reinterpret_cast<const char *>(d_slice),
+                  dl, dmip, tmp_pitch, &dev->pdev->ubwc_config);
+            }
             for (uint32_t row = 0; row < h; row++) {
-               uint8_t *sp = s_slice + (size_t)(sy + row) * spitch + (size_t)sx * 4u;
-               uint8_t *dp = d_slice + (size_t)(dy + row) * dpitch + (size_t)dx * 4u;
+               uint8_t *sp = s_tiled
+                  ? (s_lin + (size_t)row * tmp_pitch)
+                  : (s_slice + (size_t)(sy + row) * spitch + (size_t)sx * 4u);
+               uint8_t *dp = d_tiled
+                  ? (d_lin + (size_t)row * tmp_pitch)
+                  : (d_slice + (size_t)(dy + row) * dpitch + (size_t)dx * 4u);
                for (uint32_t col = 0; col < w; col++) {
                   if (do_d) {
                      dp[col * 4u + 0u] = sp[col * 4u + 0u];
@@ -1184,6 +1234,13 @@ advk_CopyImageToImage(VkDevice _device,
                   if (do_s)
                      dp[col * 4u + 3u] = sp[col * 4u + 3u];
                }
+            }
+            if (d_tiled) {
+               fdl6_memcpy_linear_to_tiled(
+                  dx, dy, w, h,
+                  reinterpret_cast<char *>(d_slice),
+                  reinterpret_cast<const char *>(d_lin),
+                  dl, dmip, tmp_pitch, &dev->pdev->ubwc_config);
             }
          } else if (!s_tiled && !d_tiled) {
             uint32_t row_bytes = w * cpp;
@@ -1218,6 +1275,7 @@ advk_CopyImageToImage(VkDevice _device,
          }
       }
       free(tmp);
+      free(tmp2);
    }
 
    __sync_synchronize();

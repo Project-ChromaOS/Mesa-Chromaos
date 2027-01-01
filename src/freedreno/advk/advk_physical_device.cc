@@ -1314,8 +1314,9 @@ advk_format_features(const struct advk_physical_device *pdev,
    if (util_format_is_depth_or_stencil(pfmt)) {
       if (pfmt == PIPE_FORMAT_S8_UINT ||
           fd6_pipe2depth(pfmt) != (enum a6xx_depth_format)~0) {
-         feat |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT |
-                 VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+         if (tile_mode != TILE6_LINEAR)
+            feat |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
+         feat |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
                  VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT |
                  VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
                  VK_FORMAT_FEATURE_2_BLIT_DST_BIT |
