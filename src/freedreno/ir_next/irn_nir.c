@@ -818,6 +818,25 @@ irn_lower_barycentric_at_offset_cb(nir_builder *b, nir_intrinsic_instr *intr, vo
    return true;
 }
 
+static bool
+irn_lower_sample_pos_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_sample_pos)
+      return false;
+
+   bool *used_sample_pos = (bool *)data;
+   *used_sample_pos = true;
+
+   /* With per-sample shading forced (FRAGCOORD_SAMPLE), hardware gl_FragCoord.xy
+    * carries pixel_coord + exact sample_position (including custom sample locs). */
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *fc = nir_load_frag_coord(b);
+   nir_def *xy = nir_trim_vector(b, fc, 2);
+   nir_def *pos = nir_ffract(b, xy);
+   nir_def_replace(&intr->def, pos);
+   return true;
+}
+
 int
 irn_nir_prepare_shader(const struct ir3_compiler *compiler,
                        struct nir_shader *nir,
@@ -878,16 +897,29 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
 
+   if (stage == MESA_SHADER_FRAGMENT) {
+      /* Lower helperInvocationEXT() (OpIsHelperInvocationEXT) before
+       * nir_lower_system_values so the generated load_helper_invocation
+       * lowers to (load_sample_mask_in == 0) and the temp var promotes to SSA. */
+      bool helper_lowered = false;
+      NIR_PASS(helper_lowered, nir, nir_lower_is_helper_invocation);
+      if (helper_lowered)
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   }
+
    NIR_PASS(_, nir, nir_lower_system_values);
 
-   /* Fragment barycentric folding, interpolateAtOffset/Sample lowering, and
-    * mediump IO lowering: lower load_barycentric_at_offset / _at_sample into
-    * fine screen-space derivatives of pixel barycentrics so IR-Next compiles
-    * them directly via bary.f without special hardware opcodes. */
+   /* Fragment barycentric folding, interpolateAtOffset/Sample lowering,
+    * gl_SamplePosition lowering, and mediump IO lowering. */
    if (stage == MESA_SHADER_FRAGMENT) {
       NIR_PASS(_, nir, nir_opt_barycentric, false);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                irn_lower_barycentric_at_offset_cb, nir_metadata_control_flow, NULL);
+      bool used_sample_pos = false;
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               irn_lower_sample_pos_cb, nir_metadata_control_flow, &used_sample_pos);
+      if (used_sample_pos)
+         v->sample_shading = true;
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
       uint64_t mediump_varyings =
          nir->info.linear_varyings | nir->info.perspective_varyings;
@@ -1272,7 +1304,7 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
                      << nir->info.clip_distance_array_size;
       if (stage == MESA_SHADER_FRAGMENT) {
          v->fs.depth_layout = nir->info.fs.depth_layout;
-         v->sample_shading = nir->info.fs.uses_sample_shading;
+         v->sample_shading |= nir->info.fs.uses_sample_shading;
          v->dual_src_blend = nir->info.fs.color_is_dual_source;
          v->post_depth_coverage = nir->info.fs.post_depth_coverage;
       }
