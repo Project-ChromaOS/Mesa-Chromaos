@@ -192,8 +192,12 @@ impl<'a> LowerCtx<'a> {
         ahi: SsaId,
         max_delta: i32,
     ) -> Result<(SsaId, SsaId, i32), String> {
-        let base_u = intr.base() as u32;
-        let shift = intr.offset_shift();
+        let has_base_shift = matches!(
+            intr.intrinsic,
+            nir_intrinsic_load_global_offset | nir_intrinsic_store_global_offset
+        );
+        let base_u = if has_base_shift { intr.base() as u32 } else { 0 };
+        let shift = if has_base_shift { intr.offset_shift() } else { 0 };
         let off_src = intr.get_src(off_src_idx);
         if let Some(off_u) = off_src.as_uint() {
             let full_bytes: u64 = (base_u.wrapping_add(off_u as u32) as u64) << shift;
@@ -1000,8 +1004,95 @@ impl<'a> LowerCtx<'a> {
 
         // Pack src0: coords (+ 1D pad) + shadow_ref + array_layer + proj (+ ddx/ddy or ms_index).
         let mut s0: Vec<SsaId> = Vec::with_capacity(8);
-        for c in 0..dim_coords {
-            s0.push(coords_vec[c]);
+        if tex.sampler_dim == GLSL_SAMPLER_DIM_CUBE
+            && !matches!(cat5_op, Cat5Op::Isam | Cat5Op::Isaml | Cat5Op::Isamm)
+            && unsafe { (*self.compiler.info).props.cube_coord_hang_quirk }
+        {
+            // A8xx hardware cubemap sampler hangs on degenerate (0, 0, 0) / NaN / Inf
+            // coordinates. Clamp each component to finite range (flushing NaN/Inf without
+            // perturbing any finite value) and substitute z = 1.0 when max(|x|,|y|,|z|) == 0.
+            let full = coord_bits == 32;
+            let (fmax, fzero, fone) = if full {
+                (
+                    self.emit_imm_u32(f32::MAX.to_bits()),
+                    self.emit_imm_u32(0),
+                    self.emit_imm_u32(1.0f32.to_bits()),
+                )
+            } else {
+                (
+                    self.emit_imm_u16(0x7bff), // f16 max (65504.0)
+                    self.emit_imm_u16(0),
+                    self.emit_imm_u16(0x3c00), // f16 1.0
+                )
+            };
+            let mut fin = [coords_vec[0], coords_vec[1], coords_vec[2]];
+            for c in 0..3 {
+                let lo = self.emit_cat2(
+                    Cat2Op::MaxF,
+                    full,
+                    coord_file,
+                    HwCond::Lt,
+                    Src::Ssa(fin[c]),
+                    SrcMod::None,
+                    Src::Ssa(fmax),
+                    SrcMod::Neg,
+                );
+                fin[c] = self.emit_cat2(
+                    Cat2Op::MinF,
+                    full,
+                    coord_file,
+                    HwCond::Lt,
+                    Src::Ssa(lo),
+                    SrcMod::None,
+                    Src::Ssa(fmax),
+                    SrcMod::None,
+                );
+            }
+            let m0 = self.emit_cat2(
+                Cat2Op::MaxF,
+                full,
+                coord_file,
+                HwCond::Lt,
+                Src::Ssa(fin[0]),
+                SrcMod::Abs,
+                Src::Ssa(fin[1]),
+                SrcMod::Abs,
+            );
+            let m = self.emit_cat2(
+                Cat2Op::MaxF,
+                full,
+                coord_file,
+                HwCond::Lt,
+                Src::Ssa(m0),
+                SrcMod::None,
+                Src::Ssa(fin[2]),
+                SrcMod::Abs,
+            );
+            let is_zero = self.emit_cat2(
+                Cat2Op::CmpSF,
+                full,
+                coord_file,
+                HwCond::Eq,
+                Src::Ssa(m),
+                SrcMod::None,
+                Src::Ssa(fzero),
+                SrcMod::None,
+            );
+            fin[2] = self.emit_cat3(
+                if full { Cat3Op::SelB32 } else { Cat3Op::SelB16 },
+                coord_file,
+                Src::Ssa(fone),
+                false,
+                Src::Ssa(is_zero),
+                false,
+                Src::Ssa(fin[2]),
+                false,
+            );
+            s0.extend_from_slice(&fin);
+        } else {
+            for c in 0..dim_coords {
+                s0.push(coords_vec[c]);
+            }
         }
         if dim_coords == 1 {
             // Hardware treats 1D as 2D with y = 0 (isam) or 0.5 (sam).
@@ -1312,6 +1403,7 @@ impl<'a> LowerCtx<'a> {
         if let Some(&ssa) = self.scalar_sysvals.get(&slot) {
             return ssa;
         }
+        self.shader.sample_shading = true;
         // Adreno HW loads SP_REG_PROG_ID_0::SAMPLEID into a 16-bit half reg.
         let half_idx = self.next_input_full_reg * 2;
         self.next_input_full_reg += 1;
@@ -3371,9 +3463,11 @@ impl<'a> LowerCtx<'a> {
                         SYSTEM_VALUE_BARYCENTRIC_LINEAR_CENTROID as u8
                     }
                     (nir_intrinsic_load_barycentric_sample, false) => {
+                        self.shader.sample_shading = true;
                         SYSTEM_VALUE_BARYCENTRIC_PERSP_SAMPLE as u8
                     }
                     (nir_intrinsic_load_barycentric_sample, true) => {
+                        self.shader.sample_shading = true;
                         SYSTEM_VALUE_BARYCENTRIC_LINEAR_SAMPLE as u8
                     }
                     _ => unreachable!(),

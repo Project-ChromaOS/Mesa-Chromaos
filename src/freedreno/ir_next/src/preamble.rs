@@ -1243,6 +1243,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                 },
 
                 // Hoist uniform 32-bit type conversions (`cov.f32u32`, `cov.u32f32`, `cov.s32f32`, `cov.f32s32`)!
+                // Never hoist narrowing integer conversions (A8xx `has_salu_int_narrowing_quirk`).
                 Op::Mov {
                     src_ty,
                     dst_ty,
@@ -1251,6 +1252,7 @@ pub fn hoist_to_early_preamble(shader: &mut Shader, variant: &ir3_shader_variant
                 } if src_ty != dst_ty
                     && !src_ty.is_half()
                     && !dst_ty.is_half()
+                    && !matches!(dst_ty, HwType::U8_32)
                     && ssa_info.comps == 1
                     && hoisted_alu_count < 128
                     && next_const_comp < max_const_comp =>

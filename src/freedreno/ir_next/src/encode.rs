@@ -1863,6 +1863,7 @@ pub fn encode_variant(
     v.writes_stencilref = shader.writes_stencilref;
     v.writes_shading_rate = shader.writes_shading_rate;
     v.frag_face = shader.frag_face;
+    v.sample_shading |= shader.sample_shading;
     v.reads_primid = shader.reads_primid;
     v.reads_shading_rate = shader.reads_shading_rate;
     v.reads_smask = shader.reads_smask;

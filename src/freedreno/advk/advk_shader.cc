@@ -402,7 +402,7 @@ advk_spirv_options(struct advk_physical_device *pdev,
    opts.capabilities = caps;
    opts.ubo_addr_format = nir_address_format_32bit_index_offset;
    opts.ssbo_addr_format = nir_address_format_32bit_index_offset;
-   opts.phys_ssbo_addr_format = nir_address_format_64bit_global;
+   opts.phys_ssbo_addr_format = nir_address_format_64bit_global_32bit_offset;
    opts.push_const_addr_format = nir_address_format_32bit_offset;
    opts.shared_addr_format = nir_address_format_32bit_offset;
    opts.constant_addr_format = nir_address_format_32bit_offset;
@@ -1597,7 +1597,7 @@ advk_lower_and_compile_nir(struct advk_device *dev,
             nir_address_format_32bit_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io,
             nir_var_mem_global,
-            nir_address_format_64bit_global);
+            nir_address_format_64bit_global_32bit_offset);
 
    advk_run_nir_opt_loop(nir);
    NIR_PASS(_, nir, nir_opt_shrink_vectors, false);
