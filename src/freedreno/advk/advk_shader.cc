@@ -2054,7 +2054,7 @@ advk_compute_dynamic_slot_layout(const struct vk_pipeline_layout *layout,
  * ========================================================================= */
 
 #define ADVK_PBIN_MAGIC   0x42564441u /* 'ADVB' */
-#define ADVK_PBIN_VERSION 3u
+#define ADVK_PBIN_VERSION 4u
 
 static void
 advk_shader_serialize(struct advk_device *dev,

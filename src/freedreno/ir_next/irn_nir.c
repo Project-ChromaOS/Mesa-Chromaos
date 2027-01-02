@@ -947,13 +947,6 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
       NIR_PASS(_, nir, nir_shader_lower_instructions,
                irn_lower_subgroup_id_filter, irn_lower_subgroup_id_cb, v);
 
-      const nir_lower_compute_system_values_options csv_opts = {
-         .has_base_workgroup_id = true,
-         .lower_local_invocation_index = true,
-         .lower_global_invocation_id = true,
-      };
-      NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_opts);
-
       /* Turnip's tu_lower_nir() already runs nir_lower_vars_to_explicit_types +
        * nir_lower_explicit_io on nir_var_mem_shared while leaving the variables
        * in nir->variables (and shared_memory_explicit_layout == false). Re-running
@@ -970,6 +963,28 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
                   nir_var_mem_shared, nir_address_format_32bit_offset);
          v->shared_size = nir->info.shared_size;
       }
+
+      /* VK_KHR_zero_initialize_workgroup_memory: emit cooperative zero-init
+       * loop + workgroup barrier at entrypoint BEFORE lowering compute sysvals
+       * (since nir_zero_initialize_shared_memory emits load_local_invocation_index
+       * and a local iterator variable). */
+      if (nir->info.zero_initialize_shared_memory &&
+          nir->info.shared_size > 0 &&
+          !nir->info.workgroup_size_variable) {
+         const unsigned chunk_size = 16;
+         const unsigned shared_size = align(nir->info.shared_size, chunk_size);
+         nir->info.shared_size = shared_size;
+         NIR_PASS(_, nir, nir_zero_initialize_shared_memory, shared_size, chunk_size);
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+         v->shared_size = nir->info.shared_size;
+      }
+
+      const nir_lower_compute_system_values_options csv_opts = {
+         .has_base_workgroup_id = true,
+         .lower_local_invocation_index = true,
+         .lower_global_invocation_id = true,
+      };
+      NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_opts);
    }
 
    const nir_lower_mem_access_bit_sizes_options mem_bs_opts = {
@@ -1450,7 +1465,9 @@ irn_driver_params_size_bytes(mesa_shader_stage stage)
 {
    switch (stage) {
    case MESA_SHADER_VERTEX:
-      return sizeof(struct ir3_driver_params_vs);
+      /* Only draw_id, vtxid_base, instid_base, vtxcnt_max, is_indexed_draw,
+       * view_index, draw_id_offset (2 vec4s) are used; Vulkan has no UCPs. */
+      return 8 * sizeof(uint32_t);
    case MESA_SHADER_FRAGMENT:
       return sizeof(struct ir3_driver_params_fs);
    default:
@@ -1468,9 +1485,25 @@ irn_const_state_driver_params_dwords(struct ir3_shader_variant *v)
    struct ir3_const_allocation *a =
       &cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS];
    if (a->size_vec4 == 0) {
-      a->offset_vec4 = cs->allocs.max_const_offset_vec4;
+      uint32_t off = cs->allocs.max_const_offset_vec4;
+      if (v->type == MESA_SHADER_VERTEX) {
+         /* Keep binning VS driver_params at the same const offset as nonbinning VS
+          * so a single SB6_VS_SHADER upload feeds both passes. */
+         if (v->binning_pass && v->nonbinning && v->nonbinning->const_state) {
+            const struct ir3_const_allocation *nb_a =
+               &v->nonbinning->const_state->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS];
+            if (nb_a->size_vec4 > 0 && nb_a->offset_vec4 >= off)
+               off = nb_a->offset_vec4;
+         }
+         /* CP_DRAW_INDIRECT_MULTI treats DST_OFF == 0 as disabled; reserve vec4 0
+          * so VS driver params always live at offset_vec4 >= 1. */
+         if (off == 0)
+            off = 1;
+      }
+      a->offset_vec4 = off;
       a->size_vec4 = DIV_ROUND_UP(dp_bytes, 16);
-      cs->allocs.max_const_offset_vec4 += a->size_vec4;
+      cs->allocs.max_const_offset_vec4 = MAX2(cs->allocs.max_const_offset_vec4,
+                                              a->offset_vec4 + a->size_vec4);
    }
    cs->num_driver_params = MAX2(cs->num_driver_params, dp_bytes / 4);
    return (int32_t)(a->offset_vec4 * 4);
@@ -1479,7 +1512,11 @@ irn_const_state_driver_params_dwords(struct ir3_shader_variant *v)
 int32_t
 irn_const_state_driver_params_ubo(struct ir3_shader_variant *v)
 {
-   if (!v || !v->compiler || !v->compiler->info ||
+   /* Vertex shader driver params (draw_id, base_vertex, base_instance) MUST live
+    * in the direct VS constant file (not a UBO) so CP_DRAW_INDIRECT_MULTI can
+    * update c[DST_OFF * 4] per draw for indirect / multi-draw-indirect calls. */
+   if (!v || v->type == MESA_SHADER_VERTEX ||
+       !v->compiler || !v->compiler->info ||
        !v->compiler->info->props.load_shader_consts_via_preamble)
       return -1;
 

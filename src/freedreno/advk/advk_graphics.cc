@@ -5949,11 +5949,27 @@ advk_emit_draw_common(struct advk_cmd_buffer *cmd,
             }
          }
       }
-      if (vs_dp_consts && emit_vfd_offsets) {
+      if (vs_dp_consts) {
          uint32_t dp_off = pipe->vs->const_state.allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4;
          uint32_t dp_vec4 = pipe->vs->const_state.allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].size_vec4;
-         advk_gfx_load_consts_direct(cs, CP_LOAD_STATE6_GEOM, SB6_VS_SHADER,
-                                     dp_off, reinterpret_cast<const uint32_t *>(&dp), dp_vec4);
+         bool same_dp_c = emit_vfd_offsets &&
+                          cmd->last_vs_dp_valid &&
+                          !pipe_changed &&
+                          cmd->last_vs_dp_draw_id == dp.draw_id &&
+                          cmd->last_vs_dp_vtxid_base == dp.vtxid_base &&
+                          cmd->last_vs_dp_instid_base == dp.instid_base &&
+                          cmd->last_vs_dp_is_indexed == dp.is_indexed_draw &&
+                          cmd->last_vs_dp_ubo_idx == (int32_t)dp_off;
+         if (!same_dp_c) {
+            advk_gfx_load_consts_direct(cs, CP_LOAD_STATE6_GEOM, SB6_VS_SHADER,
+                                        dp_off, reinterpret_cast<const uint32_t *>(&dp), dp_vec4);
+            cmd->last_vs_dp_valid = emit_vfd_offsets;
+            cmd->last_vs_dp_draw_id = dp.draw_id;
+            cmd->last_vs_dp_vtxid_base = dp.vtxid_base;
+            cmd->last_vs_dp_instid_base = dp.instid_base;
+            cmd->last_vs_dp_is_indexed = dp.is_indexed_draw;
+            cmd->last_vs_dp_ubo_idx = (int32_t)dp_off;
+         }
       }
    }
 
@@ -6227,7 +6243,7 @@ advk_draw_indirect_hw(struct advk_cmd_buffer *cmd,
        vs_cs->num_driver_params > 0 &&
        vs_cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].size_vec4 > 0) {
       uint32_t off = vs_cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4;
-      if (off > 0 && off <= 0x3fu)
+      if (off > 0 && off <= 0x3fffu)
          dst_off = off;
    }
 
@@ -6275,10 +6291,11 @@ advk_draw_indirect_hw(struct advk_cmd_buffer *cmd,
       advk_cs_emit(cs, stride);
    }
 
-   /* CP_DRAW_INDIRECT_MULTI updates VFD_INDEX_OFFSET and
-    * VFD_INSTANCE_START_OFFSET from the indirect buffer; force the next
-    * direct draw to re-emit them! */
+   /* CP_DRAW_INDIRECT_MULTI updates VFD_INDEX_OFFSET, VFD_INSTANCE_START_OFFSET,
+    * and c[dst_off] from the indirect buffer; force the next direct draw to
+    * re-emit both VFD offsets and VS driver params! */
    cmd->vfd_offsets_valid = false;
+   cmd->last_vs_dp_valid = false;
    cmd->need_cache_flush = true;
 }
 
