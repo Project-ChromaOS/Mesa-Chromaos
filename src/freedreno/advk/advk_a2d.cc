@@ -1619,13 +1619,6 @@ advk_blit_image_hw(struct advk_cmd_buffer *cmd, const VkBlitImageInfo2 *info)
       const VkImageBlit2 *r = &info->pRegions[i];
       uint32_t smip = r->srcSubresource.mipLevel;
       uint32_t dmip = r->dstSubresource.mipLevel;
-      enum a6xx_tile_mode stile = (enum a6xx_tile_mode)fdl_tile_mode(sl, smip);
-      enum a6xx_tile_mode dtile = (enum a6xx_tile_mode)fdl_tile_mode(dl, dmip);
-      struct advk_a2d_fmt sfmt =
-         advk_a2d_color_fmt(spfmt, (enum a6xx_tile_mode)sl->tile_mode, true, sl->is_mutable);
-      struct advk_a2d_fmt dfmt =
-         advk_a2d_color_fmt(dpfmt, (enum a6xx_tile_mode)dl->tile_mode, false, dl->is_mutable);
-
       uint32_t sw = u_minify(src->vk.extent.width, smip);
       uint32_t sh = u_minify(src->vk.extent.height, smip);
       bool is_3d = (src->vk.image_type == VK_IMAGE_TYPE_3D ||
@@ -1653,6 +1646,131 @@ advk_blit_image_hw(struct advk_cmd_buffer *cmd, const VkBlitImageInfo2 *info)
       uint32_t dy1_excl = (uint32_t)MAX2(r->dstOffsets[0].y, r->dstOffsets[1].y);
       if (dx1_excl <= dx0 || dy1_excl <= dy0 || s_x1 <= s_x0 || s_y1 <= s_y0)
          continue;
+
+      if (util_format_is_depth_or_stencil(spfmt) || util_format_is_depth_or_stencil(dpfmt)) {
+         VkImageAspectFlags aspects = r->srcSubresource.aspectMask & r->dstSubresource.aspectMask;
+         bool blit_d = (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+         bool blit_s = (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+         uint32_t layers = vk_image_subresource_layer_count(&src->vk, &r->srcSubresource);
+
+         if (src->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+             dst->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+            if (blit_d) {
+               const struct fdl_layout *dsl = &src->layout[0];
+               const struct fdl_layout *ddl = &dst->layout[0];
+               struct advk_a2d_fmt zfmt = {
+                  .pfmt = PIPE_FORMAT_R32_FLOAT, .hw_fmt = FMT6_32_FLOAT, .swap = WZYX,
+                  .ifmt = R2D_FLOAT32, .out_type = OUTPUT_IFMT_2D_FLOAT,
+               };
+               for (uint32_t lyr = 0; lyr < layers; lyr++) {
+                  uint32_t s_slice = r->srcSubresource.baseArrayLayer + lyr;
+                  uint32_t d_slice = r->dstSubresource.baseArrayLayer + lyr;
+                  advk_a2d_emit_copy_2d<CHIP>(
+                     cmd,
+                     src->iova + fdl_surface_offset(dsl, smip, s_slice),
+                     fdl_pitch(dsl, smip), sw, sh, (enum a6xx_tile_mode)fdl_tile_mode(dsl, smip), &zfmt,
+                     s_x0, s_y0, s_x1 - 1, s_y1 - 1,
+                     dst->iova + fdl_surface_offset(ddl, dmip, d_slice),
+                     fdl_pitch(ddl, dmip), (enum a6xx_tile_mode)fdl_tile_mode(ddl, dmip), &zfmt,
+                     dx0, dy0, dx1_excl - 1, dy1_excl - 1,
+                     false, false,
+                     PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
+                     rot, advk_a2d_ubwc_for(src, dsl, 0, smip, s_slice),
+                     advk_a2d_ubwc_for(dst, ddl, 0, dmip, d_slice));
+               }
+            }
+            if (blit_s) {
+               const struct fdl_layout *ssl =
+                  (src->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) ? &src->layout[1] : &src->layout[0];
+               const struct fdl_layout *sdl =
+                  (dst->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) ? &dst->layout[1] : &dst->layout[0];
+               uint64_t s_off = (src->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) ? src->plane_offset[1] : 0;
+               uint64_t d_off = (dst->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) ? dst->plane_offset[1] : 0;
+               struct advk_a2d_fmt stfmt = advk_a2d_raw_copy_fmt(1);
+               for (uint32_t lyr = 0; lyr < layers; lyr++) {
+                  uint32_t s_slice = r->srcSubresource.baseArrayLayer + lyr;
+                  uint32_t d_slice = r->dstSubresource.baseArrayLayer + lyr;
+                  advk_a2d_emit_copy_2d<CHIP>(
+                     cmd,
+                     src->iova + s_off + fdl_surface_offset(ssl, smip, s_slice),
+                     fdl_pitch(ssl, smip), sw, sh, (enum a6xx_tile_mode)fdl_tile_mode(ssl, smip), &stfmt,
+                     s_x0, s_y0, s_x1 - 1, s_y1 - 1,
+                     dst->iova + d_off + fdl_surface_offset(sdl, dmip, d_slice),
+                     fdl_pitch(sdl, dmip), (enum a6xx_tile_mode)fdl_tile_mode(sdl, dmip), &stfmt,
+                     dx0, dy0, dx1_excl - 1, dy1_excl - 1,
+                     false, false,
+                     PIXEL_OP_DISABLED, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO, FACTOR_ZERO,
+                     rot, {}, {});
+               }
+            }
+            continue;
+         }
+
+         enum a6xx_tile_mode stile = (enum a6xx_tile_mode)fdl_tile_mode(sl, smip);
+         enum a6xx_tile_mode dtile = (enum a6xx_tile_mode)fdl_tile_mode(dl, dmip);
+         struct advk_a2d_fmt sfmt = {};
+         struct advk_a2d_fmt dfmt = {};
+         enum a6xx_a2d_pixel_op pop = PIXEL_OP_DISABLED;
+         enum adreno_rb_blend_factor c_src = FACTOR_ZERO, c_dst = FACTOR_ZERO;
+         enum adreno_rb_blend_factor a_src = FACTOR_ZERO, a_dst = FACTOR_ZERO;
+
+         if (spfmt == PIPE_FORMAT_Z16_UNORM) {
+            sfmt = advk_a2d_color_fmt(PIPE_FORMAT_R16_UNORM, (enum a6xx_tile_mode)sl->tile_mode, true, false);
+            dfmt = advk_a2d_color_fmt(PIPE_FORMAT_R16_UNORM, (enum a6xx_tile_mode)dl->tile_mode, false, false);
+         } else if (spfmt == PIPE_FORMAT_Z32_FLOAT) {
+            sfmt = (struct advk_a2d_fmt){
+               .pfmt = PIPE_FORMAT_R32_FLOAT, .hw_fmt = FMT6_32_FLOAT, .swap = WZYX,
+               .ifmt = R2D_FLOAT32, .out_type = OUTPUT_IFMT_2D_FLOAT,
+            };
+            dfmt = sfmt;
+         } else if (spfmt == PIPE_FORMAT_S8_UINT) {
+            sfmt = advk_a2d_raw_copy_fmt(1);
+            dfmt = sfmt;
+         } else {
+            /* Packed Z24_UNORM_S8_UINT / Z24X8_UNORM: RGB=Z24, A=S8 */
+            sfmt = (struct advk_a2d_fmt){
+               .pfmt = PIPE_FORMAT_R8G8B8A8_UNORM,
+               .hw_fmt = fdl_ubwc_enabled(sl, smip) ? FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 : FMT6_8_8_8_8_UNORM,
+               .swap = WZYX, .ifmt = R2D_UNORM8, .out_type = OUTPUT_IFMT_2D_FLOAT,
+            };
+            dfmt = sfmt;
+            dfmt.hw_fmt = fdl_ubwc_enabled(dl, dmip) ? FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 : FMT6_8_8_8_8_UNORM;
+            if (spfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
+               if (blit_d && !blit_s) {
+                  pop = PIXEL_OP_BLENDING;
+                  c_src = FACTOR_ONE;
+                  a_dst = FACTOR_ONE;
+               } else if (!blit_d && blit_s) {
+                  pop = PIXEL_OP_BLENDING;
+                  c_dst = FACTOR_ONE;
+                  a_src = FACTOR_ONE;
+               }
+            }
+         }
+         for (uint32_t lyr = 0; lyr < layers; lyr++) {
+            uint32_t s_slice = r->srcSubresource.baseArrayLayer + lyr;
+            uint32_t d_slice = r->dstSubresource.baseArrayLayer + lyr;
+            advk_a2d_emit_copy_2d<CHIP>(
+               cmd,
+               src->iova + fdl_surface_offset(sl, smip, s_slice),
+               fdl_pitch(sl, smip), sw, sh, stile, &sfmt,
+               s_x0, s_y0, s_x1 - 1, s_y1 - 1,
+               dst->iova + fdl_surface_offset(dl, dmip, d_slice),
+               fdl_pitch(dl, dmip), dtile, &dfmt,
+               dx0, dy0, dx1_excl - 1, dy1_excl - 1,
+               false, false, pop, c_src, c_dst, a_src, a_dst,
+               rot, advk_a2d_ubwc_for(src, sl, 0, smip, s_slice),
+               advk_a2d_ubwc_for(dst, dl, 0, dmip, d_slice));
+         }
+         continue;
+      }
+
+      enum a6xx_tile_mode stile = (enum a6xx_tile_mode)fdl_tile_mode(sl, smip);
+      enum a6xx_tile_mode dtile = (enum a6xx_tile_mode)fdl_tile_mode(dl, dmip);
+      struct advk_a2d_fmt sfmt =
+         advk_a2d_color_fmt(spfmt, (enum a6xx_tile_mode)sl->tile_mode, true, sl->is_mutable);
+      struct advk_a2d_fmt dfmt =
+         advk_a2d_color_fmt(dpfmt, (enum a6xx_tile_mode)dl->tile_mode, false, dl->is_mutable);
 
       if (is_3d) {
          int32_t d_z0 = MIN2(r->dstOffsets[0].z, r->dstOffsets[1].z);

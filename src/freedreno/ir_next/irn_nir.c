@@ -953,6 +953,19 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
    NIR_PASS(_, nir, nir_lower_flrp, 16 | 32, false);
    NIR_PASS(_, nir, nir_lower_ubo_vec4);
 
+   /* Lower texture features not natively supported by Adreno A6xx/A7xx/A8xx HW:
+    *  - Adreno A4xx+ has no hardware `sam.p` projective divide (lower_txp).
+    *  - Hardware gather4 only accepts a single offset, not 4 per-tap offsets.
+    *  - Rectangular textures and invalid non-FS implicit LOD. */
+   const nir_lower_tex_options tex_opts = {
+      .lower_txp = ~0u,
+      .lower_txp_array = true,
+      .lower_tg4_offsets = true,
+      .lower_rect = true,
+      .lower_invalid_implicit_lod = true,
+   };
+   NIR_PASS(_, nir, nir_lower_tex, &tex_opts);
+
    /* resinfo returns a cube (array)'s layer count, not its cube count; run before
     * nir_lower_idiv so the generated / 6 division is lowered immediately. */
    const nir_lower_image_options lower_image_opts = {
