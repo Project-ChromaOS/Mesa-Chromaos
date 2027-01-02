@@ -766,6 +766,58 @@ irn_lower_ssbo_offsets_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+static bool
+irn_lower_barycentric_at_offset_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_barycentric_at_offset &&
+       intr->intrinsic != nir_intrinsic_load_barycentric_at_sample)
+      return false;
+
+   enum glsl_interp_mode imode = nir_intrinsic_interp_mode(intr);
+   bool linear = (imode == INTERP_MODE_NOPERSPECTIVE);
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *off;
+   if (intr->intrinsic == nir_intrinsic_load_barycentric_at_offset) {
+      off = intr->src[0].ssa;
+   } else {
+      /* Standard Vulkan 4x MSAA sample offsets relative to pixel center:
+       *   0: (-0.125, -0.375), 1: (+0.375, -0.125),
+       *   2: (-0.375, +0.125), 3: (+0.125, +0.375). */
+      nir_def *sid = intr->src[0].ssa;
+      nir_def *s0 = nir_imm_vec2(b, -0.125f, -0.375f);
+      nir_def *s1 = nir_imm_vec2(b,  0.375f, -0.125f);
+      nir_def *s2 = nir_imm_vec2(b, -0.375f,  0.125f);
+      nir_def *s3 = nir_imm_vec2(b,  0.125f,  0.375f);
+      nir_def *o01 = nir_bcsel(b, nir_ieq_imm(b, sid, 0), s0, s1);
+      nir_def *o23 = nir_bcsel(b, nir_ieq_imm(b, sid, 2), s2, s3);
+      off = nir_bcsel(b, nir_ult_imm(b, sid, 2), o01, o23);
+   }
+
+   nir_def *ox = nir_channel(b, off, 0);
+   nir_def *oy = nir_channel(b, off, 1);
+   nir_def *res;
+   if (linear) {
+      nir_def *ij = nir_load_barycentric_pixel(b, 32, .interp_mode = INTERP_MODE_NOPERSPECTIVE);
+      nir_def *dx = nir_ddx_fine(b, ij);
+      nir_def *dy = nir_ddy_fine(b, ij);
+      res = nir_ffma(b, oy, dy, nir_ffma(b, ox, dx, ij));
+   } else {
+      /* Exact projective barycentric offset via linear screen-space (i/w, j/w, 1/w). */
+      nir_def *ij = nir_load_barycentric_pixel(b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *rhw = nir_channel(b, nir_load_frag_coord(b), 3);
+      nir_def *ij_rhw = nir_fmul(b, ij, rhw);
+      nir_def *ij_off = nir_ffma(b, oy, nir_ddy_fine(b, ij_rhw),
+                                 nir_ffma(b, ox, nir_ddx_fine(b, ij_rhw), ij_rhw));
+      nir_def *rhw_off = nir_ffma(b, oy, nir_ddy_fine(b, rhw),
+                                  nir_ffma(b, ox, nir_ddx_fine(b, rhw), rhw));
+      res = nir_fmul(b, ij_off, nir_frcp(b, rhw_off));
+   }
+
+   nir_def_replace(&intr->def, res);
+   return true;
+}
+
 int
 irn_nir_prepare_shader(const struct ir3_compiler *compiler,
                        struct nir_shader *nir,
@@ -828,13 +880,14 @@ irn_nir_prepare_shader(const struct ir3_compiler *compiler,
 
    NIR_PASS(_, nir, nir_lower_system_values);
 
-   /* Fragment barycentric folding & mediump IO lowering (matches ir3_nir.c):
-    * lowers smooth/perspective FS inputs (excluding flat) and FS outputs to
-    * 16-bit half-float for 2x ALU rate and 2x register file density on A7xx/A8xx.
-    * Keep nir_opt_barycentric(false) so it only folds to pixel barycentrics
-    * without synthesizing unsupported load_barycentric_at_offset intrinsics. */
+   /* Fragment barycentric folding, interpolateAtOffset/Sample lowering, and
+    * mediump IO lowering: lower load_barycentric_at_offset / _at_sample into
+    * fine screen-space derivatives of pixel barycentrics so IR-Next compiles
+    * them directly via bary.f without special hardware opcodes. */
    if (stage == MESA_SHADER_FRAGMENT) {
       NIR_PASS(_, nir, nir_opt_barycentric, false);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               irn_lower_barycentric_at_offset_cb, nir_metadata_control_flow, NULL);
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
       uint64_t mediump_varyings =
          nir->info.linear_varyings | nir->info.perspective_varyings;

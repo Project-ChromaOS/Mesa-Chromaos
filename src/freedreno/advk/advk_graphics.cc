@@ -4110,6 +4110,7 @@ advk_emit_prog_body(struct advk_cmd_buffer *cmd,
    uint32_t entry_cnt = 0;
    uint32_t max_nonpos_loc = 0;
    uint32_t interp_mode[8] = {};
+   uint32_t replace_mode[8] = {};
    uint32_t lm_transfer_disable[4] = { ~0u, ~0u, ~0u, ~0u };
    uint32_t layer_loc = 255;
    uint32_t view_loc = 255;
@@ -4136,6 +4137,23 @@ advk_emit_prog_body(struct advk_cmd_buffer *cmd,
                interp_mode[inloc / 16] |= (INTERP_FLAT << ((inloc % 16) * 2));
             }
             max_nonpos_loc = MAX2(max_nonpos_loc, (uint32_t)inloc + 1u);
+            continue;
+         }
+
+         if (slot == VARYING_SLOT_PNTC) {
+            unsigned comp_pos = inloc;
+            for (unsigned c = 0; c < 4; c++) {
+               if (!(cmask & (1u << c)))
+                  continue;
+               if (comp_pos < 128) {
+                  lm_transfer_disable[comp_pos / 32] &= ~(1u << (comp_pos % 32));
+                  interp_mode[comp_pos / 16] |= (INTERP_SMOOTH << ((comp_pos % 16) * 2));
+                  uint32_t rm = (c == 0) ? PS_REPL_S : ((c == 1) ? PS_REPL_T : PS_REPL_NONE);
+                  replace_mode[comp_pos / 16] |= (rm << ((comp_pos % 16) * 2));
+               }
+               comp_pos++;
+            }
+            max_nonpos_loc = MAX2(max_nonpos_loc, comp_pos);
             continue;
          }
 
@@ -4432,7 +4450,7 @@ advk_emit_prog_body(struct advk_cmd_buffer *cmd,
    for (uint32_t i = 0; i < 8; i++) {
       advk_cs_emit_regs(cs,
          VPC_VARYING_INTERP_MODE_MODE(CHIP, i, interp_mode[i]),
-         VPC_VARYING_REPLACE_MODE_MODE(CHIP, i, 0),
+         VPC_VARYING_REPLACE_MODE_MODE(CHIP, i, replace_mode[i]),
       );
    }
    for (uint32_t i = 0; i < 4; i++) {

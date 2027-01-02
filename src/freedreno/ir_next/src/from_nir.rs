@@ -1668,6 +1668,12 @@ impl<'a> LowerCtx<'a> {
                         entry.1 |= 0x1;
                         continue;
                     }
+                    if intr.intrinsic == nir_intrinsic_load_point_coord {
+                        let slot = VARYING_SLOT_PNTC as u8;
+                        let entry = var_info.entry(slot).or_insert((0, 0));
+                        entry.0 |= 0x3;
+                        continue;
+                    }
                     let (off_idx, is_flat) = match intr.intrinsic {
                         nir_intrinsic_load_interpolated_input => (1usize, false),
                         nir_intrinsic_load_input => (0usize, true),
@@ -3567,15 +3573,46 @@ impl<'a> LowerCtx<'a> {
                 ));
                 self.set_def(&intr.def, NirVal::Scalars(vec![s]));
             }
+            nir_intrinsic_load_point_coord => {
+                if self.stage != MESA_SHADER_FRAGMENT {
+                    return Err("load_point_coord outside FS".to_string());
+                }
+                let bary_vec = self.ensure_fs_bary(SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL as u8);
+                let &(base_inloc, mask) = self
+                    .fs_varyings
+                    .get(&(VARYING_SLOT_PNTC as u8, false))
+                    .ok_or("missing prescanned VARYING_SLOT_PNTC slot")?;
+                let mut out = Vec::with_capacity(2);
+                for c in 0..2u8 {
+                    let s = self.shader.new_ssa(RegFile::Full, 1);
+                    self.emit(Instr::new(
+                        Dst::Ssa(s),
+                        Op::BaryF {
+                            inloc: Self::fs_varying_comp_inloc(base_inloc, mask, c),
+                            ij: Src::Ssa(bary_vec),
+                            ei: false,
+                        },
+                    ));
+                    out.push(s);
+                }
+                self.set_def(&intr.def, NirVal::Scalars(out));
+            }
             nir_intrinsic_load_interpolated_input => {
                 if self.stage != MESA_SHADER_FRAGMENT {
                     return Err("load_interpolated_input outside FS".to_string());
                 }
                 let bary_def = intr.get_src(0).as_def();
-                let bary_vec = *self
-                    .bary_def_vec
-                    .get(&(bary_def as *const nir_def as usize))
-                    .ok_or("load_interpolated_input with non-sysval bary coord")?;
+                let bary_key = bary_def as *const nir_def as usize;
+                let bary_vec = if let Some(&v) = self.bary_def_vec.get(&bary_key) {
+                    v
+                } else {
+                    let nv = self.get_def(bary_def)?;
+                    let c0 = nv.comp(0)?;
+                    let c1 = nv.comp(1)?;
+                    let collect = self.emit_collect(vec![c0, c1], RegFile::Full, HwType::F32);
+                    self.bary_def_vec.insert(bary_key, collect);
+                    collect
+                };
                 let off = intr
                     .get_src(1)
                     .as_uint()
@@ -3740,11 +3777,12 @@ impl<'a> LowerCtx<'a> {
                 for c in 0..n {
                     srcs.push(src_nv.comp(c)?);
                 }
+                let negate_y = matches!(cat5_op, Cat5Op::Dsy | Cat5Op::Dsypp1);
                 let mut out = Vec::with_capacity(n);
                 for a in srcs {
-                    let dst = self.shader.new_ssa(dst_file, 1);
+                    let raw = self.shader.new_ssa(dst_file, 1);
                     self.emit(Instr::new(
-                        Dst::Ssa(dst),
+                        Dst::Ssa(raw),
                         Op::Cat5 {
                             op: cat5_op,
                             ty,
@@ -3766,7 +3804,23 @@ impl<'a> LowerCtx<'a> {
                             src2_alias: None,
                         },
                     ));
-                    out.push(dst);
+                    if negate_y {
+                        // Adreno `dsy` / `dsypp.1` compute `top - bottom` (Y-up),
+                        // opposite to Vulkan framebuffer Y-down (+d/dy).
+                        let neg = self.emit_cat2(
+                            Cat2Op::AbsNegF,
+                            full,
+                            dst_file,
+                            HwCond::Lt,
+                            Src::Ssa(raw),
+                            SrcMod::Neg,
+                            Src::Undef,
+                            SrcMod::None,
+                        );
+                        out.push(neg);
+                    } else {
+                        out.push(raw);
+                    }
                 }
                 self.set_def(&intr.def, NirVal::Scalars(out));
             }

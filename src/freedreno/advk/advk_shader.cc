@@ -1562,6 +1562,7 @@ advk_lower_and_compile_nir(struct advk_device *dev,
     * store_output with exact io_semantics.location expected by IR-Next. */
    if (nir->info.stage == MESA_SHADER_VERTEX ||
        nir->info.stage == MESA_SHADER_FRAGMENT) {
+      NIR_PASS(_, nir, nir_lower_clip_cull_distance_to_vec4s);
       nir_foreach_shader_in_variable(var, nir) {
          var->data.driver_location = var->data.location;
          if (nir->info.stage == MESA_SHADER_VERTEX &&
