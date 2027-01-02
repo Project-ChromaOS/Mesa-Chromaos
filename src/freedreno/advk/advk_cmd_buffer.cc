@@ -328,6 +328,14 @@ advk_emit_static_regs(struct advk_device *dev,
          A6XX_RB_ALPHA_TEST_CNTL(),
          RB_A2D_DEST_BUFFER_ARRAY_PITCH(CHIP, 0),
       );
+      if constexpr (CHIP >= A8XX) {
+         advk_cs_emit_regs(cs,
+            RB_RESOLVE_GMEM_DIMENSION(CHIP, .width = 0, .height = 0),
+            RB_RESOLVE_GMEM_BUFFER_CNTL(CHIP, .full_in_gmem = false),
+            RB_RESOLVE_GMEM_PARTITION(CHIP, 0),
+            RB_RESOLVE_CNTL_4(CHIP, 0),
+         );
+      }
    }
 
    /* Context-banked SP / TPL1 / VPC / VFD / PC / GRAS static state executed

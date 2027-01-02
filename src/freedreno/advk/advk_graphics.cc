@@ -1067,6 +1067,10 @@ advk_emit_sysmem_render_targets(struct advk_cmd_buffer *cmd, bool already_flushe
          SP_BIN_SIZE(CHIP, .binw = 0, .binh = 0),
          RB_DEPTH_GMEM_DIMENSION(CHIP, .width = 0, .height = 0),
          RB_STENCIL_GMEM_DIMENSION(CHIP, .width = 0, .height = 0),
+         RB_RESOLVE_GMEM_DIMENSION(CHIP, .width = 0, .height = 0),
+         RB_RESOLVE_GMEM_BUFFER_CNTL(CHIP, .full_in_gmem = false),
+         RB_RESOLVE_GMEM_PARTITION(CHIP, 0),
+         RB_RESOLVE_CNTL_4(CHIP, 0),
       );
       for (uint32_t i = 0; i < ADVK_MAX_RTS; i++) {
          advk_cs_emit_regs(cs,
@@ -1839,6 +1843,12 @@ advk_emit_gmem_bin_size(struct advk_cs *cs,
                .width = (rs->depth.cpp || rs->stencil.cpp) ? bin_w : 0,
                .height = (rs->depth.cpp || rs->stencil.cpp) ? bin_h : 0,
             ),
+            RB_RESOLVE_GMEM_DIMENSION(CHIP, .width = bin_w, .height = bin_h),
+            RB_RESOLVE_GMEM_BUFFER_CNTL(CHIP, .full_in_gmem = false),
+            RB_RESOLVE_GMEM_PARTITION(CHIP, 0),
+            RB_RESOLVE_CNTL_4(CHIP, 0),
+            RB_RESOLVE_CR_CNTL(CHIP, 1),
+            RB_RESOLVE_CNTL_5(CHIP, 1),
          );
          for (uint32_t i = 0; i < ADVK_MAX_RTS; i++) {
             bool active = (i < rs->color_count) && (rs->color[i].cpp > 0);
@@ -2188,6 +2198,7 @@ advk_emit_gmem_blit_event(struct advk_cmd_buffer *cmd,
 
    bool is_zs = util_format_is_depth_or_stencil(pfmt);
    bool is_int = util_format_is_pure_integer(pfmt);
+   enum a3xx_msaa_samples msaa = advk_msaa_samples(img->vk.samples);
    enum a6xx_tile_mode tm = (enum a6xx_tile_mode)fdl_tile_mode(l, mip);
    bool ubwc = fdl_ubwc_enabled(l, mip);
    uint32_t sys_info;
@@ -2201,7 +2212,7 @@ advk_emit_gmem_blit_event(struct advk_cmd_buffer *cmd,
       enum a6xx_format blit_fmt =
          fd6_color_format(pfmt, (enum a6xx_tile_mode)l->tile_mode);
       sys_info = A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_TILE_MODE(tm) |
-                 A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_SAMPLES(MSAA_ONE) |
+                 A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_SAMPLES(msaa) |
                  A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_COLOR_FORMAT(blit_fmt) |
                  A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_COLOR_SWAP(WZYX) |
                  COND(ubwc, A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_FLAGS) |
@@ -2225,7 +2236,7 @@ advk_emit_gmem_blit_event(struct advk_cmd_buffer *cmd,
       A6XX_RB_RESOLVE_CNTL_0(0),
       A6XX_RB_RESOLVE_CNTL_1(.x = rx0, .y = ry0),
       A6XX_RB_RESOLVE_CNTL_2(.x = rx1, .y = ry1),
-      A6XX_RB_RESOLVE_GMEM_BUFFER_INFO(.samples = MSAA_ONE),
+      A6XX_RB_RESOLVE_GMEM_BUFFER_INFO(.samples = msaa),
       A6XX_RB_RESOLVE_GMEM_BUFFER_BASE(gmem_offset),
       A6XX_RB_RESOLVE_OPERATION(
          .type = op_type,
@@ -2235,10 +2246,18 @@ advk_emit_gmem_blit_event(struct advk_cmd_buffer *cmd,
          .buffer_id = buffer_id,
       ),
    );
+   if constexpr (CHIP >= A8XX) {
+      advk_cs_emit_regs(cs,
+         RB_RESOLVE_GMEM_BUFFER_CNTL(CHIP,
+            .full_in_gmem = cmd->render.hybrid_z && is_zs,
+         ),
+      );
+   }
 
    if (op_type == BLIT_EVENT_CLEAR && !sysmem_clear) {
-      /* GMEM stores channels in canonical WZYX order; clear uses only COLOR_FORMAT. */
-      uint32_t fmt_only = sys_info & A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_COLOR_FORMAT__MASK;
+      /* GMEM stores channels in canonical WZYX order; clear uses COLOR_FORMAT + SAMPLES. */
+      uint32_t fmt_only = (sys_info & A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_COLOR_FORMAT__MASK) |
+                          A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_SAMPLES(msaa);
       advk_cs_emit_write_reg(cs, REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO, fmt_only);
       advk_cs_emit_regs(cs,
          A6XX_RB_RESOLVE_SYSTEM_BUFFER_BASE(.qword = 0),
