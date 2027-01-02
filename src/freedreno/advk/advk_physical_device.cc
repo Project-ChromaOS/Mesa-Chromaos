@@ -789,18 +789,20 @@ advk_get_properties(const struct advk_physical_device *pdev,
    p->maxTimelineSemaphoreValueDifference = UINT64_MAX;
    p->filterMinmaxSingleComponentFormats = true;
    p->filterMinmaxImageComponentMapping = true;
+   /* Adreno A6xx-A8xx FP hardware behavior: FP16 preserves denorms, FP32 flushes
+    * denorms to zero, and FP ALU rounding is strictly RTE (only cov supports RTZ). */
    p->denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
    p->roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
    p->shaderSignedZeroInfNanPreserveFloat16 = true;
    p->shaderSignedZeroInfNanPreserveFloat32 = true;
    p->shaderDenormPreserveFloat16 = true;
-   p->shaderDenormPreserveFloat32 = true;
-   p->shaderDenormFlushToZeroFloat16 = true;
+   p->shaderDenormPreserveFloat32 = false;
+   p->shaderDenormFlushToZeroFloat16 = false;
    p->shaderDenormFlushToZeroFloat32 = true;
    p->shaderRoundingModeRTEFloat16 = true;
    p->shaderRoundingModeRTEFloat32 = true;
-   p->shaderRoundingModeRTZFloat16 = true;
-   p->shaderRoundingModeRTZFloat32 = true;
+   p->shaderRoundingModeRTZFloat16 = false;
+   p->shaderRoundingModeRTZFloat32 = false;
 
    /* Vulkan 1.3 / 1.4 / EXT properties */
    p->minSubgroupSize = pdev->info->threadsize_base;

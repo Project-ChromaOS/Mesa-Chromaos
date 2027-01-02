@@ -75,6 +75,8 @@ struct LowerCtx<'a> {
     options: &'a ir3_shader_options,
     stage: mesa_shader_stage,
     binning_pass: bool,
+    rtz_f16: bool,
+    rtz_f32: bool,
     dp_base_dwords: Option<u16>,
 
     /// Map `nir_def` raw pointer -> lowered `NirVal`.
@@ -3192,10 +3194,12 @@ impl<'a> LowerCtx<'a> {
                     _ => unreachable!(),
                 };
                 // Adreno Cat1 `#round`: 0 = zero (RTZ), 1 = even (IEEE-754 RTE).
-                // Integer->float and f2f16_rtne default to RTE (`(even)`).
+                // Honor explicit RTZ/RTE ops and shader float_controls execution mode.
                 let round = match alu.op {
-                    nir_op_i2f32 | nir_op_u2f32 | nir_op_i2f16 | nir_op_u2f16
-                    | nir_op_f2f16 | nir_op_f2f16_rtne => 1,
+                    nir_op_f2f16_rtne => 1,
+                    nir_op_f2f16_rtz => 0,
+                    nir_op_f2f16 | nir_op_i2f16 | nir_op_u2f16 => if self.rtz_f16 { 0 } else { 1 },
+                    nir_op_i2f32 | nir_op_u2f32 => if self.rtz_f32 { 0 } else { 1 },
                     _ => 0,
                 };
                 let dst = self.shader.new_ssa(dst_file, 1);
@@ -5994,6 +5998,10 @@ pub fn lower_shader(
     let entry_block = first_bid.ok_or("empty NIR function")?;
     let fallback_exit = last_bid.unwrap_or(entry_block);
 
+    let fc_mode = nir.info.float_controls_execution_mode;
+    let rtz_f16 = (fc_mode & compiler::bindings::FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16) != 0;
+    let rtz_f32 = (fc_mode & compiler::bindings::FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32) != 0;
+
     let mut ctx = LowerCtx {
         shader,
         compiler,
@@ -6001,6 +6009,8 @@ pub fn lower_shader(
         options,
         stage,
         binning_pass,
+        rtz_f16,
+        rtz_f32,
         dp_base_dwords: None,
         defs: HashMap::with_capacity(256),
         blocks: blocks_map,
