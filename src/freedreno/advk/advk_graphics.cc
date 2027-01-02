@@ -249,24 +249,6 @@ advk_CreateGraphicsPipelines(VkDevice _device,
          vk_find_struct_const(ci->pNext, PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
       int64_t t0 = fb ? os_time_get_nano() : 0;
 
-      if (!has_binary &&
-          (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) &&
-          !is_library) {
-         if (fb && fb->pPipelineCreationFeedback) {
-            fb->pPipelineCreationFeedback->flags = 0;
-            fb->pPipelineCreationFeedback->duration = 0;
-         }
-         pPipelines[i] = VK_NULL_HANDLE;
-         if (final_res == VK_SUCCESS)
-            final_res = VK_PIPELINE_COMPILE_REQUIRED;
-         if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT) {
-            for (uint32_t j = i + 1; j < createInfoCount; j++)
-               pPipelines[j] = VK_NULL_HANDLE;
-            break;
-         }
-         continue;
-      }
-
       struct advk_pipeline *pipe = static_cast<struct advk_pipeline *>(
          vk_object_zalloc(&dev->vk, pAllocator, sizeof(*pipe),
                           VK_OBJECT_TYPE_PIPELINE));
@@ -565,6 +547,7 @@ advk_CreateGraphicsPipelines(VkDevice _device,
       pipe->min_sample_shading = state.ms ? state.ms->min_sample_shading : 0.0f;
       pipe->is_multiview = state.mv && (state.mv->view_mask != 0);
 
+      bool app_cache_hit = false;
       if (res == VK_SUCCESS && (vs_si || lib_vs_blob)) {
          uint8_t cache_key[BLAKE3_OUT_LEN];
          bool can_cache = advk_hash_graphics_shaders_key(
@@ -573,10 +556,29 @@ advk_CreateGraphicsPipelines(VkDevice _device,
             fs_si, fs_si ? NULL : lib_fs_hash,
             eff_layout, pipe->dynamic_slot_base, pipe->push_constant_size,
             pipe->is_multiview, cache_key);
+         bool cache_hit = false;
          if (can_cache &&
              advk_shader_cache_lookup(dev, cache_key, NULL,
                                       &pipe->vs, &pipe->bs, &pipe->fs)) {
+            cache_hit = true;
+            if (pipelineCache != VK_NULL_HANDLE) {
+               app_cache_hit = true;
+               advk_vk_pipeline_cache_insert(dev, pipelineCache, cache_key, NULL,
+                                             pipe->vs, pipe->bs, pipe->fs);
+            }
+         } else if (can_cache &&
+                    advk_vk_pipeline_cache_lookup(dev, pipelineCache, cache_key, NULL,
+                                                  &pipe->vs, &pipe->bs, &pipe->fs)) {
+            cache_hit = true;
+            app_cache_hit = true;
+            advk_shader_cache_insert(dev, cache_key, NULL,
+                                     pipe->vs, pipe->bs, pipe->fs);
+         }
+
+         if (cache_hit) {
             res = VK_SUCCESS;
+         } else if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) {
+            res = VK_PIPELINE_COMPILE_REQUIRED;
          } else {
             void *vs_ctx = ralloc_context(NULL);
             void *fs_ctx = (fs_si || lib_fs_blob) ? ralloc_context(NULL) : NULL;
@@ -613,6 +615,8 @@ advk_CreateGraphicsPipelines(VkDevice _device,
                if (res == VK_SUCCESS && can_cache && pipe->vs) {
                   advk_shader_cache_insert(dev, cache_key, NULL,
                                            pipe->vs, pipe->bs, pipe->fs);
+                  advk_vk_pipeline_cache_insert(dev, pipelineCache, cache_key, NULL,
+                                                pipe->vs, pipe->bs, pipe->fs);
                }
             } else {
                ralloc_free(vs_ctx);
@@ -622,9 +626,19 @@ advk_CreateGraphicsPipelines(VkDevice _device,
       }
 
       if (res != VK_SUCCESS || !pipe->vs) {
+         if (res == VK_PIPELINE_COMPILE_REQUIRED && fb && fb->pPipelineCreationFeedback) {
+            fb->pPipelineCreationFeedback->flags = 0;
+            fb->pPipelineCreationFeedback->duration = 0;
+         }
          advk_DestroyPipeline(_device, advk_pipeline_to_handle(pipe), pAllocator);
          pPipelines[i] = VK_NULL_HANDLE;
-         final_res = res != VK_SUCCESS ? res : VK_ERROR_UNKNOWN;
+         if (final_res == VK_SUCCESS)
+            final_res = res != VK_SUCCESS ? res : VK_ERROR_UNKNOWN;
+         if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT) {
+            for (uint32_t j = i + 1; j < createInfoCount; j++)
+               pPipelines[j] = VK_NULL_HANDLE;
+            break;
+         }
          continue;
       }
 
@@ -632,13 +646,15 @@ advk_CreateGraphicsPipelines(VkDevice _device,
 
       if (fb) {
          uint64_t dur = (uint64_t)MAX2(os_time_get_nano() - t0, INT64_C(0));
+         VkPipelineCreationFeedbackFlags fb_flags =
+            VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT |
+            (app_cache_hit ? VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT : 0u);
          if (fb->pPipelineCreationFeedback) {
-            fb->pPipelineCreationFeedback->flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+            fb->pPipelineCreationFeedback->flags = fb_flags;
             fb->pPipelineCreationFeedback->duration = dur;
          }
          for (uint32_t s = 0; s < fb->pipelineStageCreationFeedbackCount; s++) {
-            fb->pPipelineStageCreationFeedbacks[s].flags =
-               VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+            fb->pPipelineStageCreationFeedbacks[s].flags = fb_flags;
             fb->pPipelineStageCreationFeedbacks[s].duration = dur;
          }
       }

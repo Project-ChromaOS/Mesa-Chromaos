@@ -22,6 +22,7 @@
 #include "util/ralloc.h"
 #include "vk_nir_convert_ycbcr.h"
 #include "vk_pipeline.h"
+#include "vk_pipeline_cache.h"
 
 struct advk_desc_lower_ctx {
    struct advk_physical_device *pdev;
@@ -2281,6 +2282,131 @@ advk_pipeline_import_binary(struct advk_device *dev,
    return VK_SUCCESS;
 }
 
+#define ADVK_PCACHE_MAGIC 0x43564441u /* 'ADVC' */
+
+bool
+advk_vk_pipeline_cache_lookup(struct advk_device *dev,
+                              VkPipelineCache pipelineCache,
+                              const uint8_t key[BLAKE3_OUT_LEN],
+                              struct advk_shader **out_cs,
+                              struct advk_shader **out_vs,
+                              struct advk_shader **out_bs,
+                              struct advk_shader **out_fs)
+{
+   if (pipelineCache == VK_NULL_HANDLE)
+      return false;
+
+   VK_FROM_HANDLE(vk_pipeline_cache, cache, pipelineCache);
+   struct vk_pipeline_cache_object *obj = vk_pipeline_cache_lookup_object(
+      cache, key, BLAKE3_OUT_LEN, &vk_raw_data_cache_object_ops, NULL);
+   if (!obj)
+      return false;
+
+   struct vk_raw_data_cache_object *raw =
+      container_of(obj, struct vk_raw_data_cache_object, base);
+   bool ok = false;
+   struct advk_shader *cs = NULL, *vs = NULL, *bs = NULL, *fs = NULL;
+
+   if (raw->data && raw->data_size >= 20) {
+      struct blob_reader br;
+      blob_reader_init(&br, raw->data, raw->data_size);
+      uint32_t magic = blob_read_uint32(&br);
+      uint32_t version = blob_read_uint32(&br);
+      uint64_t chip_id = blob_read_uint64(&br);
+      uint32_t mask = blob_read_uint32(&br);
+      if (!br.overrun && magic == ADVK_PCACHE_MAGIC &&
+          version == ADVK_PBIN_VERSION &&
+          chip_id == dev->pdev->dev_id.chip_id) {
+         ok = true;
+         if (ok && (mask & 0x1u)) {
+            cs = advk_shader_deserialize(dev, &br, NULL);
+            if (!cs) ok = false;
+         }
+         if (ok && (mask & 0x2u)) {
+            vs = advk_shader_deserialize(dev, &br, NULL);
+            if (!vs) ok = false;
+         }
+         if (ok && (mask & 0x4u)) {
+            bs = advk_shader_deserialize(dev, &br, vs);
+            if (!bs) ok = false;
+         }
+         if (ok && (mask & 0x8u)) {
+            fs = advk_shader_deserialize(dev, &br, NULL);
+            if (!fs) ok = false;
+         }
+         if (br.overrun)
+            ok = false;
+         if (out_cs && !cs)
+            ok = false;
+         if (out_vs && !vs)
+            ok = false;
+      }
+   }
+
+   vk_pipeline_cache_object_unref(&dev->vk, obj);
+   if (!ok) {
+      advk_shader_destroy(dev, cs);
+      advk_shader_destroy(dev, vs);
+      advk_shader_destroy(dev, bs);
+      advk_shader_destroy(dev, fs);
+      return false;
+   }
+
+   if (out_cs) *out_cs = cs; else advk_shader_destroy(dev, cs);
+   if (out_vs) *out_vs = vs; else advk_shader_destroy(dev, vs);
+   if (out_bs) *out_bs = bs; else advk_shader_destroy(dev, bs);
+   if (out_fs) *out_fs = fs; else advk_shader_destroy(dev, fs);
+   return true;
+}
+
+void
+advk_vk_pipeline_cache_insert(struct advk_device *dev,
+                              VkPipelineCache pipelineCache,
+                              const uint8_t key[BLAKE3_OUT_LEN],
+                              struct advk_shader *cs,
+                              struct advk_shader *vs,
+                              struct advk_shader *bs,
+                              struct advk_shader *fs)
+{
+   if (pipelineCache == VK_NULL_HANDLE)
+      return;
+
+   VK_FROM_HANDLE(vk_pipeline_cache, cache, pipelineCache);
+   struct vk_pipeline_cache_object *existing = vk_pipeline_cache_lookup_object(
+      cache, key, BLAKE3_OUT_LEN, &vk_raw_data_cache_object_ops, NULL);
+   if (existing) {
+      vk_pipeline_cache_object_unref(&dev->vk, existing);
+      return;
+   }
+
+   uint32_t mask = (cs ? 0x1u : 0u) | (vs ? 0x2u : 0u) |
+                   (bs ? 0x4u : 0u) | (fs ? 0x8u : 0u);
+   if (!mask)
+      return;
+
+   struct blob blob;
+   blob_init(&blob);
+   blob_write_uint32(&blob, ADVK_PCACHE_MAGIC);
+   blob_write_uint32(&blob, ADVK_PBIN_VERSION);
+   blob_write_uint64(&blob, dev->pdev->dev_id.chip_id);
+   blob_write_uint32(&blob, mask);
+   if (cs) advk_shader_serialize(dev, cs, &blob);
+   if (vs) advk_shader_serialize(dev, vs, &blob);
+   if (bs) advk_shader_serialize(dev, bs, &blob);
+   if (fs) advk_shader_serialize(dev, fs, &blob);
+
+   if (!blob.out_of_memory && blob.size > 0) {
+      struct vk_raw_data_cache_object *raw = vk_raw_data_cache_object_create(
+         &dev->vk, key, BLAKE3_OUT_LEN, blob.data, blob.size);
+      if (raw) {
+         struct vk_pipeline_cache_object *added =
+            vk_pipeline_cache_add_object(cache, &raw->base);
+         vk_pipeline_cache_object_unref(&dev->vk, added);
+      }
+   }
+   blob_finish(&blob);
+}
+
 static void
 advk_hash_shader_stage_info(struct mesa_blake3 *ctx,
                             const VkPipelineShaderStageCreateInfo *si)
@@ -2754,22 +2880,6 @@ advk_CreateComputePipelines(VkDevice _device,
          vk_find_struct_const(ci->pNext, PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
       int64_t t0 = fb ? os_time_get_nano() : 0;
 
-      if (!has_binary && (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)) {
-         if (fb && fb->pPipelineCreationFeedback) {
-            fb->pPipelineCreationFeedback->flags = 0;
-            fb->pPipelineCreationFeedback->duration = 0;
-         }
-         pPipelines[i] = VK_NULL_HANDLE;
-         if (final_res == VK_SUCCESS)
-            final_res = VK_PIPELINE_COMPILE_REQUIRED;
-         if (flags & VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT) {
-            for (uint32_t j = i + 1; j < createInfoCount; j++)
-               pPipelines[j] = VK_NULL_HANDLE;
-            break;
-         }
-         continue;
-      }
-
       struct advk_pipeline *pipe = static_cast<struct advk_pipeline *>(
          vk_object_zalloc(&dev->vk, pAllocator, sizeof(*pipe),
                           VK_OBJECT_TYPE_PIPELINE));
@@ -2786,6 +2896,7 @@ advk_CreateComputePipelines(VkDevice _device,
          advk_compute_dynamic_slot_layout(layout, pipe->dynamic_slot_base);
 
       VkResult res;
+      bool app_cache_hit = false;
       if (has_binary) {
          res = advk_pipeline_import_binary(dev, pipe, bin_info);
       } else {
@@ -2793,22 +2904,47 @@ advk_CreateComputePipelines(VkDevice _device,
          bool can_cache = advk_hash_compute_shader_key(
             dev, flags, &ci->stage, layout,
             pipe->dynamic_slot_base, pipe->push_constant_size, cache_key);
+         bool cache_hit = false;
          if (can_cache &&
              advk_shader_cache_lookup(dev, cache_key, &pipe->cs, NULL, NULL, NULL)) {
+            cache_hit = true;
+            if (pipelineCache != VK_NULL_HANDLE) {
+               app_cache_hit = true;
+               advk_vk_pipeline_cache_insert(dev, pipelineCache, cache_key,
+                                             pipe->cs, NULL, NULL, NULL);
+            }
+         } else if (can_cache &&
+                    advk_vk_pipeline_cache_lookup(dev, pipelineCache, cache_key,
+                                                  &pipe->cs, NULL, NULL, NULL)) {
+            cache_hit = true;
+            app_cache_hit = true;
+            advk_shader_cache_insert(dev, cache_key, pipe->cs, NULL, NULL, NULL);
+         }
+
+         if (cache_hit) {
             res = VK_SUCCESS;
+         } else if (flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) {
+            res = VK_PIPELINE_COMPILE_REQUIRED;
          } else {
             res = advk_compile_stage(
                dev, flags, &ci->stage, layout,
                pipe->dynamic_slot_base, pipe->push_constant_size, &pipe->cs);
             if (res == VK_SUCCESS && pipe->cs) {
-               if (can_cache)
+               if (can_cache) {
                   advk_shader_cache_insert(dev, cache_key, pipe->cs, NULL, NULL, NULL);
+                  advk_vk_pipeline_cache_insert(dev, pipelineCache, cache_key,
+                                                pipe->cs, NULL, NULL, NULL);
+               }
                if (pipe->cs->variant && pipe->cs->variant->info.size >= 8192u)
                   advk_trim_host_memory();
             }
          }
       }
       if (res != VK_SUCCESS) {
+         if (res == VK_PIPELINE_COMPILE_REQUIRED && fb && fb->pPipelineCreationFeedback) {
+            fb->pPipelineCreationFeedback->flags = 0;
+            fb->pPipelineCreationFeedback->duration = 0;
+         }
          advk_DestroyPipeline(_device, advk_pipeline_to_handle(pipe), pAllocator);
          pPipelines[i] = VK_NULL_HANDLE;
          if (final_res == VK_SUCCESS)
@@ -2823,14 +2959,15 @@ advk_CreateComputePipelines(VkDevice _device,
 
       if (fb) {
          uint64_t dur = (uint64_t)MAX2(os_time_get_nano() - t0, INT64_C(0));
+         VkPipelineCreationFeedbackFlags fb_flags =
+            VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT |
+            (app_cache_hit ? VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT : 0u);
          if (fb->pPipelineCreationFeedback) {
-            fb->pPipelineCreationFeedback->flags =
-               VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+            fb->pPipelineCreationFeedback->flags = fb_flags;
             fb->pPipelineCreationFeedback->duration = dur;
          }
          for (uint32_t s = 0; s < fb->pipelineStageCreationFeedbackCount; s++) {
-            fb->pPipelineStageCreationFeedbacks[s].flags =
-               VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+            fb->pPipelineStageCreationFeedbacks[s].flags = fb_flags;
             fb->pPipelineStageCreationFeedbacks[s].duration = dur;
          }
       }
